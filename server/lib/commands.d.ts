@@ -1,0 +1,364 @@
+import type { AhpChatSummary, AhpClient, AhpModelEntry, AhpSessionSummary, EndpointEntry, ProtocolVersionCheck } from './protocol.js';
+import type { NormalizedTurn } from './format.js';
+
+export interface BridgeConnectionContext {
+  codeVersion: { version: string; commit: string; arch: string } | null;
+  endpoint: EndpointEntry;
+  versionCheck: ProtocolVersionCheck;
+  client: AhpClient | null;
+  fallback: boolean;
+}
+
+export interface SerializedSessionSummary {
+  index: number;
+  resource: string;
+  defaultChat: string | null;
+  title: string;
+  provider?: string;
+  status?: number;
+  statusLabel: string;
+  active: boolean;
+  folder: string;
+  folderName: string | null;
+  workspaceless: boolean;
+  workingDirectories: string[];
+  chatCount: number;
+  chats: AhpChatSummary[];
+  model: string | null;
+  external: boolean;
+  createdAt?: string;
+  modifiedAt?: string;
+}
+
+export interface BridgeSessionListResult {
+  codeVersion: string | null;
+  protocolVersion: string;
+  fallback: boolean;
+  versionWarning: string | null;
+  count: number;
+  totalCount: number;
+  sessions: SerializedSessionSummary[];
+  rawShown: AhpSessionSummary[];
+}
+
+export interface InputNeededRecord {
+  id?: string;
+  kind: string;
+  chat?: string | null;
+  turnId?: string | null;
+  toolCall?: {
+    toolCallId?: string;
+    displayName?: string;
+    toolName?: string;
+    status?: string;
+    invocationMessage?: unknown;
+    confirmationTitle?: unknown;
+    toolInput?: unknown;
+    options?: Array<{ id?: string; label?: string; description?: string; kind?: string }>;
+    [key: string]: unknown;
+  };
+  request?: {
+    id?: string;
+    title?: string;
+    message?: string;
+    url?: string;
+    questions?: Array<{
+      id?: string;
+      kind?: string;
+      title?: string;
+      message?: string;
+      required?: boolean;
+      allowFreeformInput?: boolean;
+      options?: Array<{ id?: string; label?: string; description?: string }>;
+      defaultValue?: string | number | boolean;
+      [key: string]: unknown;
+    }>;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface PendingMessageRecord {
+  id: string;
+  kind: 'steering' | 'queued';
+  text: string;
+  model: string | null;
+  thinking: string | null;
+}
+
+export interface BackgroundWorkRecord {
+  id: string;
+  kind: string;
+  label: string | null;
+  command: string | null;
+  startedAt: string | null;
+  shellId: string | null;
+  attachment: string | null;
+}
+
+export interface ActiveClientSummary {
+  clientId: string;
+  toolsCount: number;
+}
+
+export interface BridgeSessionDetail {
+  resource: string;
+  defaultChat?: string | null;
+  chatUri: string | null;
+  title: string;
+  provider?: string;
+  status?: number;
+  statusLabel: string;
+  folder: string;
+  workspaceless: boolean;
+  model: string | null;
+  modifiedAt?: string;
+  createdAt?: string;
+  chats: AhpChatSummary[];
+  activeClients?: ActiveClientSummary[];
+  inputNeeded: InputNeededRecord[];
+  pendingMessages?: PendingMessageRecord[];
+  backgroundWork?: BackgroundWorkRecord[];
+  turns: NormalizedTurn[];
+  totalTurns?: number;
+  turnOffset?: number;
+  source: string;
+}
+
+export interface BridgeSessionDetailResult {
+  detail: BridgeSessionDetail;
+  fallback: boolean;
+  versionWarning: string | null;
+}
+
+export interface BridgeModelsResult {
+  provider: string;
+  defaultModel: string | null;
+  defaultThinking: string | null;
+  blockedModels?: string[];
+  models: AhpModelEntry[];
+}
+
+export interface BridgeFolderEntry {
+  name: string;
+  path: string;
+  lastModified?: string;
+  sessionCount: number;
+}
+
+export interface CreateBridgeChatResult {
+  title: string;
+  resource: string;
+  chatUri: string;
+  provider: string;
+  model: string;
+  modelId: string;
+  thinking: string | null;
+  workspaceless: boolean;
+  folder: string;
+  folderUri: string | null;
+  logsCommand: string;
+  openCommand: string;
+}
+
+export interface AnswerBridgeInputResult {
+  resource: string;
+  chatUri: string;
+  title: string;
+  requestId: string;
+  response: 'accept' | 'decline' | 'cancel';
+  answers: Record<string, unknown> | null;
+}
+
+export interface ConfirmBridgeToolCallResult {
+  resource: string;
+  chatUri: string;
+  title: string;
+  turnId: string;
+  toolCallId: string;
+  toolName: string;
+  approved: boolean;
+  isResultConfirmation: boolean;
+  selectedOptionId: string | null;
+}
+
+export interface SendBridgeFollowUpResult {
+  resource: string;
+  chatUri: string;
+  turnId: string;
+  pendingId: string | null;
+  mode: 'turn' | 'steering' | 'queued';
+  title: string;
+  model: string;
+  thinking: string | null;
+}
+
+export interface UpdatePendingMessageResult {
+  resource: string;
+  chatUri: string;
+  id: string;
+  kind: 'steering' | 'queued';
+  text: string;
+  model: string | null;
+  thinking: string | null;
+  title: string;
+}
+
+export interface RemovePendingMessageResult {
+  resource: string;
+  chatUri: string;
+  id: string;
+  kind: 'steering' | 'queued';
+  title: string;
+  removed: boolean;
+  status: 'removed' | 'already_consumed' | 'content_mismatch';
+}
+
+export interface ReleaseActiveClientResult {
+  resource: string;
+  title: string;
+  clientId: string;
+}
+
+export interface StopBridgeChatResult {
+  resource: string;
+  title: string;
+  cancelled: number;
+  fallback: boolean;
+  versionWarning: string | null;
+  fallbackMessage?: string;
+}
+
+export function connectWithVersionCheck(opts?: {
+  requireKnownForWrite?: boolean;
+  initialSubscriptions?: string[];
+  endpointOptions?: Record<string, unknown>;
+}): Promise<BridgeConnectionContext>;
+
+export function serializeSessionSummary(session: AhpSessionSummary, index?: number): SerializedSessionSummary;
+
+export function fetchBridgeSessions(opts?: {
+  active?: boolean;
+  cwd?: string;
+  limit?: number;
+  all?: boolean;
+  updateLastLs?: boolean;
+  endpointOptions?: Record<string, unknown>;
+}): Promise<BridgeSessionListResult>;
+
+export function fetchSessionDetail(
+  ref: string,
+  opts?: { turns?: number; chat?: string; endpointOptions?: Record<string, unknown> }
+): Promise<BridgeSessionDetailResult>;
+
+export function fetchEligibleModels(opts?: {
+  provider?: string;
+  endpointOptions?: Record<string, unknown>;
+}): Promise<BridgeModelsResult>;
+
+export function fetchKnownFolders(opts?: {
+  endpointOptions?: Record<string, unknown>;
+}): Promise<BridgeFolderEntry[]>;
+
+export function collectPendingInputs(
+  sessState: Record<string, unknown> | null | undefined,
+  chatState: Record<string, unknown> | null | undefined,
+  fallbackChatUri?: string | null
+): InputNeededRecord[];
+
+export function createBridgeChat(opts: {
+  cwd?: string | null;
+  workspaceless?: boolean;
+  noFolder?: boolean;
+  prompt?: string;
+  promptFile?: string;
+  title?: string;
+  model?: string;
+  thinking?: string | null;
+  provider?: string;
+  endpointOptions?: Record<string, unknown>;
+}): Promise<CreateBridgeChatResult>;
+
+export function answerBridgeInput(
+  ref: string,
+  opts: {
+    requestId?: string;
+    response?: 'accept' | 'decline' | 'cancel';
+    answer?: unknown;
+    answers?: Record<string, unknown>;
+    chat?: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<AnswerBridgeInputResult>;
+
+export function confirmBridgeToolCall(
+  ref: string,
+  opts: {
+    toolCallId?: string;
+    turnId?: string;
+    approved: boolean;
+    isResultConfirmation?: boolean;
+    selectedOptionId?: string | null;
+    reason?: string;
+    reasonMessage?: string | null;
+    chat?: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<ConfirmBridgeToolCallResult>;
+
+export function extractPendingMessages(chatState: Record<string, unknown> | null | undefined): PendingMessageRecord[];
+export function extractBackgroundWork(chatState: Record<string, unknown> | null | undefined): BackgroundWorkRecord[];
+
+export function sendBridgeFollowUp(
+  ref: string,
+  opts: {
+    prompt?: string;
+    promptFile?: string;
+    model?: string;
+    thinking?: string | null;
+    chat?: string;
+    mode?: 'send' | 'steer' | 'queue';
+    steer?: boolean;
+    queue?: boolean;
+    pendingId?: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<SendBridgeFollowUpResult>;
+
+export function updateBridgePendingMessage(
+  ref: string,
+  opts: {
+    id: string;
+    kind?: 'steering' | 'queued';
+    prompt?: string;
+    promptFile?: string;
+    model?: string;
+    thinking?: string | null;
+    chat?: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<UpdatePendingMessageResult>;
+
+export function removeBridgePendingMessage(
+  ref: string,
+  opts: {
+    id: string;
+    kind?: 'steering' | 'queued';
+    expectedTextHash?: string;
+    chat?: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<RemovePendingMessageResult>;
+
+export function releaseBridgeActiveClient(
+  ref: string,
+  opts: {
+    clientId: string;
+    endpointOptions?: Record<string, unknown>;
+  }
+): Promise<ReleaseActiveClientResult>;
+
+export function stopBridgeChat(
+  ref: string,
+  opts?: { chat?: string; endpointOptions?: Record<string, unknown> }
+): Promise<StopBridgeChatResult>;

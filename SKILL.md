@@ -1,0 +1,69 @@
+---
+name: vscode-chat-bridge
+description: 'Browse, monitor, answer, and start native VS Code Copilot Agent Host chats from Paseo (mobile/PC plugin) or the standalone `vsc` CLI. Use when checking VS Code chat progress, reading recent turns, streaming live output, answering pending `ask_user` questions, approving/denying tool calls, waiting with an optional status-only phone push, cancelling a turn, or dispatching a new task into a real VS Code chat.'
+argument-hint: 'ls | show <ref> | tail <ref> | wait <ref> | answer <ref> [ans] | approve <ref> | deny <ref> | stop <ref> | new [--cwd <dir> | --no-folder] --prompt-file <file> --model <id>'
+user-invocable: true
+disable-model-invocation: false
+---
+
+# VS Code Chat Bridge (`vsc` CLI + Paseo Plugin)
+
+Two surfaces over the same zero-dependency Node.js bridge library (`server/lib/`), speaking VS Code's local Agent Host Protocol (AHP 1.0–1.2) over its local named pipe or UNIX socket:
+
+1. **Paseo Plugin (`index.client.tsx` + `index.server.ts`)** — interactive mobile and PC UI inside Paseo (shown in the app as **VS Code 对话**):
+   - Open **VS Code 对话** from the Paseo sidebar header, run **打开 VS Code 对话** / **新建 VS Code 对话** from Command Center (`Ctrl+K` / `⌘K`), or add the **VS Code 对话** workspace panel tab.
+   - Requires desktop VS Code **≥ 1.144** (tested on **1.147**) and Paseo **≥ 0.17.4** (tested on **0.17.4** and **0.18.1**; **≥ 0.18.0** on mobile for push-notification taps to jump directly into the target chat).
+2. **Standalone CLI (`cli/vsc.mjs` / `cli/vsc.cmd`)** — for AI agents, scripts, and terminal sessions:
+
+```text
+node "<repo-dir>/cli/vsc.mjs" <command> [options]
+"<repo-dir>\cli\vsc.cmd" <command> [options]
+```
+
+Call `node` directly with `--json` when driving from an AI agent. On Windows, avoid piping UTF-8 output through legacy Windows PowerShell 5.1 pipelines without UTF-8 console encoding.
+
+## Common tasks
+
+| Goal | Command |
+| --- | --- |
+| List VS Code chats (`needs input` and `running` first) | `vsc ls [--active] [--cwd DIR] [--json]` |
+| Read status, pending prompts, and last `N` turns | `vsc show REF [-n 5] [-v] [--json]` |
+| Stream live events until Ctrl+C | `vsc tail REF [--duration S] [--raw]` |
+| Wait until a turn finishes or requests input | `vsc wait REF [--timeout S] [--push] [--json]` |
+| Start a native VS Code chat (folder or workspaceless) | `vsc new [--cwd DIR \| --no-folder] --prompt-file F [--model M] [--thinking L] [--json]` |
+| Answer a pending `ask_user` / `inputRequest` prompt | `vsc answer REF [ANSWER] [--answers-json JSON] [--decline \| --cancel] [--json]` |
+| Approve or deny a pending tool confirmation | `vsc approve REF [--option ID] [--json]` / `vsc deny REF [--reason TEXT] [--json]` |
+| Send a follow-up to an idle chat | `vsc send REF --prompt-file F [--json]` |
+| Steer or queue while a turn is running | `vsc send REF --prompt-file F --steer` / `--queue` |
+| List or remove pending queued/steering messages | `vsc queue REF [ls \| rm ID] [--steer] [--json]` |
+| Stop a running turn | `vsc stop REF [--json]` |
+| List eligible models or recent workspace folders | `vsc models [--json]` / `vsc folders [--json]` |
+| View or update local defaults | `vsc config [show \| path \| set-model ID \| set-blocked-models LIST\|off \| set-thinking L\|off \| set-push-script PATH\|auto\|off \| set-runs-dir PATH\|auto\|off]` |
+
+**`REF` resolution:** accepts a 1-based number from the last `vsc ls`, an 8-char session/chat ID prefix (for example `a1b2c3d4`), a case-insensitive title substring, or a full `ahp-session:/…` / `ahp-chat:/…` URI. Ambiguous references fail closed and list matching candidates.
+
+**Exit codes:** `0` ok / turn completed · `1` error · `2` needs user input · `124` timeout · `130` interrupted.
+
+## Agent playbook
+
+### Dispatch a task into VS Code
+
+1. **Resolve target folder or workspaceless mode:**
+   - If no folder is needed, pass `--no-folder`.
+   - Otherwise run `vsc folders --json` to match an existing project path. Never guess or auto-create directories (`new --cwd` requires an existing directory).
+2. **Confirm model & thinking level:**
+   - Read `vsc config show` or `vsc models --json` and respect any configured `blockedModels`.
+   - Pass `--thinking <level>` only when advertised in the model's `configSchema.properties.thinkingLevel.enum`.
+3. **Write multi-line prompts to a temporary UTF-8 file** and invoke:
+   ```bash
+   node "<repo-dir>/cli/vsc.mjs" new --cwd "<existing-dir>" --prompt-file "<tmp-utf8-file>" --title "<short-title>" --json
+   ```
+   Remove the temporary prompt file afterwards.
+
+### Check progress or handle pending input
+
+1. Run `vsc ls --json` and prioritize sessions where `statusKey === "input"`.
+2. Run `vsc show <ref> -n 3 --json` to summarize current tool activity, pending questions/confirmations, and the latest assistant reply.
+3. Only run `vsc answer`, `vsc approve`, `vsc deny`, `vsc send`, or `vsc stop` after explicit user confirmation of the target chat and decision.
+
+For full security and privacy boundaries, see [SECURITY.md](SECURITY.md).

@@ -1,0 +1,10263 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { ActionType, BridgeError, DEFAULT_MODEL_ID, ROOT_CHANNEL, SessionStatus } from "#bridge/protocol";
+import { normalizeAhpTurn } from "#bridge/format";
+import {
+  getChatDraftsPath,
+  locatePushHelper,
+  readConfig,
+  sanitizeSessionUriParam as runtimeSanitizeSessionUriParam,
+  sendPhonePush,
+  setPhonePushTransport,
+  writeConfig,
+  type PhonePushRequest,
+} from "#bridge/runtime";
+import { sanitizeSessionUriParam as sharedSanitizeSessionUriParam } from "../shared/formatters";
+import { classifyBackgroundWorkAgy } from "../server/agy-runs";
+import contributeServer from "../index.server";
+import {
+  armPhoneWatchdog,
+  clearServerDedupeState,
+  describeInputNeeded,
+  handleAnswerInput,
+  handleConfirmTool,
+  handleCreateChat,
+  handleEditPendingMessage,
+  handleGetAgyRunProgress,
+  handleGetChatDraft,
+  handleGetComposeDraft,
+  handleGetComposeOptions,
+  handleListSessions,
+  handleReleaseActiveClient,
+  handleRemovePendingMessage,
+  handleSaveChatDraft,
+  handleSaveComposeDraft,
+  handleSendFollowUp,
+  runOneShotWatchdogCheck,
+} from "../server/bridge-handlers";
+import {
+  buildPaseoNativeNotificationInput,
+  cancelTurnWatchdog,
+  clearHealthMonitorState,
+  evaluateDetailHealth,
+  evaluateSummaryHealth,
+  getRecentHealthDiagnostics,
+  hasActiveTurnWatchdog,
+  isValidAgyRunId,
+  markUserStoppedSession,
+  maybeNotifyHealthTransition,
+  notifyHealthTransitionWithDiagnostic,
+  notifyInputNeededWithDiagnostic,
+  readAgyRunProgressById,
+  readAgyRunStatusById,
+  recordSessionTurnProgress,
+  resolveSafeAgyRunDir,
+  sanitizePushStatus,
+  scanRecentAgyRuns,
+  scheduleTurnWatchdog,
+  setHealthDiagnosticLogger,
+  setPaseoPluginNotificationSender,
+  turnProgressFingerprint,
+  type HealthNotifyDiagnostic,
+  type PaseoPluginNotificationInput,
+} from "../server/health-monitor";
+import {
+  applyAhpActionToDetail,
+  closeAllActiveSubscriptions,
+  handleChatWatch,
+  handleSessionsWatch,
+} from "../server/subscriptions";
+import {
+  ChatWatchEventSchema,
+  SessionsWatchEventSchema,
+  type ChatDraft,
+  type ChatWatchEvent,
+  type SessionDetail,
+  type SessionSummary,
+  type SessionsWatchEvent,
+} from "../shared/contracts";
+import {
+  areChatDraftContentsEquivalent,
+  areComposeDraftContentsEquivalent,
+  clearAllMemoryChatDrafts,
+  clearComposeDraftStore,
+  enqueueSerializedChatDraftSave,
+  enqueueSerializedComposeDraftSave,
+  getComposeServerAckVersion,
+  getMemoryChatDraft,
+  getMemoryComposeSaveWarning,
+  getMemoryDraftSaveWarning,
+  getServerAckDraftVersion,
+  mergeConflictingChatDraftsLosslessly,
+  mergeConflictingComposeDraftsLosslessly,
+  recordComposeServerAckVersion,
+  recordServerAckDraftVersion,
+  setDraftStoreDiagnosticLogger,
+  setMemoryChatDraft,
+  type DraftSaveRpcOutcome,
+  type DraftStoreDiagnostic,
+} from "../client/chat-draft-store";
+import {
+  filterSessionSummaries,
+  getTurnReplyText,
+  hashPendingMessageText,
+  isPolicyBlockedModelId,
+  partitionSessionChats,
+} from "../shared/formatters";
+
+// ─── Mock named-pipe AHP server helper ──────────────────────────────────────
+
+interface MockClientApi {
+  sendText: (text: string) => void;
+  close: () => void;
+  onText: ((text: string) => void) | null;
+  onClose: (() => void) | null;
+}
+
+function createMockAhpServer(expectedToken: string, onClient: (api: MockClientApi) => void): http.Server {
+  const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+  function sendFrame(socket: import("node:stream").Duplex, opcode: number, payloadBuf: Buffer) {
+    if (socket.destroyed || socket.writableEnded) return;
+    const len = payloadBuf.length;
+    let header: Buffer;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x80 | opcode;
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x80 | opcode;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    socket.write(Buffer.concat([header, payloadBuf]));
+  }
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const u = new URL(req.url || "/", "http://localhost");
+    if (u.searchParams.get("tkn") !== expectedToken) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const key = String(req.headers["sec-websocket-key"] || "");
+    const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    let buf = Buffer.alloc(0);
+    const api: MockClientApi = {
+      sendText: (text) => sendFrame(socket, 0x01, Buffer.from(text, "utf8")),
+      close: () => {
+        try {
+          sendFrame(socket, 0x08, Buffer.alloc(0));
+        } catch {}
+        socket.end();
+      },
+      onText: null,
+      onClose: null,
+    };
+
+    onClient(api);
+
+    socket.on("end", () => socket.end());
+    socket.on("close", () => api.onClose?.());
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b0 = buf[0];
+        const b1 = buf[1];
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+        }
+        buf = buf.subarray(offset + maskLen + len);
+        if (opcode === 0x08) {
+          sendFrame(socket, 0x08, Buffer.alloc(0));
+          socket.end();
+          socket.destroy();
+          return;
+        }
+        if (opcode === 0x01) {
+          api.onText?.(payload.toString("utf8"));
+        }
+      }
+    });
+  });
+
+  return server;
+}
+
+function sampleDetail(): SessionDetail {
+  return {
+    resource: "ahp-session:/11111111-1111-1111-1111-111111111111",
+    chatUri: "ahp-chat:/22222222-2222-2222-2222-222222222222",
+    title: "合成测试对话",
+    provider: "copilotcli",
+    status: SessionStatus.Idle | SessionStatus.IsRead,
+    statusKey: "idle",
+    statusLabel: "idle",
+    folder: "C:\\demo\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: "claude-opus-4.6",
+    modifiedAt: "2026-11-25T12:00:00Z",
+    createdAt: "2026-11-25T11:50:00Z",
+    chats: [
+      {
+        resource: "ahp-chat:/22222222-2222-2222-2222-222222222222",
+        title: "默认对话",
+        status: SessionStatus.Idle | SessionStatus.IsRead,
+        statusKey: "idle",
+        statusLabel: "idle",
+        modifiedAt: "2026-11-25T12:00:00Z",
+      },
+    ],
+    inputNeeded: [],
+    turns: [],
+    totalTurns: 0,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+  };
+}
+
+test("applyAhpActionToDetail transitions running -> tool approval -> streaming -> complete cleanly", () => {
+  let detail = sampleDetail();
+  const chatUri = detail.chatUri!;
+
+  // 1. Turn starts
+  let r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatTurnStarted,
+      turnId: "t-1",
+      startedAt: "2026-11-25T12:01:00Z",
+      message: { text: "检查表格渲染", model: { id: "claude-opus-4.6" } },
+    },
+  });
+  detail = r.detail;
+  assert.equal(r.outcome.changed, true);
+  assert.equal(detail.statusKey, "running");
+  assert.equal(detail.turns.length, 1);
+  assert.equal(detail.turns[0].userText, "检查表格渲染");
+
+  // 2. Tool starts and requests confirmation
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallStart,
+      turnId: "t-1",
+      toolCallId: "tc-1",
+      toolName: "run_in_terminal",
+      displayName: "运行命令",
+      intention: "npm test",
+    },
+  });
+  detail = r.detail;
+  assert.equal(detail.turns[0].toolCalls.length, 1);
+  assert.equal(detail.turns[0].toolCalls[0].status, "running");
+
+  // VS Code omits `confirmed` (undefined) when tool confirmation is required
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallReady,
+      turnId: "t-1",
+      toolCallId: "tc-1",
+      toolName: "run_in_terminal",
+      confirmationTitle: "允许运行 npm test？",
+    },
+  });
+  detail = r.detail;
+  assert.equal(detail.statusKey, "input");
+  assert.equal(detail.inputNeeded.length, 1);
+  assert.match(detail.inputNeeded[0].label, /允许运行 npm test/);
+
+  // Tool call with confirmed: "not-needed" must NOT add an inputNeeded item
+  const autoApproved = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallReady,
+      turnId: "t-1",
+      toolCallId: "tc-auto",
+      toolName: "read_file",
+      confirmed: "not-needed",
+    },
+  }).detail;
+  assert.equal(autoApproved.inputNeeded.length, 1);
+
+  // 3. Tool confirmed and completed
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatToolCallConfirmed, turnId: "t-1", toolCallId: "tc-1" },
+  });
+  detail = r.detail;
+  assert.equal(detail.statusKey, "running");
+  assert.equal(detail.inputNeeded.length, 0);
+
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallComplete,
+      turnId: "t-1",
+      toolCallId: "tc-1",
+      result: { success: true },
+    },
+  });
+  detail = r.detail;
+  assert.equal(detail.turns[0].toolCalls[0].status, "completed");
+
+  // 4. Streaming markdown deltas
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatDelta, turnId: "t-1", content: "## 结果\n\n" },
+  });
+  detail = r.detail;
+  assert.equal(r.outcome.immediate, false);
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatDelta, turnId: "t-1", content: "- **全部通过**" },
+  });
+  detail = r.detail;
+  assert.equal(detail.turns[0].finalAssistantText, "## 结果\n\n- **全部通过**");
+
+  // 5. Turn completes -> idle + needsResync
+  r = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatTurnComplete, turnId: "t-1", duration: 1200 },
+  });
+  detail = r.detail;
+  assert.equal(detail.statusKey, "idle");
+  assert.equal(detail.turns[0].state, "complete");
+  assert.equal(detail.turns[0].turnNumber, 1);
+  assert.equal(detail.totalTurns, 1);
+  assert.equal(r.outcome.needsResync, true);
+
+  // 6. Sliding-window turn numbering increments from real totalTurns, not window length
+  const windowed: SessionDetail = {
+    ...detail,
+    totalTurns: 12,
+    turnOffset: 8,
+    turns: [
+      { ...detail.turns[0], id: "t-9", turnNumber: 9 },
+      { ...detail.turns[0], id: "t-10", turnNumber: 10 },
+      { ...detail.turns[0], id: "t-11", turnNumber: 11 },
+      { ...detail.turns[0], id: "t-12", turnNumber: 12 },
+    ],
+  };
+  const rNext = applyAhpActionToDetail(windowed, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatTurnStarted,
+      turnId: "t-13",
+      startedAt: "2026-11-25T12:05:00Z",
+      message: { text: "第13轮", model: { id: "claude-opus-4.6" } },
+    },
+  });
+  assert.equal(rNext.detail.totalTurns, 13);
+  assert.equal(rNext.detail.turns[rNext.detail.turns.length - 1].turnNumber, 13);
+});
+
+test("filterSessionSummaries and model policy helpers behave accurately", () => {
+  // Default blockedModels = [] -> only empty strings are blocked
+  assert.equal(isPolicyBlockedModelId(""), true);
+  assert.equal(isPolicyBlockedModelId("auto"), false);
+  assert.equal(isPolicyBlockedModelId("claude-opus-4.6"), false);
+
+  // Configured blockedModels -> case-insensitive substring matching
+  const blocked = ["blocked-model-x", "blocked-router", "auto"];
+  assert.equal(isPolicyBlockedModelId("blocked-model-x", blocked), true);
+  assert.equal(isPolicyBlockedModelId("BLOCKED-ROUTER-V2", blocked), true);
+  assert.equal(isPolicyBlockedModelId("auto", blocked), true);
+  assert.equal(isPolicyBlockedModelId("claude-opus-4.6", blocked), false);
+
+  const sessions = [
+    {
+      resource: "ahp-session:/aaaa0001",
+      defaultChat: null,
+      title: "修复插件布局",
+      provider: "copilotcli",
+      status: SessionStatus.InputNeeded,
+      statusKey: "input" as const,
+      statusLabel: "needs input",
+      active: true,
+      folder: "C:\\work\\alpha",
+      folderName: "alpha",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: "claude-opus-4.6",
+      external: false,
+      createdAt: null,
+      modifiedAt: "2026-11-25T12:00:00Z",
+    },
+    {
+      resource: "ahp-session:/bbbb0002",
+      defaultChat: null,
+      title: "普通空闲记录",
+      provider: "copilotcli",
+      status: SessionStatus.Idle,
+      statusKey: "idle" as const,
+      statusLabel: "idle",
+      active: false,
+      folder: "C:\\work\\beta",
+      folderName: "beta",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: "claude-haiku-4.5",
+      external: false,
+      createdAt: null,
+      modifiedAt: "2026-11-25T11:00:00Z",
+    },
+  ];
+
+  assert.equal(filterSessionSummaries(sessions, { query: "", filter: "input" }).length, 1);
+  assert.equal(filterSessionSummaries(sessions, { query: "bbbb", filter: "all" }).length, 1);
+  assert.equal(
+    filterSessionSummaries(sessions, { query: "", filter: "all", folderPath: "C:\\work\\alpha\\" }).length,
+    1,
+  );
+});
+
+test("server handlers handle disconnected host, compose options filtering, create dedupe, follow-up running refusal, and live subscriptions teardown", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-srv-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  const validFolder = path.join(tmp, "proj-a");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  fs.mkdirSync(validFolder);
+  fs.writeFileSync(
+    path.join(stateDir, "config.json"),
+    JSON.stringify({
+      defaultModel: "claude-opus-4.6",
+      defaultThinking: "high",
+      blockedModels: ["blocked-model-x", "auto"],
+    }),
+  );
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  try {
+    clearServerDedupeState();
+
+    // 1. Disconnected host returns structured disconnected state
+    const offline = await handleListSessions({});
+    assert.equal(offline.connected, false);
+    assert.match(offline.hostError || "", /VS Code agent host is not running/);
+
+    // 2. Start real named-pipe mock AHP 1.2.0 server
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-plugin-test-${crypto.randomUUID()}`
+        : path.join(tmp, "ahp.sock");
+    const token = "mock-token-never-logged";
+    fs.writeFileSync(
+      path.join(entriesDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "mock-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    let createSessionCount = 0;
+    let openSockets = 0;
+    const clientRef: { current: MockClientApi | null } = { current: null };
+    const runningFlag = true;
+
+    const server = createMockAhpServer(token, (api) => {
+      openSockets += 1;
+      clientRef.current = api;
+      api.onClose = () => {
+        openSockets -= 1;
+      };
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: "1.2.0",
+                serverSeq: 1,
+                snapshots: [
+                  {
+                    resource: ROOT_CHANNEL,
+                    fromSeq: 1,
+                    state: {
+                      agents: [
+                        {
+                          provider: "copilotcli",
+                          models: [
+                            {
+                              id: "claude-opus-4.6",
+                              name: "Claude Opus 4.6",
+                              policyState: "enabled",
+                              configSchema: {
+                                properties: { thinkingLevel: { enum: ["low", "medium", "high"] } },
+                              },
+                            },
+                            { id: "blocked-model-x", name: "Blocked Model X", policyState: "enabled" },
+                            { id: "auto", name: "Auto", policyState: "enabled" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: "ahp-session:/aaa11111-0000-0000-0000-000000000001",
+                    defaultChat: "ahp-chat:/ccc11111-0000-0000-0000-000000000001",
+                    provider: "copilotcli",
+                    title: "Mock Chat",
+                    status: runningFlag ? SessionStatus.InProgress : SessionStatus.Idle,
+                    workingDirectories: [`file:///${validFolder.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase() + "%3A")}`],
+                    modifiedAt: new Date().toISOString(),
+                    chats: [
+                      {
+                        resource: "ahp-chat:/ccc11111-0000-0000-0000-000000000001",
+                        title: "Mock Chat",
+                        status: runningFlag ? SessionStatus.InProgress : SessionStatus.Idle,
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "createSession") {
+          createSessionCount += 1;
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        } else if (msg.method === "createChat") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        } else if (msg.method === "subscribe") {
+          const channel = String(msg.params?.channel || "");
+          if (channel.startsWith("ahp-session:")) {
+            const chatUri = "ahp-chat:/ccc11111-0000-0000-0000-000000000001";
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    fromSeq: 1,
+                    state: {
+                      title: "Mock Chat",
+                      status: runningFlag ? SessionStatus.InProgress : SessionStatus.Idle,
+                      defaultChat: chatUri,
+                      chats: [{ resource: chatUri, title: "Mock Chat", status: runningFlag ? SessionStatus.InProgress : SessionStatus.Idle }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    fromSeq: 1,
+                    state: {
+                      status: runningFlag ? SessionStatus.InProgress : SessionStatus.Idle,
+                      turns: [],
+                      activeTurn: runningFlag
+                        ? { id: "t-run", startedAt: new Date().toISOString(), message: { text: "working" }, responseParts: [] }
+                        : undefined,
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+    try {
+      // Compose options filters configured blockedModels and exposes thinking levels + defaults
+      const opts = await handleGetComposeOptions({});
+      assert.equal(opts.connected, true);
+      assert.equal(opts.defaultModel, "claude-opus-4.6");
+      assert.equal(opts.defaultThinking, "high");
+      assert.deepEqual(opts.blockedModels, ["blocked-model-x", "auto"]);
+      assert.deepEqual(opts.models.map((m) => m.id), ["claude-opus-4.6"]);
+      assert.deepEqual(opts.models[0].thinkingLevels, ["low", "medium", "high"]);
+      assert.equal(opts.folders.length, 1);
+
+      // Policy blocks configured blockedModels entry
+      await assert.rejects(
+        () =>
+          handleCreateChat({
+            requestId: "req-blocked",
+            cwd: validFolder,
+            prompt: "hi",
+            model: "blocked-model-x",
+          }),
+        /blockedModels rule "blocked-model-x"/,
+      );
+
+      // When blockedModels is empty (default), all host models are offered
+      fs.writeFileSync(
+        path.join(stateDir, "config.json"),
+        JSON.stringify({ defaultModel: "claude-opus-4.6", defaultThinking: "high" }),
+      );
+      const optsUnblocked = await handleGetComposeOptions({});
+      assert.deepEqual(optsUnblocked.blockedModels, []);
+      assert.deepEqual(
+        optsUnblocked.models.map((m) => m.id),
+        ["claude-opus-4.6", "blocked-model-x", "auto"],
+      );
+      // Restore blockedModels for remaining assertions in this test
+      fs.writeFileSync(
+        path.join(stateDir, "config.json"),
+        JSON.stringify({
+          defaultModel: "claude-opus-4.6",
+          defaultThinking: "high",
+          blockedModels: ["blocked-model-x", "auto"],
+        }),
+      );
+
+      // Duplicate-submit guard: two calls with same requestId only create ONCE
+      const r1 = await handleCreateChat({
+        requestId: "req-dup-1",
+        cwd: validFolder,
+        prompt: "hello",
+        model: "claude-opus-4.6",
+        thinking: "high",
+      });
+      const r2 = await handleCreateChat({
+        requestId: "req-dup-1",
+        cwd: validFolder,
+        prompt: "hello",
+        model: "claude-opus-4.6",
+        thinking: "high",
+      });
+      assert.equal(createSessionCount, 1);
+      assert.equal(r1.deduplicated, false);
+      assert.equal(r2.deduplicated, true);
+      assert.equal(r1.resource, r2.resource);
+
+      // Follow-up refused while turn is running
+      await assert.rejects(
+        () =>
+          handleSendFollowUp({
+            requestId: "send-1",
+            sessionUri: "ahp-session:/aaa11111-0000-0000-0000-000000000001",
+            prompt: "next",
+          }),
+        /turn is currently running/i,
+      );
+
+      // Live sessionsWatch subscription emits snapshot and cleans up socket on abort
+      const listEvents: SessionsWatchEvent[] = [];
+      const listAbort = new AbortController();
+      const listPromise = handleSessionsWatch(
+        { nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: listAbort.signal,
+          push: async (ev) => {
+            listEvents.push(SessionsWatchEventSchema.parse(ev));
+          },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(listEvents.length >= 1, true);
+      assert.equal(listEvents[0].type, "snapshot");
+      listAbort.abort();
+      await listPromise;
+
+      // Live chatWatch subscription streams deltas and cleans up on abort
+      const chatEvents: ChatWatchEvent[] = [];
+      const chatAbort = new AbortController();
+      const chatPromise = handleChatWatch(
+        {
+          sessionUri: "ahp-session:/aaa11111-0000-0000-0000-000000000001",
+          maxTurns: 5,
+          nonce: 0,
+        },
+        {
+          paseo: {} as never,
+          signal: chatAbort.signal,
+          push: async (ev) => {
+            chatEvents.push(ChatWatchEventSchema.parse(ev));
+          },
+        },
+      );
+      try {
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(chatEvents.length >= 1, true);
+        assert.equal(chatEvents[0].type, "snapshot");
+
+        // Push a live streaming delta over AHP
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: "ahp-chat:/ccc11111-0000-0000-0000-000000000001",
+              action: { type: ActionType.ChatDelta, turnId: "t-run", content: "**流式输出**" },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 260));
+        const lastEv = chatEvents[chatEvents.length - 1];
+        assert.equal(lastEv.type, "snapshot");
+        if (lastEv.type === "snapshot") {
+          assert.match(lastEv.detail.turns[0].finalAssistantText, /\*\*流式输出\*\*/);
+        }
+      } finally {
+        chatAbort.abort();
+        await chatPromise.catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(openSockets, 0, "all AHP sockets closed cleanly on subscription abort");
+    } finally {
+      clearHealthMonitorState();
+      closeAllActiveSubscriptions();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("subscriptions auto-reconnect with bounded backoff while mounted, refresh sliding-window turn numbers, stop at cap, and abort cleanly", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-reconn-"));
+  const entriesDir = path.join(tmp, "entries");
+  const validFolder = path.join(tmp, "proj-r");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(validFolder);
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-reconn-${crypto.randomUUID()}`
+      : path.join(tmp, "ahp-reconn.sock");
+  const token = "reconn-token-never-logged";
+  const epPath = path.join(entriesDir, "ep.json");
+
+  let openSockets = 0;
+  let serverGeneration = 1;
+  let activeClients: MockClientApi[] = [];
+
+  const makeMockTurns = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `t-${idx + 1}`,
+      startedAt: "2026-11-25T12:00:00Z",
+      message: { text: `prompt ${idx + 1}`, model: { id: "claude-opus-4.6" } },
+      responseParts: [{ kind: "markdown", content: `reply ${idx + 1} (gen ${serverGeneration})` }],
+    }));
+
+  const server = createMockAhpServer(token, (api) => {
+    openSockets += 1;
+    activeClients.push(api);
+    api.onClose = () => {
+      openSockets -= 1;
+      activeClients = activeClients.filter((c) => c !== api);
+    };
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/bbbb2222-0000-0000-0000-000000000002",
+                  defaultChat: "ahp-chat:/dddd2222-0000-0000-0000-000000000002",
+                  provider: "copilotcli",
+                  title: `Reconnected Gen ${serverGeneration}`,
+                  status: SessionStatus.Idle,
+                  workingDirectories: [`file:///${validFolder.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase() + "%3A")}`],
+                  modifiedAt: "2026-11-25T12:00:00Z",
+                  chats: [{ resource: "ahp-chat:/dddd2222-0000-0000-0000-000000000002", title: "Default", status: SessionStatus.Idle }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        if (channel.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    title: `Reconnected Gen ${serverGeneration}`,
+                    status: SessionStatus.Idle,
+                    defaultChat: "ahp-chat:/dddd2222-0000-0000-0000-000000000002",
+                    chats: [{ resource: "ahp-chat:/dddd2222-0000-0000-0000-000000000002", title: "Default", status: SessionStatus.Idle }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          // Return 12 turns so a maxTurns=4 window must preserve turn numbers 9..12
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.Idle,
+                    turns: makeMockTurns(12),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  try {
+    // 1. Bounded retry cap stops without hot looping when VS Code stays unavailable
+    const cappedEvents: SessionsWatchEvent[] = [];
+    const capAbort = new AbortController();
+    const capPromise = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: capAbort.signal,
+        push: async (ev) => {
+          cappedEvents.push(SessionsWatchEventSchema.parse(ev));
+        },
+      },
+      { backoffMs: [15, 20], maxReconnectAttempts: 2 },
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(cappedEvents.length, 3, "expected 2 reconnecting attempts + 1 paused disconnected event");
+    assert.equal(cappedEvents[0].type === "disconnected" && cappedEvents[0].reconnecting, true);
+    assert.equal(cappedEvents[1].type === "disconnected" && cappedEvents[1].reconnecting, true);
+    assert.equal(cappedEvents[2].type === "disconnected" && cappedEvents[2].reconnecting, false);
+    capAbort.abort();
+    await capPromise;
+
+    // 2. Start chat watch BEFORE endpoint exists -> auto-reconnects when VS Code appears, then recovers after socket drop
+    const chatEvents: ChatWatchEvent[] = [];
+    const chatAbort = new AbortController();
+    const chatPromise = handleChatWatch(
+      {
+        sessionUri: "ahp-session:/bbbb2222-0000-0000-0000-000000000002",
+        maxTurns: 4,
+        nonce: 0,
+      },
+      {
+        paseo: {} as never,
+        signal: chatAbort.signal,
+        push: async (ev) => {
+          chatEvents.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+      { backoffMs: [25, 40], maxReconnectAttempts: 5 },
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(chatEvents.some((e) => e.type === "disconnected" && e.reconnecting === true));
+
+    // Bring up VS Code mock endpoint
+    await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+    fs.writeFileSync(
+      epPath,
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "reconn-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+    const snap1 = chatEvents.find((e) => e.type === "snapshot");
+    assert.ok(snap1 && snap1.type === "snapshot", "should auto-reconnect and emit fresh snapshot");
+    assert.equal(snap1.detail.totalTurns, 12);
+    assert.equal(snap1.detail.turnOffset, 8);
+    assert.deepEqual(
+      snap1.detail.turns.map((t) => t.turnNumber),
+      [9, 10, 11, 12],
+      "sliding 4-turn window of 12 turns must preserve real turn numbers 9..12",
+    );
+
+    // Drop the active socket mid-subscription -> should emit disconnected + reconnect with Gen 2 snapshot
+    serverGeneration = 2;
+    for (const c of [...activeClients]) c.close();
+    await new Promise((r) => setTimeout(r, 180));
+    const snapshots = chatEvents.filter((e) => e.type === "snapshot");
+    assert.ok(snapshots.length >= 2, "should receive fresh snapshot after mid-stream socket close");
+    const lastSnap = snapshots[snapshots.length - 1];
+    assert.equal(lastSnap.type === "snapshot" && lastSnap.detail.title, "Reconnected Gen 2");
+
+    // Abort cleanly tears down sockets & timers
+    chatAbort.abort();
+    await chatPromise;
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(openSockets, 0, "all sockets closed cleanly on abort");
+  } finally {
+    closeAllActiveSubscriptions();
+    if (server.listening) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("server handlers support workspaceless chat creation, answering questions, tool confirmations, draft persistence, and reducer input/pre-tool preservation", async () => {
+  // 1. Reducer preserves pre-tool intro text and structures chatInput + result confirmation
+  let detail = sampleDetail();
+  const chatUri = detail.chatUri!;
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatTurnStarted,
+      turnId: "t-2",
+      startedAt: "2026-11-25T12:10:00Z",
+      message: { text: "提问并执行", model: { id: "claude-opus-4.6" } },
+    },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatDelta, turnId: "t-2", content: "先说明一下上下文。" },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatToolCallStart, turnId: "t-2", toolCallId: "tc-9", toolName: "read_file" },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallComplete,
+      turnId: "t-2",
+      toolCallId: "tc-9",
+      requiresResultConfirmation: true,
+      result: { success: true, pastTenseMessage: "Read file" },
+    },
+  }).detail;
+  assert.equal(detail.statusKey, "input");
+  assert.equal(detail.inputNeeded.length, 1);
+  assert.equal(detail.inputNeeded[0].kind, "toolConfirmation");
+  assert.equal(detail.inputNeeded[0].isResultConfirmation, true);
+
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallResultConfirmed,
+      turnId: "t-2",
+      toolCallId: "tc-9",
+      approved: true,
+    },
+  }).detail;
+  assert.equal(detail.inputNeeded.length, 0);
+  assert.equal(detail.turns[0].toolCalls[0].status, "completed");
+
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatInputRequested,
+      turnId: "t-2",
+      request: {
+        id: "req-q-9",
+        questions: [
+          {
+            id: "answer",
+            kind: "single-select",
+            message: "请选择方案",
+            required: true,
+            options: [{ id: "A", label: "方案 A" }, { id: "B", label: "方案 B" }],
+          },
+        ],
+      },
+    },
+  }).detail;
+  assert.equal(detail.statusKey, "input");
+  assert.equal(detail.inputNeeded[0].kind, "chatInput");
+  assert.equal(detail.inputNeeded[0].requestId, "req-q-9");
+  assert.equal(detail.inputNeeded[0].questions?.length, 1);
+  assert.equal(detail.inputNeeded[0].questions?.[0].options?.length, 2);
+
+  // Completing turn without extra post-tool deltas preserves pre-tool intro text
+  detail = applyAhpActionToDetail(detail, {
+    channel: chatUri,
+    action: { type: ActionType.ChatTurnComplete, turnId: "t-2", duration: 500 },
+  }).detail;
+  assert.equal(detail.turns[0].finalAssistantText, "先说明一下上下文。");
+
+  // toolAuthentication deduplicates between SessionInputNeededAdded and ChatToolCallAuthRequired,
+  // and ChatError clears stale inputNeeded items cleanly
+  let authDetail = sampleDetail();
+  authDetail = applyAhpActionToDetail(authDetail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatTurnStarted,
+      turnId: "t-3",
+      startedAt: "2026-11-25T12:12:00Z",
+      message: { text: "MCP OAuth" },
+    },
+  }).detail;
+  authDetail = applyAhpActionToDetail(authDetail, {
+    channel: authDetail.resource,
+    action: {
+      type: ActionType.SessionInputNeededSet,
+      request: {
+        id: `toolAuthentication:${chatUri}:t-3:tc-auth-1`,
+        kind: "toolAuthentication",
+        chat: chatUri,
+        turnId: "t-3",
+        toolCallId: "tc-auth-1",
+      },
+    },
+  }).detail;
+  authDetail = applyAhpActionToDetail(authDetail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatToolCallAuthRequired,
+      turnId: "t-3",
+      toolCallId: "tc-auth-1",
+    },
+  }).detail;
+  assert.equal(authDetail.inputNeeded.length, 1, "toolAuthentication should deduplicate across session & chat channels");
+  authDetail = applyAhpActionToDetail(authDetail, {
+    channel: chatUri,
+    action: {
+      type: ActionType.ChatError,
+      turnId: "t-3",
+      error: { message: "auth failed" },
+    },
+  }).detail;
+  assert.equal(authDetail.statusKey, "error");
+  assert.equal(authDetail.inputNeeded.length, 0, "ChatError must clear stale inputNeeded items");
+
+  // 2. Server handlers over real mock named-pipe AHP server
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-act-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  fs.writeFileSync(
+    path.join(stateDir, "config.json"),
+    JSON.stringify({
+      defaultModel: "claude-opus-4.6",
+      defaultThinking: "high",
+      blockedModels: ["blocked-model-x", "auto"],
+    }),
+  );
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-act-${crypto.randomUUID()}`
+      : path.join(tmp, "ahp-act.sock");
+  const token = "act-token-secret";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "act-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const createPayloads: Array<Record<string, unknown>> = [];
+  const dispatched: Array<Record<string, unknown>> = [];
+  let clientId = "";
+
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        clientId = String(msg.params?.clientId || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: "claude-opus-4.6", name: "Claude Opus 4.6", policyState: "enabled" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "createSession") {
+        createPayloads.push(msg.params || {});
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      } else if (msg.method === "createChat") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/77770001-0000-0000-0000-000000000001",
+                  defaultChat: "ahp-chat:/66660001-0000-0000-0000-000000000001",
+                  provider: "copilotcli",
+                  title: "Interactive Session",
+                  status: SessionStatus.InputNeeded,
+                  modifiedAt: "2026-11-25T12:00:00Z",
+                  chats: [{ resource: "ahp-chat:/66660001-0000-0000-0000-000000000001", title: "Default", status: SessionStatus.InputNeeded }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Interactive Session",
+                    status: SessionStatus.InputNeeded,
+                    defaultChat: "ahp-chat:/66660001-0000-0000-0000-000000000001",
+                    chats: [{ resource: "ahp-chat:/66660001-0000-0000-0000-000000000001", title: "Default", status: SessionStatus.InputNeeded }],
+                    inputNeeded: [
+                      {
+                        id: "ci-1",
+                        kind: "chatInput",
+                        chat: "ahp-chat:/66660001-0000-0000-0000-000000000001",
+                        request: {
+                          id: "req-100",
+                          questions: [
+                            {
+                              id: "answer",
+                              kind: "single-select",
+                              message: "选哪个？",
+                              required: true,
+                              allowFreeformInput: true,
+                              options: [{ id: "A", label: "选项 A" }, { id: "B", label: "选项 B" }],
+                            },
+                          ],
+                        },
+                      },
+                      {
+                        id: "tc-1",
+                        kind: "toolConfirmation",
+                        chat: "ahp-chat:/66660001-0000-0000-0000-000000000001",
+                        turnId: "turn-5",
+                        toolCall: {
+                          toolCallId: "call-55",
+                          toolName: "run_in_terminal",
+                          displayName: "终端命令",
+                          status: "pending-confirmation",
+                          confirmationTitle: "允许运行 ls？",
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InputNeeded,
+                    turns: [],
+                    activeTurn: { id: "turn-5", startedAt: "2026-11-25T12:00:00Z", message: { text: "go" }, responseParts: [] },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "dispatchAction") {
+        dispatched.push(msg.params || {});
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: msg.params?.channel,
+              seq: 2,
+              origin: { clientId, clientSeq: msg.params?.clientSeq },
+              action: msg.params?.action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    clearServerDedupeState();
+
+    // Workspaceless creation omits workingDirectories
+    const created = await handleCreateChat({
+      requestId: "wl-1",
+      workspaceless: true,
+      cwd: null,
+      prompt: "无目录测试",
+      model: "claude-opus-4.6",
+    });
+    assert.equal(created.workspaceless, true);
+    assert.equal(created.folder, "(workspaceless)");
+    assert.equal("workingDirectories" in createPayloads[0], false);
+
+    // Answer input + dedupe
+    const ans1 = await handleAnswerInput({
+      requestId: "ans-dedupe-1",
+      sessionUri: "ahp-session:/77770001-0000-0000-0000-000000000001",
+      inputRequestId: "req-100",
+      response: "accept",
+      answers: { answer: { selected: "A" } },
+    });
+    const ans2 = await handleAnswerInput({
+      requestId: "ans-dedupe-1",
+      sessionUri: "ahp-session:/77770001-0000-0000-0000-000000000001",
+      inputRequestId: "req-100",
+      response: "accept",
+      answers: { answer: { selected: "A" } },
+    });
+    assert.equal(ans1.deduplicated, false);
+    assert.equal(ans2.deduplicated, true);
+    assert.equal(
+      dispatched.filter((d) => (d.action as { type?: string })?.type === ActionType.ChatInputCompleted).length,
+      1,
+    );
+
+    // Tool confirm + dedupe
+    const tc1 = await handleConfirmTool({
+      requestId: "tool-dedupe-1",
+      sessionUri: "ahp-session:/77770001-0000-0000-0000-000000000001",
+      turnId: "turn-5",
+      toolCallId: "call-55",
+      approved: true,
+    });
+    const tc2 = await handleConfirmTool({
+      requestId: "tool-dedupe-1",
+      sessionUri: "ahp-session:/77770001-0000-0000-0000-000000000001",
+      turnId: "turn-5",
+      toolCallId: "call-55",
+      approved: true,
+    });
+    assert.equal(tc1.deduplicated, false);
+    assert.equal(tc2.deduplicated, true);
+    assert.equal(
+      dispatched.filter((d) => (d.action as { type?: string })?.type === ActionType.ChatToolCallConfirmed).length,
+      1,
+    );
+
+    // Draft persistence roundtrip, out-of-order stale write protection, & clear
+    assert.equal((await handleGetComposeDraft()).draft, null);
+    await handleSaveComposeDraft({
+      draft: {
+        title: "中文标题草稿",
+        prompt: "未发送的提示词",
+        cwd: "",
+        workspaceless: true,
+        model: "claude-opus-4.6",
+        thinking: "high",
+        updatedAt: "2026-11-25T12:30:00Z",
+      },
+    });
+    // Out-of-order older draft must NOT overwrite newer draft
+    const staleRes = await handleSaveComposeDraft({
+      draft: {
+        title: "旧草稿",
+        prompt: "过时的内容",
+        cwd: "",
+        workspaceless: false,
+        model: "claude-opus-4.6",
+        thinking: "high",
+        updatedAt: "2026-11-25T12:20:00Z",
+      },
+    });
+    assert.equal(staleRes.saved, false);
+    const loaded = await handleGetComposeDraft();
+    assert.equal(loaded.draft?.title, "中文标题草稿");
+    assert.equal(loaded.draft?.workspaceless, true);
+    const unsafeClear = await handleSaveComposeDraft({ draft: null });
+    assert.equal(unsafeClear.saved, false, "unversioned null clear must never silently delete live compose draft");
+    const safeClear = await handleSaveComposeDraft({
+      draft: null,
+      expectedRevision: loaded.currentRevision ?? 1,
+    });
+    assert.equal(safeClear.saved, true);
+    assert.equal((await handleGetComposeDraft()).draft, null);
+  } finally {
+    clearHealthMonitorState();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("health monitor detects Turn #11 silent interrupt, client-tool stall, idle stall, and live Antigravity runs", () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-runs-"));
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+  try {
+    const runDir = path.join(tmpAgy, "runs", "20260110-091000-bb0022");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: "20260110-091000-bb0022",
+        pid: process.pid,
+        cwd: "C:\\work\\proj-a",
+        requested_model: "gemini-2.5-pro",
+        started_at: "2026-11-26T09:10:00Z",
+        status: "running",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runDir, "progress.jsonl"),
+      JSON.stringify({ seq: 1, ts: "2026-11-26T09:10:05Z", elapsed_s: 5, kind: "says", line: "[agy 00:05] says: Gemini 正在分析代码" }) + "\n",
+    );
+
+    const tAgyNow = Date.parse("2026-11-26T09:25:00Z");
+    const runs = scanRecentAgyRuns(tAgyNow);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].alive, true);
+    assert.equal(runs[0].runId, "20260110-091000-bb0022");
+    assert.match(runs[0].lastLine || "", /正在分析代码/);
+
+    const baseDetail: SessionDetail = {
+      resource: "ahp-session:/health-1",
+      chatUri: "ahp-chat:/health-c1",
+      defaultChat: "ahp-chat:/health-c1",
+      title: "Phone @Gemini Test",
+      provider: "copilotcli",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      folder: "C:\\work\\unrelated",
+      folderName: "unrelated",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt: "2026-11-26T09:00:00Z",
+      createdAt: "2026-11-26T08:00:00Z",
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: "t-11",
+          turnNumber: 11,
+          startedAt: "2026-11-26T00:39:11Z",
+          userText: "@Gemini 修一下",
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [
+            {
+              id: "tc-search",
+              name: "tool_search_tool",
+              displayName: "Search tools",
+              arg: "antigravity",
+              status: "error",
+              contributorKind: "client",
+              contributorClientId: "9241dfc6-dead",
+              errorMessage: "Client 9241dfc6-dead disconnected before completing Search tools",
+            },
+          ],
+          assistantParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 11,
+      turnOffset: 10,
+      source: "ahp",
+      activity: null,
+    };
+
+    // 1. Silent Turn #11 death (status=idle, state=complete, failed tool + empty reply)
+    const hInterrupted = evaluateDetailHealth(baseDetail, { agyRuns: [] });
+    assert.equal(hInterrupted.state, "interrupted");
+    assert.equal(hInterrupted.canRetry, true);
+    assert.match(hInterrupted.detail || "", /disconnected/i);
+
+    // 2. Client-tool hang (>90s on contributorKind=client)
+    const nowMs = Date.parse("2026-11-26T00:42:00Z");
+    const clientHungDetail: SessionDetail = {
+      ...baseDetail,
+      resource: "ahp-session:/health-2",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      modifiedAt: "2026-11-26T00:39:11Z",
+      activeClients: [{ clientId: "9241dfc6-dead", toolsCount: 1 }],
+      turns: [
+        {
+          ...baseDetail.turns[0],
+          state: "running",
+          toolCalls: [
+            {
+              id: "tc-search",
+              name: "tool_search_tool",
+              displayName: "Search tools",
+              arg: "antigravity",
+              status: "running",
+              contributorKind: "client",
+              contributorClientId: "9241dfc6-dead",
+            },
+          ],
+        },
+      ],
+    };
+    const hClientStall = evaluateDetailHealth(clientHungDetail, {
+      nowMs,
+      lastProgressMs: Date.parse("2026-11-26T00:39:11Z"),
+      agyRuns: [],
+    });
+    assert.equal(hClientStall.state, "stalled_client_tool");
+    assert.equal(hClientStall.stuckClientId, "9241dfc6-dead");
+    assert.equal(hClientStall.stuckToolName, "Search tools");
+
+    // 3. Regular stall (> 5 min with no progress)
+    const idleStallDetail: SessionDetail = {
+      ...clientHungDetail,
+      resource: "ahp-session:/health-3",
+      turns: [{ ...clientHungDetail.turns[0], toolCalls: [] }],
+    };
+    const hStalled = evaluateDetailHealth(idleStallDetail, {
+      nowMs: Date.parse("2026-11-26T00:46:00Z"),
+      lastProgressMs: Date.parse("2026-11-26T00:39:11Z"),
+      agyRuns: [],
+    });
+    assert.equal(hStalled.state, "stalled");
+    assert.equal(hStalled.canRetry, true);
+
+    // 4. Delegated Antigravity run alive in matching workspace (launched via attached agy-runner.py backgroundWork) suppresses false stall!
+    const delegatedDetail: SessionDetail = {
+      ...idleStallDetail,
+      resource: "ahp-session:/health-4",
+      folder: "C:\\work\\proj-a",
+      folderName: "proj-a",
+      backgroundWork: [
+        {
+          id: "shell:agy-proj-a",
+          kind: "shell",
+          label: "Run Gemini",
+          command: "python agy-runner.py run --brief-file task.md --cwd C:\\work\\proj-a",
+          startedAt: "2026-11-26T09:10:00Z",
+        },
+      ],
+    };
+    const hDelegated = evaluateDetailHealth(delegatedDetail, {
+      nowMs: tAgyNow,
+      lastProgressMs: Date.parse("2026-11-26T09:10:00Z"),
+      agyRuns: runs,
+    });
+    assert.equal(hDelegated.state, "delegated_running");
+    assert.equal(hDelegated.agyRun?.runId, "20260110-091000-bb0022");
+
+    // 5. Summary health surfaces delegated_running for matching session (reusing verified exact diagnosis)
+    const hSum = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/health-4",
+        defaultChat: null,
+        title: "Delegated",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "C:\\work\\proj-a",
+        folderName: "proj-a",
+        workspaceless: false,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: DEFAULT_MODEL_ID,
+        external: false,
+        createdAt: null,
+        modifiedAt: "2026-11-26T09:10:00Z",
+      },
+      { nowMs: tAgyNow, agyRuns: runs },
+    );
+    assert.equal(hSum?.state, "delegated_running");
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("describeInputNeeded extracts full Markdown descriptions, K6n heading/body, planReview, shellAuth, and tool details", () => {
+  const richAsk = describeInputNeeded(
+    {
+      id: "ci-rich",
+      kind: "chatInput",
+      chat: "ahp-chat:/c1",
+      request: {
+        id: "req-rich-1",
+        title: "架构方案确认",
+        message: { value: "请查看以下 **说明** 并选择方案" },
+        description: "补充背景：将影响手机端渲染逻辑",
+        planReview: { title: "迁移计划", content: "1. 备份\n2. 切换" },
+        shellAuthentication: { command: "git push origin main", prompt: "Enter passphrase:", program: "ssh" },
+        questions: [
+          {
+            id: "q1",
+            kind: "single-select",
+            message: { value: "使用哪种滚动策略？\n\n仅在用户靠近底部时跟随，避免打断历史阅读。" },
+            options: [
+              { id: "smart", label: "智能跟随", description: "底部自动跟随，上滑立即停止" },
+            ],
+          },
+        ],
+      },
+    } as never,
+    "ahp-chat:/c1",
+  );
+  assert.equal(richAsk.title, "架构方案确认");
+  assert.match(richAsk.message || "", /\*\*说明\*\*/);
+  assert.match(richAsk.description || "", /补充背景/);
+  assert.equal(richAsk.planReview?.title, "迁移计划");
+  assert.match(richAsk.planReview?.content || "", /1\. 备份/);
+  assert.equal(richAsk.shellAuth?.command, "git push origin main");
+  assert.equal(richAsk.questions?.[0]?.message, "使用哪种滚动策略？");
+  assert.match(richAsk.questions?.[0]?.description || "", /仅在用户靠近底部/);
+  assert.equal(richAsk.questions?.[0]?.options?.[0]?.description, "底部自动跟随，上滑立即停止");
+
+  const richTool = describeInputNeeded(
+    {
+      id: "tc-rich",
+      kind: "toolConfirmation",
+      chat: "ahp-chat:/c1",
+      turnId: "t-1",
+      toolCall: {
+        toolCallId: "call-9",
+        toolName: "run_in_terminal",
+        displayName: "终端命令",
+        confirmationTitle: "允许运行部署脚本？",
+        confirmationMessage: { value: "将执行 `npm run build` 并重启服务。" },
+        disclaimer: "仅影响本地测试环境",
+        riskAssessment: "中等风险：会覆盖本地构建产物",
+        toolInput: '{"command":"npm run build"}',
+        confirmationOptions: [
+          { id: "allow-once", label: "允许一次", description: "仅放行本次执行", kind: "approve" },
+          { id: "deny", label: "拒绝", kind: "deny" },
+        ],
+      },
+    } as never,
+    "ahp-chat:/c1",
+  );
+  assert.match(richTool.confirmationMessage || "", /npm run build/);
+  assert.equal(richTool.disclaimer, "仅影响本地测试环境");
+  assert.match(richTool.riskAssessment || "", /中等风险/);
+  assert.match(richTool.toolInput || "", /npm run build/);
+  assert.equal(richTool.toolOptions?.[0]?.description, "仅放行本次执行");
+});
+
+test("applyAhpActionToDetail preserves completed turn references, updates pending messages/usage, and partitions stage chats", () => {
+  const completedTurn = {
+    id: "turn-1",
+    turnNumber: 1,
+    startedAt: "2026-11-26T08:00:00Z",
+    userText: "第一轮",
+    model: DEFAULT_MODEL_ID,
+    toolCalls: [{ id: "tc-sub-1", name: "subagent", displayName: "子代理", arg: "audit", status: "completed" }],
+    assistantParts: ["第一段", "第二段"],
+    finalAssistantText: "第一段\n\n第二段",
+    inputRequests: [],
+    errors: [],
+    state: "complete",
+  };
+  const runningTurn = {
+    id: "turn-2",
+    turnNumber: 2,
+    startedAt: "2026-11-26T08:05:00Z",
+    userText: "第二轮",
+    model: DEFAULT_MODEL_ID,
+    toolCalls: [],
+    assistantParts: ["前半段"],
+    finalAssistantText: "前半段",
+    inputRequests: [],
+    errors: [],
+    state: "running",
+  };
+
+  // Monotonic getTurnReplyText joins ALL parts (never collapses on tool call)
+  assert.equal(getTurnReplyText(completedTurn), "第一段\n\n第二段");
+
+  let detail: SessionDetail = {
+    resource: "ahp-session:/struct-1",
+    chatUri: "ahp-chat:/main",
+    defaultChat: "ahp-chat:/main",
+    title: "Structural Sharing",
+    provider: "copilotcli",
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    statusLabel: "running",
+    folder: "C:\\work\\alpha",
+    folderName: "alpha",
+    workspaceless: false,
+    model: DEFAULT_MODEL_ID,
+    modifiedAt: "2026-11-26T08:05:00Z",
+    createdAt: "2026-11-26T08:00:00Z",
+    chats: [
+      { resource: "ahp-chat:/main", title: "主对话", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", modifiedAt: "2026-11-26T08:05:00Z", isDefault: true, originKind: "user", interactivity: "interactive" },
+      { resource: "ahp-chat:/stage-1", title: "Plan Stage", status: SessionStatus.Idle, statusKey: "idle", statusLabel: "idle", modifiedAt: "2026-11-26T08:01:00Z", isDefault: false, originKind: "tool", toolCallId: "tc-sub-1", interactivity: "read-only" },
+    ],
+    inputNeeded: [],
+    pendingMessages: [],
+    activeClients: [{ clientId: "dead-client-1", toolsCount: 1 }],
+    turns: [completedTurn, runningTurn],
+    totalTurns: 2,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+  };
+
+  // Partition separates read-only tool stage chat and links it to turn-1
+  const part = partitionSessionChats(detail.chats, detail.defaultChat, detail.turns);
+  assert.equal(part.peerChats.length, 1);
+  assert.equal(part.stageChats.length, 1);
+  assert.equal(part.stageChats[0].turnNumber, 1);
+  assert.equal(part.stagesByTurnId["turn-1"]?.length, 1);
+
+  // Streaming delta must NOT clone earlier completed turn-1!
+  const rDelta = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatDelta, turnId: "turn-2", content: "，增量内容" },
+  });
+  assert.equal(rDelta.outcome.changed, true);
+  assert.strictEqual(rDelta.detail.turns[0], completedTurn, "completed turn reference must be preserved");
+  assert.notStrictEqual(rDelta.detail.turns[1], runningTurn);
+  assert.equal(rDelta.detail.turns[1].finalAssistantText, "前半段，增量内容");
+  detail = rDelta.detail;
+
+  // Pending message set / reorder / remove / turn-started cleanup
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatPendingMessageSet, id: "q-1", kind: "queued", message: { text: "排队 1" } },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatPendingMessageSet, id: "q-2", kind: "queued", message: { text: "排队 2" } },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatQueuedMessagesReordered, order: ["q-2", "q-1"] },
+  }).detail;
+  assert.deepEqual(detail.pendingMessages?.map((m) => m.id), ["q-2", "q-1"]);
+
+  // A steering message mirrored as queued with the same id must not appear twice
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatPendingMessageSet, id: "s-1", kind: "steering", message: { text: "插队" } },
+  }).detail;
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatPendingMessageSet, id: "s-1", kind: "queued", message: { text: "插队" } },
+  }).detail;
+  assert.equal(detail.pendingMessages?.filter((m) => m.id === "s-1").length, 1);
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatPendingMessageRemoved, id: "s-1" },
+  }).detail;
+  assert.deepEqual(detail.pendingMessages?.map((m) => m.id), ["q-2", "q-1"]);
+
+  // ChatTurnStarted consumes queuedMessageId
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatTurnStarted, turnId: "turn-3", queuedMessageId: "q-2", message: { text: "排队 2" } },
+  }).detail;
+  assert.deepEqual(detail.pendingMessages?.map((m) => m.id), ["q-1"]);
+
+  // ChatUsage updates turn usage & sessionUsage
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: {
+      type: ActionType.ChatUsage,
+      turnId: "turn-3",
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 200,
+        _meta: { copilotUsage: { totalNanoAiu: 1_000_000_000, sessionTotalNanoAiu: 2_500_000_000 } },
+      },
+    },
+  }).detail;
+  assert.equal(detail.turns[2].usage?.credits, 1);
+  assert.equal(detail.sessionUsage?.totalCredits, 2.5);
+
+  // VS Code may report sessionTotalNanoAiu = 0 on a billed turn; total must not drop below the turn sum
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: {
+      type: ActionType.ChatUsage,
+      turnId: "turn-3",
+      usage: { inputTokens: 1000, outputTokens: 54, _meta: { copilotUsage: { totalNanoAiu: 6_525_000_000, sessionTotalNanoAiu: 0 } } },
+    },
+  }).detail;
+  assert.equal(detail.turns[2].usage?.credits, 6.525);
+  assert.equal(detail.sessionUsage?.totalCredits, 6.525);
+
+  // SessionActiveClientRemoved removes released client
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-session:/struct-1",
+    action: { type: ActionType.SessionActiveClientRemoved, clientId: "dead-client-1" },
+  }).detail;
+  assert.equal(detail.activeClients?.length, 0);
+});
+
+test("server RPCs support default model, steer/queue/edit/remove, active-client release, and per-chat draft persistence", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-r2-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  // Config with stale unsupported defaultThinking="high" -> must NOT be advertised for DeepSeek Chat
+  fs.writeFileSync(path.join(stateDir, "config.json"), JSON.stringify({ defaultThinking: "high" }));
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-r2-${crypto.randomUUID()}`
+      : path.join(tmp, "r2.sock");
+  const token = "r2-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "r2-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const dispatched: Array<Record<string, unknown>> = [];
+  let steeringMsg: { id: string; message: Record<string, unknown> } | null = null;
+  const pendingQueued: Array<{ id: string; message: Record<string, unknown> }> = [];
+  const server = createMockAhpServer(token, (api) => {
+    let clientId = "c";
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        clientId = String(msg.params?.clientId || "c");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: DEFAULT_MODEL_ID, name: "DeepSeek Chat", policyState: "enabled" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/r2-1",
+                  defaultChat: "ahp-chat:/r2-c1",
+                  provider: "copilotcli",
+                  title: "R2 Session",
+                  status: SessionStatus.InProgress,
+                  modifiedAt: new Date().toISOString(),
+                  chats: [{ resource: "ahp-chat:/r2-c1", title: "Main", status: SessionStatus.InProgress }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "R2 Session",
+                    status: SessionStatus.InProgress,
+                    defaultChat: "ahp-chat:/r2-c1",
+                    chats: [{ resource: "ahp-chat:/r2-c1", title: "Main", status: SessionStatus.InProgress }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InProgress,
+                    turns: [],
+                    activeTurn: { id: "t-1", startedAt: new Date().toISOString(), message: { text: "go" }, responseParts: [] },
+                    steeringMessage: steeringMsg,
+                    queuedMessages: [...pendingQueued],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "dispatchAction") {
+        dispatched.push(msg.params || {});
+        const act = msg.params?.action as
+          | { type?: string; id?: string; kind?: string; message?: Record<string, unknown> }
+          | undefined;
+        if (act?.type === ActionType.ChatPendingMessageSet && act.id && act.message) {
+          if (act.kind === "steering") {
+            steeringMsg = { id: act.id, message: act.message };
+          } else {
+            const idx = pendingQueued.findIndex((q) => q.id === act.id);
+            const entry = { id: act.id, message: act.message };
+            if (idx >= 0) pendingQueued[idx] = entry;
+            else pendingQueued.push(entry);
+          }
+        } else if (act?.type === ActionType.ChatPendingMessageRemoved && act.id) {
+          if (act.kind === "steering") steeringMsg = null;
+          else {
+            const idx = pendingQueued.findIndex((q) => q.id === act.id);
+            if (idx >= 0) pendingQueued.splice(idx, 1);
+          }
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: msg.params?.channel,
+              seq: dispatched.length + 1,
+              origin: { clientId, clientSeq: msg.params?.clientSeq },
+              action: msg.params?.action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    clearServerDedupeState();
+
+    // 1. Default model is DEFAULT_MODEL_ID; unsupported config defaultThinking is stripped to null
+    const opts = await handleGetComposeOptions({});
+    assert.equal(opts.defaultModel, DEFAULT_MODEL_ID);
+    assert.equal(opts.defaultThinking, null);
+    assert.equal(opts.models[0].isDefault, true);
+    assert.deepEqual(opts.models[0].thinkingLevels, []);
+
+    // 2. Steer & Queue succeed while running
+    const steered = await handleSendFollowUp({
+      requestId: "r2-steer-1",
+      sessionUri: "ahp-session:/r2-1",
+      prompt: "插队修正",
+      mode: "steer",
+    });
+    assert.equal(steered.mode, "steering");
+    assert.ok(steered.pendingId);
+
+    const queued = await handleSendFollowUp({
+      requestId: "r2-queue-1",
+      sessionUri: "ahp-session:/r2-1",
+      prompt: "排队任务",
+      mode: "queue",
+    });
+    assert.equal(queued.mode, "queued");
+    assert.ok(queued.pendingId);
+
+    // 3. Direct pending-message edit MUST fail closed (PENDING_EDIT_UNSUPPORTED) with ZERO wire actions;
+    //    remove pending message continues to work cleanly.
+    const countBeforeEdit = dispatched.length;
+    await assert.rejects(
+      () =>
+        handleEditPendingMessage({
+          requestId: "r2-edit-1",
+          sessionUri: "ahp-session:/r2-1",
+          id: queued.pendingId!,
+          kind: "queued",
+          prompt: "编辑后的排队任务",
+        }),
+      (err: unknown) => err instanceof BridgeError && err.code === "PENDING_EDIT_UNSUPPORTED",
+    );
+    assert.equal(dispatched.length, countBeforeEdit, "handleEditPendingMessage must NEVER dispatch ChatPendingMessageSet");
+
+    const removed = await handleRemovePendingMessage({
+      requestId: "r2-rm-1",
+      sessionUri: "ahp-session:/r2-1",
+      id: queued.pendingId!,
+      kind: "queued",
+    });
+    assert.equal(removed.id, queued.pendingId);
+
+    const countBeforeConsumedEdit = dispatched.length;
+    await assert.rejects(
+      () =>
+        handleEditPendingMessage({
+          requestId: "r2-edit-consumed",
+          sessionUri: "ahp-session:/r2-1",
+          id: queued.pendingId!,
+          kind: "queued",
+          prompt: "绝不应重新创建已消费项",
+        }),
+      (err: unknown) => err instanceof BridgeError && err.code === "PENDING_EDIT_UNSUPPORTED",
+    );
+    assert.equal(dispatched.length, countBeforeConsumedEdit, "must not dispatch ChatPendingMessageSet for consumed item");
+
+    // 4. Release hung active client
+    const rel = await handleReleaseActiveClient({
+      sessionUri: "ahp-session:/r2-1",
+      clientId: "9241dfc6-dead",
+    });
+    assert.equal(rel.clientId, "9241dfc6-dead");
+    assert.ok(
+      dispatched.some(
+        (d) => (d.action as { type?: string; clientId?: string })?.type === ActionType.SessionActiveClientRemoved,
+      ),
+    );
+
+    // 5. Per-chat draft RPC roundtrip + out-of-order guard
+    assert.equal((await handleGetChatDraft({ sessionUri: "ahp-session:/r2-1" })).draft, null);
+    await handleSaveChatDraft({
+      sessionUri: "ahp-session:/r2-1",
+      draft: {
+        sessionUri: "ahp-session:/r2-1",
+        prompt: "未发送的追问草稿",
+        model: DEFAULT_MODEL_ID,
+        thinking: null,
+        inputDrafts: { "req-1": { q1: { selected: "opt-a" } } },
+        updatedAt: "2026-11-26T09:10:00Z",
+      },
+    });
+    const stale = await handleSaveChatDraft({
+      sessionUri: "ahp-session:/r2-1",
+      draft: {
+        sessionUri: "ahp-session:/r2-1",
+        prompt: "旧草稿",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-11-26T09:05:00Z",
+      },
+    });
+    assert.equal(stale.saved, false);
+    const loaded = await handleGetChatDraft({ sessionUri: "ahp-session:/r2-1" });
+    assert.equal(loaded.draft?.prompt, "未发送的追问草稿");
+    assert.equal(loaded.draft?.inputDrafts?.["req-1"]?.q1?.selected, "opt-a");
+    const unsafeChatClear = await handleSaveChatDraft({ sessionUri: "ahp-session:/r2-1", draft: null });
+    assert.equal(unsafeChatClear.saved, false, "unversioned null clear must never silently delete live chat draft");
+    const safeChatClear = await handleSaveChatDraft({
+      sessionUri: "ahp-session:/r2-1",
+      draft: null,
+      expectedRevision: loaded.currentRevision ?? 1,
+    });
+    assert.equal(safeChatClear.saved, true);
+    assert.equal((await handleGetChatDraft({ sessionUri: "ahp-session:/r2-1" })).draft, null);
+  } finally {
+    clearHealthMonitorState();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("hermetic test safety: real push transport is blocked without env overrides and Mock Chat initial mount never emits pushes", async () => {
+  clearHealthMonitorState();
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-hermetic-proof-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-hermetic-${crypto.randomUUID()}`
+      : path.join(tmp, "hermetic.sock");
+  const token = "hermetic-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "hermetic-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  // Reproduces the exact 2026-11-26 Mock Chat fixture (ancient startedAt + empty running turn)
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/mock-stale-1",
+                  defaultChat: "ahp-chat:/mock-stale-c1",
+                  provider: "copilotcli",
+                  title: "Mock Chat",
+                  status: SessionStatus.InProgress,
+                  modifiedAt: "2026-11-25T12:00:00Z",
+                  chats: [{ resource: "ahp-chat:/mock-stale-c1", title: "Mock Chat", status: SessionStatus.InProgress }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Mock Chat",
+                    status: SessionStatus.InProgress,
+                    defaultChat: "ahp-chat:/mock-stale-c1",
+                    chats: [{ resource: "ahp-chat:/mock-stale-c1", title: "Mock Chat", status: SessionStatus.InProgress }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InProgress,
+                    turns: [],
+                    activeTurn: { id: "t-stale", startedAt: "2026-11-25T12:00:00Z", message: { text: "working" }, responseParts: [] },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    // 1. Even with VSC_DISABLE_STALL_PUSH unset and NO fake transport, real push is hard-blocked
+    assert.equal(locatePushHelper(), null);
+    const direct = await sendPhonePush({ title: "Mock Chat", state: "长时间无进展（可能卡住）" });
+    assert.equal(direct.ok, false);
+    assert.equal(direct.status, "blocked:test-runner");
+
+    // 2. Even with a fake transport installed, initial handleChatWatch mount (live_initial) MUST NOT push
+    const captured: PhonePushRequest[] = [];
+    const restore = setPhonePushTransport((req) => {
+      captured.push(req);
+      return { ok: true, status: "fake-sent", message: "ok" };
+    });
+    try {
+      const abort = new AbortController();
+      const events: ChatWatchEvent[] = [];
+      const p = handleChatWatch(
+        { sessionUri: "ahp-session:/mock-stale-1", maxTurns: 5, nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: abort.signal,
+          push: async (ev) => {
+            events.push(ChatWatchEventSchema.parse(ev));
+          },
+        },
+        { endpointOptions: { entriesDir }, healthTickMs: 60_000 },
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      abort.abort();
+      await p;
+      assert.ok(events.some((e) => e.type === "snapshot"));
+      assert.equal(captured.length, 0, "initial live_initial chat mount must never fire a stall push");
+    } finally {
+      restore();
+    }
+  } finally {
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("health monitor notifies genuine stalls (>200 chars, client-tool, Turn #11 silent interrupt), deduplicates, suppresses false positives, and keeps payloads privacy-safe", async () => {
+  clearHealthMonitorState();
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+
+  const pushed: PhonePushRequest[] = [];
+  const diagnostics: HealthNotifyDiagnostic[] = [];
+  const restore = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "fake-sent", message: "ok" };
+  });
+
+  try {
+    const t0 = Date.parse("2026-11-27T02:00:00Z");
+    const secretText = "PRIVATE_SECRET_PROMPT_AND_REPLY_CONTENT_" + "甲乙丙丁".repeat(80);
+    assert.ok(secretText.length > 300, "fixture must exceed old 200-char suppression threshold");
+
+    const makeRunningDetail = (overrides: Partial<SessionDetail> = {}): SessionDetail => ({
+      resource: "ahp-session:/hm-audit-1",
+      chatUri: "ahp-chat:/hm-audit-c1",
+      defaultChat: "ahp-chat:/hm-audit-c1",
+      title: "Health Audit Session",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\audit",
+      folderName: "audit",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt: new Date(t0).toISOString(),
+      createdAt: new Date(t0 - 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: "t-long",
+          turnNumber: 1,
+          startedAt: new Date(t0).toISOString(),
+          userText: secretText,
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [{ id: "tc-1", name: "read_file", displayName: "Read file", arg: "a.ts", status: "completed" }],
+          assistantParts: [secretText],
+          reasoningParts: [],
+          finalAssistantText: secretText,
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+      ...overrides,
+    });
+
+    // 1. Genuine stall AFTER >200 chars of output MUST be classified as stalled and notified on single-sample watchdog!
+    const stalledAfter200 = makeRunningDetail();
+    const tStalled = t0 + 6 * 60_000;
+    const hStalled = evaluateDetailHealth(stalledAfter200, { nowMs: tStalled, agyRuns: [] });
+    assert.equal(hStalled.state, "stalled");
+    assert.equal(hStalled.reasonCode, "silent_stall");
+    const r1 = await notifyHealthTransitionWithDiagnostic(stalledAfter200, hStalled, {
+      source: "watchdog",
+      nowMs: tStalled,
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    assert.equal(r1.pushed, true);
+    assert.equal(r1.diagnostic.decision, "pushed");
+    assert.ok(r1.diagnostic.assistantChars >= secretText.length);
+    assert.equal(pushed.length, 1);
+    assert.doesNotMatch(JSON.stringify(r1.diagnostic), /PRIVATE_SECRET/);
+    assert.doesNotMatch(pushed[0].message, /PRIVATE_SECRET/);
+    assert.equal(diagnostics.length, 1);
+
+    // 2. Duplicate delivery with unchanged fingerprint is suppressed
+    const rDup = await notifyHealthTransitionWithDiagnostic(stalledAfter200, hStalled, {
+      source: "live_tick",
+      nowMs: tStalled + 10_000,
+    });
+    assert.equal(rDup.pushed, false);
+    assert.equal(rDup.diagnostic.decision, "suppressed_deduped");
+    assert.equal(pushed.length, 1);
+
+    // 3. New reasoningParts progress advances fingerprint -> healthy, and later re-stall notifies again
+    const tProgress = tStalled + 20_000;
+    const withReasoning = makeRunningDetail({
+      turns: [
+        {
+          ...stalledAfter200.turns[0],
+          reasoningParts: ["正在分析根因步骤 1…"],
+        },
+      ],
+    });
+    assert.notEqual(
+      turnProgressFingerprint(stalledAfter200.turns[0]),
+      turnProgressFingerprint(withReasoning.turns[0]),
+    );
+    recordSessionTurnProgress(withReasoning.resource, withReasoning.turns[0], tProgress);
+    const hHealthy = evaluateDetailHealth(withReasoning, { nowMs: tProgress + 30_000, agyRuns: [] });
+    assert.equal(hHealthy.state, "healthy");
+
+    const tReStall = tProgress + 6 * 60_000;
+    const hReStall = evaluateDetailHealth(withReasoning, { nowMs: tReStall, agyRuns: [] });
+    assert.equal(hReStall.state, "stalled");
+    const rReStall = await maybeNotifyHealthTransition(withReasoning, hReStall, {
+      source: "live_tick",
+      nowMs: tReStall,
+    });
+    assert.equal(rReStall, true, "re-stall after real progress must notify again");
+    assert.equal(pushed.length, 2);
+
+    // 4. Waiting for user input (even while statusKey is still 'running') suppresses stall
+    const waitingDetail = makeRunningDetail({
+      resource: "ahp-session:/hm-waiting",
+      inputNeeded: [
+        {
+          id: "tc-confirm-1",
+          kind: "toolConfirmation",
+          chatUri: "ahp-chat:/hm-waiting-c1",
+          label: "工具确认",
+          title: "Confirm",
+          description: "PRIVATE_SECRET_DESCRIPTION",
+        },
+      ],
+    });
+    const hWait = evaluateDetailHealth(waitingDetail, { nowMs: tStalled, agyRuns: [] });
+    assert.equal(hWait.state, "healthy");
+    assert.equal(hWait.reasonCode, "waiting_input");
+    assert.equal(
+      await maybeNotifyHealthTransition(waitingDetail, hWait, { source: "watchdog", nowMs: tStalled }),
+      false,
+    );
+
+    // 5. Silent Turn #11 death (statusKey="idle", state="complete", failed client tool, empty reply) notifies on one-shot watchdog!
+    const turn11Detail = makeRunningDetail({
+      resource: "ahp-session:/hm-turn11",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      turns: [
+        {
+          id: "t-11",
+          turnNumber: 11,
+          startedAt: new Date(t0).toISOString(),
+          userText: secretText,
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [
+            {
+              id: "tc-client",
+              name: "tool_search_tool",
+              displayName: "Search tools",
+              arg: "secret",
+              status: "error",
+              contributorKind: "client",
+              contributorClientId: "dead-client-9",
+              errorMessage: "Client dead-client-9 disconnected",
+            },
+          ],
+          assistantParts: [],
+          reasoningParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+    });
+    const hTurn11 = evaluateDetailHealth(turn11Detail, { nowMs: t0 + 30_000, agyRuns: [] });
+    assert.equal(hTurn11.state, "interrupted");
+    const rTurn11 = await maybeNotifyHealthTransition(turn11Detail, hTurn11, {
+      source: "watchdog",
+      nowMs: t0 + 30_000,
+    });
+    assert.equal(rTurn11, true, "one-shot watchdog must notify silent Turn #11 interruption even when statusKey is idle");
+    assert.equal(pushed.length, 3);
+    assert.match(pushed[2].state, /已中断/);
+    assert.doesNotMatch(pushed[2].message, /PRIVATE_SECRET/);
+
+    // 6. User-initiated stop suppresses spurious '已中断' push
+    const stoppedDetail = makeRunningDetail({
+      resource: "ahp-session:/hm-stopped",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      turns: [
+        {
+          ...turn11Detail.turns[0],
+          id: "t-stopped",
+          state: "cancelled",
+        },
+      ],
+    });
+    markUserStoppedSession(stoppedDetail.resource, t0 + 5_000);
+    const hStopped = evaluateDetailHealth(stoppedDetail, { nowMs: t0 + 6_000, agyRuns: [] });
+    assert.equal(
+      await maybeNotifyHealthTransition(stoppedDetail, hStopped, { source: "live_transition", nowMs: t0 + 6_000 }),
+      false,
+    );
+    assert.equal(pushed.length, 3);
+
+    // 7. Client-tool stall (>90s) notifies cleanly on single-sample watchdog
+    const clientToolDetail = makeRunningDetail({
+      resource: "ahp-session:/hm-client-tool",
+      turns: [
+        {
+          ...stalledAfter200.turns[0],
+          id: "t-ct",
+          toolCalls: [
+            {
+              id: "tc-ct",
+              name: "search_tools",
+              displayName: "Search tools",
+              arg: "",
+              status: "running",
+              contributorKind: "client",
+              contributorClientId: "hung-client-42",
+            },
+          ],
+        },
+      ],
+    });
+    const hCt = evaluateDetailHealth(clientToolDetail, { nowMs: t0 + 120_000, agyRuns: [] });
+    assert.equal(hCt.state, "stalled_client_tool");
+    assert.equal(
+      await maybeNotifyHealthTransition(clientToolDetail, hCt, { source: "watchdog", nowMs: t0 + 120_000 }),
+      true,
+    );
+    assert.equal(pushed.length, 4);
+    assert.match(pushed[3].state, /客户端工具/);
+
+    // 8. End-to-end one-shot watchdog + live subscription tick + privacy-safe input push over mock AHP pipe
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-hm-live-"));
+    const entriesDir = path.join(tmp, "entries");
+    fs.mkdirSync(entriesDir);
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-plugin-hm-live-${crypto.randomUUID()}`
+        : path.join(tmp, "hm-live.sock");
+    const token = "hm-live-tok";
+    fs.writeFileSync(
+      path.join(entriesDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "hm-live-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    const liveClientRef: { current: MockClientApi | null } = { current: null };
+    const staleStartedAt = new Date(Date.now() - 8 * 60_000).toISOString();
+    let activeTurnStartedAt = staleStartedAt;
+    const server = createMockAhpServer(token, (api) => {
+      liveClientRef.current = api;
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: "ahp-session:/live-wd-1",
+                    defaultChat: "ahp-chat:/live-wd-c1",
+                    provider: "copilotcli",
+                    title: "Live Watchdog Chat",
+                    status: SessionStatus.InProgress,
+                    modifiedAt: activeTurnStartedAt,
+                    chats: [{ resource: "ahp-chat:/live-wd-c1", title: "Main", status: SessionStatus.InProgress }],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.channel || "");
+          if (ch.startsWith("ahp-session:")) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      title: "Live Watchdog Chat",
+                      status: SessionStatus.InProgress,
+                      defaultChat: "ahp-chat:/live-wd-c1",
+                      chats: [{ resource: "ahp-chat:/live-wd-c1", title: "Main", status: SessionStatus.InProgress }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      turns: [],
+                      activeTurn: {
+                        id: "t-wd-1",
+                        startedAt: activeTurnStartedAt,
+                        message: { text: "run job" },
+                        responseParts: [{ kind: "markdown", content: "A".repeat(260) }],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+    try {
+      // 8a. One-shot watchdog notifies on a single call even with >200 chars output
+      const wdRes = await runOneShotWatchdogCheck(
+        "ahp-session:/live-wd-1",
+        "ahp-chat:/live-wd-c1",
+        { entriesDir },
+      );
+      assert.equal(wdRes.detail.health?.state, "stalled");
+      assert.equal(wdRes.pushed, true);
+      assert.equal(pushed.length, 5);
+
+      // 8b. Live handleChatWatch: fresh turn stays healthy while streaming, notifies on real stall tick,
+      // and sends privacy-safe input-needed notification without leaking question description
+      clearHealthMonitorState();
+      activeTurnStartedAt = new Date().toISOString();
+      const abort = new AbortController();
+      const p = handleChatWatch(
+        { sessionUri: "ahp-session:/live-wd-1", maxTurns: 5, nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: abort.signal,
+          push: async () => {},
+        },
+        {
+          endpointOptions: { entriesDir },
+          healthTickMs: 25,
+          stallThresholdMs: 70,
+        },
+      );
+      try {
+        await new Promise((r) => setTimeout(r, 45));
+        // Send reasoning delta before threshold -> keeps turn healthy
+        liveClientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: "ahp-chat:/live-wd-c1",
+              action: { type: ActionType.ChatReasoning, turnId: "t-wd-1", content: "thinking step" },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 35));
+        assert.equal(pushed.length, 5, "recent reasoning progress must keep live subscription healthy");
+
+        // Now freeze stream past 70ms stall threshold -> live_tick MUST notify once
+        await new Promise((r) => setTimeout(r, 130));
+        assert.equal(pushed.length, 6, "live subscription health tick must notify once stream genuinely freezes");
+
+        // Trigger input-needed with private description -> push body must NOT leak private text
+        liveClientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: "ahp-chat:/live-wd-c1",
+              action: {
+                type: ActionType.ChatInputRequested,
+                turnId: "t-wd-1",
+                request: {
+                  id: "req-priv-1",
+                  description: "TOP_SECRET_CONVERSATION_DETAIL",
+                  questions: [{ id: "q1", kind: "text", message: "TOP_SECRET_QUESTION" }],
+                },
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(pushed.length, 7);
+        assert.doesNotMatch(pushed[6].message, /TOP_SECRET/);
+        assert.match(pushed[6].state, /等待你的回答/);
+      } finally {
+        abort.abort();
+        await p.catch(() => {});
+      }
+    } finally {
+      closeAllActiveSubscriptions();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  } finally {
+    restore();
+    clearHealthMonitorState();
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+  }
+});
+
+test("delivery-aware deduplication never marks failed/skipped pushes as delivered, retries boundedly, distinguishes helper-queued, and records privacy-safe diagnostics for health and input paths", async () => {
+  clearHealthMonitorState();
+  const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
+  const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+
+  const logged: HealthNotifyDiagnostic[] = [];
+  const restoreLogger = setHealthDiagnosticLogger((d) => logged.push(d));
+
+  let mode: "fail" | "ok" | "queued" | "skipped" = "fail";
+  let transportCalls = 0;
+  const restoreTransport = setPhonePushTransport(() => {
+    transportCalls += 1;
+    if (mode === "fail") return { ok: false, status: "failed:synthetic" };
+    if (mode === "queued") return { ok: false, status: "queued:expo-unreachable" };
+    if (mode === "skipped") return { ok: false, status: "skipped:push-helper.py not found" };
+    return { ok: true, status: "pushed" };
+  });
+
+  try {
+    const t0 = Date.parse("2026-11-27T04:00:00Z");
+    const secret = `TOP_SECRET_USER_CONVERSATION_AND_${"Exponent" + "PushToken[abc123]"}`;
+    const makeDetail = (id: string, overrides: Partial<SessionDetail> = {}): SessionDetail => ({
+      resource: `ahp-session:/${id}`,
+      chatUri: `ahp-chat:/${id}`,
+      defaultChat: `ahp-chat:/${id}`,
+      title: `Sensitive Title ${secret}`,
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\repo",
+      folderName: "repo",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt: new Date(t0).toISOString(),
+      createdAt: new Date(t0 - 10_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: "t-1",
+          turnNumber: 1,
+          startedAt: new Date(t0).toISOString(),
+          userText: secret,
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [],
+          assistantParts: [secret],
+          reasoningParts: [],
+          finalAssistantText: secret,
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+      ...overrides,
+    });
+
+    // 1. Health stall: failed attempt 1 MUST NOT dedupe attempt 2; retries after cooldown and succeeds!
+    const d1 = makeDetail("dedupe-fail-recover");
+    const tStall = t0 + 6 * 60_000;
+    const h1 = evaluateDetailHealth(d1, { nowMs: tStall, agyRuns: [] });
+    assert.equal(h1.state, "stalled");
+
+    mode = "fail";
+    const a1 = await notifyHealthTransitionWithDiagnostic(d1, h1, {
+      source: "watchdog",
+      nowMs: tStall,
+      retryCooldownMs: 10_000,
+      maxAttempts: 3,
+    });
+    assert.equal(a1.pushed, false);
+    assert.equal(a1.queued, false);
+    assert.equal(a1.diagnostic.decision, "push_failed");
+    assert.equal(a1.diagnostic.deliveryState, "failed");
+    assert.equal(a1.diagnostic.attempt, 1);
+    assert.equal(transportCalls, 1);
+
+    // Within retry cooldown -> backoff (no spam)
+    const aBackoff = await notifyHealthTransitionWithDiagnostic(d1, h1, {
+      source: "live_tick",
+      nowMs: tStall + 2_000,
+      retryCooldownMs: 10_000,
+      maxAttempts: 3,
+    });
+    assert.equal(aBackoff.diagnostic.decision, "suppressed_retry_backoff");
+    assert.equal(transportCalls, 1);
+
+    // After cooldown, transport recovers -> attempt 2 delivers!
+    mode = "ok";
+    const a2 = await notifyHealthTransitionWithDiagnostic(d1, h1, {
+      source: "live_tick",
+      nowMs: tStall + 12_000,
+      retryCooldownMs: 10_000,
+      maxAttempts: 3,
+    });
+    assert.equal(a2.pushed, true);
+    assert.equal(a2.diagnostic.decision, "pushed");
+    assert.equal(a2.diagnostic.attempt, 2);
+    assert.equal(transportCalls, 2);
+
+    // Now that it ACTUALLY delivered, attempt 3 is suppressed_deduped
+    const a3 = await notifyHealthTransitionWithDiagnostic(d1, h1, {
+      source: "live_tick",
+      nowMs: tStall + 30_000,
+      retryCooldownMs: 10_000,
+      maxAttempts: 3,
+    });
+    assert.equal(a3.diagnostic.decision, "suppressed_deduped");
+    assert.equal(transportCalls, 2);
+
+    // 2. Bounded retry exhaustion (stops after maxAttempts without infinite spam)
+    const d2 = makeDetail("dedupe-exhaust");
+    const h2 = evaluateDetailHealth(d2, { nowMs: tStall, agyRuns: [] });
+    mode = "fail";
+    const callsBefore = transportCalls;
+    for (let i = 0; i < 3; i += 1) {
+      const r = await notifyHealthTransitionWithDiagnostic(d2, h2, {
+        source: "watchdog",
+        nowMs: tStall + i * 20_000,
+        retryCooldownMs: 10_000,
+        maxAttempts: 3,
+      });
+      assert.equal(r.diagnostic.decision, "push_failed");
+      assert.equal(r.diagnostic.attempt, i + 1);
+    }
+    assert.equal(transportCalls - callsBefore, 3);
+    const rExhaust = await notifyHealthTransitionWithDiagnostic(d2, h2, {
+      source: "watchdog",
+      nowMs: tStall + 100_000,
+      retryCooldownMs: 10_000,
+      maxAttempts: 3,
+    });
+    assert.equal(rExhaust.diagnostic.decision, "suppressed_retry_exhausted");
+    assert.equal(transportCalls - callsBefore, 3);
+
+    // 3. Helper-queued (`queued:...`) is distinct from failed & delivered, and dedupes so helper resend queue is not spammed
+    const d3 = makeDetail("dedupe-queued");
+    const h3 = evaluateDetailHealth(d3, { nowMs: tStall, agyRuns: [] });
+    mode = "queued";
+    const q1 = await notifyHealthTransitionWithDiagnostic(d3, h3, { source: "watchdog", nowMs: tStall });
+    assert.equal(q1.pushed, false);
+    assert.equal(q1.queued, true);
+    assert.equal(q1.diagnostic.decision, "queued_by_helper");
+    assert.equal(q1.diagnostic.deliveryState, "queued");
+    const q2 = await notifyHealthTransitionWithDiagnostic(d3, h3, { source: "watchdog", nowMs: tStall + 60_000 });
+    assert.equal(q2.diagnostic.decision, "suppressed_deduped");
+
+    // 4. Skipped (`skipped:...`) is NOT marked delivered
+    const d4 = makeDetail("dedupe-skipped");
+    const h4 = evaluateDetailHealth(d4, { nowMs: tStall, agyRuns: [] });
+    mode = "skipped";
+    const s1 = await notifyHealthTransitionWithDiagnostic(d4, h4, { source: "watchdog", nowMs: tStall });
+    assert.equal(s1.diagnostic.decision, "push_skipped");
+    mode = "ok";
+    const s2 = await notifyHealthTransitionWithDiagnostic(d4, h4, { source: "watchdog", nowMs: tStall + 1_000 });
+    assert.equal(s2.pushed, true);
+    assert.equal(s2.diagnostic.decision, "pushed");
+
+    // 5. Input-needed path: failed delivery is NOT pre-marked delivered; retries and succeeds; privacy-safe diagnostics
+    const dInput = makeDetail("dedupe-input", {
+      status: SessionStatus.InputNeeded,
+      statusKey: "input",
+      statusLabel: "input",
+      inputNeeded: [
+        {
+          id: "req-in-1",
+          kind: "chatInput",
+          chatUri: "ahp-chat:/dedupe-input",
+          label: "等待回答",
+          description: secret,
+        },
+      ],
+    });
+    mode = "fail";
+    const in1 = await notifyInputNeededWithDiagnostic(dInput, {
+      source: "live_transition",
+      nowMs: tStall,
+      retryCooldownMs: 5_000,
+      maxAttempts: 3,
+    });
+    assert.equal(in1.pushed, false);
+    assert.equal(in1.diagnostic.channel, "input");
+    assert.equal(in1.diagnostic.decision, "push_failed");
+
+    mode = "ok";
+    const in2 = await notifyInputNeededWithDiagnostic(dInput, {
+      source: "live_transition",
+      nowMs: tStall + 6_000,
+      retryCooldownMs: 5_000,
+      maxAttempts: 3,
+    });
+    assert.equal(in2.pushed, true);
+    assert.equal(in2.diagnostic.decision, "pushed");
+
+    const in3 = await notifyInputNeededWithDiagnostic(dInput, {
+      source: "live_transition",
+      nowMs: tStall + 12_000,
+      retryCooldownMs: 5_000,
+      maxAttempts: 3,
+    });
+    assert.equal(in3.diagnostic.decision, "suppressed_deduped");
+
+    // 6. Privacy check across ALL recorded diagnostics (ring buffer + logger): zero conversation/title/token leakage!
+    const allDiags = [...logged, ...getRecentHealthDiagnostics()];
+    assert.ok(allDiags.length > 0);
+    const serialized = JSON.stringify(allDiags);
+    assert.doesNotMatch(serialized, /TOP_SECRET_USER_CONVERSATION/);
+    assert.doesNotMatch(serialized, /Sensitive Title/);
+    assert.doesNotMatch(serialized, /abc123/);
+  } finally {
+    restoreTransport();
+    restoreLogger();
+    clearHealthMonitorState();
+    if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
+    if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+  }
+});
+
+test("per-turn watchdog honors >6 min stall thresholds, rechecks after progress-then-stall, stops on completion/cancel/dispose, and detects client-tool stalls with deterministic fake timers", async () => {
+  clearHealthMonitorState();
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+
+  // Deterministic fake clock + timer scheduler (zero wall-clock sleeps!)
+  let nowMs = Date.parse("2026-11-27T05:00:00Z");
+  let nextHandleId = 1;
+  const timers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextHandleId++;
+    timers.set(id, { dueMs: nowMs + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (h: ReturnType<typeof setTimeout>) => {
+    timers.delete(h as unknown as number);
+  };
+  const advanceNextTimer = async (): Promise<boolean> => {
+    let earliestId: number | null = null;
+    let earliestDue = Infinity;
+    for (const [id, t] of timers.entries()) {
+      if (t.dueMs < earliestDue) {
+        earliestDue = t.dueMs;
+        earliestId = id;
+      }
+    }
+    if (earliestId === null) return false;
+    const entry = timers.get(earliestId)!;
+    timers.delete(earliestId);
+    nowMs = entry.dueMs;
+    entry.fn();
+    // Flush microtasks/async AHP socket I/O
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return true;
+  };
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed" };
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-wd-timers-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-wd-timers-${crypto.randomUUID()}`
+      : path.join(tmp, "wd-timers.sock");
+  const token = "wd-timers-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "wd-timers-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  // Mutable synthetic host session state controlled directly by test timeline
+  let hostSessionId = "ahp-session:/wd-long";
+  let hostChatId = "ahp-chat:/wd-long-c";
+  let hostStatus = SessionStatus.InProgress;
+  let hostTurnId = "t-1";
+  let hostTurnStartedAt = new Date(nowMs).toISOString();
+  let hostModifiedAt = new Date(nowMs).toISOString();
+  let hostParts: Array<Record<string, unknown>> = [];
+  let hostTurnEnded = false;
+
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: hostSessionId,
+                  defaultChat: hostChatId,
+                  provider: "copilotcli",
+                  title: "Watchdog Timer Test",
+                  status: hostStatus,
+                  modifiedAt: hostModifiedAt,
+                  chats: [{ resource: hostChatId, title: "Main", status: hostStatus }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Watchdog Timer Test",
+                    status: hostStatus,
+                    defaultChat: hostChatId,
+                    chats: [{ resource: hostChatId, title: "Main", status: hostStatus }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: hostStatus,
+                    turns: hostTurnEnded
+                      ? [
+                          {
+                            id: hostTurnId,
+                            startedAt: hostTurnStartedAt,
+                            message: { text: "run" },
+                            responseParts: hostParts,
+                            state: "complete",
+                          },
+                        ]
+                      : [],
+                    activeTurn: hostTurnEnded
+                      ? undefined
+                      : {
+                          id: hostTurnId,
+                          startedAt: hostTurnStartedAt,
+                          message: { text: "run" },
+                          responseParts: hostParts,
+                        },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    // Scenario 1: Configured stallThresholdMs = 10 min (> 6 min old cap!)
+    // First check at 105s sees healthy -> reschedules for 10m15s -> alerts stalled & stops!
+    const tStart1 = nowMs;
+    armPhoneWatchdog(
+      hostSessionId,
+      hostChatId,
+      { entriesDir },
+      {
+        stallThresholdMs: 10 * 60_000,
+        clientToolStallMs: 90_000,
+        graceMs: 15_000,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), true);
+    assert.equal(await advanceNextTimer(), true); // t = +105s (healthy)
+    assert.equal(nowMs - tStart1, 105_000);
+    assert.equal(pushed.length, 0, "must not false-alarm before 10 min threshold");
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), true, "must re-arm for full 10 min deadline");
+
+    assert.equal(await advanceNextTimer(), true); // t = +615s (10m15s -> stalled!)
+    assert.equal(nowMs - tStart1, 615_000);
+    assert.equal(pushed.length, 1, "must alert right after configured 10 min threshold");
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), false, "must stop after alerting");
+    assert.equal(timers.size, 0);
+
+    // Scenario 2: Progress before first check, then later stall (5 min threshold)
+    clearHealthMonitorState();
+    pushed.length = 0;
+    hostSessionId = "ahp-session:/wd-progress-then-stall";
+    hostChatId = "ahp-chat:/wd-progress-c";
+    hostTurnId = "t-2";
+    hostTurnEnded = false;
+    hostStatus = SessionStatus.InProgress;
+    hostTurnStartedAt = new Date(nowMs).toISOString();
+    hostModifiedAt = hostTurnStartedAt;
+    hostParts = [];
+    const tStart2 = nowMs;
+
+    armPhoneWatchdog(
+      hostSessionId,
+      hostChatId,
+      { entriesDir },
+      {
+        stallThresholdMs: 5 * 60_000,
+        clientToolStallMs: 90_000,
+        graceMs: 15_000,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    // Check #1 at +105s: turn just produced progress at +90s
+    hostModifiedAt = new Date(tStart2 + 90_000).toISOString();
+    hostParts = [{ kind: "markdown", content: "working step 1..." }];
+    assert.equal(await advanceNextTimer(), true);
+    assert.equal(pushed.length, 0);
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), true);
+
+    // Progress again at +240s, right before check #2 (+405s)
+    hostModifiedAt = new Date(tStart2 + 240_000).toISOString();
+    hostParts = [{ kind: "markdown", content: "working step 1... step 2..." }];
+    assert.equal(await advanceNextTimer(), true);
+    assert.equal(pushed.length, 0, "progress at +4m keeps turn healthy at check #2");
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), true, "must reschedule after progress");
+
+    // Now freeze completely -> check #3 fires past +240s + 300s and alerts!
+    assert.equal(await advanceNextTimer(), true);
+    assert.equal(pushed.length, 1, "later stall after earlier progress must still alert");
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), false);
+    assert.equal(timers.size, 0);
+
+    // Scenario 3: Turn completes normally -> watchdog stops with 0 alerts
+    clearHealthMonitorState();
+    pushed.length = 0;
+    hostSessionId = "ahp-session:/wd-complete";
+    hostChatId = "ahp-chat:/wd-complete-c";
+    hostTurnId = "t-3";
+    hostTurnEnded = true;
+    hostStatus = SessionStatus.Idle;
+    hostTurnStartedAt = new Date(nowMs).toISOString();
+    hostModifiedAt = hostTurnStartedAt;
+    hostParts = [{ kind: "markdown", content: "All done!" }];
+
+    armPhoneWatchdog(
+      hostSessionId,
+      hostChatId,
+      { entriesDir },
+      {
+        stallThresholdMs: 5 * 60_000,
+        clientToolStallMs: 90_000,
+        graceMs: 15_000,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    assert.equal(await advanceNextTimer(), true);
+    assert.equal(pushed.length, 0);
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), false);
+    assert.equal(timers.size, 0);
+
+    // Scenario 4: Client-tool stall (90s) caught promptly on check #1 even when stallThresholdMs is 15 min
+    clearHealthMonitorState();
+    pushed.length = 0;
+    hostSessionId = "ahp-session:/wd-client-tool";
+    hostChatId = "ahp-chat:/wd-client-tool-c";
+    hostTurnId = "t-4";
+    hostTurnEnded = false;
+    hostStatus = SessionStatus.InProgress;
+    hostTurnStartedAt = new Date(nowMs).toISOString();
+    hostModifiedAt = hostTurnStartedAt;
+    hostParts = [
+      {
+        kind: "toolCall",
+        toolCall: {
+          toolCallId: "tc-client-99",
+          toolName: "tool_search_tool",
+          displayName: "Search tools",
+          status: "running",
+          contributor: { kind: "client", clientId: "dead-window-1" },
+        },
+      },
+    ];
+
+    armPhoneWatchdog(
+      hostSessionId,
+      hostChatId,
+      { entriesDir },
+      {
+        stallThresholdMs: 15 * 60_000,
+        clientToolStallMs: 90_000,
+        graceMs: 15_000,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    assert.equal(await advanceNextTimer(), true);
+    assert.equal(pushed.length, 1);
+    assert.match(pushed[0].state, /客户端工具/);
+    assert.equal(hasActiveTurnWatchdog(hostSessionId), false);
+
+    // Scenario 5: Explicit dispose/cancel immediately clears pending timer
+    const dispose = scheduleTurnWatchdog(
+      "ahp-session:/wd-dispose",
+      async () => ({ nextDelayMs: 60_000 }),
+      { initialDelayMs: 60_000, now: () => nowMs, setTimer: fakeSetTimer, clearTimer: fakeClearTimer },
+    );
+    assert.equal(hasActiveTurnWatchdog("ahp-session:/wd-dispose"), true);
+    assert.equal(timers.size, 1);
+    dispose();
+    assert.equal(hasActiveTurnWatchdog("ahp-session:/wd-dispose"), false);
+    assert.equal(timers.size, 0);
+    cancelTurnWatchdog("ahp-session:/wd-dispose");
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("handleSaveChatDraft persists preservedEdits and rejects same-millisecond out-of-order revision writes", async () => {
+  clearServerDedupeState();
+  const uri = "ahp-session:/draft-rev-1";
+  const sameTs = "2026-11-27T06:00:00.000Z";
+  const r2 = await handleSaveChatDraft({
+    sessionUri: uri,
+    draft: {
+      sessionUri: uri,
+      prompt: "normal draft",
+      model: null,
+      thinking: null,
+      preservedEdits: [
+        {
+          id: "q1",
+          kind: "queued",
+          text: "recovered queue edit",
+          savedAt: sameTs,
+        },
+      ],
+      revision: 2,
+      updatedAt: sameTs,
+    },
+  });
+  assert.equal(r2.saved, true);
+
+  // Stale lower revision with IDENTICAL millisecond timestamp must be rejected
+  const r1Stale = await handleSaveChatDraft({
+    sessionUri: uri,
+    draft: {
+      sessionUri: uri,
+      prompt: "older overwritten draft",
+      model: null,
+      thinking: null,
+      revision: 1,
+      updatedAt: sameTs,
+    },
+  });
+  assert.equal(r1Stale.saved, false);
+
+  const loaded = await handleGetChatDraft({ sessionUri: uri });
+  assert.equal(loaded.draft?.prompt, "normal draft");
+  assert.equal(loaded.draft?.preservedEdits?.length, 1);
+  assert.equal(loaded.draft?.preservedEdits?.[0].text, "recovered queue edit");
+
+  const safeClearSameMs = await handleSaveChatDraft({
+    sessionUri: uri,
+    draft: null,
+    expectedRevision: loaded.currentRevision ?? 1,
+  });
+  assert.equal(safeClearSameMs.saved, true);
+});
+
+test("draft handlers preserve >10 recovered edits, enforce ordered clear tombstones across restart, detect cross-client conflicts, retain >50 sessions, and fail closed on corruption", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-draft-acc-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  try {
+    // 1. 12 recovered edits saved and read back with ZERO silent truncation
+    const uri1 = "ahp-session:/draft-many-edits";
+    const twelveEdits = Array.from({ length: 12 }, (_, idx) => ({
+      id: `q-${idx + 1}`,
+      kind: "queued" as const,
+      text: `recovered edit item #${idx + 1}`,
+      savedAt: `2026-11-27T07:00:${String(idx).padStart(2, "0")}.000Z`,
+    }));
+    const save12 = await handleSaveChatDraft({
+      sessionUri: uri1,
+      draft: {
+        sessionUri: uri1,
+        prompt: "ordinary follow-up",
+        model: null,
+        thinking: null,
+        preservedEdits: twelveEdits,
+        revision: 1,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T07:01:00.000Z",
+      },
+    });
+    assert.equal(save12.saved, true);
+    const loaded12 = await handleGetChatDraft({ sessionUri: uri1 });
+    assert.equal(loaded12.draft?.preservedEdits?.length, 12, "all 12 recovered edits must be preserved without .slice(0, 10) truncation");
+    assert.equal(loaded12.draft?.preservedEdits?.[11].text, "recovered edit item #12");
+
+    // 2. Deliberately reordered clear arriving AFTER a newer typed edit must NOT delete the newer draft
+    const uri2 = "ahp-session:/draft-reordered-clear";
+    const saveNewer = await handleSaveChatDraft({
+      sessionUri: uri2,
+      draft: {
+        sessionUri: uri2,
+        prompt: "newer typed edit",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T07:02:00.000Z",
+      },
+    });
+    assert.equal(saveNewer.saved, true);
+    const staleClear = await handleSaveChatDraft({
+      sessionUri: uri2,
+      draft: null,
+      revision: 1,
+      clientId: "client-A",
+      updatedAt: "2026-11-27T07:01:59.000Z",
+    });
+    assert.equal(staleClear.saved, false);
+    assert.equal(staleClear.reason, "stale");
+    assert.equal((await handleGetChatDraft({ sessionUri: uri2 })).draft?.prompt, "newer typed edit");
+
+    // 3. Ordered clear tombstone survives daemon restart and blocks late old save from resurrecting draft
+    const clearNewer = await handleSaveChatDraft({
+      sessionUri: uri2,
+      draft: null,
+      revision: 3,
+      clientId: "client-A",
+      updatedAt: "2026-11-27T07:02:05.000Z",
+      expectedRevision: saveNewer.currentRevision ?? 1,
+    });
+    assert.equal(clearNewer.saved, true);
+    assert.equal((await handleGetChatDraft({ sessionUri: uri2 })).draft, null);
+
+    // Simulate server restart by clearing in-memory metadata
+    clearServerDedupeState();
+    const lateOldSave = await handleSaveChatDraft({
+      sessionUri: uri2,
+      draft: {
+        sessionUri: uri2,
+        prompt: "stale zombie draft",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T07:02:00.000Z",
+      },
+    });
+    assert.equal(lateOldSave.saved, false);
+    assert.equal(lateOldSave.reason, "stale");
+    assert.equal((await handleGetChatDraft({ sessionUri: uri2 })).draft, null, "tombstone across restart must block resurrection");
+
+    // Newer write after tombstone succeeds cleanly when carrying observed tombstone generation
+    const postClearGet = await handleGetChatDraft({ sessionUri: uri2 });
+    const postClearSave = await handleSaveChatDraft({
+      sessionUri: uri2,
+      draft: {
+        sessionUri: uri2,
+        prompt: "fresh draft after clear",
+        model: null,
+        thinking: null,
+        revision: 4,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T07:02:10.000Z",
+      },
+      expectedRevision: postClearGet.currentRevision ?? 2,
+    });
+    assert.equal(postClearSave.saved, true);
+    assert.equal((await handleGetChatDraft({ sessionUri: uri2 })).draft?.prompt, "fresh draft after clear");
+
+    // 4. Cross-client conflict: newer wall-clock timestamp from Client B without acknowledging Client A's revision is rejected as conflict
+    const uri3 = "ahp-session:/draft-cross-client";
+    const saveClientA = await handleSaveChatDraft({
+      sessionUri: uri3,
+      draft: {
+        sessionUri: uri3,
+        prompt: "client A unsent text",
+        model: null,
+        thinking: null,
+        revision: 1,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T07:00:00.000Z",
+      },
+    });
+    assert.equal(saveClientA.saved, true);
+
+    const unackedClientB = await handleSaveChatDraft({
+      sessionUri: uri3,
+      draft: {
+        sessionUri: uri3,
+        prompt: "client B conflicting text",
+        model: null,
+        thinking: null,
+        revision: 1,
+        clientId: "client-B",
+        updatedAt: "2026-11-27T07:30:00.000Z",
+      },
+    });
+    assert.equal(unackedClientB.saved, false);
+    assert.equal(unackedClientB.reason, "conflict");
+    assert.equal(unackedClientB.currentRevision, 1);
+    assert.equal(unackedClientB.currentDraft?.prompt, "client A unsent text");
+
+    // Explicit resolution acknowledging expectedRevision succeeds and advances revision
+    const resolvedClientB = await handleSaveChatDraft({
+      sessionUri: uri3,
+      draft: {
+        sessionUri: uri3,
+        prompt: "client B merged text",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: "client-B",
+        updatedAt: "2026-11-27T07:31:00.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(resolvedClientB.saved, true);
+    assert.equal(resolvedClientB.currentRevision, 2);
+
+    // 5. Multi-session retention: 55 sessions must ALL remain persisted (zero 50-session eviction)
+    for (let i = 1; i <= 55; i += 1) {
+      const sUri = `ahp-session:/multi-sess-${i}`;
+      const r = await handleSaveChatDraft({
+        sessionUri: sUri,
+        draft: {
+          sessionUri: sUri,
+          prompt: `unsent-${i}`,
+          model: null,
+          thinking: null,
+          revision: 1,
+          clientId: "client-A",
+          updatedAt: `2026-11-27T08:00:${String(i % 60).padStart(2, "0")}.000Z`,
+        },
+      });
+      assert.equal(r.saved, true);
+    }
+    assert.equal((await handleGetChatDraft({ sessionUri: "ahp-session:/multi-sess-1" })).draft?.prompt, "unsent-1");
+    assert.equal((await handleGetChatDraft({ sessionUri: "ahp-session:/multi-sess-55" })).draft?.prompt, "unsent-55");
+
+    // 6. Corrupted draft file: fail closed without overwriting existing file or advancing metadata
+    const corruptText = "{ broken-json";
+    fs.writeFileSync(getChatDraftsPath(), corruptText, "utf8");
+    await assert.rejects(
+      () => handleGetChatDraft({ sessionUri: uri1 }),
+      (err: unknown) => err instanceof BridgeError && err.code === "DRAFT_STORAGE_ERROR",
+    );
+    await assert.rejects(
+      () =>
+        handleSaveChatDraft({
+          sessionUri: uri1,
+          draft: {
+            sessionUri: uri1,
+            prompt: "should fail closed",
+            model: null,
+            thinking: null,
+            revision: 99,
+            clientId: "client-A",
+            updatedAt: "2026-11-27T09:00:00.000Z",
+          },
+        }),
+      (err: unknown) => err instanceof BridgeError && err.code === "DRAFT_STORAGE_ERROR",
+    );
+    assert.equal(fs.readFileSync(getChatDraftsPath(), "utf8"), corruptText);
+  } finally {
+    clearServerDedupeState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("in-flight push deduplication prevents concurrent duplicate sends on health and input channels, and sanitizePushStatus emits strictly allow-listed categories", async () => {
+  clearHealthMonitorState();
+  const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
+  const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+
+  const logged: HealthNotifyDiagnostic[] = [];
+  const restoreLogger = setHealthDiagnosticLogger((d) => logged.push(d));
+
+  let transportCalls = 0;
+  const deferredRef: { resolve: ((res: { ok: boolean; status: string }) => void) | null } = { resolve: null };
+  let nextMode: "defer" | "fail-secret" | "throw-secret" | "queued" | "ok" = "defer";
+
+  const restoreTransport = setPhonePushTransport(() => {
+    transportCalls += 1;
+    if (nextMode === "defer") {
+      return new Promise<{ ok: boolean; status: string }>((resolve) => {
+        deferredRef.resolve = resolve;
+      });
+    }
+    if (nextMode === "fail-secret") {
+      return { ok: false, status: "failed:SYNTHETIC_PRIVATE_TEXT_DO_NOT_LOG" };
+    }
+    if (nextMode === "throw-secret") {
+      throw new Error("SYNTHETIC_THROW_SECRET_TOKEN_XYZ");
+    }
+    if (nextMode === "queued") {
+      return { ok: false, status: "queued:expo-offline" };
+    }
+    return { ok: true, status: "pushed" };
+  });
+
+  try {
+    const t0 = Date.parse("2026-11-27T04:00:00Z");
+    const tStall = t0 + 6 * 60_000;
+    const makeDetail = (id: string, overrides: Partial<SessionDetail> = {}): SessionDetail => ({
+      resource: `ahp-session:/${id}`,
+      chatUri: `ahp-chat:/${id}`,
+      defaultChat: `ahp-chat:/${id}`,
+      title: "SYNTHETIC_PRIVATE_TITLE_DO_NOT_LOG",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\repo",
+      folderName: "repo",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt: new Date(t0).toISOString(),
+      createdAt: new Date(t0 - 10_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: "t-1",
+          turnNumber: 1,
+          startedAt: new Date(t0).toISOString(),
+          userText: "SYNTHETIC_PRIVATE_PROMPT",
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [],
+          assistantParts: ["SYNTHETIC_PRIVATE_REPLY"],
+          reasoningParts: [],
+          finalAssistantText: "SYNTHETIC_PRIVATE_REPLY",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+      ...overrides,
+    });
+
+    // 1. Concurrent health transition calls -> transport called ONCE; second suppressed_in_flight
+    const dHealth = makeDetail("inflight-health");
+    const hStalled = evaluateDetailHealth(dHealth, { nowMs: tStall, agyRuns: [] });
+    nextMode = "defer";
+    const p1 = notifyHealthTransitionWithDiagnostic(dHealth, hStalled, { source: "watchdog", nowMs: tStall });
+    const p2 = notifyHealthTransitionWithDiagnostic(dHealth, hStalled, { source: "live_tick", nowMs: tStall });
+    assert.equal(transportCalls, 1, "concurrent calls for same health alert key must invoke transport only once");
+    deferredRef.resolve?.({ ok: true, status: "pushed" });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.pushed, true);
+    assert.equal(r1.diagnostic.decision, "pushed");
+    assert.equal(r2.pushed, false);
+    assert.equal(r2.diagnostic.decision, "suppressed_in_flight");
+
+    // 2. Concurrent input-needed calls -> transport called ONCE; genuine failure still permits retry after cooldown
+    const dInput = makeDetail("inflight-input", {
+      status: SessionStatus.InputNeeded,
+      statusKey: "input",
+      statusLabel: "input",
+      inputNeeded: [
+        {
+          id: "req-conc-1",
+          kind: "chatInput",
+          chatUri: "ahp-chat:/inflight-input",
+          label: "等待回答",
+        },
+      ],
+    });
+    const callsBeforeIn = transportCalls;
+    nextMode = "defer";
+    const pi1 = notifyInputNeededWithDiagnostic(dInput, { source: "live_transition", nowMs: tStall, retryCooldownMs: 5_000 });
+    const pi2 = notifyInputNeededWithDiagnostic(dInput, { source: "live_tick", nowMs: tStall, retryCooldownMs: 5_000 });
+    assert.equal(transportCalls - callsBeforeIn, 1, "concurrent calls for same input alert key must invoke transport only once");
+    deferredRef.resolve?.({ ok: false, status: "failed:SYNTHETIC_PRIVATE_TEXT_DO_NOT_LOG" });
+    const [ri1, ri2] = await Promise.all([pi1, pi2]);
+    assert.equal(ri1.pushed, false);
+    assert.equal(ri1.diagnostic.decision, "push_failed");
+    assert.equal(ri1.diagnostic.pushStatus, "failed:transport_error");
+    assert.equal(ri2.diagnostic.decision, "suppressed_in_flight");
+
+    // After cooldown, retry succeeds cleanly
+    nextMode = "ok";
+    const ri3 = await notifyInputNeededWithDiagnostic(dInput, {
+      source: "live_tick",
+      nowMs: tStall + 6_000,
+      retryCooldownMs: 5_000,
+    });
+    assert.equal(ri3.pushed, true);
+    assert.equal(transportCalls - callsBeforeIn, 2);
+
+    // 3. Helper-queued (`queued:...`) is NOT re-sent by retry layer
+    const dQueued = makeDetail("inflight-queued");
+    const hQueued = evaluateDetailHealth(dQueued, { nowMs: tStall, agyRuns: [] });
+    const callsBeforeQ = transportCalls;
+    nextMode = "queued";
+    const rq1 = await notifyHealthTransitionWithDiagnostic(dQueued, hQueued, { source: "watchdog", nowMs: tStall });
+    assert.equal(rq1.queued, true);
+    assert.equal(rq1.diagnostic.decision, "queued_by_helper");
+    assert.equal(rq1.diagnostic.pushStatus, "queued:expo_unreachable");
+    const rq2 = await notifyHealthTransitionWithDiagnostic(dQueued, hQueued, { source: "watchdog", nowMs: tStall + 60_000 });
+    assert.equal(rq2.diagnostic.decision, "suppressed_deduped");
+    assert.equal(transportCalls - callsBeforeQ, 1, "queued-by-helper must never be re-sent by this retry layer");
+
+    // 4. Strict allow-listed sanitizePushStatus: zero raw stderr/exception text in diagnostics
+    assert.equal(sanitizePushStatus("failed:SYNTHETIC_PRIVATE_TEXT_DO_NOT_LOG"), "failed:transport_error");
+    assert.equal(sanitizePushStatus(`arbitrary stderr ${"Exponent" + "PushToken[abc]"}`), "failed:unknown");
+    assert.equal(sanitizePushStatus("skipped:python not found"), "skipped:python_missing");
+    assert.equal(sanitizePushStatus("skipped:push helper not configured"), "skipped:helper_missing");
+    assert.equal(sanitizePushStatus("skipped:push-helper.py not found"), "skipped:helper_missing");
+
+    const dSecret = makeDetail("secret-stderr");
+    const hSecret = evaluateDetailHealth(dSecret, { nowMs: tStall, agyRuns: [] });
+    nextMode = "fail-secret";
+    await notifyHealthTransitionWithDiagnostic(dSecret, hSecret, { source: "watchdog", nowMs: tStall, retryCooldownMs: 1_000 });
+    nextMode = "throw-secret";
+    await notifyHealthTransitionWithDiagnostic(dSecret, hSecret, { source: "watchdog", nowMs: tStall + 2_000, retryCooldownMs: 1_000 });
+
+    const serialized = JSON.stringify([...logged, ...getRecentHealthDiagnostics()]);
+    assert.doesNotMatch(serialized, /SYNTHETIC_PRIVATE_TEXT_DO_NOT_LOG/);
+    assert.doesNotMatch(serialized, /SYNTHETIC_THROW_SECRET_TOKEN_XYZ/);
+    assert.doesNotMatch(serialized, /SYNTHETIC_PRIVATE_TITLE/);
+    assert.doesNotMatch(serialized, /SYNTHETIC_PRIVATE_PROMPT/);
+    assert.doesNotMatch(serialized, /SYNTHETIC_PRIVATE_REPLY/);
+  } finally {
+    restoreTransport();
+    restoreLogger();
+    clearHealthMonitorState();
+    if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
+    if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+  }
+});
+
+test("handleChatWatch retries failed input-needed push on static session with fake clock/transport, skips initial historical mount, and stops on success, resolution, abort, or exhaustion", async () => {
+  clearHealthMonitorState();
+  const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+
+  let nowMs = Date.parse("2026-11-27T06:00:00Z");
+  let nextHandleId = 1;
+  const timers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextHandleId++;
+    timers.set(id, { dueMs: nowMs + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (h: ReturnType<typeof setTimeout>) => {
+    timers.delete(h as unknown as number);
+  };
+  const fireNextTimer = async (): Promise<boolean> => {
+    let earliestId: number | null = null;
+    let earliestDue = Infinity;
+    for (const [id, t] of timers.entries()) {
+      if (t.dueMs < earliestDue) {
+        earliestDue = t.dueMs;
+        earliestId = id;
+      }
+    }
+    if (earliestId === null) return false;
+    const entry = timers.get(earliestId)!;
+    timers.delete(earliestId);
+    nowMs = entry.dueMs;
+    entry.fn();
+    await new Promise((r) => setTimeout(r, 25));
+    return true;
+  };
+
+  let pushBehavior: Array<{ ok: boolean; status: string }> = [];
+  let pushCalls = 0;
+  const restoreTransport = setPhonePushTransport(() => {
+    pushCalls += 1;
+    return pushBehavior.shift() ?? { ok: true, status: "pushed" };
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-input-retry-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-inretry-${crypto.randomUUID()}`
+      : path.join(tmp, "inretry.sock");
+  const token = "inretry-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "inretry-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let initialStatus = SessionStatus.InputNeeded;
+  let initialInputNeeded: Array<Record<string, unknown>> = [
+    {
+      id: "hist-req-1",
+      kind: "chatInput",
+      chat: "ahp-chat:/inretry-c1",
+      request: { id: "hist-req-1", questions: [{ id: "q1", kind: "text", message: "historical" }] },
+    },
+  ];
+  const activeApiRef: { current: { sendText: (t: string) => void } | null } = { current: null };
+
+  const server = createMockAhpServer(token, (api) => {
+    activeApiRef.current = api;
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/inretry-1",
+                  defaultChat: "ahp-chat:/inretry-c1",
+                  provider: "copilotcli",
+                  title: "Input Retry Session",
+                  status: initialStatus,
+                  modifiedAt: new Date(nowMs).toISOString(),
+                  chats: [{ resource: "ahp-chat:/inretry-c1", title: "Main", status: initialStatus }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Input Retry Session",
+                    status: initialStatus,
+                    defaultChat: "ahp-chat:/inretry-c1",
+                    chats: [{ resource: "ahp-chat:/inretry-c1", title: "Main", status: initialStatus }],
+                    inputNeeded: initialInputNeeded,
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: initialStatus,
+                    turns: [],
+                    activeTurn: { id: "t-in-1", startedAt: new Date(nowMs).toISOString(), message: { text: "go" }, responseParts: [] },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    // 1. Initial mount already in `input` state -> ZERO historical pushes!
+    const abortHist = new AbortController();
+    const pHist = handleChatWatch(
+      { sessionUri: "ahp-session:/inretry-1", maxTurns: 5, nonce: 0 },
+      { paseo: {} as never, signal: abortHist.signal, push: async () => {} },
+      {
+        endpointOptions: { entriesDir },
+        inputRetryDelayMs: 30_000,
+        inputMaxAttempts: 3,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(pushCalls, 0, "initial mount in input state must NOT emit a historical push");
+    assert.equal(timers.size, 0);
+    abortHist.abort();
+    await pHist.catch(() => {});
+
+    // 2. Live transition running -> input: first attempt fails, session stays static, fake clock retry succeeds and stops!
+    clearHealthMonitorState();
+    initialStatus = SessionStatus.InProgress;
+    initialInputNeeded = [];
+    pushCalls = 0;
+    pushBehavior = [
+      { ok: false, status: "failed:transient" },
+      { ok: true, status: "pushed" },
+    ];
+    const abortLive = new AbortController();
+    const pLive = handleChatWatch(
+      { sessionUri: "ahp-session:/inretry-1", maxTurns: 5, nonce: 0 },
+      { paseo: {} as never, signal: abortLive.signal, push: async () => {} },
+      {
+        endpointOptions: { entriesDir },
+        healthTickMs: 60_000,
+        inputRetryDelayMs: 30_000,
+        inputMaxAttempts: 3,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pushCalls, 0);
+
+      // Host transitions session to waiting-for-input, then stays completely static!
+      activeApiRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: "ahp-chat:/inretry-c1",
+            action: {
+              type: ActionType.ChatInputRequested,
+              turnId: "t-in-1",
+              request: { id: "req-retry-1", questions: [{ id: "q1", kind: "text", message: "confirm?" }] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pushCalls, 1, "first input push attempt fires on live transition");
+      assert.equal(timers.size, 1, "failed input push must schedule bounded retry timer on static session");
+
+      // Advance fake clock with ZERO subsequent host events -> second attempt fires & succeeds!
+      assert.equal(await fireNextTimer(), true);
+      assert.equal(pushCalls, 2, "scheduled retry must fire with no subsequent host event");
+      assert.equal(timers.size, 0, "retry timer must stop cleanly after success");
+
+      // 3. New input arrives -> attempt 1 fails -> input resolves before retry -> timer cancelled!
+      pushBehavior = [{ ok: false, status: "failed:transient" }];
+      activeApiRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: "ahp-chat:/inretry-c1",
+            action: {
+              type: ActionType.ChatInputRequested,
+              turnId: "t-in-1",
+              request: { id: "req-resolve-2", questions: [{ id: "q1", kind: "text", message: "second?" }] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pushCalls, 3);
+      assert.equal(timers.size, 1);
+
+      // Resolve input before retry fires
+      activeApiRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: "ahp-chat:/inretry-c1",
+            action: { type: ActionType.ChatInputCompleted, requestId: "req-resolve-2" },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(timers.size, 0, "resolving input must cancel pending retry timer");
+
+      // 4. Exhaustion: all 3 attempts fail -> stops scheduling after bounded maxAttempts=3
+      pushBehavior = [
+        { ok: false, status: "failed:1" },
+        { ok: false, status: "failed:2" },
+        { ok: false, status: "failed:3" },
+      ];
+      activeApiRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: "ahp-chat:/inretry-c1",
+            action: {
+              type: ActionType.ChatInputRequested,
+              turnId: "t-in-1",
+              request: { id: "req-exhaust-3", questions: [{ id: "q1", kind: "text", message: "third?" }] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pushCalls, 4);
+      assert.equal(timers.size, 1);
+      assert.equal(await fireNextTimer(), true); // attempt 2 fails
+      assert.equal(pushCalls, 5);
+      assert.equal(timers.size, 1);
+      assert.equal(await fireNextTimer(), true); // attempt 3 fails -> exhausted!
+      assert.equal(pushCalls, 6);
+      assert.equal(timers.size, 0, "must stop scheduling after bounded retry exhaustion");
+
+      // 5. Abort/disposal cancels an active retry timer cleanly
+      pushBehavior = [{ ok: false, status: "failed:abort-case" }];
+      activeApiRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: "ahp-chat:/inretry-c1",
+            action: {
+              type: ActionType.ChatInputRequested,
+              turnId: "t-in-1",
+              request: { id: "req-abort-4", questions: [{ id: "q1", kind: "text", message: "fourth?" }] },
+            },
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(timers.size, 1);
+    } finally {
+      abortLive.abort();
+      await pLive.catch(() => {});
+    }
+    assert.equal(timers.size, 0, "aborting subscription must clear any pending input retry timer");
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+    if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("scheduleTurnWatchdog keeps rechecking >24 progress checks over >2 hours until later stall, bounds to one timer per turn, and logs sanitized transient errors", async () => {
+  clearHealthMonitorState();
+  let nowMs = Date.parse("2026-11-27T08:00:00Z");
+  let nextHandleId = 1;
+  const timers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextHandleId++;
+    timers.set(id, { dueMs: nowMs + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (h: ReturnType<typeof setTimeout>) => {
+    timers.delete(h as unknown as number);
+  };
+  const advanceOne = async (): Promise<boolean> => {
+    let earliestId: number | null = null;
+    let earliestDue = Infinity;
+    for (const [id, t] of timers.entries()) {
+      if (t.dueMs < earliestDue) {
+        earliestDue = t.dueMs;
+        earliestId = id;
+      }
+    }
+    if (earliestId === null) return false;
+    const entry = timers.get(earliestId)!;
+    timers.delete(earliestId);
+    nowMs = entry.dueMs;
+    entry.fn();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    return true;
+  };
+
+  const diags: HealthNotifyDiagnostic[] = [];
+  const uri = "ahp-session:/long-3h-turn";
+  let checks = 0;
+  let alerted = false;
+  let maxSimultaneousTimers = 0;
+
+  const dispose = scheduleTurnWatchdog(
+    uri,
+    async () => {
+      checks += 1;
+      if (checks === 10) {
+        throw new Error("SYNTHETIC_PRIVATE_WATCHDOG_ERROR_DO_NOT_LOG");
+      }
+      if (checks <= 30) {
+        // Turn is still making progress for > 2 hours (30 * 6 min = 180 min)
+        return { nextDelayMs: 6 * 60_000 };
+      }
+      // Check 31: genuine stall detected -> alert and stop
+      alerted = true;
+      return { nextDelayMs: null };
+    },
+    {
+      initialDelayMs: 6 * 60_000,
+      retryDelayMs: 30_000,
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+      onDiagnostic: (d) => diags.push(d),
+    },
+  );
+
+  try {
+    for (let i = 0; i < 30; i += 1) {
+      maxSimultaneousTimers = Math.max(maxSimultaneousTimers, timers.size);
+      assert.equal(timers.size, 1, `expected exactly 1 timer before check #${i + 1}`);
+      assert.equal(await advanceOne(), true);
+      assert.equal(hasActiveTurnWatchdog(uri), true, `watchdog must remain active after check #${i + 1} (no 24-check / 2h silent stop)`);
+    }
+    assert.equal(checks, 30);
+    assert.equal(alerted, false);
+    assert.ok(nowMs - Date.parse("2026-11-27T08:00:00Z") > 2 * 60 * 60_000, "elapsed time exceeded 2 hours");
+
+    // Check 31 detects later genuine stall and stops cleanly
+    assert.equal(await advanceOne(), true);
+    assert.equal(checks, 31);
+    assert.equal(alerted, true);
+    assert.equal(hasActiveTurnWatchdog(uri), false);
+    assert.equal(timers.size, 0);
+    assert.equal(maxSimultaneousTimers, 1, "bounded to strictly one timer per owned active turn");
+
+    // Transient error on check #10 was logged with allow-listed code and zero private string leakage
+    const errDiags = diags.filter((d) => d.decision === "watchdog_check_error");
+    assert.equal(errDiags.length, 1);
+    assert.equal(errDiags[0].pushStatus, "watchdog:fetch_error");
+    assert.doesNotMatch(JSON.stringify(diags), /SYNTHETIC_PRIVATE_WATCHDOG_ERROR_DO_NOT_LOG/);
+  } finally {
+    dispose();
+    clearHealthMonitorState();
+  }
+});
+
+test("cross-client tombstone blocks delayed resurrection, fresh client reads tombstone generation, legacy chat/compose drafts accept explicit CAS, and server ACK never regresses", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-draft-order-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+  clearAllMemoryChatDrafts();
+  clearComposeDraftStore();
+
+  try {
+    // 1. Cross-client tombstone safety: Client B creates + clears; delayed Client A MUST NOT resurrect
+    const uri = "ahp-session:/tombstone-cross-client";
+    const bSave = await handleSaveChatDraft({
+      sessionUri: uri,
+      draft: {
+        sessionUri: uri,
+        prompt: "client B draft",
+        model: null,
+        thinking: null,
+        clientId: "client-B",
+        revision: 1,
+        updatedAt: "2026-11-27T09:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(bSave.saved, true);
+    assert.equal(bSave.currentRevision, 1);
+
+    const bClear = await handleSaveChatDraft({
+      sessionUri: uri,
+      draft: null,
+      clientId: "client-B",
+      revision: 2,
+      updatedAt: "2026-11-27T09:00:05.000Z",
+      expectedRevision: 1,
+    });
+    assert.equal(bClear.saved, true);
+    assert.equal(bClear.currentRevision, 2);
+
+    // Delayed Client A without CAS -> rejected
+    const staleANoCas = await handleSaveChatDraft({
+      sessionUri: uri,
+      draft: {
+        sessionUri: uri,
+        prompt: "zombie from client A",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 5,
+        updatedAt: "2026-11-27T09:01:00.000Z",
+      },
+    });
+    assert.equal(staleANoCas.saved, false);
+    assert.equal(staleANoCas.reason, "conflict");
+    assert.equal(staleANoCas.currentRevision, 2);
+
+    // Delayed Client A claiming expectedRevision: 0 -> rejected
+    const staleAZero = await handleSaveChatDraft({
+      sessionUri: uri,
+      draft: {
+        sessionUri: uri,
+        prompt: "zombie from client A gen0",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 1,
+        updatedAt: "2026-11-27T09:01:05.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(staleAZero.saved, false);
+    assert.equal(staleAZero.reason, "conflict");
+    assert.equal((await handleGetChatDraft({ sessionUri: uri })).draft, null);
+
+    // Fresh Client C reads authoritative GET (exposes tombstone generation 2) -> saves cleanly!
+    const getC = await handleGetChatDraft({ sessionUri: uri });
+    assert.equal(getC.draft, null);
+    assert.equal(getC.currentRevision, 2);
+    const freshCSave = await handleSaveChatDraft({
+      sessionUri: uri,
+      draft: {
+        sessionUri: uri,
+        prompt: "fresh client C draft",
+        model: null,
+        thinking: null,
+        clientId: "client-C",
+        revision: 1,
+        updatedAt: "2026-11-27T09:02:00.000Z",
+      },
+      expectedRevision: getC.currentRevision,
+    });
+    assert.equal(freshCSave.saved, true);
+    assert.equal(freshCSave.currentRevision, 3);
+    assert.equal((await handleGetChatDraft({ sessionUri: uri })).draft?.prompt, "fresh client C draft");
+
+    // 2. Legacy unversioned chat draft on disk (`revision`/`clientId` absent)
+    const legacyUri = "ahp-session:/legacy-unversioned-chat";
+    const legacyChatTs = "2026-11-20T10:00:00.000Z";
+    const chatDraftsPath = getChatDraftsPath();
+    const existingDisk = JSON.parse(fs.readFileSync(chatDraftsPath, "utf8")) as Record<string, unknown>;
+    existingDisk[legacyUri] = {
+      sessionUri: legacyUri,
+      prompt: "old legacy chat draft",
+      model: null,
+      thinking: null,
+      updatedAt: legacyChatTs,
+    };
+    fs.writeFileSync(chatDraftsPath, JSON.stringify(existingDisk, null, 2), "utf8");
+    clearServerDedupeState();
+
+    const getLegacyChat = await handleGetChatDraft({ sessionUri: legacyUri });
+    assert.equal(getLegacyChat.draft?.prompt, "old legacy chat draft");
+    assert.equal(getLegacyChat.currentRevision, null);
+    assert.equal(getLegacyChat.currentUpdatedAt, legacyChatTs);
+
+    // Attributed client WITHOUT CAS must be rejected against legacy draft
+    const legacyNoCas = await handleSaveChatDraft({
+      sessionUri: legacyUri,
+      draft: {
+        sessionUri: legacyUri,
+        prompt: "blind overwrite of legacy",
+        model: null,
+        thinking: null,
+        clientId: "client-new",
+        revision: 1,
+        updatedAt: "2026-11-27T09:05:00.000Z",
+      },
+    });
+    assert.equal(legacyNoCas.saved, false);
+    assert.equal(legacyNoCas.reason, "conflict");
+
+    // Explicit legacy CAS (`expectedRevision: null, expectedUpdatedAt: legacyChatTs`) succeeds & upgrades to rev 1
+    const legacyAckSave = await handleSaveChatDraft({
+      sessionUri: legacyUri,
+      draft: {
+        sessionUri: legacyUri,
+        prompt: "upgraded legacy chat draft",
+        model: null,
+        thinking: null,
+        clientId: "client-new",
+        revision: 1,
+        updatedAt: "2026-11-27T09:06:00.000Z",
+      },
+      expectedRevision: null,
+      expectedUpdatedAt: legacyChatTs,
+    });
+    assert.equal(legacyAckSave.saved, true);
+    assert.equal(legacyAckSave.currentRevision, 1);
+    assert.equal((await handleGetChatDraft({ sessionUri: legacyUri })).draft?.prompt, "upgraded legacy chat draft");
+
+    // 3. Legacy unversioned compose draft on disk (`draft.json`)
+    const legacyComposeTs = "2026-11-20T11:00:00.000Z";
+    fs.writeFileSync(
+      path.join(tmp, "draft.json"),
+      JSON.stringify({
+        title: "old title",
+        prompt: "old",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        updatedAt: legacyComposeTs,
+      }),
+      "utf8",
+    );
+    clearServerDedupeState();
+
+    const getLegacyCompose = await handleGetComposeDraft();
+    assert.equal(getLegacyCompose.draft?.prompt, "old");
+    assert.equal(getLegacyCompose.currentRevision, null);
+    assert.equal(getLegacyCompose.currentUpdatedAt, legacyComposeTs);
+
+    const legacyComposeSave = await handleSaveComposeDraft({
+      draft: {
+        title: "new title",
+        prompt: "upgraded compose draft",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-new",
+        revision: 1,
+        updatedAt: "2026-11-27T09:07:00.000Z",
+      },
+      expectedRevision: null,
+      expectedUpdatedAt: legacyComposeTs,
+    });
+    assert.equal(legacyComposeSave.saved, true);
+    assert.equal(legacyComposeSave.currentRevision, 1);
+    assert.equal((await handleGetComposeDraft()).draft?.prompt, "upgraded compose draft");
+
+    // 4. Strictly monotonic server ACK recording (never regresses rev 2 -> rev 1)
+    assert.equal(recordServerAckDraftVersion(uri, { revision: 2, updatedAt: "2026-11-27T09:00:10.000Z" }), true);
+    assert.equal(recordServerAckDraftVersion(uri, { revision: 1, updatedAt: "2026-11-27T09:00:20.000Z" }), false);
+    assert.equal(recordServerAckDraftVersion(uri, { revision: null, updatedAt: "2026-11-27T09:00:30.000Z" }), false);
+    assert.equal(getServerAckDraftVersion(uri)?.revision, 2);
+
+    assert.equal(recordComposeServerAckVersion({ revision: 3, updatedAt: "2026-11-27T09:00:10.000Z" }), true);
+    assert.equal(recordComposeServerAckVersion({ revision: 1, updatedAt: "2026-11-27T09:00:20.000Z" }), false);
+    assert.equal(getComposeServerAckVersion()?.revision, 3);
+  } finally {
+    clearServerDedupeState();
+    clearAllMemoryChatDrafts();
+    clearComposeDraftStore();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("exact equivalence & whole-snapshot Keep Both preserve significant whitespace, edit kind/model/thinking, structured question answers, and compose metadata without concatenating active payloads", () => {
+  const baseChat = {
+    sessionUri: "ahp-session:/eq-chat",
+    prompt: "line",
+    model: "claude-opus-4.6",
+    thinking: "high",
+    mode: "queue" as const,
+    inputDrafts: { "req-1": { q1: { selected: "opt-a", freeform: "note" } } },
+    preservedEdits: [
+      { id: "e1", kind: "queued" as const, text: "same text", model: "claude-opus-4.6", thinking: "high", savedAt: "2026-11-27T09:00:00.000Z" },
+    ],
+    updatedAt: "2026-11-27T09:00:00.000Z",
+  };
+
+  // Leading whitespace is meaningful source code — MUST NOT be considered equivalent
+  assert.equal(areChatDraftContentsEquivalent(baseChat, { ...baseChat, prompt: "  line" }), false);
+  // Same-id preserved edit differing in kind or model or thinking MUST NOT be considered equivalent
+  assert.equal(
+    areChatDraftContentsEquivalent(baseChat, {
+      ...baseChat,
+      preservedEdits: [{ ...baseChat.preservedEdits[0], kind: "steering" }],
+    }),
+    false,
+  );
+  assert.equal(
+    areChatDraftContentsEquivalent(baseChat, {
+      ...baseChat,
+      preservedEdits: [{ ...baseChat.preservedEdits[0], model: "deepseek-r1" }],
+    }),
+    false,
+  );
+
+  // Compose equivalence preserves exact whitespace in prompt & title
+  const baseCompose = {
+    title: "Title",
+    prompt: "line",
+    cwd: "C:\\work\\a",
+    workspaceless: false,
+    model: "claude-opus-4.6",
+    thinking: "high",
+    updatedAt: "2026-11-27T09:00:00.000Z",
+  };
+  assert.equal(areComposeDraftContentsEquivalent(baseCompose, { ...baseCompose, prompt: "  line" }), false);
+  assert.equal(areComposeDraftContentsEquivalent(baseCompose, { ...baseCompose, title: "  Title" }), false);
+
+  // Whole-snapshot Chat Keep Both: active draft stays 100% untouched; remote is retained verbatim as structured snapshot
+  const mergedChat = mergeConflictingChatDraftsLosslessly(
+    {
+      prompt: "line",
+      model: "claude-opus-4.6",
+      thinking: "high",
+      mode: "queue",
+      inputDrafts: {
+        "req-1": {
+          q1: { selected: "opt-local", freeform: "  local rationale" },
+          qOnlyLocal: { text: "only local answer" },
+        },
+      },
+      preservedEdits: [
+        {
+          id: "q-shared-id",
+          kind: "queued",
+          text: "  same text",
+          model: "claude-opus-4.6",
+          thinking: "high",
+          savedAt: "2026-11-27T09:00:00.000Z",
+        },
+      ],
+    },
+    {
+      sessionUri: "ahp-session:/lossless",
+      prompt: "  line",
+      model: "deepseek-r1",
+      thinking: null,
+      mode: "steer",
+      inputDrafts: {
+        "req-1": {
+          q1: { selected: "opt-remote", freeform: "  remote rationale", selectedMany: ["a", "b"], booleanValue: true },
+          qOnlyRemote: { text: "only remote answer" },
+        },
+      },
+      preservedEdits: [
+        {
+          id: "q-shared-id",
+          kind: "steering",
+          text: "  same text",
+          model: "deepseek-r1",
+          thinking: null,
+          savedAt: "2026-11-27T09:00:01.000Z",
+        },
+      ],
+      revision: 7,
+      updatedAt: "2026-11-27T09:00:01.000Z",
+    },
+    7,
+  );
+
+  // Active local payload is untouched (never concatenated, never flattened)
+  assert.equal(mergedChat.prompt, "line");
+  assert.equal(mergedChat.model, "claude-opus-4.6");
+  assert.equal(mergedChat.thinking, "high");
+  assert.equal(mergedChat.mode, "queue");
+  assert.equal(mergedChat.inputDrafts["req-1"]?.q1?.selected, "opt-local");
+  assert.equal(mergedChat.inputDrafts["req-1"]?.q1?.freeform, "  local rationale");
+  assert.equal(mergedChat.preservedEdits.length, 1);
+  assert.equal(mergedChat.preservedEdits[0].kind, "queued");
+  assert.equal(mergedChat.preservedEdits[0].model, "claude-opus-4.6");
+
+  // Remote whole snapshot preserved verbatim in conflictSnapshots (exact whitespace, mode, model, structured answers, exact edits)
+  assert.equal(mergedChat.conflictSnapshots.length, 1);
+  const remoteSnap = mergedChat.conflictSnapshots[0];
+  assert.equal(remoteSnap.prompt, "  line", "remote prompt differing only by leading whitespace must be preserved verbatim");
+  assert.equal(remoteSnap.model, "deepseek-r1");
+  assert.equal(remoteSnap.thinking, null);
+  assert.equal(remoteSnap.mode, "steer");
+  assert.equal(remoteSnap.sourceRevision, 7);
+  assert.deepEqual(remoteSnap.inputDrafts?.["req-1"]?.q1, {
+    selected: "opt-remote",
+    freeform: "  remote rationale",
+    selectedMany: ["a", "b"],
+    booleanValue: true,
+  });
+  assert.equal(remoteSnap.inputDrafts?.["req-1"]?.qOnlyRemote?.text, "only remote answer");
+  assert.equal(remoteSnap.preservedEdits?.[0].id, "q-shared-id");
+  assert.equal(remoteSnap.preservedEdits?.[0].kind, "steering");
+  assert.equal(remoteSnap.preservedEdits?.[0].model, "deepseek-r1");
+  assert.equal(remoteSnap.preservedEdits?.[0].text, "  same text");
+
+  // Whole-snapshot Compose Keep Both: active local compose payload stays untouched; remote snapshot retains exact whitespace, cwd, model, thinking
+  const mergedCompose = mergeConflictingComposeDraftsLosslessly(
+    {
+      title: "local title",
+      prompt: "  local draft",
+      cwd: "C:\\work\\local",
+      workspaceless: false,
+      model: "claude-opus-4.6",
+      thinking: "high",
+      updatedAt: "2026-11-27T09:00:00.000Z",
+    },
+    {
+      title: "  remote title",
+      prompt: "    remote draft",
+      cwd: "C:\\work\\remote",
+      workspaceless: false,
+      model: "deepseek-r1",
+      thinking: null,
+      revision: 3,
+      updatedAt: "2026-11-27T09:00:05.000Z",
+    },
+    3,
+  );
+  assert.equal(mergedCompose.prompt, "  local draft", "active compose prompt must NEVER be concatenated or trimmed");
+  assert.equal(mergedCompose.title, "local title");
+  assert.equal(mergedCompose.cwd, "C:\\work\\local");
+  assert.equal(mergedCompose.model, "claude-opus-4.6");
+  assert.equal(mergedCompose.thinking, "high");
+  assert.equal(mergedCompose.preservedDrafts?.length, 1);
+  assert.equal(mergedCompose.preservedDrafts?.[0].title, "  remote title");
+  assert.equal(mergedCompose.preservedDrafts?.[0].prompt, "    remote draft");
+  assert.equal(mergedCompose.preservedDrafts?.[0].cwd, "C:\\work\\remote");
+  assert.equal(mergedCompose.preservedDrafts?.[0].model, "deepseek-r1");
+  assert.equal(mergedCompose.preservedDrafts?.[0].thinking, null);
+  assert.equal(mergedCompose.preservedDrafts?.[0].sourceRevision, 3);
+});
+
+test("mandatory server-generation CAS blocks same-client delayed save after clear, old clear after save, colliding timestamps, and absent clientId for BOTH chat and compose drafts while supporting fresh saves and legacy migration", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-mandatory-cas-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  try {
+    // ── Part A: Chat drafts ─────────────────────────────────────────────────
+    const chatUri = "ahp-session:/mandatory-cas-chat";
+
+    // Empty-slot clear MUST advance a fencing tombstone generation (0 -> 1) so delayed gen-0 saves cannot resurrect text
+    const emptyChatUri = "ahp-session:/mandatory-cas-empty";
+    const emptyClear = await handleSaveChatDraft({ sessionUri: emptyChatUri, draft: null, expectedRevision: 0 });
+    assert.equal(emptyClear.saved, true);
+    assert.equal(emptyClear.currentRevision, 1);
+    assert.equal((await handleGetChatDraft({ sessionUri: emptyChatUri })).currentRevision, 1);
+    const lateAfterEmptyClear = await handleSaveChatDraft({
+      sessionUri: emptyChatUri,
+      draft: {
+        sessionUri: emptyChatUri,
+        prompt: "delayed gen0 chat save",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 1,
+        updatedAt: "2026-11-27T10:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(lateAfterEmptyClear.saved, false, "empty-slot clear must fence delayed gen-0 saves");
+    assert.equal((await handleGetChatDraft({ sessionUri: emptyChatUri })).draft, null);
+
+    // 1. Client A creates gen 1, then clears to tombstone gen 2
+    const c1 = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "client A initial",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 1,
+        updatedAt: "2026-11-27T10:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(c1.saved, true);
+    assert.equal(c1.currentRevision, 1);
+
+    const c2Clear = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      clientId: "client-A",
+      revision: 2,
+      updatedAt: "2026-11-27T10:00:05.000Z",
+      expectedRevision: 1,
+    });
+    assert.equal(c2Clear.saved, true);
+    assert.equal(c2Clear.currentRevision, 2);
+
+    // Delayed pre-clear write from SAME client A with higher client-local revision 50 & NO expectedRevision MUST BE REJECTED!
+    const delayedSameClient = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "delayed resurrected by local rev 50",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 50,
+        updatedAt: "2026-11-27T10:05:00.000Z",
+      },
+    });
+    assert.equal(delayedSameClient.saved, false, "same-client local revision jump must NEVER bypass generation CAS");
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft, null, "cleared chat draft must stay cleared");
+
+    // 2. Fresh client B reads tombstone gen 2 via GET, saves live gen 3 with colliding timestamp T_SAME
+    const T_SAME = "2026-11-27T10:00:00.000Z";
+    const getB = await handleGetChatDraft({ sessionUri: chatUri });
+    assert.equal(getB.currentRevision, 2);
+    const c3 = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "client B live draft",
+        model: null,
+        thinking: null,
+        clientId: "client-B",
+        revision: 1,
+        updatedAt: T_SAME,
+      },
+      expectedRevision: getB.currentRevision,
+    });
+    assert.equal(c3.saved, true);
+    assert.equal(c3.currentRevision, 3);
+
+    // Colliding timestamp expectedUpdatedAt-only request (no expectedRevision) MUST BE REJECTED!
+    const tsOnly = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "stale timestamp-only overwrite",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        revision: 99,
+        updatedAt: "2026-11-27T10:10:00.000Z",
+      },
+      expectedUpdatedAt: T_SAME,
+    });
+    assert.equal(tsOnly.saved, false, "expectedUpdatedAt alone must NEVER bypass server generation CAS");
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.prompt, "client B live draft");
+
+    // Unattributed clear (absent clientId, later timestamp, no expectedRevision) MUST BE REJECTED!
+    const unattrClear = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      updatedAt: "2026-11-27T11:00:00.000Z",
+    });
+    assert.equal(unattrClear.saved, false, "absent clientId clear with future timestamp must NEVER delete live draft");
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.prompt, "client B live draft");
+
+    // Old clear from client-B carrying stale expectedRevision 2 after gen 3 saved MUST BE REJECTED!
+    const oldClear = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      clientId: "client-B",
+      revision: 10,
+      updatedAt: "2026-11-27T11:05:00.000Z",
+      expectedRevision: 2,
+    });
+    assert.equal(oldClear.saved, false);
+    assert.equal(oldClear.reason, "stale");
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.prompt, "client B live draft");
+
+    // ── Part B: New-chat Compose drafts (`draft.json`) ──────────────────────
+    const emptyComposeClear = await handleSaveComposeDraft({ draft: null, expectedRevision: 0 });
+    assert.equal(emptyComposeClear.saved, true);
+    assert.equal(emptyComposeClear.currentRevision, 1);
+    const lateComposeAfterEmptyClear = await handleSaveComposeDraft({
+      draft: {
+        title: "Late",
+        prompt: "delayed gen0 compose save",
+        cwd: "",
+        workspaceless: true,
+        model: "claude-opus-4.6",
+        thinking: null,
+        clientId: "client-A",
+        revision: 1,
+        updatedAt: T_SAME,
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(lateComposeAfterEmptyClear.saved, false, "empty compose clear must fence delayed gen-0 saves");
+    assert.equal((await handleGetComposeDraft()).draft, null);
+
+    // Fresh client reads fencing tombstone gen 1 and saves gen 2, then clears to gen 3
+    const comp1 = await handleSaveComposeDraft({
+      draft: {
+        title: "A1",
+        prompt: "compose A1",
+        cwd: "",
+        workspaceless: true,
+        model: "claude-opus-4.6",
+        thinking: null,
+        clientId: "client-A",
+        revision: 1,
+        updatedAt: T_SAME,
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(comp1.saved, true);
+    assert.equal(comp1.currentRevision, 2);
+
+    const comp2Clear = await handleSaveComposeDraft({
+      draft: null,
+      clientId: "client-A",
+      revision: 2,
+      updatedAt: "2026-11-27T10:00:05.000Z",
+      expectedRevision: 2,
+    });
+    assert.equal(comp2Clear.saved, true);
+    assert.equal(comp2Clear.currentRevision, 3);
+
+    // Same-client delayed compose write with local rev 50 MUST NOT resurrect tombstone
+    const delayedComp = await handleSaveComposeDraft({
+      draft: {
+        title: "Zombie",
+        prompt: "resurrected compose",
+        cwd: "",
+        workspaceless: true,
+        model: "claude-opus-4.6",
+        thinking: null,
+        clientId: "client-A",
+        revision: 50,
+        updatedAt: "2026-11-27T10:05:00.000Z",
+      },
+    });
+    assert.equal(delayedComp.saved, false);
+    assert.equal((await handleGetComposeDraft()).draft, null);
+
+    // Fresh compose write after reading tombstone gen 3 succeeds as gen 4 (with colliding T_SAME)
+    const compGet = await handleGetComposeDraft();
+    assert.equal(compGet.currentRevision, 3);
+    const comp3 = await handleSaveComposeDraft({
+      draft: {
+        title: "B3",
+        prompt: "compose B3",
+        cwd: "C:\\work\\b",
+        workspaceless: false,
+        model: "deepseek-r1",
+        thinking: null,
+        clientId: "client-B",
+        revision: 1,
+        updatedAt: T_SAME,
+      },
+      expectedRevision: compGet.currentRevision,
+    });
+    assert.equal(comp3.saved, true);
+    assert.equal(comp3.currentRevision, 4);
+
+    // Colliding timestamp expectedUpdatedAt-only & unattributed clear MUST BOTH BE REJECTED on compose too!
+    const compTsOnly = await handleSaveComposeDraft({
+      draft: {
+        title: "Bad",
+        prompt: "stale overwrite",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-A",
+        revision: 99,
+        updatedAt: "2026-11-27T10:20:00.000Z",
+      },
+      expectedUpdatedAt: T_SAME,
+    });
+    assert.equal(compTsOnly.saved, false);
+    const compUnattrClear = await handleSaveComposeDraft({
+      draft: null,
+      updatedAt: "2026-11-27T12:00:00.000Z",
+    });
+    assert.equal(compUnattrClear.saved, false);
+    assert.equal((await handleGetComposeDraft()).draft?.prompt, "compose B3");
+
+    // ── Part C: Legacy migration -> subsequent mandatory generation CAS ─────
+    const legacyTs = "2026-11-19T08:00:00.000Z";
+    fs.writeFileSync(
+      path.join(tmp, "draft.json"),
+      JSON.stringify({
+        title: "Legacy",
+        prompt: "legacy prompt",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        updatedAt: legacyTs,
+      }),
+      "utf8",
+    );
+    clearServerDedupeState();
+
+    // Expected revision 0 against a legacy draft must fail; matching expectedRevision: null + expectedUpdatedAt succeeds
+    const legWrong0 = await handleSaveComposeDraft({
+      draft: {
+        title: "Wrong",
+        prompt: "wrong",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        updatedAt: "2026-11-27T12:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(legWrong0.saved, false);
+
+    const legMigrated = await handleSaveComposeDraft({
+      draft: {
+        title: "Migrated",
+        prompt: "migrated prompt",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-M",
+        updatedAt: "2026-11-27T12:01:00.000Z",
+      },
+      expectedRevision: null,
+      expectedUpdatedAt: legacyTs,
+    });
+    assert.equal(legMigrated.saved, true);
+    assert.equal(legMigrated.currentRevision, 1);
+
+    // After migration to server gen 1, expectedUpdatedAt-only is now strictly REJECTED!
+    const postMigrateTsOnly = await handleSaveComposeDraft({
+      draft: {
+        title: "Bypass",
+        prompt: "bypass",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-M",
+        updatedAt: "2026-11-27T12:02:00.000Z",
+      },
+      expectedUpdatedAt: "2026-11-27T12:01:00.000Z",
+    });
+    assert.equal(postMigrateTsOnly.saved, false, "post-migration entry must enforce mandatory numeric generation CAS");
+    assert.equal((await handleGetComposeDraft()).draft?.prompt, "migrated prompt");
+  } finally {
+    clearServerDedupeState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("empty and tombstoned clears advance persistent fencing generations across restart, reject delayed writes and duplicate clears, and allow fresh GET+save for chat and compose", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-empty-clear-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  try {
+    // ── Chat empty & tombstoned clears ──────────────────────────────────────
+    const chatUri = "ahp-session:/empty-clear-fence-1";
+    const cClear1 = await handleSaveChatDraft({ sessionUri: chatUri, draft: null, expectedRevision: 0 });
+    assert.equal(cClear1.saved, true);
+    assert.equal(cClear1.currentRevision, 1);
+
+    // Restart server memory: tombstone gen 1 must persist on disk and fence gen-0 saves & duplicate clears
+    clearServerDedupeState();
+    const cLate0 = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "late pre-clear chat",
+        model: null,
+        thinking: null,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T14:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(cLate0.saved, false);
+    const cDupClear0 = await handleSaveChatDraft({ sessionUri: chatUri, draft: null, expectedRevision: 0 });
+    assert.equal(cDupClear0.saved, false);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft, null);
+
+    // Clear an already-tombstoned generation 1 -> advances to tombstone generation 2, fencing gen-1 writes
+    const cClear2 = await handleSaveChatDraft({ sessionUri: chatUri, draft: null, expectedRevision: 1 });
+    assert.equal(cClear2.saved, true);
+    assert.equal(cClear2.currentRevision, 2);
+
+    clearServerDedupeState();
+    const cLate1 = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "late gen-1 chat",
+        model: null,
+        thinking: null,
+        clientId: "client-B",
+        updatedAt: "2026-11-27T14:00:05.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(cLate1.saved, false);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft, null);
+
+    // Fresh client reads tombstone gen 2 via GET and saves cleanly as gen 3
+    const cGet = await handleGetChatDraft({ sessionUri: chatUri });
+    assert.equal(cGet.draft, null);
+    assert.equal(cGet.currentRevision, 2);
+    const cFresh = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "fresh chat after fenced clears",
+        model: null,
+        thinking: null,
+        clientId: "client-C",
+        updatedAt: "2026-11-27T14:00:10.000Z",
+      },
+      expectedRevision: cGet.currentRevision,
+    });
+    assert.equal(cFresh.saved, true);
+    assert.equal(cFresh.currentRevision, 3);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.prompt, "fresh chat after fenced clears");
+
+    // ── Compose empty & tombstoned clears ───────────────────────────────────
+    const compClear1 = await handleSaveComposeDraft({ draft: null, expectedRevision: 0 });
+    assert.equal(compClear1.saved, true);
+    assert.equal(compClear1.currentRevision, 1);
+
+    clearServerDedupeState();
+    const compLate0 = await handleSaveComposeDraft({
+      draft: {
+        title: "Late",
+        prompt: "late pre-clear compose",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-A",
+        updatedAt: "2026-11-27T14:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(compLate0.saved, false);
+    const compDupClear0 = await handleSaveComposeDraft({ draft: null, expectedRevision: 0 });
+    assert.equal(compDupClear0.saved, false);
+    assert.equal((await handleGetComposeDraft()).draft, null);
+
+    // Clear already-tombstoned gen 1 -> advances to gen 2, fencing gen-1 saves
+    const compClear2 = await handleSaveComposeDraft({ draft: null, expectedRevision: 1 });
+    assert.equal(compClear2.saved, true);
+    assert.equal(compClear2.currentRevision, 2);
+
+    clearServerDedupeState();
+    const compLate1 = await handleSaveComposeDraft({
+      draft: {
+        title: "Late1",
+        prompt: "late gen-1 compose",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-B",
+        updatedAt: "2026-11-27T14:00:05.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(compLate1.saved, false);
+    assert.equal((await handleGetComposeDraft()).draft, null);
+
+    // Fresh client reads tombstone gen 2 via GET and saves cleanly as gen 3
+    const compGet = await handleGetComposeDraft();
+    assert.equal(compGet.draft, null);
+    assert.equal(compGet.currentRevision, 2);
+    const compFresh = await handleSaveComposeDraft({
+      draft: {
+        title: "Fresh",
+        prompt: "fresh compose after fenced clears",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        clientId: "client-C",
+        updatedAt: "2026-11-27T14:00:10.000Z",
+      },
+      expectedRevision: compGet.currentRevision,
+    });
+    assert.equal(compFresh.saved, true);
+    assert.equal(compFresh.currentRevision, 3);
+    assert.equal((await handleGetComposeDraft()).draft?.prompt, "fresh compose after fenced clears");
+  } finally {
+    clearServerDedupeState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("authoritative server preserves recovery snapshots across older/unaware client saves and clears, fences prior saves on clear, prevents ID collisions, and requires explicit discardRecoverySnapshotIds + CAS for deletion (chat & compose)", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-recovery-compat-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  try {
+    // ── Part A: Chat draft recovery preservation ────────────────────────────
+    const chatUri = "ahp-session:/compat-chat-1";
+    const savedChat = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "  active chat prompt",
+        model: "claude-opus-4.6",
+        thinking: "high",
+        mode: "queue",
+        conflictSnapshots: [
+          {
+            id: "snap-remote-1",
+            prompt: "    saved remote chat\n    exact indent",
+            model: "deepseek-r1",
+            thinking: null,
+            mode: "steer",
+            inputDrafts: { "req-c": { q1: { selected: "opt-remote", freeform: "  exact note", booleanValue: true } } },
+            preservedEdits: [
+              {
+                id: "edit-1",
+                kind: "steering",
+                text: "  queued text",
+                model: "deepseek-r1",
+                thinking: null,
+                savedAt: "2026-11-27T14:00:00.000Z",
+              },
+            ],
+            savedAt: "2026-11-27T14:00:00.000Z",
+            sourceRevision: 1,
+          },
+        ],
+        clientId: "new-client",
+        updatedAt: "2026-11-27T14:01:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(savedChat.saved, true);
+    assert.equal(savedChat.currentRevision, 1);
+
+    // 1. Older/unaware client with exact current generation 1 omits `conflictSnapshots` -> recovery MUST survive verbatim!
+    const oldChatSave = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "older client edit",
+        model: null,
+        thinking: null,
+        clientId: "old-bundle-client",
+        updatedAt: "2026-11-27T14:02:00.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(oldChatSave.saved, true);
+    assert.equal(oldChatSave.currentRevision, 2);
+
+    clearServerDedupeState();
+    const afterOldChatSave = await handleGetChatDraft({ sessionUri: chatUri });
+    assert.equal(afterOldChatSave.draft?.prompt, "older client edit");
+    assert.equal(afterOldChatSave.draft?.conflictSnapshots?.length, 1);
+    assert.equal(afterOldChatSave.draft?.conflictSnapshots?.[0].prompt, "    saved remote chat\n    exact indent");
+    assert.deepEqual(afterOldChatSave.draft?.conflictSnapshots?.[0].inputDrafts?.["req-c"]?.q1, {
+      selected: "opt-remote",
+      freeform: "  exact note",
+      booleanValue: true,
+    });
+    assert.equal(afterOldChatSave.draft?.conflictSnapshots?.[0].preservedEdits?.[0].kind, "steering");
+
+    // 2. Sending `conflictSnapshots: []` WITHOUT `discardRecoverySnapshotIds` MUST STILL preserve recovery!
+    const emptyArrChatSave = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "empty-array client edit",
+        model: null,
+        thinking: null,
+        conflictSnapshots: [],
+        clientId: "client-2",
+        updatedAt: "2026-11-27T14:02:30.000Z",
+      },
+      expectedRevision: 2,
+    });
+    assert.equal(emptyArrChatSave.saved, true);
+    assert.equal(emptyArrChatSave.currentRevision, 3);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.conflictSnapshots?.length, 1);
+
+    // 3. Older/unaware client clears `{ draft: null, expectedRevision: 3 }` -> clears active fields, fences gen 3, retains recovery across restart!
+    const oldChatClear = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      clientId: "old-bundle-client",
+      updatedAt: "2026-11-27T14:03:00.000Z",
+      expectedRevision: 3,
+    });
+    assert.equal(oldChatClear.saved, true);
+    assert.equal(oldChatClear.currentRevision, 4);
+
+    // Delayed write based on gen 3 MUST be fenced!
+    const fencedChat = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "delayed gen3",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-11-27T14:03:05.000Z",
+      },
+      expectedRevision: 3,
+    });
+    assert.equal(fencedChat.saved, false);
+
+    // Restart -> active prompt is cleared, recovery snapshot survives verbatim!
+    clearServerDedupeState();
+    const afterOldChatClear = await handleGetChatDraft({ sessionUri: chatUri });
+    assert.equal(afterOldChatClear.currentRevision, 4);
+    assert.equal(afterOldChatClear.draft?.prompt, "");
+    assert.equal(afterOldChatClear.draft?.conflictSnapshots?.length, 1);
+    assert.equal(afterOldChatClear.draft?.conflictSnapshots?.[0].id, "snap-remote-1");
+
+    // 4. ID collision protection: saving a new snapshot with the SAME id & differing content keeps BOTH with distinct IDs!
+    const collidingSnapSave = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: {
+        sessionUri: chatUri,
+        prompt: "new active after clear",
+        model: null,
+        thinking: null,
+        conflictSnapshots: [
+          {
+            id: "snap-remote-1",
+            prompt: "second snapshot with colliding id",
+            model: null,
+            thinking: null,
+            savedAt: "2026-11-27T14:04:00.000Z",
+          },
+        ],
+        updatedAt: "2026-11-27T14:04:00.000Z",
+      },
+      expectedRevision: 4,
+    });
+    assert.equal(collidingSnapSave.saved, true);
+    assert.equal(collidingSnapSave.currentRevision, 5);
+    const twoSnaps = (await handleGetChatDraft({ sessionUri: chatUri })).draft?.conflictSnapshots ?? [];
+    assert.equal(twoSnaps.length, 2, "colliding snapshot ID with differing payload must preserve both with unique IDs");
+    assert.notEqual(twoSnaps[0].id, twoSnaps[1].id);
+
+    // 5. Explicit discard requires current CAS and removes ONLY listed snapshot IDs!
+    const badCasDiscard = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      expectedRevision: 4,
+      discardRecoverySnapshotIds: [twoSnaps[0].id, twoSnaps[1].id],
+    });
+    assert.equal(badCasDiscard.saved, false);
+
+    const partialDiscard = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      expectedRevision: 5,
+      discardRecoverySnapshotIds: [twoSnaps[0].id],
+    });
+    assert.equal(partialDiscard.saved, true);
+    assert.equal(partialDiscard.currentRevision, 6);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.conflictSnapshots?.length, 1);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft?.conflictSnapshots?.[0].id, twoSnaps[1].id);
+
+    const finalDiscard = await handleSaveChatDraft({
+      sessionUri: chatUri,
+      draft: null,
+      expectedRevision: 6,
+      discardRecoverySnapshotIds: [twoSnaps[1].id],
+    });
+    assert.equal(finalDiscard.saved, true);
+    assert.equal(finalDiscard.currentRevision, 7);
+    assert.equal((await handleGetChatDraft({ sessionUri: chatUri })).draft, null);
+
+    // ── Part B: Compose draft recovery preservation ─────────────────────────
+    const savedComp = await handleSaveComposeDraft({
+      draft: {
+        title: "Active",
+        prompt: "  active compose",
+        cwd: "C:\\work\\local",
+        workspaceless: false,
+        model: "claude-opus-4.6",
+        thinking: "high",
+        preservedDrafts: [
+          {
+            id: "comp-snap-1",
+            title: "  Remote Compose",
+            prompt: "    exact remote compose",
+            cwd: "C:\\work\\remote",
+            workspaceless: false,
+            model: "deepseek-r1",
+            thinking: null,
+            savedAt: "2026-11-27T14:00:00.000Z",
+            sourceRevision: 1,
+          },
+        ],
+        clientId: "new-client",
+        updatedAt: "2026-11-27T14:01:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(savedComp.saved, true);
+    assert.equal(savedComp.currentRevision, 1);
+
+    // Older/unaware client writes compose draft omitting `preservedDrafts` -> recovery MUST survive verbatim!
+    const oldCompSave = await handleSaveComposeDraft({
+      draft: {
+        title: "Old Client",
+        prompt: "old compose edit",
+        cwd: "C:\\work\\old",
+        workspaceless: false,
+        model: "claude-opus-4.6",
+        thinking: null,
+        clientId: "old-bundle-client",
+        updatedAt: "2026-11-27T14:02:00.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(oldCompSave.saved, true);
+    assert.equal(oldCompSave.currentRevision, 2);
+
+    clearServerDedupeState();
+    const afterOldCompSave = await handleGetComposeDraft();
+    assert.equal(afterOldCompSave.draft?.prompt, "old compose edit");
+    assert.equal(afterOldCompSave.draft?.preservedDrafts?.length, 1);
+    assert.equal(afterOldCompSave.draft?.preservedDrafts?.[0].prompt, "    exact remote compose");
+    assert.equal(afterOldCompSave.draft?.preservedDrafts?.[0].cwd, "C:\\work\\remote");
+    assert.equal(afterOldCompSave.draft?.preservedDrafts?.[0].model, "deepseek-r1");
+
+    // Older/unaware client clears `{ draft: null, expectedRevision: 2 }` -> clears active fields, fences gen 2, retains recovery across restart!
+    const oldCompClear = await handleSaveComposeDraft({
+      draft: null,
+      clientId: "old-bundle-client",
+      updatedAt: "2026-11-27T14:03:00.000Z",
+      expectedRevision: 2,
+    });
+    assert.equal(oldCompClear.saved, true);
+    assert.equal(oldCompClear.currentRevision, 3);
+
+    const fencedComp = await handleSaveComposeDraft({
+      draft: {
+        title: "Delayed",
+        prompt: "delayed gen2",
+        cwd: "",
+        workspaceless: true,
+        model: "",
+        thinking: null,
+        updatedAt: "2026-11-27T14:03:05.000Z",
+      },
+      expectedRevision: 2,
+    });
+    assert.equal(fencedComp.saved, false);
+
+    clearServerDedupeState();
+    const afterOldCompClear = await handleGetComposeDraft();
+    assert.equal(afterOldCompClear.currentRevision, 3);
+    assert.equal(afterOldCompClear.draft?.prompt, "");
+    assert.equal(afterOldCompClear.draft?.preservedDrafts?.length, 1);
+    assert.equal(afterOldCompClear.draft?.preservedDrafts?.[0].id, "comp-snap-1");
+
+    // Explicit user-approved discard with exact CAS removes the snapshot cleanly and creates tombstone!
+    const compExplicitDiscard = await handleSaveComposeDraft({
+      draft: null,
+      expectedRevision: 3,
+      discardRecoverySnapshotIds: ["comp-snap-1"],
+    });
+    assert.equal(compExplicitDiscard.saved, true);
+    assert.equal(compExplicitDiscard.currentRevision, 4);
+    assert.equal((await handleGetComposeDraft()).draft, null);
+  } finally {
+    clearServerDedupeState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("dual-subscriber handleChatWatch hands off bounded input retry cleanly when owning subscriber closes mid-flight", async () => {
+  clearHealthMonitorState();
+  const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+  process.env.VSC_DISABLE_STALL_PUSH = "1";
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-dual-sub-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-dualsub-${crypto.randomUUID()}`
+      : path.join(tmp, "dualsub.sock");
+  const token = "dualsub-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "dualsub-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let nowMs = Date.parse("2026-11-27T10:05:00Z");
+  const clientApis: MockClientApi[] = [];
+  const server = createMockAhpServer(token, (api) => {
+    clientApis.push(api);
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/dual-sub-1",
+                  defaultChat: "ahp-chat:/dual-sub-c1",
+                  provider: "copilotcli",
+                  title: "Dual Sub Handoff Chat",
+                  status: SessionStatus.InProgress,
+                  modifiedAt: new Date(nowMs).toISOString(),
+                  chats: [{ resource: "ahp-chat:/dual-sub-c1", title: "Main", status: SessionStatus.InProgress }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Dual Sub Handoff Chat",
+                    status: SessionStatus.InProgress,
+                    defaultChat: "ahp-chat:/dual-sub-c1",
+                    chats: [{ resource: "ahp-chat:/dual-sub-c1", title: "Main", status: SessionStatus.InProgress }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InProgress,
+                    turns: [],
+                    activeTurn: {
+                      id: "t-dual-1",
+                      startedAt: new Date(nowMs).toISOString(),
+                      message: { text: "ask something" },
+                      responseParts: [],
+                    },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      }
+    };
+  });
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+
+  let nextHandleId = 1;
+  const timers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextHandleId++;
+    timers.set(id, { dueMs: nowMs + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (h: ReturnType<typeof setTimeout>) => {
+    timers.delete(h as unknown as number);
+  };
+  const fireNextTimer = async (): Promise<boolean> => {
+    let earliestId: number | null = null;
+    let earliestDue = Infinity;
+    for (const [id, t] of timers.entries()) {
+      if (t.dueMs < earliestDue) {
+        earliestDue = t.dueMs;
+        earliestId = id;
+      }
+    }
+    if (earliestId === null) return false;
+    const entry = timers.get(earliestId)!;
+    timers.delete(earliestId);
+    nowMs = entry.dueMs;
+    entry.fn();
+    await new Promise((r) => setTimeout(r, 40));
+    return true;
+  };
+
+  let attempt = 0;
+  let releaseFirstTransport: ((res: { ok: boolean; status: string }) => void) | null = null;
+  const transportCalls: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    transportCalls.push(req);
+    attempt += 1;
+    if (attempt === 1) {
+      return new Promise((resolve) => {
+        releaseFirstTransport = resolve;
+      });
+    }
+    return Promise.resolve({ ok: true, status: "sent:handoff-ok" });
+  });
+
+  const abortA = new AbortController();
+  const abortB = new AbortController();
+  let gotInitialA = false;
+  let gotInitialB = false;
+
+  const pA = handleChatWatch(
+    { sessionUri: "ahp-session:/dual-sub-1", maxTurns: 10, nonce: 1 },
+    {
+      paseo: {} as never,
+      signal: abortA.signal,
+      push: async (ev) => {
+        if (ev.type === "snapshot") gotInitialA = true;
+      },
+    },
+    {
+      endpointOptions: { entriesDir },
+      healthTickMs: 60_000,
+      inputRetryDelayMs: 30_000,
+      inputMaxAttempts: 3,
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    },
+  );
+  const pB = handleChatWatch(
+    { sessionUri: "ahp-session:/dual-sub-1", maxTurns: 10, nonce: 2 },
+    {
+      paseo: {} as never,
+      signal: abortB.signal,
+      push: async (ev) => {
+        if (ev.type === "snapshot") gotInitialB = true;
+      },
+    },
+    {
+      endpointOptions: { entriesDir },
+      healthTickMs: 60_000,
+      inputRetryDelayMs: 30_000,
+      inputMaxAttempts: 3,
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    },
+  );
+
+  try {
+    for (let i = 0; i < 40 && (!gotInitialA || !gotInitialB); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(gotInitialA, true);
+    assert.equal(gotInitialB, true);
+    assert.equal(clientApis.length, 2);
+
+    // Emit the SAME input transition to BOTH subscribers simultaneously
+    const actionPayload = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "action",
+      params: {
+        channel: "ahp-chat:/dual-sub-c1",
+        action: {
+          type: ActionType.ChatInputRequested,
+          turnId: "t-dual-1",
+          request: {
+            id: "req-handoff-1",
+            questions: [{ id: "q1", kind: "text", message: "Approve handoff?" }],
+          },
+        },
+      },
+    });
+    for (const api of clientApis) {
+      api.sendText(actionPayload);
+    }
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Only ONE transport call is in flight (Subscriber B was suppressed_in_flight)
+    assert.equal(transportCalls.length, 1, "simultaneous dual subscribers must share one in-flight push without duplication");
+    assert.ok(releaseFirstTransport, "first transport call should be pending");
+
+    // Subscriber A (the owning subscriber) closes BEFORE attempt #1 fails!
+    abortA.abort();
+    await pA.catch(() => {});
+
+    // Now attempt #1 fails -> Subscriber B (still open) MUST observe settlement and schedule retry!
+    releaseFirstTransport!({ ok: false, status: "failed:transient-timeout" });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(timers.size, 1, "surviving subscriber B must schedule bounded retry after owning subscriber A closed mid-flight");
+
+    // Advance fake clock -> retry executes cleanly and succeeds, zero duplicates!
+    assert.equal(await fireNextTimer(), true);
+    assert.equal(transportCalls.length, 2, "exactly 1 initial attempt + 1 handed-off retry");
+    assert.equal(timers.size, 0, "no further timers scheduled after handed-off retry succeeded");
+  } finally {
+    abortA.abort();
+    abortB.abort();
+    await Promise.allSettled([pA, pB]);
+    restoreTransport();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+    if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("serialized chat and compose draft save queues handle synchronous RPC throws and rejected promises identically, unlock retries, and emit privacy-safe diagnostics on callback errors", async () => {
+  clearAllMemoryChatDrafts();
+  clearComposeDraftStore();
+
+  const sessionUri = "ahp-session:/sync-rpc-fail-secret-uri";
+  const secretDraftText = "SUPER_SECRET_USER_DRAFT_CONTENT_XYZ";
+  const secretExceptionText = "PRIVATE_CALLBACK_EXCEPTION_TOKEN_999";
+
+  try {
+    // ── 1. Chat queue: synchronous throw -> warning, local draft intact, settled callbacks, retry succeeds ──
+    const chatDraft = {
+      sessionUri,
+      prompt: secretDraftText,
+      model: null,
+      thinking: null,
+      updatedAt: "2026-11-27T15:00:00.000Z",
+    };
+    setMemoryChatDraft(sessionUri, chatDraft);
+    recordServerAckDraftVersion(sessionUri, { revision: 0, updatedAt: null });
+
+    const settledOutcomes: Array<DraftSaveRpcOutcome<ChatDraft>> = [];
+    assert.doesNotThrow(() => {
+      enqueueSerializedChatDraftSave({
+        sessionUri,
+        draft: chatDraft,
+        saveRpc: () => {
+          throw new Error("sync transport unavailable");
+        },
+        onSettled: (res) => settledOutcomes.push(res),
+      });
+    }, "synchronous throw in chat saveRpc must not escape enqueueSerializedChatDraftSave");
+
+    const chatWarnSync = getMemoryDraftSaveWarning(sessionUri);
+    assert.ok(chatWarnSync, "synchronous throw must record visible chat draft save warning");
+    assert.equal(chatWarnSync.kind, "error");
+    assert.match(chatWarnSync.message, /sync transport unavailable/);
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, secretDraftText, "local chat draft must remain intact");
+    assert.equal(getServerAckDraftVersion(sessionUri)?.revision, 0, "failed sync throw must not advance ACK");
+    assert.equal(settledOutcomes.length, 1);
+    assert.equal(settledOutcomes[0].saved, false);
+    assert.equal(settledOutcomes[0].reason, "storage_error");
+
+    // Retry after synchronous throw MUST execute (queue not wedged) and clear warning
+    let chatRetryCalls = 0;
+    enqueueSerializedChatDraftSave({
+      sessionUri,
+      draft: chatDraft,
+      saveRpc: async (payload) => {
+        chatRetryCalls += 1;
+        assert.equal(payload.expectedRevision, 0);
+        return {
+          saved: true,
+          reason: "ok",
+          currentRevision: 1,
+          currentUpdatedAt: "2026-11-27T15:00:05.000Z",
+        };
+      },
+      onSettled: (res) => settledOutcomes.push(res),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(chatRetryCalls, 1, "retry must run after synchronous chat throw unlocks inFlight");
+    assert.equal(getMemoryDraftSaveWarning(sessionUri), null);
+    assert.equal(getServerAckDraftVersion(sessionUri)?.revision, 1);
+    assert.equal(settledOutcomes.length, 2);
+    assert.equal(settledOutcomes[1].saved, true);
+
+    // Rejected-Promise chat failure -> warning, ACK stays 1, subsequent retry succeeds as rev 2
+    enqueueSerializedChatDraftSave({
+      sessionUri,
+      draft: chatDraft,
+      saveRpc: () => Promise.reject(new Error("async EIO failure")),
+      onSettled: (res) => settledOutcomes.push(res),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getMemoryDraftSaveWarning(sessionUri)?.kind, "error");
+    assert.match(getMemoryDraftSaveWarning(sessionUri)?.message ?? "", /async EIO failure/);
+    assert.equal(getServerAckDraftVersion(sessionUri)?.revision, 1);
+    assert.equal(settledOutcomes.at(-1)?.saved, false);
+
+    let chatAsyncRetryCalls = 0;
+    enqueueSerializedChatDraftSave({
+      sessionUri,
+      draft: chatDraft,
+      saveRpc: async (payload) => {
+        chatAsyncRetryCalls += 1;
+        assert.equal(payload.expectedRevision, 1);
+        return { saved: true, reason: "ok", currentRevision: 2, currentUpdatedAt: "2026-11-27T15:00:10.000Z" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(chatAsyncRetryCalls, 1);
+    assert.equal(getMemoryDraftSaveWarning(sessionUri), null);
+    assert.equal(getServerAckDraftVersion(sessionUri)?.revision, 2);
+
+    // ── 2. Compose queue: synchronous throw & rejected promise -> warning, unlock, retry succeeds ──
+    const composeDraft = {
+      title: "Sync Fail Compose",
+      prompt: secretDraftText,
+      cwd: "",
+      workspaceless: true,
+      model: "",
+      thinking: null,
+      updatedAt: "2026-11-27T15:00:00.000Z",
+    };
+    recordComposeServerAckVersion({ revision: 0, updatedAt: null });
+
+    assert.doesNotThrow(() => {
+      enqueueSerializedComposeDraftSave({
+        draft: composeDraft,
+        saveRpc: () => {
+          throw new Error("sync compose rpc exploded");
+        },
+      });
+    }, "synchronous throw in compose saveRpc must not escape enqueueSerializedComposeDraftSave");
+
+    const composeWarnSync = getMemoryComposeSaveWarning();
+    assert.ok(composeWarnSync, "synchronous throw must record visible compose draft save warning");
+    assert.equal(composeWarnSync.kind, "error");
+    assert.match(composeWarnSync.message, /sync compose rpc exploded/);
+    assert.equal(getComposeServerAckVersion()?.revision, 0);
+
+    let composeRetryCalls = 0;
+    enqueueSerializedComposeDraftSave({
+      draft: composeDraft,
+      saveRpc: async (payload) => {
+        composeRetryCalls += 1;
+        assert.equal(payload.expectedRevision, 0);
+        return { saved: true, reason: "ok", currentRevision: 1, currentUpdatedAt: "2026-11-27T15:00:05.000Z" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(composeRetryCalls, 1, "retry must run after synchronous compose throw unlocks inFlight");
+    assert.equal(getMemoryComposeSaveWarning(), null);
+    assert.equal(getComposeServerAckVersion()?.revision, 1);
+
+    // Rejected-Promise compose failure -> warning + subsequent retry succeeds as rev 2
+    enqueueSerializedComposeDraftSave({
+      draft: composeDraft,
+      saveRpc: () => Promise.reject(new Error("async compose EIO")),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getMemoryComposeSaveWarning()?.kind, "error");
+    assert.match(getMemoryComposeSaveWarning()?.message ?? "", /async compose EIO/);
+    assert.equal(getComposeServerAckVersion()?.revision, 1);
+
+    let composeAsyncRetryCalls = 0;
+    enqueueSerializedComposeDraftSave({
+      draft: composeDraft,
+      saveRpc: async (payload) => {
+        composeAsyncRetryCalls += 1;
+        assert.equal(payload.expectedRevision, 1);
+        return { saved: true, reason: "ok", currentRevision: 2, currentUpdatedAt: "2026-11-27T15:00:10.000Z" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(composeAsyncRetryCalls, 1);
+    assert.equal(getMemoryComposeSaveWarning(), null);
+    assert.equal(getComposeServerAckVersion()?.revision, 2);
+
+    // ── 3. Callback exceptions: remaining callbacks + queued writes keep draining; privacy-safe diagnostic logged ──
+    const warnLines: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnLines.push(args.map(String).join(" "));
+    };
+    const firstDefer = {
+      release: null as ((res: DraftSaveRpcOutcome<ChatDraft>) => void) | null,
+    };
+    let drainedSecond = false;
+    let siblingCallbackRan = false;
+    try {
+      // First save in flight with a throwing onSettled callback; second coalesced save waits in pending
+      enqueueSerializedChatDraftSave({
+        sessionUri,
+        draft: chatDraft,
+        saveRpc: () =>
+          new Promise((resolve) => {
+            firstDefer.release = resolve;
+          }),
+        onSettled: () => {
+          throw new Error(`${secretExceptionText} ${secretDraftText}`);
+        },
+      });
+      // Queue two coalesced callbacks on the second write: first throws, second must still run!
+      enqueueSerializedChatDraftSave({
+        sessionUri,
+        draft: { ...chatDraft, prompt: secretDraftText + " v2" },
+        saveRpc: async () => {
+          drainedSecond = true;
+          return { saved: true, reason: "ok", currentRevision: 4, currentUpdatedAt: "2026-11-27T15:00:20.000Z" };
+        },
+        onSettled: () => {
+          throw new Error(secretExceptionText);
+        },
+      });
+      enqueueSerializedChatDraftSave({
+        sessionUri,
+        draft: { ...chatDraft, prompt: secretDraftText + " v3" },
+        saveRpc: async () => {
+          drainedSecond = true;
+          return { saved: true, reason: "ok", currentRevision: 4, currentUpdatedAt: "2026-11-27T15:00:20.000Z" };
+        },
+        onSettled: (res) => {
+          siblingCallbackRan = res.saved === true;
+        },
+      });
+
+      assert.ok(firstDefer.release);
+      firstDefer.release({ saved: true, reason: "ok", currentRevision: 3, currentUpdatedAt: "2026-11-27T15:00:15.000Z" });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(drainedSecond, true, "throwing onSettled callback must not stop queued write draining");
+      assert.equal(siblingCallbackRan, true, "remaining sibling onSettled callbacks must still run");
+      assert.equal(warnLines.length, 2, "each suppressed callback exception must emit a privacy-safe diagnostic");
+      for (const line of warnLines) {
+        assert.match(line, /draft_settled_callback_error/);
+        assert.doesNotMatch(line, new RegExp(secretExceptionText), "diagnostic must never leak exception text");
+        assert.doesNotMatch(line, new RegExp(secretDraftText), "diagnostic must never leak user draft text");
+        assert.doesNotMatch(line, /sync-rpc-fail-secret-uri/, "diagnostic must never leak session URI");
+      }
+
+      // Injectable diagnostic logger receives structured privacy-safe event (including on sync throw)
+      const diags: DraftStoreDiagnostic[] = [];
+      const restoreDiag = setDraftStoreDiagnosticLogger((d) => diags.push(d));
+      try {
+        enqueueSerializedChatDraftSave({
+          sessionUri,
+          draft: chatDraft,
+          saveRpc: () => {
+            throw new Error("sync boom for diag");
+          },
+          onSettled: () => {
+            throw new Error(secretExceptionText);
+          },
+        });
+      } finally {
+        restoreDiag();
+      }
+      assert.deepEqual(diags, [{ event: "draft_settled_callback_error", scope: "chat", saved: false }]);
+    } finally {
+      console.warn = origWarn;
+    }
+  } finally {
+    clearAllMemoryChatDrafts();
+    clearComposeDraftStore();
+  }
+});
+
+test("Issue 2 regression: running server tools (powershell/read_powershell/subagent) stay neutral across detail, list, watchdog, and push instead of false yellow '可能卡住'", async () => {
+  clearHealthMonitorState();
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+  const pushed: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", message: "ok" };
+  });
+
+  const t0 = Date.parse("2026-11-28T01:00:00Z");
+  const makeServerToolDetail = (overrides: Partial<SessionDetail> = {}): SessionDetail => ({
+    resource: "ahp-session:/srv-tool-1",
+    chatUri: "ahp-chat:/srv-tool-c1",
+    defaultChat: "ahp-chat:/srv-tool-c1",
+    title: "Gemini Delegation via PowerShell",
+    provider: "copilotcli",
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    statusLabel: "running",
+    folder: "(workspaceless)",
+    folderName: null,
+    workspaceless: true,
+    model: DEFAULT_MODEL_ID,
+    modifiedAt: new Date(t0).toISOString(),
+    createdAt: new Date(t0 - 30_000).toISOString(),
+    chats: [
+      {
+        resource: "ahp-chat:/srv-tool-c1",
+        title: "Main",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        modifiedAt: new Date(t0).toISOString(),
+        isDefault: true,
+        originKind: "user",
+        interactivity: "interactive",
+      },
+    ],
+    inputNeeded: [],
+    pendingMessages: [],
+    activeClients: [],
+    turns: [
+      {
+        id: "t-ps-1",
+        turnNumber: 1,
+        startedAt: new Date(t0).toISOString(),
+        userText: "@Gemini 修一下手机端问题",
+        model: DEFAULT_MODEL_ID,
+        toolCalls: [
+          {
+            id: "tc-ps-1",
+            name: "read_powershell",
+            displayName: "read_powershell",
+            arg: "shellId=agy-1",
+            status: "running",
+            contributorKind: null,
+            contributorClientId: null,
+          },
+        ],
+        assistantParts: [],
+        reasoningParts: [],
+        finalAssistantText: "",
+        inputRequests: [],
+        errors: [],
+        state: "running",
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: "调用工具：read_powershell",
+    ...overrides,
+  });
+
+  try {
+    // 1. Server tool running for 12 minutes (no assistant text, no agy match) -> neutral tool_running, NEVER stalled / 可能卡住, ZERO push
+    const d12m = makeServerToolDetail();
+    const t12m = t0 + 12 * 60_000;
+    const h12m = evaluateDetailHealth(d12m, { nowMs: t12m, agyRuns: [] });
+    assert.equal(String(h12m.state), "tool_running", `expected tool_running, got ${h12m.state}`);
+    assert.match(h12m.label, /工具运行中/);
+    assert.match(h12m.label, /12/);
+    assert.doesNotMatch(h12m.label, /可能卡住/);
+    const n12m = await notifyHealthTransitionWithDiagnostic(d12m, h12m, { source: "watchdog", nowMs: t12m });
+    assert.equal(n12m.pushed, false);
+    assert.equal(pushed.length, 0);
+
+    // 2. Cached detail health for tool_running MUST be reused by evaluateSummaryHealth (never overwritten with yellow stalled!)
+    const hSumCached = evaluateSummaryHealth(
+      {
+        resource: d12m.resource,
+        defaultChat: d12m.chatUri,
+        title: d12m.title,
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: d12m.chats,
+        model: DEFAULT_MODEL_ID,
+        external: false,
+        createdAt: d12m.createdAt,
+        modifiedAt: d12m.modifiedAt,
+      },
+      { nowMs: t12m + 5_000, agyRuns: [] },
+    );
+    assert.equal(String(hSumCached?.state), "tool_running", "list summary must preserve tool_running instead of overwriting with stalled");
+    assert.doesNotMatch(hSumCached?.label || "", /可能卡住/);
+
+    // 3. Server tool running > 2 hours -> tool_long_running ("工具已运行很久"), NOT yellow "可能卡住", ZERO stall push
+    const t2h15m = t0 + 135 * 60_000;
+    const hLong = evaluateDetailHealth(d12m, { nowMs: t2h15m, agyRuns: [] });
+    assert.equal(String(hLong.state), "tool_long_running", `expected tool_long_running at >2h, got ${hLong.state}`);
+    assert.match(hLong.label, /工具已运行很久/);
+    assert.doesNotMatch(hLong.label, /可能卡住/);
+    const nLong = await notifyHealthTransitionWithDiagnostic(d12m, hLong, { source: "watchdog", nowMs: t2h15m });
+    assert.equal(nLong.pushed, false);
+    assert.equal(pushed.length, 0);
+
+    // 4. Active subagent tool subchat in summary.chats also prevents false yellow stall in list even without cache
+    clearHealthMonitorState();
+    const hSubchat = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/subchat-only",
+        defaultChat: "ahp-chat:/subchat-main",
+        title: "Subagent Delegation",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 2,
+        chats: [
+          {
+            resource: "ahp-chat:/subchat-main",
+            title: "Main",
+            status: SessionStatus.InProgress,
+            statusKey: "running",
+            statusLabel: "running",
+            modifiedAt: new Date(t0).toISOString(),
+            isDefault: true,
+            originKind: "user",
+          },
+          {
+            resource: "ahp-chat:/subchat-worker",
+            title: "Background Agent",
+            status: SessionStatus.InProgress,
+            statusKey: "running",
+            statusLabel: "running",
+            modifiedAt: new Date(t0).toISOString(),
+            isDefault: false,
+            originKind: "tool",
+          },
+        ],
+        model: DEFAULT_MODEL_ID,
+        external: false,
+        createdAt: new Date(t0).toISOString(),
+        modifiedAt: new Date(t0).toISOString(),
+      },
+      { nowMs: t12m, agyRuns: [] },
+    );
+    assert.equal(String(hSubchat?.state), "tool_running");
+    assert.doesNotMatch(hSubchat?.label || "", /可能卡住/);
+
+    // 5. End-to-end live handleSessionsWatch + runOneShotWatchdogCheck over mock AHP pipe with running powershell tool (>10m old)
+    clearHealthMonitorState();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-srvtool-"));
+    const entriesDir = path.join(tmp, "entries");
+    fs.mkdirSync(entriesDir);
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-plugin-srvtool-${crypto.randomUUID()}`
+        : path.join(tmp, "srvtool.sock");
+    const token = "srvtool-tok";
+    fs.writeFileSync(
+      path.join(entriesDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "srvtool-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    const oldStartedIso = new Date(Date.now() - 11 * 60_000).toISOString();
+    const srv = createMockAhpServer(token, (api) => {
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: "ahp-session:/live-ps-1",
+                    defaultChat: "ahp-chat:/live-ps-c1",
+                    provider: "copilotcli",
+                    title: "Live PowerShell Delegation",
+                    status: SessionStatus.InProgress,
+                    modifiedAt: oldStartedIso,
+                    _meta: { workspaceless: true },
+                    chats: [{ resource: "ahp-chat:/live-ps-c1", title: "Main", status: SessionStatus.InProgress }],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.channel || "");
+          if (ch.startsWith("ahp-session:")) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      title: "Live PowerShell Delegation",
+                      status: SessionStatus.InProgress,
+                      defaultChat: "ahp-chat:/live-ps-c1",
+                      chats: [{ resource: "ahp-chat:/live-ps-c1", title: "Main", status: SessionStatus.InProgress }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      modifiedAt: oldStartedIso,
+                      turns: [],
+                      activeTurn: {
+                        id: "t-live-ps",
+                        startedAt: oldStartedIso,
+                        message: { text: "run gemini" },
+                        responseParts: [
+                          {
+                            kind: "toolCall",
+                            toolCall: {
+                              toolCallId: "tc-ps-live",
+                              toolName: "powershell",
+                              displayName: "PowerShell",
+                              status: "running",
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+    try {
+      // List subscription MUST inspect running quiet session and show tool_running, NOT stalled!
+      const listEvents: SessionsWatchEvent[] = [];
+      const listAbort = new AbortController();
+      const listPromise = handleSessionsWatch(
+        { nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: listAbort.signal,
+          push: async (ev) => {
+            listEvents.push(ev);
+          },
+        },
+        { endpointOptions: { entriesDir } },
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      listAbort.abort();
+      await listPromise;
+
+      const snap = listEvents.find((e) => e.type === "snapshot");
+      assert.ok(snap && snap.type === "snapshot");
+      const item = snap.sessions.find((s) => s.resource === "ahp-session:/live-ps-1");
+      assert.ok(item);
+      assert.equal(String(item.health?.state), "tool_running", "list view must NOT misreport running powershell tool as stalled");
+      assert.doesNotMatch(item.health?.label || "", /可能卡住/);
+
+      // Watchdog check MUST NOT push for running server tool, and must keep rechecking calmly
+      const wd = await runOneShotWatchdogCheck("ahp-session:/live-ps-1", "ahp-chat:/live-ps-c1", { entriesDir });
+      assert.equal(String(wd.health.state), "tool_running");
+      assert.equal(wd.pushed, false);
+      assert.equal(wd.done, false, "watchdog should stay armed in case turn stalls after tool finishes");
+      assert.equal(pushed.length, 0);
+    } finally {
+      closeAllActiveSubscriptions();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  } finally {
+    restorePush();
+    clearHealthMonitorState();
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+  }
+});
+
+test("Issue 1 & 5 server regression: pure-JS SHA-256 matches node:crypto, sourcePending persists across CAS/Keep-Both/tombstones/restart, and handleRemovePendingMessage enforces expectedTextHash", async () => {
+  // 1. Pure-JS SHA-256 parity across empty, ASCII, block-boundary (55/56/64/128), CJK, and 4-byte emoji
+  const samples = [
+    "",
+    "abc",
+    "a".repeat(55),
+    "a".repeat(56),
+    "a".repeat(64),
+    "a".repeat(128),
+    "原排队任务内容（中文 + emoji 🚀）",
+    "多行\n排队消息\r\n保留空格  🎯✅",
+  ];
+  for (const s of samples) {
+    const expected = crypto.createHash("sha256").update(s, "utf8").digest("hex");
+    assert.equal(hashPendingMessageText(s), expected, `SHA-256 mismatch for sample length ${s.length}`);
+  }
+
+  // 2. sourcePending & activePreservedEditId persist across handleSaveChatDraft / CAS / Keep Both / restart / tombstone
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-srcpend-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+  const sessionUri = "ahp-session:/srcpend-1";
+  const origHash = hashPendingMessageText("旧排队 1 原文");
+
+  try {
+    const save1 = await handleSaveChatDraft({
+      sessionUri,
+      draft: {
+        sessionUri,
+        prompt: "编辑后的追问 1",
+        model: DEFAULT_MODEL_ID,
+        thinking: null,
+        sourcePending: {
+          id: "q-1",
+          kind: "queued",
+          originalTextHash: origHash,
+          originalTextPreview: "旧排队 1 原文",
+        },
+        preservedEdits: [
+          {
+            id: "q-2",
+            kind: "queued",
+            text: "另一条排队编辑",
+            originalTextHash: hashPendingMessageText("旧排队 2 原文"),
+            originalTextPreview: "旧排队 2 原文",
+            savedAt: "2026-11-28T01:00:00.000Z",
+          },
+        ],
+        activePreservedEditId: "q-2",
+        clientId: "phone-a",
+        updatedAt: "2026-11-28T01:00:00.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(save1.saved, true);
+    assert.equal(save1.currentRevision, 1);
+
+    // Simulate backend restart -> sourcePending + preservedEdits.originalTextHash + activePreservedEditId survive intact
+    clearServerDedupeState();
+    const loaded = await handleGetChatDraft({ sessionUri });
+    assert.equal(loaded.currentRevision, 1);
+    assert.equal(loaded.draft?.sourcePending?.id, "q-1");
+    assert.equal(loaded.draft?.sourcePending?.kind, "queued");
+    assert.equal(loaded.draft?.sourcePending?.originalTextHash, origHash);
+    assert.equal(loaded.draft?.activePreservedEditId, "q-2");
+    assert.equal(loaded.draft?.preservedEdits?.[0].originalTextHash, hashPendingMessageText("旧排队 2 原文"));
+
+    // Keep Both snapshot preserves remote sourcePending losslessly without discarding local sourcePending
+    const merged = mergeConflictingChatDraftsLosslessly(
+      {
+        prompt: "本地草稿",
+        model: DEFAULT_MODEL_ID,
+        thinking: null,
+        sourcePending: { id: "q-local", kind: "queued", originalTextHash: hashPendingMessageText("本地源") },
+        inputDrafts: {},
+        preservedEdits: [],
+      },
+      loaded.draft,
+      1,
+    );
+    assert.equal(merged.sourcePending?.id, "q-local");
+    assert.equal(merged.conflictSnapshots.length, 1);
+    assert.equal(merged.conflictSnapshots[0].sourcePending?.id, "q-1");
+    assert.equal(merged.conflictSnapshots[0].sourcePending?.originalTextHash, origHash);
+
+    // Save merged draft with exact CAS rev 1 -> advances to rev 2; stale rev 0 write rejected
+    const staleReject = await handleSaveChatDraft({
+      sessionUri,
+      draft: {
+        sessionUri,
+        prompt: "stale",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-11-28T01:00:01.000Z",
+      },
+      expectedRevision: 0,
+    });
+    assert.equal(staleReject.saved, false);
+
+    const save2 = await handleSaveChatDraft({
+      sessionUri,
+      draft: {
+        sessionUri,
+        prompt: merged.prompt,
+        model: merged.model,
+        thinking: merged.thinking,
+        sourcePending: merged.sourcePending,
+        conflictSnapshots: merged.conflictSnapshots,
+        clientId: "phone-a",
+        updatedAt: "2026-11-28T01:01:00.000Z",
+      },
+      expectedRevision: 1,
+    });
+    assert.equal(save2.saved, true);
+    assert.equal(save2.currentRevision, 2);
+
+    // Explicit discard + clear creates tombstone at rev 3 and clears sourcePending cleanly
+    const clear3 = await handleSaveChatDraft({
+      sessionUri,
+      draft: null,
+      expectedRevision: 2,
+      discardRecoverySnapshotIds: [merged.conflictSnapshots[0].id],
+    });
+    assert.equal(clear3.saved, true);
+    assert.equal(clear3.currentRevision, 3);
+    clearServerDedupeState();
+    assert.equal((await handleGetChatDraft({ sessionUri })).draft, null);
+
+    // 3. handleRemovePendingMessage enforces expectedTextHash end-to-end over mock AHP pipe
+    const entriesDir = path.join(tmp, "entries");
+    fs.mkdirSync(entriesDir);
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-plugin-rmhash-${crypto.randomUUID()}`
+        : path.join(tmp, "rmhash.sock");
+    const token = "rmhash-tok";
+    fs.writeFileSync(
+      path.join(entriesDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "rmhash-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    const chatUri = "ahp-chat:/srcpend-c1";
+    let queued = [{ id: "q-rpc-1", kind: "queued", message: { text: "旧排队 1 原文" } }];
+    let lastClientId = "";
+    const srv = createMockAhpServer(token, (api) => {
+      api.onText = (raw) => {
+        const msg = JSON.parse(raw) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          lastClientId = String(msg.params?.clientId || "");
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: sessionUri,
+                    defaultChat: chatUri,
+                    provider: "copilotcli",
+                    title: "Remove Hash RPC",
+                    status: SessionStatus.InProgress,
+                    modifiedAt: new Date().toISOString(),
+                    chats: [{ resource: chatUri, title: "Main", status: SessionStatus.InProgress }],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.channel || "");
+          if (ch === sessionUri) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: sessionUri,
+                    fromSeq: 1,
+                    state: {
+                      title: "Remove Hash RPC",
+                      status: SessionStatus.InProgress,
+                      defaultChat: chatUri,
+                      chats: [{ resource: chatUri, title: "Main", status: SessionStatus.InProgress }],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: chatUri,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      queuedMessages: queued,
+                      turns: [],
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        } else if (msg.method === "dispatchAction") {
+          const act = msg.params?.action as { type?: string; id?: string };
+          if (act?.type === ActionType.ChatPendingMessageRemoved) {
+            queued = queued.filter((q) => q.id !== act.id);
+          }
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "action",
+              params: {
+                channel: msg.params?.channel,
+                seq: 2,
+                origin: { clientId: lastClientId, clientSeq: msg.params?.clientSeq },
+                action: msg.params?.action,
+              },
+            }),
+          );
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+    try {
+      const mm = await handleRemovePendingMessage(
+        { requestId: "rm-mm", sessionUri, chatUri, id: "q-rpc-1", kind: "queued", expectedTextHash: "f".repeat(64) },
+        { entriesDir },
+      );
+      assert.equal(mm.removed, false);
+      assert.equal(mm.status, "content_mismatch");
+      assert.match(mm.message, /内容已变化.*未执行移除/);
+      assert.ok(!mm.message.includes("自动移除"), "server default message must be neutral across manual and automatic callers");
+      assert.equal(queued.length, 1);
+
+      const ok = await handleRemovePendingMessage(
+        { requestId: "rm-ok", sessionUri, chatUri, id: "q-rpc-1", kind: "queued", expectedTextHash: origHash },
+        { entriesDir },
+      );
+      assert.equal(ok.removed, true);
+      assert.equal(ok.status, "removed");
+      assert.equal(queued.length, 0);
+
+      const gone = await handleRemovePendingMessage(
+        { requestId: "rm-gone", sessionUri, chatUri, id: "q-rpc-1", kind: "queued", expectedTextHash: origHash },
+        { entriesDir },
+      );
+      assert.equal(gone.removed, false);
+      assert.equal(gone.status, "already_consumed");
+      assert.match(gone.message, /已不在队列中.*未执行移除/);
+      assert.ok(!gone.message.includes("自动移除"), "server already_consumed message must be neutral");
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  } finally {
+    clearServerDedupeState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Mobile round-2 Issue 3 server regression: input/health phone pushes attach privacy-safe terminal guide (title, status, shortId, plugin path, CLI hints) without leaking chat or question prose", async () => {
+  clearHealthMonitorState();
+  const captured: PhonePushRequest[] = [];
+  const restore = setPhonePushTransport((req) => {
+    captured.push(req);
+    return { ok: true, status: "pushed", message: req.message };
+  });
+
+  const secretQuestionProse = "CONFIDENTIAL_QUESTION_BODY_DO_NOT_LEAK_9981";
+  const secretReplyProse = "CONFIDENTIAL_ASSISTANT_REPLY_DO_NOT_LEAK_7742";
+  const baseDetail = {
+    resource: "ahp-session:/9f8e7d6c-1111-2222-3333-444455556666",
+    chatUri: "ahp-chat:/9f8e7d6c-c1",
+    defaultChat: "ahp-chat:/9f8e7d6c-c1",
+    title: "核心回归任务",
+    provider: "copilotcli",
+    status: 24,
+    statusKey: "input" as const,
+    statusLabel: "input",
+    folder: "C:\\work\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: "claude-opus-4.6",
+    modifiedAt: "2026-11-28T04:00:00Z",
+    createdAt: "2026-11-28T03:50:00Z",
+    chats: [],
+    inputNeeded: [
+      {
+        id: "in-1",
+        kind: "chatInput" as const,
+        label: secretQuestionProse,
+        description: secretQuestionProse,
+        requestId: "req-1",
+        chatUri: "ahp-chat:/9f8e7d6c-c1",
+        questions: [{ id: "q1", kind: "text" as const, message: secretQuestionProse }],
+      },
+    ],
+    pendingMessages: [],
+    activeClients: [],
+    turns: [
+      {
+        id: "t-1",
+        turnNumber: 1,
+        startedAt: "2026-11-28T03:55:00Z",
+        userText: secretReplyProse,
+        model: "claude-opus-4.6",
+        toolCalls: [],
+        assistantParts: [secretReplyProse],
+        reasoningParts: [],
+        finalAssistantText: secretReplyProse,
+        inputRequests: [],
+        errors: [],
+        state: "running" as const,
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp" as const,
+    activity: null,
+    health: null,
+  };
+
+  try {
+    // 1. chatInput notification
+    const out1 = await notifyInputNeededWithDiagnostic(baseDetail, {
+      source: "live_transition",
+      nowMs: Date.parse("2026-11-28T04:00:05Z"),
+    });
+    assert.equal(out1.pushed, true);
+    assert.equal(captured.length, 1);
+    const req1 = captured[0];
+    assert.equal(req1.message, "核心回归任务 — 等待你的回答");
+    assert.equal(req1.sessionIdShort, "9f8e7d6c");
+    const guide1 = req1.guideText ?? "";
+    assert.ok(guide1.includes("核心回归任务"));
+    assert.ok(guide1.includes("等待你的回答"));
+    assert.ok(guide1.includes("当前工作区的「VS Code 对话」标签页"));
+    assert.ok(guide1.includes("vsc answer 9f8e7d6c"));
+    assert.ok(!req1.message.includes(secretQuestionProse), "push message must NEVER leak question prose");
+    assert.ok(!guide1.includes(secretQuestionProse), "terminal guide must NEVER leak question prose");
+    assert.ok(!guide1.includes(secretReplyProse), "terminal guide must NEVER leak chat reply prose");
+
+    // 2. toolConfirmation notification includes approve/deny CLI hint without leaking tool args
+    const out2 = await notifyInputNeededWithDiagnostic(
+      {
+        ...baseDetail,
+        inputNeeded: [
+          {
+            id: "in-tool-2",
+            kind: "toolConfirmation" as const,
+            chatUri: "ahp-chat:/9f8e7d6c-c1",
+            label: secretQuestionProse,
+            toolCallId: "tc-1",
+            turnId: "t-1",
+          },
+        ],
+      },
+      { source: "live_transition", nowMs: Date.parse("2026-11-28T04:01:00Z") },
+    );
+    assert.equal(out2.pushed, true);
+    assert.equal(captured.length, 2);
+    const req2 = captured[1];
+    assert.equal(req2.message, "核心回归任务 — 等待确认工具调用");
+    assert.ok(req2.guideText?.includes("当前工作区的「VS Code 对话」标签页"));
+    assert.ok(req2.guideText?.includes("vsc approve 9f8e7d6c"));
+    assert.ok(req2.guideText?.includes("vsc deny 9f8e7d6c"));
+    assert.ok(!req2.guideText?.includes(secretQuestionProse));
+
+    // 3. health transition notification (stalled turn) also attaches privacy-safe guide without chat prose
+    const out3 = await notifyHealthTransitionWithDiagnostic(
+      {
+        ...baseDetail,
+        status: 8,
+        statusKey: "running",
+        statusLabel: "running",
+        inputNeeded: [],
+      },
+      {
+        state: "stalled",
+        label: "可能卡住",
+        detail: secretReplyProse,
+        reasonCode: "silent_stall",
+      },
+      { source: "watchdog", nowMs: Date.parse("2026-11-28T04:08:00Z") },
+    );
+    assert.equal(out3.pushed, true);
+    assert.equal(captured.length, 3);
+    const req3 = captured[2];
+    assert.equal(req3.sessionIdShort, "9f8e7d6c");
+    assert.equal(req3.message, "核心回归任务 — 长时间无进展（可能卡住）");
+    assert.ok(req3.guideText?.includes("核心回归任务"));
+    assert.ok(req3.guideText?.includes("当前工作区的「VS Code 对话」标签页"));
+    assert.ok(req3.guideText?.includes("vsc show 9f8e7d6c"));
+    assert.ok(!req3.guideText?.includes(secretReplyProse), "health guide must NEVER leak turn/detail prose");
+    assert.ok(!req3.guideText?.includes(secretQuestionProse));
+  } finally {
+    restore();
+    clearHealthMonitorState();
+  }
+});
+
+test("Paseo 0.18+ server notification routing attaches pluginData to direct push, keeps native server.notifications.send opt-in to avoid duplicate mobile pushes, bounds key <=128, and degrades cleanly on 0.17.4", async () => {
+  clearHealthMonitorState();
+  const prevConfig = readConfig();
+  const capturedPush: PhonePushRequest[] = [];
+  const capturedNative: PaseoPluginNotificationInput[] = [];
+  const restorePush = setPhonePushTransport((req) => {
+    capturedPush.push(req);
+    return { ok: true, status: "pushed", message: req.message };
+  });
+
+  const secretQuestion = "TOP_SECRET_QUESTION_PROSE_0181";
+  const makeInputDetail = (idSuffix: string): SessionDetail => ({
+    resource: `ahp-session:/01810000-0000-0000-0000-00000000${idSuffix}`,
+    defaultChat: `ahp-chat:/0181-${idSuffix}`,
+    chatUri: `ahp-chat:/0181-${idSuffix}`,
+    title: "Paseo 0.18 通知测试",
+    provider: "copilotcli",
+    status: SessionStatus.InputNeeded,
+    statusKey: "input",
+    statusLabel: "input",
+    folder: "C:\\work\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: "claude-opus-4.6",
+    modifiedAt: "2026-11-28T09:00:00Z",
+    createdAt: "2026-11-28T08:50:00Z",
+    chats: [],
+    inputNeeded: [
+      {
+        id: `in-${idSuffix}`,
+        kind: "chatInput",
+        label: secretQuestion,
+        description: secretQuestion,
+        requestId: `req-${idSuffix}`,
+        chatUri: `ahp-chat:/0181-${idSuffix}`,
+      },
+    ],
+    pendingMessages: [],
+    activeClients: [],
+    turns: [
+      {
+        id: `t-${idSuffix}`,
+        turnNumber: 1,
+        startedAt: "2026-11-28T08:55:00Z",
+        userText: secretQuestion,
+        model: "claude-opus-4.6",
+        toolCalls: [],
+        assistantParts: [],
+        reasoningParts: [],
+        finalAssistantText: "",
+        inputRequests: [],
+        errors: [],
+        state: "running",
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+    health: null,
+  });
+
+  try {
+    // 1. Verify buildPaseoNativeNotificationInput bounds huge dedupe keys <= 128 chars and stays privacy-safe
+    const longKey = "ahp-session:/" + "a".repeat(200) + ":turn-1:stalled:" + "b".repeat(200);
+    const nativePayload = buildPaseoNativeNotificationInput({
+      title: "长键测试",
+      stateText: "等待你的回答",
+      sessionUri: "ahp-session:/short-123",
+      guideKind: "chatInput",
+      dedupeKey: longKey,
+      notificationId: "vsc-bound-1",
+    });
+    assert.ok(nativePayload.key && nativePayload.key.length <= 128, "notification key must never exceed Paseo 128-char limit");
+    assert.equal(nativePayload.title, "VS Code");
+    assert.equal(nativePayload.body, "长键测试 — 等待你的回答");
+    assert.deepEqual(nativePayload.open, {
+      type: "screen",
+      screenId: "chats",
+      params: { session: "ahp-session:/short-123", notif: "vsc-bound-1" },
+    });
+    assert.deepEqual(nativePayload.data, { session: "ahp-session:/short-123", reason: "chatInput" });
+
+    // 2. contributeServer on Paseo 0.17.4 (no server.notifications) loads and cleans up without error
+    const registered017: string[] = [];
+    const cleanup017 = contributeServer({
+      handle(contract: { name: string }) {
+        registered017.push(contract.name);
+      },
+    } as never);
+    assert.ok(registered017.length > 0);
+    cleanup017();
+
+    // 3. contributeServer on Paseo 0.18+ binds server.notifications.send; default config does NOT call it (0 duplicate phone pushes)
+    const cleanup018 = contributeServer({
+      handle() {},
+      notifications: {
+        async send(input: PaseoPluginNotificationInput) {
+          capturedNative.push(input);
+          return { status: "sent" as const, notificationId: "daemon-n-1" };
+        },
+      },
+    } as never);
+
+    try {
+      writeConfig({ ...prevConfig, enablePaseoDesktopNotifications: undefined });
+      const d1 = makeInputDetail("0001");
+      const r1 = await notifyInputNeededWithDiagnostic(d1, {
+        source: "live_transition",
+        nowMs: Date.parse("2026-11-28T09:01:00Z"),
+      });
+      assert.equal(r1.pushed, true);
+      assert.equal(capturedPush.length, 1);
+      assert.equal(capturedNative.length, 0, "default config must NOT call server.notifications.send (prevents away-mode duplicate phone pushes)");
+      const pd1 = capturedPush[0].pluginData;
+      assert.ok(pd1, "direct push must attach Paseo 0.18+ pluginData");
+      assert.equal(pd1.kind, "plugin");
+      assert.equal(pd1.pluginId, "vscode-chat-bridge");
+      assert.equal(pd1.open.type, "screen");
+      assert.equal(pd1.open.screenId, "chats");
+      assert.equal(pd1.open.params.session, d1.resource);
+      assert.equal(pd1.open.params.notif, pd1.notificationId);
+      assert.equal(pd1.data.session, d1.resource);
+      assert.equal(pd1.data.reason, "chatInput");
+      assert.doesNotMatch(JSON.stringify(pd1), /TOP_SECRET_QUESTION_PROSE_0181/);
+
+      // 4. Opt-in enablePaseoDesktopNotifications: true dispatches server.notifications.send alongside direct push
+      writeConfig({ ...prevConfig, enablePaseoDesktopNotifications: true });
+      const d2 = makeInputDetail("0002");
+      const r2 = await notifyInputNeededWithDiagnostic(d2, {
+        source: "live_transition",
+        nowMs: Date.parse("2026-11-28T09:02:00Z"),
+      });
+      assert.equal(r2.pushed, true);
+      assert.equal(capturedPush.length, 2);
+      assert.equal(capturedNative.length, 1);
+      assert.equal(capturedNative[0].title, "VS Code");
+      assert.equal(capturedNative[0].body, "Paseo 0.18 通知测试 — 等待你的回答");
+      assert.ok(capturedNative[0].key && capturedNative[0].key.length <= 128);
+      assert.deepEqual(capturedNative[0].open, {
+        type: "screen",
+        screenId: "chats",
+        params: { session: d2.resource, notif: capturedPush[1].notificationId! },
+      });
+      assert.doesNotMatch(JSON.stringify(capturedNative[0]), /TOP_SECRET_QUESTION_PROSE_0181/);
+
+      // 5. Errors thrown by opt-in server.notifications.send must never fail direct phone push tracking
+      const restoreThrowing = setPaseoPluginNotificationSender(async () => {
+        throw new Error("simulated daemon rate_limited");
+      });
+      try {
+        const d3 = makeInputDetail("0003");
+        const r3 = await notifyInputNeededWithDiagnostic(d3, {
+          source: "live_transition",
+          nowMs: Date.parse("2026-11-28T09:03:00Z"),
+        });
+        assert.equal(r3.pushed, true, "native notification error must not fail direct phone push");
+      } finally {
+        restoreThrowing();
+      }
+    } finally {
+      cleanup018();
+    }
+  } finally {
+    writeConfig(prevConfig);
+    restorePush();
+    clearHealthMonitorState();
+  }
+});
+
+test("buildPaseoNativeNotificationInput enforces <=1024 UTF-8 byte cap with explicit list fallback, rejects invalid URIs, and matches shared sanitizeSessionUriParam", () => {
+  // 1. Parity between shared/formatters.ts and server/lib/runtime.mjs session URI validation
+  const parityCases: Array<{ input: unknown; expected: string | null }> = [
+    { input: "ahp-session:/1a2b3c4d-0000", expected: "ahp-session:/1a2b3c4d-0000" },
+    { input: "  ahp-session:/trim-ok  ", expected: "ahp-session:/trim-ok" },
+    { input: "ahp-session:/nested/id", expected: "ahp-session:/nested/id" },
+    { input: "", expected: null },
+    { input: "   ", expected: null },
+    { input: "__proto__", expected: null },
+    { input: "constructor", expected: null },
+    { input: "javascript:alert(1)", expected: null },
+    { input: "ahp-chat:/1234", expected: null },
+    { input: "ahp-session:/", expected: null },
+    { input: "ahp-session://", expected: null },
+    { input: "ahp-session:///", expected: null },
+    { input: "ahp-session:////", expected: null },
+    { input: "ahp-session:/has space", expected: null },
+    { input: "ahp-session:/has\ttab", expected: null },
+    { input: "ahp-session:/has\nnewline", expected: null },
+    { input: "ahp-session:/ctrl\u0007bell", expected: null },
+    { input: `ahp-session:/${"Exponent" + "PushToken[LEAK]"}`, expected: null },
+    { input: "ahp-session:/" + "a".repeat(512), expected: null },
+    { input: null, expected: null },
+    { input: undefined, expected: null },
+    { input: 42, expected: null },
+  ];
+  for (const { input, expected } of parityCases) {
+    assert.equal(
+      sharedSanitizeSessionUriParam(input),
+      expected,
+      `shared sanitizeSessionUriParam mismatch for ${JSON.stringify(input)}`,
+    );
+    assert.equal(
+      runtimeSanitizeSessionUriParam(input),
+      expected,
+      `runtime sanitizeSessionUriParam mismatch for ${JSON.stringify(input)}`,
+    );
+  }
+
+  // 2. Oversized multi-byte UTF-8 session URI is stripped while preserving explicit list + notif params
+  const oversizedMultibyteSession = "ahp-session:/" + "测".repeat(360);
+  assert.ok(oversizedMultibyteSession.length <= 512);
+  assert.ok(Buffer.byteLength(oversizedMultibyteSession, "utf8") > 1024);
+
+  const payload = buildPaseoNativeNotificationInput({
+    title: "超长多字节会话",
+    stateText: "等待你的回答",
+    sessionUri: oversizedMultibyteSession,
+    guideKind: "chatInput",
+    dedupeKey: "dedupe-utf8-cap",
+    notificationId: "vsc-utf8-native-1",
+  });
+  assert.ok(payload.open && payload.open.type === "screen");
+  assert.equal(payload.open.screenId, "chats");
+  assert.equal(payload.open.params?.session, undefined, "oversized session must be dropped from open.params");
+  assert.equal(payload.open.params?.list, "1", "stripped payload must carry explicit list marker");
+  assert.equal(payload.open.params?.notif, "vsc-utf8-native-1", "stripped payload must preserve notif key");
+  assert.equal(payload.data?.session, undefined, "oversized session must be dropped from data");
+  assert.ok(Buffer.byteLength(JSON.stringify(payload.open), "utf8") <= 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(payload.data), "utf8") <= 1024);
+
+  // 3. Invalid session URIs (slash-only, prototype, whitespace) also emit explicit list + notif params
+  for (const badUri of ["ahp-session:///", "__proto__", "   ", "ahp-chat:/c1"]) {
+    const badPayload = buildPaseoNativeNotificationInput({
+      title: "非法会话URI",
+      stateText: "等待你的回答",
+      sessionUri: badUri,
+      guideKind: "chatInput",
+      dedupeKey: `dedupe-bad-${badUri}`,
+      notificationId: "vsc-bad-native-1",
+    });
+    assert.ok(badPayload.open && badPayload.open.type === "screen");
+    assert.equal(badPayload.open.screenId, "chats");
+    assert.deepEqual(badPayload.open.params, { list: "1", notif: "vsc-bad-native-1" });
+    assert.equal(badPayload.data?.session, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(badPayload.open), "utf8") <= 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(badPayload.data), "utf8") <= 1024);
+  }
+});
+
+test("Background work & agy-run stall-fix regression: attached async shells, NTFS >10-run live scan, origin_cwd match, real agy stalls/deaths, and privacy-safe pushes", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-stallfix-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport(async (req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    const tStart = Date.parse("2026-11-28T10:15:37.000Z"); // 18:15:37 +08:00
+    const tNow = Date.parse("2026-11-28T12:56:05.000Z");   // 20:56:05 +08:00 (~169 min after 18:06:44)
+
+    // 1. Create the long-running live agy run first, THEN 15 newer completed runs so its dir mtime is rank #16 (> 10!)
+    const liveRunId = "agy-emu-runner-task-a1b2c3";
+    const liveDir = path.join(runsDir, liveRunId);
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(liveDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: liveRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\target-repo",
+        origin_cwd: "C:\\work\\origin-ws",
+        started_at: new Date(tStart).toISOString(),
+        finished_at: null,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(liveDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: new Date(tStart).toISOString(), elapsed_s: 0, kind: "start", line: "[agy 00:00] start" }),
+        JSON.stringify({ seq: 859, ts: new Date(tNow - 45_000).toISOString(), elapsed_s: 9583, kind: "says", line: "[agy 159:43] says: SECRET_PROSE_NEVER_PUSH Resuming integration suite" }),
+        JSON.stringify({
+          seq: 860,
+          ts: new Date(tNow - 15_000).toISOString(),
+          elapsed_s: 9613,
+          kind: "heartbeat",
+          line: "[agy 160:13] heartbeat elapsed=9613s steps=750 tools=389 active=run_command last_event=30s ago",
+          steps: 750,
+          tool_steps: 389,
+          active: "run_command",
+          active_detail: "npm run test:e2e",
+          since_last_event_s: 30,
+        }),
+      ].join("\n") + "\n",
+    );
+    // Force old dir mtime (simulating Windows NTFS dir mtime not advancing on file append)
+    const oldDate = new Date(tStart);
+    fs.utimesSync(liveDir, oldDate, oldDate);
+
+    // Create 15 newer completed runs so naive top-10 dir-mtime scan would evict liveRunId
+    for (let i = 0; i < 15; i += 1) {
+      const doneDir = path.join(runsDir, `newer-done-run-${String(i).padStart(2, "0")}`);
+      fs.mkdirSync(doneDir, { recursive: true });
+      const tsDone = new Date(tNow - (i + 1) * 60_000);
+      fs.writeFileSync(
+        path.join(doneDir, "run_meta.json"),
+        JSON.stringify({ run_id: `newer-done-run-${String(i).padStart(2, "0")}`, pid: 999991, status: "ok", started_at: tsDone.toISOString(), finished_at: tsDone.toISOString() }),
+      );
+      fs.writeFileSync(
+        path.join(doneDir, "summary.json"),
+        JSON.stringify({ status: "ok", duration_s: 12, warnings: [] }),
+      );
+      fs.utimesSync(doneDir, tsDone, tsDone);
+    }
+
+    const scanned = scanRecentAgyRuns(tNow, 10);
+    const scannedLive = scanned.find((r) => r.runId === liveRunId);
+    assert.ok(scannedLive, "scanRecentAgyRuns must find live long-running run even behind 15 newer completed runs");
+    assert.equal(scannedLive.alive, true);
+    assert.equal(scannedLive.healthState, "running");
+    assert.equal(scannedLive.steps, 750);
+    assert.equal(scannedLive.toolSteps, 389);
+    assert.equal(scannedLive.originCwd, "C:\\work\\origin-ws");
+
+    // 2. Synthetic chat shape (a1000001): status=running, modifiedAt=169m ago, all toolCalls completed, backgroundWork attached -> delegated_running (ZERO false yellow stall, ZERO push!)
+    const waitingAgyDetail: SessionDetail = {
+      resource: "ahp-session:/bg-agy-live",
+      chatUri: "ahp-chat:/bg-agy-live-c1",
+      defaultChat: "ahp-chat:/bg-agy-live-c1",
+      title: "Delegated Long Run Chat",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress | SessionStatus.IsRead,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\unrelated-folder",
+      folderName: "unrelated-folder",
+      workspaceless: false,
+      model: "gpt-4.1",
+      modifiedAt: "2026-11-28T10:06:44.873Z",
+      createdAt: "2026-11-28T04:02:16.930Z",
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:agy-emu-runner",
+          kind: "shell",
+          label: "Start Gemini Pro investigation",
+          command: `$ErrorActionPreference = 'Stop'; $runId = '${liveRunId}'; & python agy-runner.py run --run-id $runId`,
+          startedAt: new Date(tStart).toISOString(),
+          shellId: "agy-emu-runner",
+          attachment: "attached",
+        },
+      ],
+      turns: [
+        {
+          id: "turn-bg-1",
+          turnNumber: 6,
+          startedAt: "2026-11-28T10:06:44.873Z",
+          userText: "@Gemini Pro investigate",
+          model: "gpt-4.1",
+          toolCalls: [
+            { id: "tc-ps-1", name: "powershell", displayName: "Run Shell Command", arg: "$ErrorActionPreference = 'Stop'; $runId = 'agy-…", status: "completed" },
+          ],
+          assistantParts: ["已启动，模型请求为 Gemini Pro High。"],
+          finalAssistantText: "已启动，模型请求为 Gemini Pro High。",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 6,
+      turnOffset: 5,
+      source: "ahp",
+      activity: null,
+    };
+
+    const hLive = evaluateDetailHealth(waitingAgyDetail, { nowMs: tNow, lastProgressMs: Date.parse("2026-11-28T10:06:44.873Z") });
+    assert.equal(hLive.state, "delegated_running", "live linked agy run must be delegated_running, never stalled");
+    assert.equal(hLive.agyRun?.runId, liveRunId);
+    assert.equal(hLive.agyRun?.matchConfidence, "exact");
+    assert.equal(hLive.agyRun?.matchReason, "background_work");
+    const pushLive = await notifyHealthTransitionWithDiagnostic(waitingAgyDetail, hLive, { source: "watchdog", nowMs: tNow });
+    assert.equal(pushLive.pushed, false);
+    assert.equal(pushed.length, 0);
+
+    // 3. Generic async background work (e.g. external query script or long async powershell, NO agy run) -> neutral background_waiting, NEVER stalled, ZERO push!
+    const waitingGenericBg: SessionDetail = {
+      ...waitingAgyDetail,
+      resource: "ahp-session:/bg-helper-live",
+      backgroundWork: [
+        {
+          id: "shell:ext-report",
+          kind: "shell",
+          label: "Run external report query",
+          command: "py -3.13 helper.py ask --prompt-file q.txt",
+          startedAt: new Date(tNow - 22 * 60_000).toISOString(),
+          shellId: "ext-report",
+          attachment: "attached",
+        },
+      ],
+      turns: [
+        {
+          ...waitingAgyDetail.turns[0],
+          state: "complete",
+          finalAssistantText: "已发起后台报表查询，完成后会自动继续。",
+        },
+      ],
+    };
+    const hGeneric = evaluateDetailHealth(waitingGenericBg, { nowMs: tNow, agyRuns: [] });
+    assert.equal(hGeneric.state, "background_waiting");
+    assert.equal(hGeneric.reasonCode, "background_work_waiting");
+    assert.match(hGeneric.label, /后台运行中/);
+    const pushGeneric = await notifyHealthTransitionWithDiagnostic(waitingGenericBg, hGeneric, { source: "watchdog", nowMs: tNow });
+    assert.equal(pushGeneric.pushed, false);
+    assert.equal(pushed.length, 0);
+
+    // 4. Weak match via origin_cwd attaches informational agyRun panel hint on running chat without falsely promoting
+    //    unprobed summary to delegated_running or suppressing stalled; unrelated old idle chat does NOT inherit live run
+    clearHealthMonitorState();
+    const hOriginRunning = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/origin-running",
+        defaultChat: null,
+        title: "Origin Workspace Running Chat",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "C:\\work\\origin-ws",
+        folderName: "origin-ws",
+        workspaceless: false,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "claude-opus-4.6",
+        external: false,
+        createdAt: "2026-11-28T03:00:00Z",
+        modifiedAt: new Date(tStart - 60_000).toISOString(),
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hOriginRunning?.state, "stalled", "weak origin_cwd match must not mask unprobed stale summary as delegated_running");
+    assert.equal(hOriginRunning?.agyRun?.runId, liveRunId);
+    assert.equal(hOriginRunning?.agyRun?.matchConfidence, "weak");
+    assert.equal(hOriginRunning?.agyRun?.matchReason, "origin_cwd");
+
+    const hOldIdle = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/origin-old-idle",
+        defaultChat: null,
+        title: "Old Idle Chat in Same Folder",
+        provider: "copilotcli",
+        status: SessionStatus.Idle,
+        statusKey: "idle",
+        statusLabel: "idle",
+        active: false,
+        folder: "C:\\work\\origin-ws",
+        folderName: "origin-ws",
+        workspaceless: false,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "claude-opus-4.6",
+        external: false,
+        createdAt: "2026-11-25T03:00:00Z",
+        modifiedAt: "2026-11-25T05:00:00Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hOldIdle, null, "old idle chat in same folder must not weakly adopt another chat's live run");
+
+    // 5. Dead agy process without summary.json while chat waits -> alerts stalled (agy_process_dead) + privacy-safe push
+    const deadRunId = "agy-dead-run-01";
+    const deadDir = path.join(runsDir, deadRunId);
+    fs.mkdirSync(deadDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deadDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: deadRunId,
+        pid: 99999991,
+        cwd: "C:\\work\\target-repo",
+        origin_cwd: "C:\\work\\origin-ws",
+        started_at: new Date(tNow - 30 * 60_000).toISOString(),
+        finished_at: null,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(deadDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 5,
+        ts: new Date(tNow - 10 * 60_000).toISOString(),
+        elapsed_s: 1200,
+        kind: "says",
+        line: "[agy 20:00] says: TOP_SECRET_DEAD_PROSE",
+      }) + "\n",
+    );
+    const deadChatDetail: SessionDetail = {
+      ...waitingAgyDetail,
+      resource: "ahp-session:/bg-agy-dead",
+      backgroundWork: [
+        {
+          id: "shell:dead-1",
+          kind: "shell",
+          label: "Dead Gemini job",
+          command: `python agy-runner.py run --run-id ${deadRunId}`,
+          startedAt: new Date(tNow - 30 * 60_000).toISOString(),
+          shellId: "dead-1",
+          attachment: "attached",
+        },
+      ],
+    };
+    const hDead = evaluateDetailHealth(deadChatDetail, {
+      nowMs: tNow,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hDead.state, "stalled");
+    assert.equal(hDead.reasonCode, "agy_process_dead");
+    assert.match(hDead.detail || "", new RegExp(deadRunId));
+    const pushDead = await notifyHealthTransitionWithDiagnostic(deadChatDetail, hDead, { source: "watchdog", nowMs: tNow });
+    assert.equal(pushDead.pushed, true);
+    assert.equal(pushed.length, 1);
+    assert.doesNotMatch(pushed[0].state, /TOP_SECRET_DEAD_PROSE|agy-dead-run-01/, "push state must stay privacy-safe");
+
+    // 6. Alive agy process whose heartbeats stopped (> 5 min) OR idle >= 30 min -> alerts stalled (agy_stalled) + privacy-safe push
+    const hbStallRunId = "agy-hb-stalled-01";
+    const hbStallDir = path.join(runsDir, hbStallRunId);
+    fs.mkdirSync(hbStallDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hbStallDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: hbStallRunId,
+        pid: process.pid,
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(hbStallDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 12,
+        ts: new Date(tNow - 8 * 60_000).toISOString(),
+        elapsed_s: 1920,
+        kind: "heartbeat",
+        line: "[agy 32:00] heartbeat elapsed=1920s steps=20 tools=10 active=idle last_event=120s ago",
+        steps: 20,
+        tool_steps: 10,
+        active: null,
+        since_last_event_s: 120,
+      }) + "\n",
+    );
+    const hbStallDetail: SessionDetail = {
+      ...waitingAgyDetail,
+      resource: "ahp-session:/bg-agy-hbstall",
+      backgroundWork: [
+        {
+          id: "shell:hb-1",
+          kind: "shell",
+          label: "Hung wrapper",
+          command: `python agy-runner.py run --run-id ${hbStallRunId}`,
+          startedAt: new Date(tNow - 40 * 60_000).toISOString(),
+          shellId: "hb-1",
+          attachment: "attached",
+        },
+      ],
+    };
+    const hHbStall = evaluateDetailHealth(hbStallDetail, { nowMs: tNow });
+    assert.equal(hHbStall.state, "stalled");
+    assert.equal(hHbStall.reasonCode, "agy_stalled");
+    assert.match(hHbStall.detail || "", /心跳/);
+
+    const idleStallRunId = "agy-idle-stalled-01";
+    const idleStallDir = path.join(runsDir, idleStallRunId);
+    fs.mkdirSync(idleStallDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(idleStallDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: idleStallRunId,
+        pid: process.pid,
+        started_at: new Date(tNow - 45 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(idleStallDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 44,
+        ts: new Date(tNow - 20_000).toISOString(),
+        elapsed_s: 2680,
+        kind: "heartbeat",
+        line: "[agy 44:40] heartbeat elapsed=2680s steps=10 tools=4 active=idle last_event=1900s ago",
+        steps: 10,
+        tool_steps: 4,
+        active: null,
+        since_last_event_s: 1900,
+      }) + "\n",
+    );
+    const idleStallChat: SessionDetail = {
+      ...waitingAgyDetail,
+      resource: "ahp-session:/bg-agy-idlestall",
+      backgroundWork: [
+        {
+          id: "shell:idle-1",
+          kind: "shell",
+          label: "Idle agy",
+          command: `python agy-runner.py run --run-id ${idleStallRunId}`,
+          startedAt: new Date(tNow - 45 * 60_000).toISOString(),
+          shellId: "idle-1",
+          attachment: "attached",
+        },
+      ],
+    };
+    const hIdleAgy = evaluateDetailHealth(idleStallChat, { nowMs: tNow });
+    assert.equal(hIdleAgy.state, "stalled");
+    assert.equal(hIdleAgy.reasonCode, "agy_stalled");
+
+    // 7. Genuine silent turn stall (turn running, NO backgroundWork, NO active server tool, NO live agy run, idle > 5m) -> STILL alerts stalled!
+    const realSilentStall: SessionDetail = {
+      ...waitingAgyDetail,
+      resource: "ahp-session:/real-silent-stall",
+      backgroundWork: [],
+      turns: [
+        {
+          ...waitingAgyDetail.turns[0],
+          toolCalls: [],
+          assistantParts: [],
+          finalAssistantText: "",
+          state: "running",
+        },
+      ],
+    };
+    const hRealStall = evaluateDetailHealth(realSilentStall, {
+      nowMs: tNow,
+      lastProgressMs: tNow - 10 * 60_000,
+      agyRuns: [],
+    });
+    assert.equal(hRealStall.state, "stalled");
+    assert.equal(hRealStall.reasonCode, "silent_stall");
+
+    // 8. End-to-end mock AHP list watch + list RPC + watchdog with chatState.backgroundWork -> neutral delegated_running (zero false yellow stall)
+    const pipeName =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-bgwork-test-${crypto.randomUUID()}`
+        : path.join(tmpAgy, "bgwork.sock");
+    const bgSessionUri = "ahp-session:/live-bg-ahp";
+    const bgChatUri = "ahp-chat:/live-bg-ahp-c1";
+    const bgToken = "bg-tok-1";
+    const server = createMockAhpServer(bgToken, (api) => {
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: bgSessionUri,
+                    defaultChat: bgChatUri,
+                    title: "Live BG Work AHP",
+                    provider: "copilotcli",
+                    status: SessionStatus.InProgress | SessionStatus.IsRead,
+                    workingDirectories: ["file:///c%3A/work/unrelated-folder"],
+                    chats: [{ resource: bgChatUri, title: "Live BG Work AHP", status: SessionStatus.InProgress }],
+                    modifiedAt: "2026-11-28T10:06:44.873Z",
+                    createdAt: "2026-11-28T04:02:16.930Z",
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.channel || "");
+          if (ch.startsWith("ahp-session:")) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      title: "Live BG Work AHP",
+                      status: SessionStatus.InProgress | SessionStatus.IsRead,
+                      defaultChat: bgChatUri,
+                      chats: [{ resource: bgChatUri, title: "Live BG Work AHP", status: SessionStatus.InProgress }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      modifiedAt: "2026-11-28T10:06:44.873Z",
+                      backgroundWork: [
+                        {
+                          kind: "shell",
+                          id: "shell:agy-emu-runner",
+                          label: "Start Gemini Pro investigation",
+                          command: `$runId = '${liveRunId}'; & python agy-runner.py run --run-id $runId`,
+                          startedAt: new Date(tStart).toISOString(),
+                          _meta: { "vscode.copilot.shellId": "agy-emu-runner", "vscode.copilot.shellAttachment": "attached" },
+                        },
+                      ],
+                      turns: [],
+                      activeTurn: {
+                        id: "t-ahp-bg",
+                        startedAt: "2026-11-28T10:06:44.873Z",
+                        message: { text: "@Gemini Pro" },
+                        responseParts: [
+                          { kind: "markdown", content: "已启动后台任务。" },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+    const epDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-bgwork-ep-"));
+    fs.writeFileSync(
+      path.join(epDir, "editor.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "bg-inst-1",
+        protocolVersion: "1.2.0",
+        connectionToken: bgToken,
+        endpoint: { type: "socket", path: pipeName },
+      }),
+    );
+    await new Promise<void>((resolve) => server.listen(pipeName, resolve));
+    try {
+      const watchEvents: SessionsWatchEvent[] = [];
+      const ac = new AbortController();
+      const watchPromise = handleSessionsWatch(
+        { nonce: 0 },
+        {
+          paseo: {} as never,
+          push: async (ev) => {
+            watchEvents.push(ev);
+            if (ev.type === "snapshot") ac.abort();
+          },
+          signal: ac.signal,
+        },
+        { endpointOptions: { entriesDir: epDir }, now: () => tNow },
+      );
+      await watchPromise;
+      const snap = watchEvents.find((e) => e.type === "snapshot");
+      assert.ok(snap && snap.type === "snapshot");
+      const item = snap.sessions.find((s) => s.resource === bgSessionUri);
+      assert.ok(item);
+      assert.equal(item.health?.state, "delegated_running", "list watch probe must classify attached agy backgroundWork as delegated_running, NOT stalled");
+      assert.equal(item.health?.agyRun?.runId, liveRunId);
+
+      const wd = await runOneShotWatchdogCheck(bgSessionUri, bgChatUri, { entriesDir: epDir }, { nowMs: tNow });
+      assert.equal(wd.health.state, "delegated_running");
+      assert.equal(wd.pushed, false);
+      assert.ok(typeof wd.nextDelayMs === "number" && wd.nextDelayMs >= 5_000);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(epDir, { recursive: true, force: true });
+    }
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("handleGetAgyRunProgress (vsc.agy.progress) returns bounded read-only progress, completed summary/warnings, and rejects path traversal", async () => {
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-prog-rpc-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const secretFile = path.join(tmpAgy, "secret.txt");
+  fs.writeFileSync(secretFile, "DO_NOT_READ");
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tNow = Date.parse("2026-11-28T13:00:00.000Z");
+
+    // 1. Live run with says/cmd/consecutive heartbeats -> collapsed & truncated entries
+    const runId = "bridge-20260115-stallprog";
+    const runDir = path.join(runsDir, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: runId,
+        pid: process.pid,
+        cwd: "C:\\work\\demo-app",
+        origin_cwd: "C:\\work\\config-sync",
+        started_at: new Date(tNow - 180_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: new Date(tNow - 170_000).toISOString(), elapsed_s: 10, kind: "says", line: "[agy 00:10] says: " + "长文本说明".repeat(50) }),
+        JSON.stringify({ seq: 2, ts: new Date(tNow - 120_000).toISOString(), elapsed_s: 60, kind: "cmd_start", line: "[agy 01:00] cmd start: npm test" }),
+        JSON.stringify({ seq: 3, ts: new Date(tNow - 90_000).toISOString(), elapsed_s: 90, kind: "cmd_done", line: "[agy 01:30] cmd ok (0): npm test" }),
+        JSON.stringify({ seq: 4, ts: new Date(tNow - 60_000).toISOString(), elapsed_s: 120, kind: "heartbeat", line: "[agy 02:00] heartbeat elapsed=120s steps=12 tools=5", steps: 12, tool_steps: 5, since_last_event_s: 30 }),
+        JSON.stringify({ seq: 5, ts: new Date(tNow - 10_000).toISOString(), elapsed_s: 170, kind: "heartbeat", line: "[agy 02:50] heartbeat elapsed=170s steps=18 tools=9 active=edit_file", steps: 18, tool_steps: 9, active: "edit_file", active_detail: "health-monitor.ts", since_last_event_s: 20 }),
+      ].join("\n") + "\n",
+    );
+
+    const liveRes = await handleGetAgyRunProgress({ runId, maxEntries: 4 }, { nowMs: tNow });
+    assert.equal(liveRes.found, true);
+    assert.ok(liveRes.run);
+    assert.equal(liveRes.run.runId, runId);
+    assert.equal(liveRes.run.alive, true);
+    assert.equal(liveRes.run.healthState, "running");
+    assert.equal(liveRes.run.model, "gemini-2.5-pro");
+    assert.equal(liveRes.run.steps, 18);
+    assert.equal(liveRes.run.toolSteps, 9);
+    assert.equal(liveRes.run.activeActivity, "edit_file: health-monitor.ts");
+    assert.equal(liveRes.run.entries.length, 4);
+    assert.ok(liveRes.run.entries[0].summary.length <= 160, "entries must be truncated");
+    assert.equal(liveRes.run.entries.filter((e) => e.kind === "heartbeat").length, 1, "consecutive heartbeats must collapse");
+
+    // 2. Completed run with summary.json status & warnings (both object and string warnings)
+    const doneId = "agy-done-warn-01";
+    const doneDir = path.join(runsDir, doneId);
+    fs.mkdirSync(doneDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(doneDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: doneId,
+        pid: 999999,
+        started_at: new Date(tNow - 600_000).toISOString(),
+        finished_at: new Date(tNow - 60_000).toISOString(),
+        status: "ok_with_warning",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(doneDir, "summary.json"),
+      JSON.stringify({
+        status: "ok_with_warning",
+        model: "gemini-2.5-pro",
+        duration_s: 540.2,
+        tool_steps: 42,
+        finished_reason: "completed",
+        changes: { counts: { added: 1, modified: 3, deleted: 0 } },
+        warnings: [
+          { code: "SUBAGENT_ACTIONS_UNLISTED", message: "2 worker actions" },
+          "UNRECOGNIZED_STREAM_EVENTS",
+        ],
+      }),
+    );
+    const doneRes = await handleGetAgyRunProgress({ runId: doneId }, { nowMs: tNow });
+    assert.equal(doneRes.found, true);
+    assert.equal(doneRes.run?.alive, false);
+    assert.equal(doneRes.run?.healthState, "warning");
+    assert.equal(doneRes.run?.status, "ok_with_warning");
+    assert.equal(doneRes.run?.changesSummary, "+1 ~3 -0");
+    assert.deepEqual(doneRes.run?.warnings, [
+      "SUBAGENT_ACTIONS_UNLISTED: 2 worker actions",
+      "UNRECOGNIZED_STREAM_EVENTS",
+    ]);
+
+    // 3. Nonexistent valid run ID returns found: false without throwing
+    const missingRes = await handleGetAgyRunProgress({ runId: "valid-nonexistent-run-99" }, { nowMs: tNow });
+    assert.equal(missingRes.found, false);
+    assert.equal(missingRes.run, null);
+
+    // 4. Path traversal & malformed IDs MUST be rejected unconditionally
+    const maliciousIds = [
+      "..",
+      ".",
+      "../secret.txt",
+      "..\\secret.txt",
+      "a/b",
+      "a\\b",
+      "foo..bar",
+      "C:\\Windows\\System32",
+      "run:evil",
+      ".hidden",
+      " ok ",
+      "a".repeat(90),
+    ];
+    for (const badId of maliciousIds) {
+      assert.equal(isValidAgyRunId(badId), false, `expected invalid runId: ${badId}`);
+      assert.equal(resolveSafeAgyRunDir(badId, runsDir), null, `expected null safe dir for: ${badId}`);
+      await assert.rejects(
+        () => handleGetAgyRunProgress({ runId: badId }, { nowMs: tNow }),
+        (err: unknown) => err instanceof BridgeError && err.code === "INVALID_RUN_ID",
+        `handleGetAgyRunProgress must reject traversal runId: ${badId}`,
+      );
+    }
+
+    // Also verify readAgyRunProgressById rejects traversal directly
+    assert.equal(readAgyRunProgressById("../secret.txt", { runsDir }), null);
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Acceptance High 1 regression: weak matching never attaches live agy runs to idle/input/error sessions, rejects runs started after session ended, drops nearUpdate, and excludes exact-claimed runs", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-high1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tStart = Date.parse("2026-11-28T10:15:37.000Z");
+    const tNow = Date.parse("2026-11-28T12:56:05.000Z");
+    const liveRunId = "agy-high1-live-01";
+    const liveDir = path.join(runsDir, liveRunId);
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(liveDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: liveRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\target-repo",
+        origin_cwd: "C:\\work\\shared-ws",
+        started_at: new Date(tStart).toISOString(),
+        finished_at: null,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(liveDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 50,
+        ts: new Date(tNow - 15_000).toISOString(),
+        elapsed_s: 9613,
+        kind: "heartbeat",
+        line: "[agy 160:13] heartbeat elapsed=9613s steps=50 tools=25 active=run_command last_event=15s ago",
+        steps: 50,
+        tool_steps: 25,
+        active: "run_command",
+        since_last_event_s: 15,
+      }) + "\n",
+    );
+
+    const baseSummary = {
+      defaultChat: null,
+      provider: "copilotcli",
+      folder: "C:\\work\\shared-ws",
+      folderName: "shared-ws",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: "claude-opus-4.6",
+      external: false,
+    };
+
+    // 1a. Session finished 10m BEFORE new run started -> must NOT be delegated_running or attach liveRunId
+    const hIdleBeforeStart = evaluateSummaryHealth(
+      {
+        ...baseSummary,
+        resource: "ahp-session:/h1-idle-before",
+        title: "Idle Before New Run",
+        status: SessionStatus.Idle,
+        statusKey: "idle",
+        statusLabel: "idle",
+        active: false,
+        createdAt: "2026-11-28T09:30:00Z",
+        modifiedAt: "2026-11-28T10:05:00Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hIdleBeforeStart, null, "idle session ended before run started must not weakly adopt live run");
+
+    // 1b. Recently idle unrelated Q&A near advancing heartbeat updatedMs -> must NOT be hijacked (nearUpdate removed)
+    const hIdleNearUpdate = evaluateSummaryHealth(
+      {
+        ...baseSummary,
+        resource: "ahp-session:/h1-idle-near-hb",
+        title: "Recently Idle Q&A",
+        status: SessionStatus.Idle,
+        statusKey: "idle",
+        statusLabel: "idle",
+        active: false,
+        createdAt: "2026-11-28T12:46:00Z",
+        modifiedAt: "2026-11-28T12:48:00Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hIdleNearUpdate, null, "recently idle session must not be hijacked by advancing heartbeat updatedMs");
+
+    // 1c. Yesterday's waiting-for-input session -> must NOT be marked delegated_running
+    const hOldInput = evaluateSummaryHealth(
+      {
+        ...baseSummary,
+        resource: "ahp-session:/h1-old-input",
+        title: "Old Input Session",
+        status: SessionStatus.InputNeeded,
+        statusKey: "input",
+        statusLabel: "needs input",
+        active: false,
+        createdAt: "2026-11-27T08:00:00Z",
+        modifiedAt: "2026-11-27T08:05:00Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hOldInput, null, "input session must never be weakly marked delegated_running");
+
+    // 1d. Error session -> stays interrupted, never weakly attaches liveRunId
+    const hError = evaluateSummaryHealth(
+      {
+        ...baseSummary,
+        resource: "ahp-session:/h1-error",
+        title: "Errored Session",
+        status: SessionStatus.Error,
+        statusKey: "error",
+        statusLabel: "error",
+        active: false,
+        createdAt: "2026-11-28T10:00:00Z",
+        modifiedAt: "2026-11-28T10:20:00Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hError?.state, "interrupted");
+    assert.equal(hError?.agyRun, null, "error session must not weakly attach live run");
+
+    // 1e. Idle detail view also must NOT mark delegated_running or attach liveRunId weakly
+    const hIdleDetail = evaluateDetailHealth(
+      {
+        resource: "ahp-session:/h1-idle-detail",
+        chatUri: "ahp-chat:/h1-idle-detail-c1",
+        defaultChat: "ahp-chat:/h1-idle-detail-c1",
+        title: "Idle Detail",
+        provider: "copilotcli",
+        status: SessionStatus.Idle,
+        statusKey: "idle",
+        statusLabel: "idle",
+        folder: "C:\\work\\shared-ws",
+        folderName: "shared-ws",
+        workspaceless: false,
+        model: "claude-opus-4.6",
+        createdAt: "2026-11-28T09:30:00Z",
+        modifiedAt: "2026-11-28T10:05:00Z",
+        chats: [],
+        inputNeeded: [],
+        pendingMessages: [],
+        turns: [
+          {
+            id: "t-idle-1",
+            turnNumber: 1,
+            startedAt: "2026-11-28T10:00:00Z",
+            userText: "hi",
+            model: "claude-opus-4.6",
+            toolCalls: [],
+            assistantParts: ["hello"],
+            finalAssistantText: "hello",
+            inputRequests: [],
+            errors: [],
+            state: "complete",
+          },
+        ],
+        totalTurns: 1,
+        turnOffset: 0,
+        source: "ahp",
+        activity: null,
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hIdleDetail.state, "healthy");
+    assert.equal(hIdleDetail.agyRun, null);
+
+    // 1f. Once Session A exact-claims liveRunId, Session B (running in same folder) must NOT weakly steal liveRunId
+    const ownerDetail: SessionDetail = {
+      resource: "ahp-session:/h1-owner",
+      chatUri: "ahp-chat:/h1-owner-c1",
+      defaultChat: "ahp-chat:/h1-owner-c1",
+      title: "Owner Running Session",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\shared-ws",
+      folderName: "shared-ws",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: "2026-11-28T10:00:00Z",
+      modifiedAt: "2026-11-28T10:15:00Z",
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:owner",
+          kind: "shell",
+          label: "Owner agy run",
+          command: `python agy-runner.py run --run-id ${liveRunId}`,
+          startedAt: new Date(tStart).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-owner-1",
+          turnNumber: 1,
+          startedAt: "2026-11-28T10:15:00Z",
+          userText: "@Gemini work",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [liveRunId],
+          assistantParts: ["started"],
+          finalAssistantText: "started",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+    const hOwner = evaluateDetailHealth(ownerDetail, { nowMs: tNow });
+    assert.equal(hOwner.state, "delegated_running");
+    assert.equal(hOwner.agyRun?.matchConfidence, "exact");
+    assert.equal(hOwner.agyRun?.runId, liveRunId);
+
+    const hBystanderSum = evaluateSummaryHealth(
+      {
+        ...baseSummary,
+        resource: "ahp-session:/h1-bystander",
+        title: "Bystander Running Session",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        createdAt: "2026-11-28T12:50:00Z",
+        modifiedAt: "2026-11-28T12:55:30Z",
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(
+      hBystanderSum?.agyRun?.runId ?? null,
+      null,
+      "runId already exact-claimed by another session must not weakly attach to bystander running session",
+    );
+
+    // 1g. End-to-end handleSessionsWatch list reconciliation with cold cache:
+    //     Owner + Bystander (both running in C:\work\shared-ws) + Idle session ->
+    //     after probing, Owner gets exact delegated_running while Bystander & Idle do NOT weakly steal liveRunId!
+    clearHealthMonitorState();
+    const epDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-h1-list-ep-"));
+    const pipeName =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-h1-list-${crypto.randomUUID()}`
+        : path.join(epDir, "h1-list.sock");
+    const h1Token = "h1-list-tok";
+    const ownerUri = "ahp-session:/h1-list-owner";
+    const ownerChat = "ahp-chat:/h1-list-owner-c1";
+    const bystanderUri = "ahp-session:/h1-list-bystander";
+    const bystanderChat = "ahp-chat:/h1-list-bystander-c1";
+    const idleUri = "ahp-session:/h1-list-idle";
+    const idleChat = "ahp-chat:/h1-list-idle-c1";
+    fs.writeFileSync(
+      path.join(epDir, "editor.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "h1-list-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: h1Token,
+        endpoint: { type: "socket", path: pipeName },
+      }),
+    );
+    const server = createMockAhpServer(h1Token, (api) => {
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: bystanderUri,
+                    defaultChat: bystanderChat,
+                    title: "Bystander First In List",
+                    provider: "copilotcli",
+                    status: SessionStatus.InProgress,
+                    workingDirectories: ["file:///c%3A/work/shared-ws"],
+                    chats: [{ resource: bystanderChat, title: "Bystander", status: SessionStatus.InProgress }],
+                    modifiedAt: new Date(tNow - 30_000).toISOString(),
+                    createdAt: new Date(tNow - 60_000).toISOString(),
+                  },
+                  {
+                    resource: ownerUri,
+                    defaultChat: ownerChat,
+                    title: "Owner Second In List",
+                    provider: "copilotcli",
+                    status: SessionStatus.InProgress,
+                    workingDirectories: ["file:///c%3A/work/shared-ws"],
+                    chats: [{ resource: ownerChat, title: "Owner", status: SessionStatus.InProgress }],
+                    modifiedAt: new Date(tStart).toISOString(),
+                    createdAt: new Date(tStart - 60_000).toISOString(),
+                  },
+                  {
+                    resource: idleUri,
+                    defaultChat: idleChat,
+                    title: "Idle Same Folder",
+                    provider: "copilotcli",
+                    status: SessionStatus.Idle,
+                    workingDirectories: ["file:///c%3A/work/shared-ws"],
+                    chats: [{ resource: idleChat, title: "Idle", status: SessionStatus.Idle }],
+                    modifiedAt: "2026-11-28T10:05:00Z",
+                    createdAt: "2026-11-28T09:30:00Z",
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.channel || "");
+          if (ch === ownerChat) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      modifiedAt: new Date(tStart).toISOString(),
+                      backgroundWork: [
+                        {
+                          kind: "shell",
+                          id: "shell:owner-live",
+                          label: "Owner agy run",
+                          command: `python agy-runner.py run --run-id ${liveRunId}`,
+                          startedAt: new Date(tStart).toISOString(),
+                        },
+                      ],
+                      turns: [],
+                      activeTurn: {
+                        id: "t-owner-live",
+                        startedAt: new Date(tStart).toISOString(),
+                        message: { text: "@Gemini work" },
+                        responseParts: [{ kind: "markdown", content: "已启动。" }],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: ch,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      modifiedAt: new Date(tNow - 30_000).toISOString(),
+                      backgroundWork: [],
+                      turns: [],
+                      activeTurn: {
+                        id: "t-bystander-1",
+                        startedAt: new Date(tNow - 30_000).toISOString(),
+                        message: { text: "Normal coding" },
+                        responseParts: [],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+    await new Promise<void>((resolve) => server.listen(pipeName, resolve));
+    try {
+      const watchEvents: SessionsWatchEvent[] = [];
+      const ac = new AbortController();
+      const wp = handleSessionsWatch(
+        { nonce: 0 },
+        {
+          paseo: {} as never,
+          push: async (ev) => {
+            watchEvents.push(ev);
+            if (ev.type === "snapshot") ac.abort();
+          },
+          signal: ac.signal,
+        },
+        { endpointOptions: { entriesDir: epDir }, now: () => tNow },
+      );
+      await wp;
+      const snap = watchEvents.find((e) => e.type === "snapshot");
+      assert.ok(snap && snap.type === "snapshot");
+      const ownerRow = snap.sessions.find((s) => s.resource === ownerUri);
+      const bystanderRow = snap.sessions.find((s) => s.resource === bystanderUri);
+      const idleRow = snap.sessions.find((s) => s.resource === idleUri);
+      assert.equal(ownerRow?.health?.state, "delegated_running");
+      assert.equal(ownerRow?.health?.agyRun?.matchConfidence, "exact");
+      assert.equal(ownerRow?.health?.agyRun?.runId, liveRunId);
+      assert.equal(
+        bystanderRow?.health?.agyRun?.runId ?? null,
+        null,
+        "bystander listed BEFORE owner must have weak liveRunId stripped after reconciliation",
+      );
+      assert.equal(idleRow?.health ?? null, null, "idle same-folder session must stay unattached");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(epDir, { recursive: true, force: true });
+    }
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Acceptance High 2 regression: agy_finished_chat_stalled triggers uniformly for complete turns and tool_input/turn_text exact runs while respecting grace window", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-high2-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    const tNow = Date.parse("2026-11-28T12:56:05.000Z");
+    const tFinOld = tNow - 25 * 60_000;
+    const finOldId = "agy-h2-finished-25m";
+    const finOldDir = path.join(runsDir, finOldId);
+    fs.mkdirSync(finOldDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(finOldDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: finOldId,
+        pid: 9999992,
+        started_at: new Date(tFinOld - 10 * 60_000).toISOString(),
+        finished_at: new Date(tFinOld).toISOString(),
+        status: "ok",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(finOldDir, "summary.json"),
+      JSON.stringify({ status: "ok", duration_s: 600, warnings: [] }),
+    );
+
+    const tFinRecent = tNow - 60_000;
+    const finRecentId = "agy-h2-finished-1m";
+    const finRecentDir = path.join(runsDir, finRecentId);
+    fs.mkdirSync(finRecentDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(finRecentDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: finRecentId,
+        pid: 9999993,
+        started_at: new Date(tFinRecent - 5 * 60_000).toISOString(),
+        finished_at: new Date(tFinRecent).toISOString(),
+        status: "ok",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(finRecentDir, "summary.json"),
+      JSON.stringify({ status: "ok", duration_s: 300, warnings: [] }),
+    );
+
+    const makeDetail = (overrides: Partial<SessionDetail>): SessionDetail => ({
+      resource: "ahp-session:/h2-base",
+      chatUri: "ahp-chat:/h2-base-c1",
+      defaultChat: "ahp-chat:/h2-base-c1",
+      title: "High 2 Chat",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\repo",
+      folderName: "repo",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: "2026-11-28T10:00:00Z",
+      modifiedAt: "2026-11-28T10:06:44Z",
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [],
+      turns: [
+        {
+          id: "t-h2-1",
+          turnNumber: 1,
+          startedAt: "2026-11-28T10:06:44Z",
+          userText: "@Gemini check",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [finOldId],
+          assistantParts: ["已启动后台任务。"],
+          finalAssistantText: "已启动后台任务。",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+      ...overrides,
+    });
+
+    // 1. lastTurn.state="complete" + backgroundWork attached + finished 25m ago -> agy_finished_chat_stalled + push
+    const d1 = makeDetail({
+      resource: "ahp-session:/h2-complete-bg",
+      backgroundWork: [
+        {
+          id: "shell:h2-1",
+          kind: "shell",
+          label: "Run Gemini",
+          command: `python agy-runner.py run --run-id ${finOldId}`,
+          startedAt: new Date(tFinOld - 10 * 60_000).toISOString(),
+        },
+      ],
+    });
+    const h1 = evaluateDetailHealth(d1, { nowMs: tNow });
+    assert.equal(h1.state, "stalled");
+    assert.equal(h1.reasonCode, "agy_finished_chat_stalled");
+    const p1 = await notifyHealthTransitionWithDiagnostic(d1, h1, { source: "watchdog", nowMs: tNow });
+    assert.equal(p1.pushed, true);
+    assert.equal(pushed.length, 1);
+    assert.match(pushed[0].state, /委派任务已完成但对话未继续/);
+
+    // 2. lastTurn.state="complete" + NO backgroundWork + statusKey="running" + runId from tool_input -> agy_finished_chat_stalled
+    clearHealthMonitorState();
+    const d2 = makeDetail({
+      resource: "ahp-session:/h2-complete-nobg",
+      backgroundWork: [],
+    });
+    const h2 = evaluateDetailHealth(d2, { nowMs: tNow });
+    assert.equal(h2.state, "stalled");
+    assert.equal(h2.reasonCode, "agy_finished_chat_stalled");
+
+    // 3. lastTurn.state="running" + backgroundWork WITHOUT --run-id (runId from tool_input/turn_text) -> agy_finished_chat_stalled
+    clearHealthMonitorState();
+    const d3 = makeDetail({
+      resource: "ahp-session:/h2-running-toolinput",
+      backgroundWork: [
+        {
+          id: "shell:h2-no-flag",
+          kind: "shell",
+          label: "Run Gemini without --run-id",
+          command: "python agy-runner.py run --brief-file task.md",
+          startedAt: new Date(tFinOld - 10 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          ...makeDetail({}).turns[0],
+          state: "running",
+          agyRunIds: [],
+          assistantParts: [`已启动运行 ID: ${finOldId}`],
+          finalAssistantText: `已启动运行 ID: ${finOldId}`,
+        },
+      ],
+    });
+    const h3 = evaluateDetailHealth(d3, { nowMs: tNow });
+    assert.equal(h3.state, "stalled");
+    assert.equal(h3.reasonCode, "agy_finished_chat_stalled");
+
+    // 4. Finished only 1m ago (< stallMs) -> neutral background_waiting, NOT stalled yet
+    const d4 = makeDetail({
+      resource: "ahp-session:/h2-grace-1m",
+      backgroundWork: [
+        {
+          id: "shell:h2-grace",
+          kind: "shell",
+          label: "Recent Gemini",
+          command: `python agy-runner.py run --run-id ${finRecentId}`,
+          startedAt: new Date(tFinRecent - 5 * 60_000).toISOString(),
+        },
+      ],
+      turns: [{ ...makeDetail({}).turns[0], agyRunIds: [finRecentId] }],
+    });
+    const h4 = evaluateDetailHealth(d4, { nowMs: tNow });
+    assert.equal(h4.state, "background_waiting");
+
+    // 5. Multi-run in same turn: earlier tool_input run finished 25m ago, then a newer backgroundWork shell
+    //    launched a new live agy run (without --run-id) in the same folder -> matches the NEW live run, not the old finished one!
+    const liveFollowupId = "20260115-124000-dd44ee";
+    const liveFollowupDir = path.join(runsDir, liveFollowupId);
+    fs.mkdirSync(liveFollowupDir, { recursive: true });
+    const tNewBg = tFinOld + 60_000;
+    fs.writeFileSync(
+      path.join(liveFollowupDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: liveFollowupId,
+        pid: process.pid,
+        cwd: "C:\\work\\repo",
+        origin_cwd: "C:\\work\\repo",
+        started_at: new Date(tNewBg).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(liveFollowupDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 5,
+        ts: new Date(tNow - 10_000).toISOString(),
+        elapsed_s: 1400,
+        kind: "heartbeat",
+        line: "[agy 23:20] heartbeat elapsed=1400s steps=20 tools=10 active=run_command last_event=10s ago",
+        steps: 20,
+        tool_steps: 10,
+        active: "run_command",
+        since_last_event_s: 10,
+      }) + "\n",
+    );
+    const d5 = makeDetail({
+      resource: "ahp-session:/h2-multi-run-same-turn",
+      backgroundWork: [
+        {
+          id: "shell:newer-agy",
+          kind: "shell",
+          label: "Second Gemini run without --run-id",
+          command: "python agy-runner.py run --cwd C:\\work\\repo --brief-file next.md",
+          startedAt: new Date(tNewBg).toISOString(),
+        },
+      ],
+      turns: [{ ...makeDetail({}).turns[0], state: "running", agyRunIds: [finOldId] }],
+    });
+    clearHealthMonitorState();
+    const h5 = evaluateDetailHealth(d5, { nowMs: tNow });
+    assert.equal(h5.state, "delegated_running");
+    assert.equal(h5.agyRun?.runId, liveFollowupId);
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("Acceptance Medium 1 + Low 1 regression: all agy-runner.py failure statuses/progress kinds, warning non-refresh, thinking/responding idle stall, maxEntries=1 cap, and >2MiB JSON rejection", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-med1-low1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tNow = Date.parse("2026-11-28T13:00:00.000Z");
+
+    // 1. All 7 newly audited agy-runner.py failure statuses + arbitrary unknown non-ok terminal status -> healthState="failed" with summary.detail (even with warnings!)
+    const failStatuses = [
+      "stream_error",
+      "network_error",
+      "auth_required",
+      "blocked",
+      "no_output",
+      "xhigh_rejected",
+      "unsupported_slash_command",
+      "quota_exceeded_future",
+    ];
+    for (const st of failStatuses) {
+      const fid = `agy-fail-${st.replace(/_/g, "-")}`;
+      const fdir = path.join(runsDir, fid);
+      fs.mkdirSync(fdir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fdir, "summary.json"),
+        JSON.stringify({
+          status: st,
+          detail: `Detailed reason for ${st}`,
+          duration_s: 12,
+          warnings: st === "network_error" ? [{ code: "PROXY_FALLBACK", reason: "proxy 407" }] : [],
+        }),
+      );
+      const prog = await handleGetAgyRunProgress({ runId: fid }, { nowMs: tNow, runsDir });
+      assert.equal(prog.found, true);
+      assert.equal(prog.run?.healthState, "failed", `${st} must map to healthState="failed"`);
+      assert.equal(prog.run?.errorMessage, `Detailed reason for ${st}`, `${st} must preserve summary.detail`);
+    }
+
+    // 2. Real agy-runner.py kind="warning" (IDLE_CHECK_UNVERIFIED & other warnings) never refreshes lastActivitySecondsAgo,
+    //    and all real progress kinds (step_error, subagent_*, workflow_*, swarm_*, tool_done, command_result, timeout, warning) are preserved
+    const warnRunId = "agy-real-kinds-warn-01";
+    const warnDir = path.join(runsDir, warnRunId);
+    fs.mkdirSync(warnDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(warnDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: warnRunId,
+        pid: process.pid,
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(warnDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: new Date(tNow - 40 * 60_000).toISOString(), elapsed_s: 0, kind: "start", line: "[agy 00:00] start" }),
+        JSON.stringify({ seq: 2, ts: new Date(tNow - 39 * 60_000).toISOString(), elapsed_s: 60, kind: "step_error", line: "[agy 01:00] step error: transient tool failure" }),
+        JSON.stringify({ seq: 3, ts: new Date(tNow - 38 * 60_000).toISOString(), elapsed_s: 120, kind: "subagent_start", line: "[agy 02:00] subagent start: research" }),
+        JSON.stringify({ seq: 4, ts: new Date(tNow - 37 * 60_000).toISOString(), elapsed_s: 180, kind: "subagent_finish", line: "[agy 03:00] subagent done: research" }),
+        JSON.stringify({ seq: 5, ts: new Date(tNow - 36 * 60_000).toISOString(), elapsed_s: 240, kind: "workflow_start", line: "[agy 04:00] workflow start: audit" }),
+        JSON.stringify({ seq: 6, ts: new Date(tNow - 36 * 60_000).toISOString(), elapsed_s: 250, kind: "swarm_start", line: "[agy 04:10] swarm added worker-1" }),
+        JSON.stringify({ seq: 7, ts: new Date(tNow - 36 * 60_000).toISOString(), elapsed_s: 260, kind: "tool_done", line: "[agy 04:20] tool search_web done (12.0s)" }),
+        JSON.stringify({ seq: 8, ts: new Date(tNow - 35.5 * 60_000).toISOString(), elapsed_s: 270, kind: "command_result", line: "[agy 04:30] slash /usage completed" }),
+        JSON.stringify({
+          seq: 40,
+          ts: new Date(tNow - 30_000).toISOString(),
+          elapsed_s: 2370,
+          kind: "heartbeat",
+          line: "[agy 39:30] heartbeat elapsed=2370s steps=8 tools=3 active=thinking/responding (2100s) last_event=2100s ago",
+          steps: 8,
+          tool_steps: 3,
+          active: "thinking/responding",
+          active_for_s: 2100,
+          since_last_event_s: 2100,
+        }),
+        JSON.stringify({
+          seq: 41,
+          ts: new Date(tNow - 10_000).toISOString(),
+          elapsed_s: 2390,
+          kind: "warning",
+          line: "[agy 39:50] warning IDLE_CHECK_UNVERIFIED: idle threshold reached (2100.0s >= 1800.0s)",
+          code: "IDLE_CHECK_UNVERIFIED",
+          idle_s: 2100,
+        }),
+      ].join("\n") + "\n",
+    );
+    const warnProg = await handleGetAgyRunProgress({ runId: warnRunId, maxEntries: 12 }, { nowMs: tNow, runsDir });
+    assert.equal(warnProg.found, true);
+    assert.equal(warnProg.run?.healthState, "stalled", "IDLE_CHECK_UNVERIFIED warning must trigger stalled");
+    assert.ok(
+      (warnProg.run?.lastActivitySecondsAgo ?? 0) >= 2000,
+      `warning record must NOT refresh lastActivitySecondsAgo (got ${warnProg.run?.lastActivitySecondsAgo})`,
+    );
+    const kinds = new Set(warnProg.run?.entries.map((e) => e.kind));
+    for (const expectedKind of ["step_error", "subagent_start", "subagent_finish", "workflow_start", "swarm_start", "tool_done", "command_result", "warning"]) {
+      assert.ok(kinds.has(expectedKind), `entries must include real agy-runner.py kind="${expectedKind}"`);
+    }
+
+    // 3. thinking/responding without active_tools exceeding idle threshold (no IDLE_CHECK_UNVERIFIED warning) -> stalled!
+    const thinkIdleId = "agy-thinking-idle-stalled";
+    const thinkIdleDir = path.join(runsDir, thinkIdleId);
+    fs.mkdirSync(thinkIdleDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(thinkIdleDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: thinkIdleId,
+        pid: process.pid,
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(thinkIdleDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: new Date(tNow - 40 * 60_000).toISOString(), elapsed_s: 0, kind: "start", line: "[agy 00:00] start" }),
+        JSON.stringify({ seq: 2, ts: new Date(tNow - 38 * 60_000).toISOString(), elapsed_s: 120, kind: "says", line: "[agy 02:00] says: thinking" }),
+        JSON.stringify({
+          seq: 35,
+          ts: new Date(tNow - 20_000).toISOString(),
+          elapsed_s: 2380,
+          kind: "heartbeat",
+          line: "[agy 39:40] heartbeat elapsed=2380s steps=2 tools=0 active=thinking/responding (1900s) last_event=1900s ago",
+          steps: 2,
+          tool_steps: 0,
+          active: "thinking/responding",
+          active_for_s: 1900,
+          since_last_event_s: 1900,
+        }),
+      ].join("\n") + "\n",
+    );
+    const thinkProg = await handleGetAgyRunProgress({ runId: thinkIdleId, maxEntries: 1 }, { nowMs: tNow, runsDir });
+    assert.equal(thinkProg.run?.healthState, "stalled", "thinking/responding idle >= 30m without active_tools must be stalled");
+    assert.equal(thinkProg.run?.entries.length, 1, "maxEntries=1 with trailing heartbeat must return strictly 1 entry");
+
+    // 4. Low 1: Oversized (> 2 MiB) run_meta.json / summary.json must be rejected safely
+    const hugeId = "agy-oversized-json-01";
+    const hugeDir = path.join(runsDir, hugeId);
+    fs.mkdirSync(hugeDir, { recursive: true });
+    const hugePayload = JSON.stringify({ status: "ok", detail: "X".repeat(2 * 1024 * 1024 + 4096) });
+    fs.writeFileSync(path.join(hugeDir, "summary.json"), hugePayload);
+    fs.writeFileSync(path.join(hugeDir, "run_meta.json"), hugePayload);
+    assert.equal(
+      readAgyRunStatusById(hugeId, { nowMs: tNow, runsDir }),
+      null,
+      "readJsonFileSafe must reject >2 MiB run_meta.json/summary.json",
+    );
+    const hugeRes = await handleGetAgyRunProgress({ runId: hugeId }, { nowMs: tNow, runsDir });
+    assert.equal(hugeRes.found, false);
+    assert.equal(hugeRes.run, null);
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Acceptance Medium 2a + Medium 3 regression: workspaceless --scratch UUID origin_cwd exact match & historical dead/stalled exact runs do not pollute new turns", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-med2-med3-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    const tNow = Date.parse("2026-11-28T13:30:00.000Z");
+
+    // 1. Medium 2a: Workspaceless --scratch session matches origin_cwd = ...\.copilot\chats\<sessionUuid>
+    const scratchUuid = "00000000-0000-4000-8000-0000000000aa";
+    const scratchRunId = "20260115-103000-aa11bb";
+    const scratchDir = path.join(runsDir, scratchRunId);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(scratchDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: scratchRunId,
+        pid: process.pid,
+        cwd: path.join(scratchDir, "workspace"),
+        origin_cwd: `D:\\MockHome\\.copilot\\chats\\${scratchUuid}`,
+        started_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(scratchDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 10,
+        ts: new Date(tNow - 15_000).toISOString(),
+        elapsed_s: 585,
+        kind: "heartbeat",
+        line: "[agy 09:45] heartbeat elapsed=585s steps=14 tools=6 active=search_web last_event=15s ago",
+        steps: 14,
+        tool_steps: 6,
+        active: "search_web",
+        since_last_event_s: 15,
+      }) + "\n",
+    );
+
+    const hScratchSum = evaluateSummaryHealth(
+      {
+        resource: `ahp-session:/${scratchUuid}`,
+        defaultChat: "ahp-chat:/scratch-c1",
+        title: "Workspaceless Scratch Chat",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "gpt-4.1",
+        external: false,
+        createdAt: new Date(tNow - 20 * 60_000).toISOString(),
+        modifiedAt: new Date(tNow - 10 * 60_000).toISOString(),
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hScratchSum?.state, "delegated_running");
+    assert.equal(hScratchSum?.agyRun?.runId, scratchRunId);
+    assert.equal(hScratchSum?.agyRun?.matchConfidence, "exact");
+    assert.equal(hScratchSum?.agyRun?.matchReason, "session_origin_cwd");
+
+    // Different workspaceless session must NOT match scratchUuid's run
+    const hOtherScratch = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/11111111-2222-3333-4444-555555555555",
+        defaultChat: null,
+        title: "Other Workspaceless Chat",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "gpt-4.1",
+        external: false,
+        createdAt: new Date(tNow - 15 * 60_000).toISOString(),
+        modifiedAt: new Date(tNow - 60_000).toISOString(),
+      },
+      { nowMs: tNow },
+    );
+    assert.equal(hOtherScratch?.agyRun ?? null, null, "unrelated workspaceless session must not adopt another UUID's scratch run");
+
+    // 2. Medium 3: Historical dead exact run in turns[-3] must NOT alert or push on a brand-new Turn #6
+    const tYesterday = tNow - 24 * 3600_000;
+    const oldDeadId = "agy-med3-old-dead";
+    const oldDeadDir = path.join(runsDir, oldDeadId);
+    fs.mkdirSync(oldDeadDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(oldDeadDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: oldDeadId,
+        pid: 9999994,
+        started_at: new Date(tYesterday).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(oldDeadDir, "progress.jsonl"),
+      JSON.stringify({ seq: 1, ts: new Date(tYesterday + 60_000).toISOString(), elapsed_s: 60, kind: "start", line: "[agy 01:00] start" }) + "\n",
+    );
+    fs.utimesSync(path.join(oldDeadDir, "progress.jsonl"), new Date(tYesterday + 60_000), new Date(tYesterday + 60_000));
+    fs.utimesSync(oldDeadDir, new Date(tYesterday + 60_000), new Date(tYesterday + 60_000));
+
+    const newTurnAfterOldDead: SessionDetail = {
+      resource: "ahp-session:/med3-new-turn",
+      chatUri: "ahp-chat:/med3-new-turn-c1",
+      defaultChat: "ahp-chat:/med3-new-turn-c1",
+      title: "New Turn After Old Dead",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\med3",
+      folderName: "med3",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: new Date(tYesterday).toISOString(),
+      modifiedAt: new Date(tNow - 2_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [],
+      turns: [
+        {
+          id: "t-4-yesterday",
+          turnNumber: 4,
+          startedAt: new Date(tYesterday).toISOString(),
+          userText: "@Gemini old",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [oldDeadId],
+          assistantParts: ["Started yesterday"],
+          finalAssistantText: "Started yesterday",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+        {
+          id: "t-5-thanks",
+          turnNumber: 5,
+          startedAt: new Date(tNow - 600_000).toISOString(),
+          userText: "Thanks",
+          model: "gpt-4.1",
+          toolCalls: [],
+          assistantParts: ["Done"],
+          finalAssistantText: "Done",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+        {
+          id: "t-6-brand-new",
+          turnNumber: 6,
+          startedAt: new Date(tNow - 2_000).toISOString(),
+          userText: "Check git status",
+          model: "gpt-4.1",
+          toolCalls: [],
+          assistantParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 6,
+      turnOffset: 3,
+      source: "ahp",
+      activity: null,
+    };
+    const hNewTurn = evaluateDetailHealth(newTurnAfterOldDead, {
+      nowMs: tNow,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hNewTurn.state, "healthy", "historical dead exact run in turns[-3] must not falsely flag brand-new Turn #6");
+    assert.notEqual(hNewTurn.reasonCode, "agy_process_dead");
+    const pNew = await notifyHealthTransitionWithDiagnostic(newTurnAfterOldDead, hNewTurn, { source: "watchdog", nowMs: tNow });
+    assert.equal(pNew.pushed, false);
+    assert.equal(pushed.length, 0);
+
+    // Also verify historical stalled run (still alive PID with heartbeat today, last real event yesterday) does NOT pollute Turn #6
+    const oldStalledId = "agy-med3-old-stalled";
+    const oldStalledDir = path.join(runsDir, oldStalledId);
+    fs.mkdirSync(oldStalledDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(oldStalledDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: oldStalledId,
+        pid: process.pid,
+        started_at: new Date(tYesterday).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(oldStalledDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 99,
+        ts: new Date(tNow - 20_000).toISOString(),
+        elapsed_s: 86380,
+        kind: "heartbeat",
+        line: "[agy 1439:40] heartbeat elapsed=86380s steps=2 tools=0 active=thinking/responding last_event=86000s ago",
+        steps: 2,
+        tool_steps: 0,
+        active: "thinking/responding",
+        since_last_event_s: 86000,
+      }) + "\n",
+    );
+    const newTurnAfterOldStalled: SessionDetail = {
+      ...newTurnAfterOldDead,
+      resource: "ahp-session:/med3-new-turn-stalled",
+      turns: [
+        { ...newTurnAfterOldDead.turns[0], agyRunIds: [oldStalledId] },
+        newTurnAfterOldDead.turns[1],
+        newTurnAfterOldDead.turns[2],
+      ],
+    };
+    const hNewAfterStalled = evaluateDetailHealth(newTurnAfterOldStalled, { nowMs: tNow });
+    assert.equal(hNewAfterStalled.state, "healthy", "historical stalled exact run must not falsely flag brand-new Turn #6");
+    assert.notEqual(hNewAfterStalled.reasonCode, "agy_stalled");
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Acceptance High 1 regression: backgroundWork referencing earlier finished run_id (in here-string or command) while launching new no-run-id agy-runner.py matches new live run and never false-stalls", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r2-high1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    // Synthetic multi-step chat b2000002 ("音频流缓冲超时排查"):
+    // Round 1 run 20260115-110000-cc22dd finished at 14:32:58Z;
+    // At 14:54:31Z a new async PowerShell shell writes a brief mentioning 20260115-110000-cc22dd
+    // and launches `python agy-runner.py run --brief-file ...` without --run-id, creating 20260115-114500-ee33ff.
+    const tOldStart = Date.parse("2026-11-28T14:08:35.000Z");
+    const tOldFinish = Date.parse("2026-11-28T14:32:58.000Z");
+    const tNewShellStart = Date.parse("2026-11-28T14:54:31.000Z");
+    const tNewRunStart = Date.parse("2026-11-28T14:54:32.000Z");
+    const tNow = Date.parse("2026-11-28T15:02:00.000Z");
+
+    const oldRunId = "20260115-110000-cc22dd";
+    const oldDir = path.join(runsDir, oldRunId);
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(oldDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: oldRunId,
+        pid: 9999911,
+        cwd: "C:\\work\\audio-client",
+        origin_cwd: "C:\\work\\audio-client",
+        started_at: new Date(tOldStart).toISOString(),
+        finished_at: new Date(tOldFinish).toISOString(),
+        status: "ok",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(oldDir, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: "C:\\work\\audio-client",
+        origin_cwd: "C:\\work\\audio-client",
+        started_at: new Date(tOldStart).toISOString(),
+        finished_at: new Date(tOldFinish).toISOString(),
+        duration_s: 1463,
+        warnings: [],
+      }),
+    );
+
+    const newRunId = "20260115-114500-ee33ff";
+    const newDir = path.join(runsDir, newRunId);
+    fs.mkdirSync(newDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(newDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: newRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\audio-client",
+        origin_cwd: "C:\\work\\audio-client",
+        started_at: new Date(tNewRunStart).toISOString(),
+        finished_at: null,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(newDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 27,
+        ts: new Date(tNow - 7_000).toISOString(),
+        elapsed_s: 441,
+        kind: "heartbeat",
+        line: "[agy 07:21] heartbeat elapsed=441s steps=27 tools=14 active=run_command last_event=7s ago",
+        steps: 27,
+        tool_steps: 14,
+        active: "run_command",
+        since_last_event_s: 7,
+      }) + "\n",
+    );
+
+    // Case 1a: Old run ID inside PowerShell here-string brief in backgroundWork.command
+    const hereStringCommand = [
+      "$brief = @'",
+      `上一轮实施 run：${oldRunId}，请读取 %LOCALAPPDATA%\\agy-run\\runs\\${oldRunId}\\response.md 独立验收`,
+      "'@",
+      "Set-Content -Encoding UTF8 -Path $f -Value $brief",
+      'python "$env:LOCALAPPDATA\\tools\\agy-runner.py" run --brief-file $f --cwd "C:\\work\\audio-client"',
+    ].join("\n");
+
+    const baseMultiRound: SessionDetail = {
+      resource: "ahp-session:/b2000002-real-shape",
+      chatUri: "ahp-chat:/b2000002-c1",
+      defaultChat: "ahp-chat:/b2000002-c1",
+      title: "音频流缓冲超时排查",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\audio-client",
+      folderName: "audio-client",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: "2026-11-28T13:00:00Z",
+      modifiedAt: new Date(tNewShellStart).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:accept-round2",
+          kind: "shell",
+          label: "Launch independent verification",
+          command: hereStringCommand,
+          startedAt: new Date(tNewShellStart).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-d3a2-1",
+          turnNumber: 4,
+          startedAt: new Date(tOldStart - 30_000).toISOString(),
+          userText: "@Gemini 修完并验收",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [oldRunId],
+          assistantParts: [`上一轮 ${oldRunId} 已完成，已启动独立验收运行。`],
+          finalAssistantText: `上一轮 ${oldRunId} 已完成，已启动独立验收运行。`,
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 4,
+      turnOffset: 3,
+      source: "ahp",
+      activity: null,
+    };
+
+    const hHere = evaluateDetailHealth(baseMultiRound, { nowMs: tNow, agyRunsDir: runsDir });
+    assert.equal(hHere.state, "delegated_running", "here-string brief mentioning old finished run must NOT false-stall");
+    assert.equal(hHere.agyRun?.runId, newRunId, "must link to the newly launched live run, not old finished run");
+    assert.equal(hHere.agyRun?.matchConfidence, "exact", "backgroundWork agy-runner.py + origin_cwd + startedAt must be exact");
+
+    // Case 1b: Even when the old finished run ID appears OUTSIDE a here-string (e.g. reading old run path before launching new run),
+    //          causal time MUST reject the old run (started & finished before bw.startedAt) and link the new live run!
+    clearHealthMonitorState();
+    const nonHereCmd = `Get-Content "$env:LOCALAPPDATA\\agy-run\\runs\\${oldRunId}\\response.md" | Out-Null; python agy-runner.py run --brief-file task.md --cwd "C:\\work\\audio-client"`;
+    const hNonHere = evaluateDetailHealth(
+      {
+        ...baseMultiRound,
+        resource: "ahp-session:/b2000002-outside-herestring",
+        backgroundWork: [{ ...baseMultiRound.backgroundWork![0], command: nonHereCmd }],
+      },
+      { nowMs: tNow, agyRunsDir: runsDir },
+    );
+    assert.equal(hNonHere.state, "delegated_running");
+    assert.equal(hNonHere.agyRun?.runId, newRunId, "causal-time check must reject run started/finished before bw.startedAt");
+    assert.equal(hNonHere.agyRun?.matchConfidence, "exact");
+
+    // Case 1c: Before the new run writes run_meta.json (only old finished run exists on disk),
+    //          must fall back to neutral background_waiting, NEVER false agy_finished_chat_stalled!
+    clearHealthMonitorState();
+    const onlyOldRuns = scanRecentAgyRuns(tNow, 12, { runsDir }).filter((r) => r.runId !== newRunId);
+    const hBooting = evaluateDetailHealth(
+      {
+        ...baseMultiRound,
+        resource: "ahp-session:/b2000002-booting",
+        backgroundWork: [{ ...baseMultiRound.backgroundWork![0], command: nonHereCmd }],
+      },
+      { nowMs: tNow, agyRuns: onlyOldRuns, agyRunsDir: runsDir },
+    );
+    assert.equal(hBooting.state, "background_waiting", "booting newer shell must stay neutral background_waiting, never agy_finished_chat_stalled");
+    assert.notEqual(hBooting.reasonCode, "agy_finished_chat_stalled");
+    const pushBoot = await notifyHealthTransitionWithDiagnostic(baseMultiRound, hBooting, { source: "watchdog", nowMs: tNow });
+    assert.equal(pushBoot.pushed, false);
+    assert.equal(pushed.length, 0);
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Acceptance High 2 regression: weak directory match never masks genuine silent_stall or hijacks non-agy backgroundWork (helper.py), and parent repo does not absorb deep subfolder runs", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r2-high2-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    const tNow = Date.parse("2026-11-28T15:30:00.000Z");
+
+    // Unclaimed live run in deep subfolder `C:\work\monorepo\packages\plugins`
+    const subRunId = "20260115-121500-ff55aa";
+    const subDir = path.join(runsDir, subRunId);
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(subDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: subRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\monorepo\\packages\\plugins\\chat-bridge",
+        origin_cwd: "C:\\work\\monorepo\\packages\\plugins",
+        started_at: new Date(tNow - 15 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(subDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 10,
+        ts: new Date(tNow - 10_000).toISOString(),
+        elapsed_s: 890,
+        kind: "heartbeat",
+        line: "[agy 14:50] heartbeat elapsed=890s steps=20 tools=10 active=run_command last_event=10s ago",
+        steps: 20,
+        tool_steps: 10,
+        active: "run_command",
+        since_last_event_s: 10,
+      }) + "\n",
+    );
+
+    // Unclaimed detached live run in `C:\work\shared-detach` (cold cache)
+    const detachRunId = "agy-detach-owner-01";
+    const detachDir = path.join(runsDir, detachRunId);
+    fs.mkdirSync(detachDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(detachDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: detachRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\shared-detach",
+        origin_cwd: "C:\\work\\shared-detach",
+        started_at: new Date(tNow - 25 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(detachDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 5,
+        ts: new Date(tNow - 10_000).toISOString(),
+        elapsed_s: 1490,
+        kind: "heartbeat",
+        line: "[agy 24:50] heartbeat elapsed=1490s steps=10 tools=4 active=run_command last_event=10s ago",
+        steps: 10,
+        tool_steps: 4,
+        active: "run_command",
+        since_last_event_s: 10,
+      }) + "\n",
+    );
+
+    const freshRuns = scanRecentAgyRuns(tNow, 12, { runsDir });
+
+    const makeSilentHungDetail = (resource: string, folder: string): SessionDetail => ({
+      resource,
+      chatUri: `${resource}-c1`,
+      defaultChat: `${resource}-c1`,
+      title: "Truly Hung Chat",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder,
+      folderName: path.basename(folder),
+      workspaceless: false,
+      model: "claude-opus-4.6",
+      createdAt: new Date(tNow - 60 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 20 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [],
+      turns: [
+        {
+          id: "t-hung-1",
+          turnNumber: 2,
+          startedAt: new Date(tNow - 20 * 60_000).toISOString(),
+          userText: "重构这个函数",
+          model: "claude-opus-4.6",
+          toolCalls: [],
+          assistantParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+      totalTurns: 2,
+      turnOffset: 1,
+      source: "ahp",
+      activity: null,
+    });
+
+    // PROBE A1: Hung chat in parent repo `C:\work\monorepo` while subfolder has unclaimed run -> MUST report silent_stall & agyRun: null!
+    const dParentHung = makeSilentHungDetail("ahp-session:/r2-probe-a1", "C:\\work\\monorepo");
+    const hA1 = evaluateDetailHealth(dParentHung, { nowMs: tNow, agyRuns: freshRuns, agyRunsDir: runsDir });
+    assert.equal(hA1.state, "stalled", "PROBE_A1: hung parent-repo chat must NOT be masked as delegated_running");
+    assert.equal(hA1.reasonCode, "silent_stall");
+    assert.equal(hA1.agyRun ?? null, null, "parent repo must not weakly absorb deep subfolder run");
+
+    // PROBE A2: Chat waiting on `helper.py` (external query runner) in EXACT SAME folder `plugins` -> MUST stay background_waiting & agyRun: null!
+    const dHelperBg: SessionDetail = {
+      ...makeSilentHungDetail("ahp-session:/r2-probe-a2", "C:\\work\\monorepo\\packages\\plugins"),
+      backgroundWork: [
+        {
+          id: "shell:helper-1",
+          kind: "shell",
+          label: "Run external report query",
+          command: "py -3.13 helper.py ask --prompt-file q.txt",
+          startedAt: new Date(tNow - 8 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          ...makeSilentHungDetail("x", "y").turns[0],
+          state: "complete",
+          assistantParts: ["已发起外部报表查询，等待完成通知。"],
+          finalAssistantText: "已发起外部报表查询，等待完成通知。",
+        },
+      ],
+    };
+    const hA2 = evaluateDetailHealth(dHelperBg, { nowMs: tNow, agyRuns: freshRuns, agyRunsDir: runsDir });
+    assert.equal(hA2.state, "background_waiting", "PROBE_A2: helper.py backgroundWork must NOT be hijacked as delegated_running");
+    assert.equal(hA2.agyRun ?? null, null, "explicit non-agy backgroundWork must have agyRun: null");
+
+    // PROBE A3: Truly hung chat in EXACT SAME folder `C:\work\shared-detach` as unclaimed detached live run ->
+    //           MUST STILL report silent_stall AND push alert (weak match only shows panel hint, never masks stall!)
+    const dSameFolderHung = makeSilentHungDetail("ahp-session:/r2-probe-a3", "C:\\work\\shared-detach");
+    const hA3 = evaluateDetailHealth(dSameFolderHung, { nowMs: tNow, agyRuns: freshRuns, agyRunsDir: runsDir });
+    assert.equal(hA3.state, "stalled", "PROBE_A3: same-folder unclaimed live agy run must NOT suppress silent_stall");
+    assert.equal(hA3.reasonCode, "silent_stall");
+    const pA3 = await notifyHealthTransitionWithDiagnostic(dSameFolderHung, hA3, { source: "watchdog", nowMs: tNow });
+    assert.equal(pA3.pushed, true, "genuine silent_stall in same folder as unclaimed run must still fire stall push");
+    assert.equal(pushed.length, 1);
+
+    // PROBE A3 (summary level, cold cache): evaluateSummaryHealth must also NOT falsely claim delegated_running for unrelated 20m-silent summary!
+    clearHealthMonitorState();
+    const hA3Sum = evaluateSummaryHealth(
+      {
+        resource: "ahp-session:/r2-probe-a3-sum",
+        defaultChat: null,
+        title: "Hung Same-Folder Summary",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "C:\\work\\shared-detach",
+        folderName: "shared-detach",
+        workspaceless: false,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "claude-opus-4.6",
+        external: false,
+        createdAt: new Date(tNow - 60 * 60_000).toISOString(),
+        modifiedAt: new Date(tNow - 20 * 60_000).toISOString(),
+      },
+      { nowMs: tNow, agyRuns: freshRuns },
+    );
+    assert.equal(hA3Sum?.state, "stalled", "unprobed 20m-silent summary must NOT be whitewashed as delegated_running by a weak match");
+    assert.equal(hA3Sum?.reasonCode, "silent_stall");
+    assert.equal(hA3Sum?.agyRun?.matchConfidence, "weak");
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Acceptance Medium 1 + Medium 2 + Low 1 regression: stale exact cache invalidates immediately on death/stall/finish, pre-heartbeat 45m hang is stalled, and cross-session text IDs are never stolen", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r2-med-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tNow = Date.parse("2026-11-28T15:30:00.000Z");
+
+    // 1. Medium 2 (PROBE_B): agy-runner.py hung 45m BEFORE first heartbeat (e.g. snapshot_workspace / --heartbeat-interval 0) -> stalled!
+    const preHbId = "agy-pre-heartbeat-hung-45m";
+    const preHbDir = path.join(runsDir, preHbId);
+    fs.mkdirSync(preHbDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(preHbDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: preHbId,
+        pid: process.pid,
+        cwd: "C:\\work\\hung",
+        origin_cwd: "C:\\work\\hung",
+        started_at: new Date(tNow - 45 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(preHbDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 1,
+        ts: new Date(tNow - 45 * 60_000).toISOString(),
+        elapsed_s: 0,
+        kind: "start",
+        line: `[agy 00:00] start run_id=${preHbId}`,
+      }) + "\n",
+    );
+    fs.utimesSync(path.join(preHbDir, "progress.jsonl"), new Date(tNow - 45 * 60_000), new Date(tNow - 45 * 60_000));
+    const preHbStatus = readAgyRunStatusById(preHbId, { nowMs: tNow, runsDir });
+    assert.equal(preHbStatus?.alive, true);
+    assert.equal(preHbStatus?.healthState, "stalled", "PROBE_B: 45m pre-heartbeat hang must be classified as stalled");
+    assert.equal(preHbStatus?.status, "stalled");
+    assert.ok(preHbStatus?.stallReason, "pre-heartbeat stall must provide clear stallReason");
+
+    // Fresh 3-minute startup without heartbeat yet must remain healthy running
+    const freshStartId = "agy-pre-heartbeat-fresh-3m";
+    const freshStartDir = path.join(runsDir, freshStartId);
+    fs.mkdirSync(freshStartDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(freshStartDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: freshStartId,
+        pid: process.pid,
+        started_at: new Date(tNow - 3 * 60_000).toISOString(),
+        status: "running",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(freshStartDir, "progress.jsonl"),
+      JSON.stringify({ seq: 1, ts: new Date(tNow - 3 * 60_000).toISOString(), elapsed_s: 0, kind: "start", line: "[agy 00:00] start" }) + "\n",
+    );
+    const freshStartStatus = readAgyRunStatusById(freshStartId, { nowMs: tNow, runsDir });
+    assert.equal(freshStartStatus?.healthState, "running", "normal 3m startup before first heartbeat must stay running");
+
+    // 2. Medium 1 (PROBE_C): Cached exact delegated_running must immediately check fresh scan liveness & not lag 5 minutes after death!
+    const dyingRunId = "agy-dying-after-cache-01";
+    const dyingDir = path.join(runsDir, dyingRunId);
+    fs.mkdirSync(dyingDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dyingDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: dyingRunId,
+        pid: 99999988,
+        cwd: "C:\\work\\dying",
+        origin_cwd: "C:\\work\\dying",
+        started_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dyingDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 3,
+        ts: new Date(tNow - 5_000).toISOString(),
+        elapsed_s: 595,
+        kind: "heartbeat",
+        line: "[agy 09:55] heartbeat elapsed=595s steps=5 tools=2 active=run_command last_event=5s ago",
+        steps: 5,
+        tool_steps: 2,
+        active: "run_command",
+        since_last_event_s: 5,
+      }) + "\n",
+    );
+    const dyingDetail: SessionDetail = {
+      resource: "ahp-session:/r2-probe-c-dying",
+      chatUri: "ahp-chat:/r2-probe-c-c1",
+      defaultChat: "ahp-chat:/r2-probe-c-c1",
+      title: "Dying Run Session",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\dying",
+      folderName: "dying",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: new Date(tNow - 20 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 10 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:d1",
+          kind: "shell",
+          label: "agy",
+          command: `python agy-runner.py run --run-id ${dyingRunId}`,
+          startedAt: new Date(tNow - 10 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-d1",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 10 * 60_000).toISOString(),
+          userText: "@Gemini go",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [dyingRunId],
+          assistantParts: ["started"],
+          finalAssistantText: "started",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+    const hBefore = evaluateDetailHealth(dyingDetail, { nowMs: tNow, agyRunsDir: runsDir, agyCheckPid: () => true });
+    assert.equal(hBefore.state, "delegated_running");
+    assert.equal(hBefore.agyRun?.steps, 5);
+
+    // 2a. Still alive 1 min later with updated steps=19 -> summary refreshes steps from fresh scan!
+    const tPlus1m = tNow + 60_000;
+    fs.appendFileSync(
+      path.join(dyingDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 4,
+        ts: new Date(tPlus1m - 5_000).toISOString(),
+        elapsed_s: 655,
+        kind: "heartbeat",
+        line: "[agy 10:55] heartbeat elapsed=655s steps=19 tools=8 active=run_command last_event=5s ago",
+        steps: 19,
+        tool_steps: 8,
+        active: "run_command",
+        since_last_event_s: 5,
+      }) + "\n",
+    );
+    const dyingSummary: SessionSummary = {
+      resource: dyingDetail.resource,
+      defaultChat: dyingDetail.defaultChat!,
+      title: dyingDetail.title,
+      provider: dyingDetail.provider,
+      status: dyingDetail.status,
+      statusKey: "running",
+      statusLabel: "running",
+      active: true,
+      folder: dyingDetail.folder,
+      folderName: dyingDetail.folderName,
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: dyingDetail.model,
+      external: false,
+      createdAt: dyingDetail.createdAt,
+      modifiedAt: dyingDetail.modifiedAt,
+    };
+    const freshAlive = scanRecentAgyRuns(tPlus1m, 12, { runsDir, checkPid: () => true });
+    const hSumAlive = evaluateSummaryHealth(dyingSummary, { nowMs: tPlus1m, agyRuns: freshAlive, agyRunsDir: runsDir, agyCheckPid: () => true });
+    assert.equal(hSumAlive?.state, "delegated_running");
+    assert.equal(hSumAlive?.agyRun?.steps, 19, "live exact cache must refresh progress fields from fresh scan");
+
+    // 2b. 3 minutes later (still < 5m cache TTL, past 2m grace), PID dies -> MUST immediately report stalled/dead!
+    const tPlus3m = tPlus1m + 3 * 60_000;
+    const freshDead = scanRecentAgyRuns(tPlus3m, 12, { runsDir, checkPid: () => false });
+    const hSumDead = evaluateSummaryHealth(dyingSummary, { nowMs: tPlus3m, agyRuns: freshDead, agyRunsDir: runsDir, agyCheckPid: () => false });
+    assert.equal(hSumDead?.state, "stalled", "PROBE_C: dead exact run must NOT stay cached as delegated_running for 5m");
+    assert.equal(hSumDead?.reasonCode, "agy_process_dead");
+    assert.equal(hSumDead?.agyRun?.alive, false);
+
+    // 3. Low 1 cross-session isolation: session in `vscode-chat-bridge` mentioning another session's run ID
+    //    in markdown report text must NOT steal or claim that run (both excludedRunIds & directory incompatibility)!
+    const otherRunId = "agy-other-session-emu-01";
+    const otherDir = path.join(runsDir, otherRunId);
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(otherDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: otherRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\emu-suite",
+        origin_cwd: "C:\\work\\emu-suite",
+        started_at: new Date(tNow - 5 * 60_000).toISOString(),
+        status: "running",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(otherDir, "progress.jsonl"),
+      JSON.stringify({ seq: 2, ts: new Date(tNow - 5_000).toISOString(), elapsed_s: 295, kind: "heartbeat", line: "[agy 04:55] heartbeat", steps: 2, tool_steps: 1, since_last_event_s: 5 }) + "\n",
+    );
+    const reporterDetail: SessionDetail = {
+      ...dyingDetail,
+      resource: "ahp-session:/r2-low1-reporter",
+      folder: "C:\\work\\vscode-chat-bridge",
+      folderName: "vscode-chat-bridge",
+      backgroundWork: [],
+      turns: [
+        {
+          id: "t-report",
+          turnNumber: 2,
+          startedAt: new Date(tNow - 60_000).toISOString(),
+          userText: "汇报真实现场复现结果",
+          model: "gpt-4.1",
+          toolCalls: [],
+          assistantParts: [`| a1000001 | 运行 ID 是 \`${otherRunId}\` |`],
+          finalAssistantText: `| a1000001 | 运行 ID 是 \`${otherRunId}\` |`,
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+    };
+    const hReporter = evaluateDetailHealth(reporterDetail, {
+      nowMs: tNow,
+      agyRuns: scanRecentAgyRuns(tNow, 12, { runsDir }),
+      agyRunsDir: runsDir,
+    });
+    assert.equal(hReporter.agyRun ?? null, null, "prose mentioning an incompatible-folder run ID from another session must NOT claim it");
+    assert.notEqual(hReporter.state, "delegated_running");
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Round-3 Acceptance High 1 regression: unified eligibility gates tool_input across excludedRunIds/folder/turn-causality, dead runs respect active server tools, and read-only shell stdout is not launch evidence", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r3-high1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  const pushed: PhonePushRequest[] = [];
+  const restoreTransport = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered" };
+  });
+
+  try {
+    const tNow = Date.parse("2026-11-28T15:30:00.000Z");
+
+    // Helper to create run fixtures cleanly
+    const writeRun = (
+      runId: string,
+      meta: Record<string, unknown>,
+      opts?: { progress?: Array<Record<string, unknown>>; summary?: Record<string, unknown>; progressMtimeMs?: number },
+    ) => {
+      const dir = path.join(runsDir, runId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "run_meta.json"), JSON.stringify({ run_id: runId, ...meta }));
+      if (opts?.progress) {
+        const pFile = path.join(dir, "progress.jsonl");
+        fs.writeFileSync(pFile, opts.progress.map((e) => JSON.stringify(e)).join("\n") + "\n");
+        if (typeof opts.progressMtimeMs === "number") {
+          const dt = new Date(opts.progressMtimeMs);
+          fs.utimesSync(pFile, dt, dt);
+        }
+      }
+      if (opts?.summary) {
+        fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify(opts.summary));
+      }
+    };
+
+    const emuLiveId = "agy-emu-runner-task-a1b2c3";
+    writeRun(
+      emuLiveId,
+      {
+        pid: process.pid,
+        cwd: "C:\\work\\emu-suite",
+        origin_cwd: "C:\\work\\emu-suite",
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      },
+      {
+        progress: [
+          {
+            seq: 20,
+            ts: new Date(tNow - 5_000).toISOString(),
+            elapsed_s: 2395,
+            kind: "heartbeat",
+            line: "[agy 39:55] heartbeat",
+            steps: 30,
+            tool_steps: 15,
+            active: "run_command",
+            since_last_event_s: 5,
+          },
+        ],
+      },
+    );
+
+    const bridgeEarlierLiveId = "agy-bridge-earlier-detach-01";
+    writeRun(
+      bridgeEarlierLiveId,
+      {
+        pid: process.pid,
+        cwd: "C:\\work\\vscode-chat-bridge",
+        origin_cwd: "C:\\work\\vscode-chat-bridge",
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      },
+      {
+        progress: [
+          {
+            seq: 12,
+            ts: new Date(tNow - 5_000).toISOString(),
+            elapsed_s: 2395,
+            kind: "heartbeat",
+            line: "[agy 39:55] heartbeat",
+            steps: 12,
+            tool_steps: 4,
+            active: "run_command",
+            since_last_event_s: 5,
+          },
+        ],
+      },
+    );
+
+    const deadEmuId = "agy-emu-dead-01";
+    writeRun(
+      deadEmuId,
+      {
+        pid: 999993,
+        cwd: "C:\\work\\emu-suite",
+        origin_cwd: "C:\\work\\emu-suite",
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [
+          {
+            seq: 2,
+            ts: new Date(tNow - 6 * 60_000).toISOString(),
+            elapsed_s: 720,
+            kind: "heartbeat",
+            line: "hb",
+            since_last_event_s: 5,
+          },
+        ],
+        progressMtimeMs: tNow - 6 * 60_000,
+      },
+    );
+
+    const deadOwnBridgeId = "agy-bridge-own-dead-01";
+    writeRun(
+      deadOwnBridgeId,
+      {
+        pid: 999994,
+        cwd: "C:\\work\\vscode-chat-bridge",
+        origin_cwd: "C:\\work\\vscode-chat-bridge",
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [
+          {
+            seq: 2,
+            ts: new Date(tNow - 6 * 60_000).toISOString(),
+            elapsed_s: 720,
+            kind: "heartbeat",
+            line: "hb",
+            since_last_event_s: 5,
+          },
+        ],
+        progressMtimeMs: tNow - 6 * 60_000,
+      },
+    );
+
+    const stalledSyncOwnId = "agy-bridge-sync-stalled-01";
+    writeRun(
+      stalledSyncOwnId,
+      {
+        pid: process.pid,
+        cwd: "C:\\work\\vscode-chat-bridge",
+        origin_cwd: "C:\\work\\vscode-chat-bridge",
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [
+          {
+            seq: 5,
+            ts: new Date(tNow - 8 * 60_000).toISOString(),
+            elapsed_s: 600,
+            kind: "heartbeat",
+            line: "hb",
+            since_last_event_s: 10,
+          },
+        ],
+        progressMtimeMs: tNow - 8 * 60_000,
+      },
+    );
+
+    const checkPid = (pid: number) => pid === process.pid;
+    const runs = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+
+    const sessADetail: SessionDetail = {
+      resource: "ahp-session:/r3-h1-emu-owner",
+      chatUri: "ahp-chat:/r3-h1-emu-c1",
+      defaultChat: "ahp-chat:/r3-h1-emu-c1",
+      title: "Emulation Suite Run",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\emu-suite",
+      folderName: "emu-suite",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: new Date(tNow - 60 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 40 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:emu",
+          kind: "shell",
+          label: "Run suite",
+          command: `python agy-runner.py run --run-id ${emuLiveId} --cwd C:\\work\\emu-suite`,
+          startedAt: new Date(tNow - 40 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "ta1",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 40 * 60_000).toISOString(),
+          userText: "@Gemini suite",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [emuLiveId],
+          assistantParts: ["started"],
+          finalAssistantText: "started",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+    const hA = evaluateDetailHealth(sessADetail, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(hA.state, "delegated_running");
+
+    // Probe 1a (end-to-end via normalizeAhpTurn + direct agyRunIds injection, both warm & cold cache):
+    // Idle Session B (`vscode-chat-bridge`) ran `powershell` (`node real_data_repro.mjs`) printing Session A's live run ID ->
+    // MUST stay healthy with agyRun: null, NEVER delegated_running!
+    const normTurnB = normalizeAhpTurn(
+      {
+        id: "tb1",
+        startedAt: new Date(tNow - 20 * 60_000).toISOString(),
+        message: { text: "运行只读复现脚本检查所有会话" },
+        responseParts: [
+          {
+            kind: "toolCall",
+            toolCall: {
+              toolCallId: "tc-ps-repro",
+              toolName: "powershell",
+              status: "completed",
+              toolInput: JSON.stringify({ command: "node real_data_repro.mjs" }),
+              result: { content: `Session a1000001 (emu-suite): delegated_running -> run_id: ${emuLiveId}` },
+            },
+          },
+          { kind: "markdown", content: "已完成复现检查。" },
+        ],
+        state: "complete",
+      },
+      { active: false },
+    );
+    assert.deepEqual(normTurnB.agyRunIds || [], [], "read-only node repro.mjs stdout must not populate agyRunIds");
+
+    const sessBIdleInjected: SessionDetail = {
+      ...sessADetail,
+      resource: "ahp-session:/r3-h1-probe1a-idle",
+      title: "VS Code Chat Bridge Review",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      folder: "C:\\work\\vscode-chat-bridge",
+      folderName: "vscode-chat-bridge",
+      modifiedAt: new Date(tNow - 19 * 60_000).toISOString(),
+      backgroundWork: [],
+      turns: [
+        {
+          id: "tb-idle",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 20 * 60_000).toISOString(),
+          userText: "检查会话",
+          model: "claude-opus-4.6",
+          toolCalls: [{ id: "tc1", name: "powershell", displayName: "PowerShell", arg: "node real_data_repro.mjs", status: "completed" }],
+          agyRunIds: [emuLiveId],
+          assistantParts: ["已完成复现检查。"],
+          finalAssistantText: "已完成复现检查。",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+    };
+    const h1aWarm = evaluateDetailHealth(sessBIdleInjected, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(h1aWarm.state, "healthy", "probe1a warm: idle session must NOT be marked delegated_running from cross-session tool_input");
+    assert.equal(h1aWarm.agyRun ?? null, null);
+
+    // Also verify cold cache (no excludedRunIds populated yet) still rejects via folder + causal time!
+    clearHealthMonitorState();
+    const h1aCold = evaluateDetailHealth(sessBIdleInjected, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(h1aCold.state, "healthy", "probe1a cold: idle session must NOT adopt incompatible/older run even on cold cache");
+    assert.equal(h1aCold.agyRun ?? null, null);
+
+    // Probe 1b: Running session hung silently 20m (`backgroundWork: []`, no active tools), with either cross-session
+    // run ID OR same-folder earlier run ID (started BEFORE lastTurn.startedAt) in tool_input -> MUST alert silent_stall + push!
+    const sessBHungCross: SessionDetail = {
+      ...sessBIdleInjected,
+      resource: "ahp-session:/r3-h1-probe1b-hung-cross",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      modifiedAt: new Date(tNow - 20 * 60_000).toISOString(),
+      turns: [{ ...sessBIdleInjected.turns[0], state: "running", assistantParts: [], finalAssistantText: "" }],
+    };
+    const h1bCross = evaluateDetailHealth(sessBHungCross, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(h1bCross.state, "stalled", "probe1b cross: genuine 20m silent stall must NOT be masked by cross-session tool_input");
+    assert.equal(h1bCross.reasonCode, "silent_stall");
+    const p1bCross = await notifyHealthTransitionWithDiagnostic(sessBHungCross, h1bCross, { source: "watchdog", nowMs: tNow });
+    assert.equal(p1bCross.pushed, true, "probe1b cross must fire stall push");
+
+    const sessBHungSameFolderOld: SessionDetail = {
+      ...sessBHungCross,
+      resource: "ahp-session:/r3-h1-probe1b-hung-samefolder-old",
+      turns: [{ ...sessBHungCross.turns[0], agyRunIds: [bridgeEarlierLiveId] }],
+    };
+    const h1bSameOld = evaluateDetailHealth(sessBHungSameFolderOld, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(
+      h1bSameOld.state,
+      "stalled",
+      "probe1b same-folder older run (started 20m before lastTurn.startedAt) must NOT mask genuine silent_stall",
+    );
+    assert.equal(h1bSameOld.reasonCode, "silent_stall");
+
+    // Probe 1d (cross-folder AND same-folder own dead run):
+    // Session running an active server tool (`cargo build --release`, `backgroundWork: []`) ->
+    // MUST stay neutral `tool_running` and NEVER alert `agy_process_dead`!
+    const sessBActiveToolCrossDead: SessionDetail = {
+      ...sessBHungCross,
+      resource: "ahp-session:/r3-h1-probe1d-cross-dead",
+      modifiedAt: new Date(tNow - 12 * 60_000).toISOString(),
+      turns: [
+        {
+          ...sessBHungCross.turns[0],
+          agyRunIds: [deadEmuId],
+          toolCalls: [
+            { id: "tc1", name: "powershell", displayName: "PowerShell", arg: "ls runs", status: "completed" },
+            { id: "tc2", name: "powershell", displayName: "PowerShell", arg: "cargo build --release", status: "running", contributorKind: "server" },
+          ],
+          state: "running",
+        },
+      ],
+    };
+    const h1dCross = evaluateDetailHealth(sessBActiveToolCrossDead, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(h1dCross.state, "tool_running", "probe1d cross: active server tool must NOT be flagged agy_process_dead");
+    assert.notEqual(h1dCross.reasonCode, "agy_process_dead");
+
+    const sessBActiveToolOwnDead: SessionDetail = {
+      ...sessBActiveToolCrossDead,
+      resource: "ahp-session:/r3-h1-probe1d-own-dead",
+      turns: [{ ...sessBActiveToolCrossDead.turns[0], agyRunIds: [deadOwnBridgeId] }],
+    };
+    const h1dOwn = evaluateDetailHealth(sessBActiveToolOwnDead, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(
+      h1dOwn.state,
+      "tool_running",
+      "probe1d own dead run: once Copilot moved on to an active server tool with no backgroundWork, must NOT false-alert agy_process_dead",
+    );
+    assert.notEqual(h1dOwn.reasonCode, "agy_process_dead");
+
+    // Preserve sync blocking stall detection: when an active server tool is running a STILL-ALIVE stalled agy run, MUST still alert agy_stalled!
+    const sessBSyncStalled: SessionDetail = {
+      ...sessBActiveToolCrossDead,
+      resource: "ahp-session:/r3-h1-sync-stalled",
+      turns: [
+        {
+          ...sessBActiveToolCrossDead.turns[0],
+          agyRunIds: [stalledSyncOwnId],
+          toolCalls: [
+            {
+              id: "tc-sync",
+              name: "powershell",
+              displayName: "PowerShell",
+              arg: `python agy-runner.py run --run-id ${stalledSyncOwnId}`,
+              status: "running",
+              contributorKind: "server",
+            },
+          ],
+        },
+      ],
+    };
+    const hSyncStalled = evaluateDetailHealth(sessBSyncStalled, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+    assert.equal(hSyncStalled.state, "stalled", "sync blocking agy run that stalled while still alive must still alert agy_stalled");
+    assert.equal(hSyncStalled.reasonCode, "agy_stalled");
+
+    // Live AHP streaming reducer (applyAhpActionToDetail): read-only powershell stdout & truncated UI messages must NOT populate turn.agyRunIds
+    const liveBase: SessionDetail = {
+      ...sessBHungCross,
+      resource: "ahp-session:/r3-live-stream",
+      chatUri: "ahp-chat:/r3-live-stream-c1",
+      turns: [{ ...sessBHungCross.turns[0], agyRunIds: undefined, toolCalls: [] }],
+    };
+    const rReady = applyAhpActionToDetail(liveBase, {
+      channel: "ahp-chat:/r3-live-stream-c1",
+      action: {
+        type: ActionType.ChatToolCallReady,
+        turnId: liveBase.turns[0].id,
+        toolCallId: "tc-live-ro",
+        toolName: "powershell",
+        confirmed: true,
+        toolInput: JSON.stringify({ command: "node real_data_repro.mjs" }),
+        invocationMessage: "Run ...\\runs\\20260115-110000-c",
+      },
+    });
+    const rComp = applyAhpActionToDetail(rReady.detail, {
+      channel: "ahp-chat:/r3-live-stream-c1",
+      action: {
+        type: ActionType.ChatToolCallComplete,
+        turnId: liveBase.turns[0].id,
+        toolCallId: "tc-live-ro",
+        result: {
+          success: true,
+          content: `Session a1000001: run_id: ${emuLiveId}`,
+          pastTenseMessage: "Ran ...\\runs\\bridge-quiet-accept-20261",
+        },
+      },
+    });
+    assert.deepEqual(
+      rComp.detail.turns[0].agyRunIds || [],
+      [],
+      "live AHP streaming for read-only powershell must not pollute turn.agyRunIds with stdout or truncated UI paths",
+    );
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+test("Round-3 Acceptance Medium 1 regression: single async shell chaining multiple agy-runner.py runs or >5m prep prefers alive & newest-started run and never false-alerts agy_finished_chat_stalled", async () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r3-med1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tNow = Date.parse("2026-11-28T15:30:00.000Z");
+    const checkPid = (pid: number) => pid === process.pid;
+
+    // 1. Chained 2 no-run-id runs in one async shell: Run 1 ran t-30m..t-15m (finished), Run 2 started at t-15m+5s (+15m > 5m lag!) and is ALIVE
+    const seq1 = "20260115-130001-111111";
+    const seq2 = "20260115-131505-222222";
+    fs.mkdirSync(path.join(runsDir, seq1), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, seq1, "run_meta.json"),
+      JSON.stringify({
+        run_id: seq1,
+        pid: 999991,
+        cwd: "C:\\work\\seq-proj",
+        origin_cwd: "C:\\work\\seq-proj",
+        started_at: new Date(tNow - 30 * 60_000 + 1_000).toISOString(),
+        finished_at: new Date(tNow - 15 * 60_000).toISOString(),
+        status: "ok",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runsDir, seq1, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: "C:\\work\\seq-proj",
+        origin_cwd: "C:\\work\\seq-proj",
+        started_at: new Date(tNow - 30 * 60_000 + 1_000).toISOString(),
+        finished_at: new Date(tNow - 15 * 60_000).toISOString(),
+        duration_s: 899,
+      }),
+    );
+
+    fs.mkdirSync(path.join(runsDir, seq2), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, seq2, "run_meta.json"),
+      JSON.stringify({
+        run_id: seq2,
+        pid: process.pid,
+        cwd: "C:\\work\\seq-proj",
+        origin_cwd: "C:\\work\\seq-proj",
+        started_at: new Date(tNow - 15 * 60_000 + 5_000).toISOString(),
+        status: "running",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runsDir, seq2, "progress.jsonl"),
+      JSON.stringify({
+        seq: 8,
+        ts: new Date(tNow - 5_000).toISOString(),
+        elapsed_s: 890,
+        kind: "heartbeat",
+        line: "[agy 14:50] heartbeat",
+        steps: 8,
+        tool_steps: 4,
+        active: "run_command",
+        since_last_event_s: 5,
+      }) + "\n",
+    );
+
+    const makeSeqDetail = (resource: string, command: string): SessionDetail => ({
+      resource,
+      chatUri: `${resource}-c1`,
+      defaultChat: `${resource}-c1`,
+      title: "Chained Two Runs One Shell",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\seq-proj",
+      folderName: "seq-proj",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: new Date(tNow - 40 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 30 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:seq",
+          kind: "shell",
+          label: "Run impl then accept",
+          command,
+          startedAt: new Date(tNow - 30 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-seq",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 30 * 60_000).toISOString(),
+          userText: "@Gemini impl then accept",
+          model: "gpt-4.1",
+          toolCalls: [],
+          assistantParts: ["started"],
+          finalAssistantText: "started",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    });
+
+    const runs1 = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    const hChainedLive = evaluateDetailHealth(
+      makeSeqDetail(
+        "ahp-session:/r3-m1-chained-live",
+        "python agy-runner.py run --brief-file impl.md --cwd C:\\work\\seq-proj; python agy-runner.py run --brief-file accept.md --cwd C:\\work\\seq-proj",
+      ),
+      { nowMs: tNow, agyRuns: runs1, agyRunsDir: runsDir, agyCheckPid: checkPid },
+    );
+    assert.equal(hChainedLive.state, "delegated_running", "second live run >5m after shell start must be delegated_running, NOT agy_finished_chat_stalled");
+    assert.equal(hChainedLive.agyRun?.runId, seq2);
+    assert.equal(hChainedLive.agyRun?.matchConfidence, "exact");
+
+    // 2. Same shell where Step 1 had explicit --run-id (now finished 15m ago) and Step 2 has no --run-id (currently ALIVE):
+    //    must STILL prefer alive Step 2 and never false-alert agy_finished_chat_stalled on finished Step 1!
+    clearHealthMonitorState();
+    const hMixedChain = evaluateDetailHealth(
+      makeSeqDetail(
+        "ahp-session:/r3-m1-mixed-chain",
+        `python agy-runner.py run --run-id ${seq1} --cwd C:\\work\\seq-proj; python agy-runner.py run --brief-file accept.md --cwd C:\\work\\seq-proj`,
+      ),
+      { nowMs: tNow, agyRuns: runs1, agyRunsDir: runsDir, agyCheckPid: checkPid },
+    );
+    assert.equal(hMixedChain.state, "delegated_running", "finished explicit Step 1 must yield to alive Step 2 in the same shell");
+    assert.equal(hMixedChain.agyRun?.runId, seq2);
+
+    // 3. Single async shell with >10m prep before launching a single no-run-id run -> matches live run cleanly
+    clearHealthMonitorState();
+    const prepRunId = "20260115-132000-333333";
+    fs.mkdirSync(path.join(runsDir, prepRunId), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, prepRunId, "run_meta.json"),
+      JSON.stringify({
+        run_id: prepRunId,
+        pid: process.pid,
+        cwd: "C:\\work\\prep-proj",
+        origin_cwd: "C:\\work\\prep-proj",
+        started_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "running",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runsDir, prepRunId, "progress.jsonl"),
+      JSON.stringify({ seq: 3, ts: new Date(tNow - 5_000).toISOString(), elapsed_s: 595, kind: "heartbeat", line: "hb", since_last_event_s: 5 }) + "\n",
+    );
+    const runsPrep = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    const hPrep = evaluateDetailHealth(
+      {
+        ...makeSeqDetail("ahp-session:/r3-m1-long-prep", "npm run build; python agy-runner.py run --brief-file task.md --cwd C:\\work\\prep-proj"),
+        folder: "C:\\work\\prep-proj",
+        folderName: "prep-proj",
+      },
+      { nowMs: tNow, agyRuns: runsPrep, agyRunsDir: runsDir, agyCheckPid: checkPid },
+    );
+    assert.equal(hPrep.state, "delegated_running", "run launched >5m after shell start (after prep build) must still link as exact delegated_running");
+    assert.equal(hPrep.agyRun?.runId, prepRunId);
+
+    // 4. Both runs in one shell finished: Run 1 finished 15m ago, Run 2 JUST finished 1m ago (within 5m grace):
+    //    must pick newest-started Run 2 (background_waiting), NOT earliest-started Run 1 (false agy_finished_chat_stalled)!
+    clearHealthMonitorState();
+    fs.writeFileSync(
+      path.join(runsDir, seq2, "run_meta.json"),
+      JSON.stringify({
+        run_id: seq2,
+        pid: 999992,
+        cwd: "C:\\work\\seq-proj",
+        origin_cwd: "C:\\work\\seq-proj",
+        started_at: new Date(tNow - 15 * 60_000 + 5_000).toISOString(),
+        finished_at: new Date(tNow - 60_000).toISOString(),
+        status: "ok",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runsDir, seq2, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: "C:\\work\\seq-proj",
+        origin_cwd: "C:\\work\\seq-proj",
+        started_at: new Date(tNow - 15 * 60_000 + 5_000).toISOString(),
+        finished_at: new Date(tNow - 60_000).toISOString(),
+        duration_s: 835,
+      }),
+    );
+    const runsBothDone = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    const hBothDoneGrace = evaluateDetailHealth(
+      makeSeqDetail(
+        "ahp-session:/r3-m1-both-done-grace",
+        "python agy-runner.py run --brief-file impl.md --cwd C:\\work\\seq-proj; python agy-runner.py run --brief-file accept.md --cwd C:\\work\\seq-proj",
+      ),
+      { nowMs: tNow, agyRuns: runsBothDone, agyRunsDir: runsDir, agyCheckPid: checkPid },
+    );
+    assert.equal(hBothDoneGrace.state, "background_waiting", "when Run 2 finished 1m ago, newest-started Run 2 must keep grace background_waiting instead of Run 1 false stall");
+    assert.equal(hBothDoneGrace.agyRun?.runId, seq2);
+
+    // 5. Six minutes later on the same session (Run 2 finished 7m ago >= 5m stall) -> now alerts agy_finished_chat_stalled citing Run 2!
+    const tPlus6m = tNow + 6 * 60_000;
+    const runsStalled = scanRecentAgyRuns(tPlus6m, 12, { runsDir, checkPid });
+    const hBothDoneStalled = evaluateDetailHealth(
+      makeSeqDetail(
+        "ahp-session:/r3-m1-both-done-grace",
+        "python agy-runner.py run --brief-file impl.md --cwd C:\\work\\seq-proj; python agy-runner.py run --brief-file accept.md --cwd C:\\work\\seq-proj",
+      ),
+      { nowMs: tPlus6m, agyRuns: runsStalled, agyRunsDir: runsDir, agyCheckPid: checkPid },
+    );
+    assert.equal(hBothDoneStalled.state, "stalled");
+    assert.equal(hBothDoneStalled.reasonCode, "agy_finished_chat_stalled");
+    assert.equal(hBothDoneStalled.agyRun?.runId, seq2);
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Round-3 Acceptance Low 1 regression: evaluateSummaryHealth transitions cached exact background_waiting (terminal grace) to agy_finished_chat_stalled once post-finish exceeds stallMs", () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r3-low1-agy-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const t0 = Date.parse("2026-11-28T15:00:00.000Z");
+    const runId = "agy-r3-low1-grace-01";
+    const runDir = path.join(runsDir, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    // Run finished 2 minutes before t0 (within 5m grace -> detail caches background_waiting)
+    const tFinish = t0 - 2 * 60_000;
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: runId,
+        pid: 999999,
+        cwd: "C:\\work\\low1",
+        origin_cwd: "C:\\work\\low1",
+        started_at: new Date(tFinish - 10 * 60_000).toISOString(),
+        finished_at: new Date(tFinish).toISOString(),
+        status: "ok",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: "C:\\work\\low1",
+        origin_cwd: "C:\\work\\low1",
+        started_at: new Date(tFinish - 10 * 60_000).toISOString(),
+        finished_at: new Date(tFinish).toISOString(),
+        duration_s: 600,
+      }),
+    );
+
+    const detail: SessionDetail = {
+      resource: "ahp-session:/r3-low1-grace-sess",
+      chatUri: "ahp-chat:/r3-low1-c1",
+      defaultChat: "ahp-chat:/r3-low1-c1",
+      title: "Grace To Stalled Summary Cache",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\low1",
+      folderName: "low1",
+      workspaceless: false,
+      model: "gpt-4.1",
+      createdAt: new Date(tFinish - 15 * 60_000).toISOString(),
+      modifiedAt: new Date(tFinish - 10 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:low1",
+          kind: "shell",
+          label: "agy",
+          command: `python agy-runner.py run --run-id ${runId}`,
+          startedAt: new Date(tFinish - 10 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-low1",
+          turnNumber: 1,
+          startedAt: new Date(tFinish - 10 * 60_000).toISOString(),
+          userText: "@Gemini go",
+          model: "gpt-4.1",
+          toolCalls: [],
+          agyRunIds: [runId],
+          assistantParts: ["started"],
+          finalAssistantText: "started",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+
+    const hDet = evaluateDetailHealth(detail, { nowMs: t0, agyRunsDir: runsDir });
+    assert.equal(hDet.state, "background_waiting", "at tFinish+2m detail caches grace-window background_waiting");
+    assert.equal(hDet.agyRun?.matchConfidence, "exact");
+
+    const summary: SessionSummary = {
+      resource: detail.resource,
+      defaultChat: detail.defaultChat!,
+      title: detail.title,
+      provider: detail.provider,
+      status: detail.status,
+      statusKey: "running",
+      statusLabel: "running",
+      active: true,
+      folder: detail.folder,
+      folderName: detail.folderName,
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: detail.model,
+      external: false,
+      createdAt: detail.createdAt,
+      modifiedAt: detail.modifiedAt,
+    };
+
+    // At t0 + 1m (tFinish + 3m < 5m stall): still background_waiting
+    const tGrace = t0 + 60_000;
+    const hSumGrace = evaluateSummaryHealth(summary, {
+      nowMs: tGrace,
+      agyRuns: scanRecentAgyRuns(tGrace, 12, { runsDir }),
+      agyRunsDir: runsDir,
+    });
+    assert.equal(hSumGrace?.state, "background_waiting");
+
+    // At t0 + 4m (still < 5m cache TTL, but tFinish + 6m >= 5m stallMs!): MUST immediately flip to agy_finished_chat_stalled!
+    const tPastStall = t0 + 4 * 60_000;
+    const hSumStalled = evaluateSummaryHealth(summary, {
+      nowMs: tPastStall,
+      agyRuns: scanRecentAgyRuns(tPastStall, 12, { runsDir }),
+      agyRunsDir: runsDir,
+    });
+    assert.equal(
+      hSumStalled?.state,
+      "stalled",
+      "cached exact background_waiting must immediately flip to stalled once post-finish idle reaches stallMs",
+    );
+    assert.equal(hSumStalled?.reasonCode, "agy_finished_chat_stalled");
+    assert.equal(hSumStalled?.agyRun?.runId, runId);
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("Decision Matrix table-driven coverage: Candidate Source x Session State x Run State", () => {
+  clearHealthMonitorState();
+  const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-r3-matrix-"));
+  const runsDir = path.join(tmpAgy, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmpAgy;
+
+  try {
+    const tNow = Date.parse("2026-11-28T16:00:00.000Z");
+    const checkPid = (pid: number) => pid === process.pid;
+    const scratchUuid = "99112233-4455-6677-8899-aabbccddeeff";
+
+    type MatrixRunKind = "alive" | "stalled" | "dead" | "finished_grace" | "finished_old";
+    type MatrixSource =
+      | "bg_explicit"
+      | "bg_dir"
+      | "scratch_uuid"
+      | "tool_input_valid"
+      | "tool_input_cross_folder"
+      | "turn_text_prose_same_folder"
+      | "turn_text_prose_cross_folder"
+      | "weak_same_dir"
+      | "non_agy_bg";
+    type MatrixSessionMode =
+      | "running_silent"
+      | "running_server_tool"
+      | "complete_waiting"
+      | "idle"
+      | "input"
+      | "error";
+
+    const createMatrixRun = (runId: string, kind: MatrixRunKind, originCwd: string, cwd: string, startOffsetMin: number) => {
+      const dir = path.join(runsDir, runId);
+      fs.mkdirSync(dir, { recursive: true });
+      const startMs = tNow - startOffsetMin * 60_000;
+      if (kind === "alive") {
+        fs.writeFileSync(
+          path.join(dir, "run_meta.json"),
+          JSON.stringify({ run_id: runId, pid: process.pid, cwd, origin_cwd: originCwd, started_at: new Date(startMs).toISOString(), status: "running" }),
+        );
+        fs.writeFileSync(
+          path.join(dir, "progress.jsonl"),
+          JSON.stringify({ seq: 5, ts: new Date(tNow - 5_000).toISOString(), elapsed_s: startOffsetMin * 60, kind: "heartbeat", line: "hb", active: "run_command", since_last_event_s: 5 }) + "\n",
+        );
+      } else if (kind === "stalled") {
+        fs.writeFileSync(
+          path.join(dir, "run_meta.json"),
+          JSON.stringify({ run_id: runId, pid: process.pid, cwd, origin_cwd: originCwd, started_at: new Date(startMs).toISOString(), status: "running" }),
+        );
+        const pFile = path.join(dir, "progress.jsonl");
+        fs.writeFileSync(
+          pFile,
+          JSON.stringify({ seq: 5, ts: new Date(tNow - 10 * 60_000).toISOString(), elapsed_s: 600, kind: "heartbeat", line: "hb", since_last_event_s: 10 }) + "\n",
+        );
+        fs.utimesSync(pFile, new Date(tNow - 10 * 60_000), new Date(tNow - 10 * 60_000));
+      } else if (kind === "dead") {
+        fs.writeFileSync(
+          path.join(dir, "run_meta.json"),
+          JSON.stringify({ run_id: runId, pid: 9999999, cwd, origin_cwd: originCwd, started_at: new Date(startMs).toISOString(), status: "running" }),
+        );
+        const pFile = path.join(dir, "progress.jsonl");
+        fs.writeFileSync(
+          pFile,
+          JSON.stringify({ seq: 2, ts: new Date(tNow - 8 * 60_000).toISOString(), elapsed_s: 300, kind: "heartbeat", line: "hb", since_last_event_s: 5 }) + "\n",
+        );
+        fs.utimesSync(pFile, new Date(tNow - 8 * 60_000), new Date(tNow - 8 * 60_000));
+      } else {
+        const finOffsetMin = kind === "finished_grace" ? 1 : 10;
+        const finMs = tNow - finOffsetMin * 60_000;
+        fs.writeFileSync(
+          path.join(dir, "run_meta.json"),
+          JSON.stringify({ run_id: runId, pid: 9999998, cwd, origin_cwd: originCwd, started_at: new Date(startMs).toISOString(), finished_at: new Date(finMs).toISOString(), status: "ok" }),
+        );
+        fs.writeFileSync(
+          path.join(dir, "summary.json"),
+          JSON.stringify({ status: "ok", cwd, origin_cwd: originCwd, started_at: new Date(startMs).toISOString(), finished_at: new Date(finMs).toISOString(), duration_s: 300 }),
+        );
+      }
+    };
+
+    interface MatrixCase {
+      name: string;
+      source: MatrixSource;
+      sessionMode: MatrixSessionMode;
+      runKind: MatrixRunKind;
+      expectedState: SessionDetail["health"] extends infer H ? (H extends { state: infer S } ? S : never) : string;
+      expectedReason?: string;
+      expectLinked: boolean;
+      expectedConfidence?: "exact" | "weak";
+    }
+
+    const cases: MatrixCase[] = [
+      // 1. bg_explicit (exact)
+      { name: "bg_explicit x complete x alive", source: "bg_explicit", sessionMode: "complete_waiting", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_explicit x complete x stalled", source: "bg_explicit", sessionMode: "complete_waiting", runKind: "stalled", expectedState: "stalled", expectedReason: "agy_stalled", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_explicit x complete x dead", source: "bg_explicit", sessionMode: "complete_waiting", runKind: "dead", expectedState: "stalled", expectedReason: "agy_process_dead", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_explicit x complete x finished_grace", source: "bg_explicit", sessionMode: "complete_waiting", runKind: "finished_grace", expectedState: "background_waiting", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_explicit x complete x finished_old", source: "bg_explicit", sessionMode: "complete_waiting", runKind: "finished_old", expectedState: "stalled", expectedReason: "agy_finished_chat_stalled", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_explicit x input x alive", source: "bg_explicit", sessionMode: "input", runKind: "alive", expectedState: "healthy", expectedReason: "waiting_input", expectLinked: true, expectedConfidence: "exact" },
+
+      // 2. bg_dir (exact)
+      { name: "bg_dir x complete x alive", source: "bg_dir", sessionMode: "complete_waiting", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_dir x complete x dead", source: "bg_dir", sessionMode: "complete_waiting", runKind: "dead", expectedState: "stalled", expectedReason: "agy_process_dead", expectLinked: true, expectedConfidence: "exact" },
+      { name: "bg_dir x complete x finished_old", source: "bg_dir", sessionMode: "complete_waiting", runKind: "finished_old", expectedState: "stalled", expectedReason: "agy_finished_chat_stalled", expectLinked: true, expectedConfidence: "exact" },
+
+      // 3. scratch_uuid (session_origin_cwd exact)
+      { name: "scratch_uuid x running_silent x alive", source: "scratch_uuid", sessionMode: "running_silent", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "scratch_uuid x running_server_tool x dead", source: "scratch_uuid", sessionMode: "running_server_tool", runKind: "dead", expectedState: "tool_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "scratch_uuid x idle x alive (detached scratch)", source: "scratch_uuid", sessionMode: "idle", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "scratch_uuid x idle x dead (no alert on idle)", source: "scratch_uuid", sessionMode: "idle", runKind: "dead", expectedState: "healthy", expectLinked: true, expectedConfidence: "exact" },
+      { name: "scratch_uuid x input x alive", source: "scratch_uuid", sessionMode: "input", runKind: "alive", expectedState: "healthy", expectedReason: "waiting_input", expectLinked: true, expectedConfidence: "exact" },
+
+      // 4. tool_input_valid (same folder, causally valid launch)
+      { name: "tool_input_valid x running_silent x alive", source: "tool_input_valid", sessionMode: "running_silent", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "tool_input_valid x running_server_tool x dead (protected)", source: "tool_input_valid", sessionMode: "running_server_tool", runKind: "dead", expectedState: "tool_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "tool_input_valid x running_server_tool x stalled (sync hang)", source: "tool_input_valid", sessionMode: "running_server_tool", runKind: "stalled", expectedState: "stalled", expectedReason: "agy_stalled", expectLinked: true, expectedConfidence: "exact" },
+      { name: "tool_input_valid x complete x finished_old", source: "tool_input_valid", sessionMode: "complete_waiting", runKind: "finished_old", expectedState: "stalled", expectedReason: "agy_finished_chat_stalled", expectLinked: true, expectedConfidence: "exact" },
+      { name: "tool_input_valid x idle x alive (detached launch)", source: "tool_input_valid", sessionMode: "idle", runKind: "alive", expectedState: "delegated_running", expectLinked: true, expectedConfidence: "exact" },
+      { name: "tool_input_valid x idle x dead (no alert)", source: "tool_input_valid", sessionMode: "idle", runKind: "dead", expectedState: "healthy", expectLinked: true, expectedConfidence: "exact" },
+
+      // 5. tool_input_cross_folder (rejected uniformly by unified eligibility gate!)
+      { name: "tool_input_cross_folder x running_silent x alive -> silent_stall", source: "tool_input_cross_folder", sessionMode: "running_silent", runKind: "alive", expectedState: "stalled", expectedReason: "silent_stall", expectLinked: false },
+      { name: "tool_input_cross_folder x running_server_tool x dead -> tool_running", source: "tool_input_cross_folder", sessionMode: "running_server_tool", runKind: "dead", expectedState: "tool_running", expectLinked: false },
+      { name: "tool_input_cross_folder x idle x alive -> healthy unlinked", source: "tool_input_cross_folder", sessionMode: "idle", runKind: "alive", expectedState: "healthy", expectLinked: false },
+
+      // 6. turn_text prose-only (no bgWork & no agy launch tool -> NEVER exact; same-folder running only gets weak panel hint; cross-folder & idle get null!)
+      { name: "turn_text_prose_same_folder x running_silent x alive -> silent_stall + weak panel hint", source: "turn_text_prose_same_folder", sessionMode: "running_silent", runKind: "alive", expectedState: "stalled", expectedReason: "silent_stall", expectLinked: true, expectedConfidence: "weak" },
+      { name: "turn_text_prose_same_folder x idle x alive -> healthy unlinked", source: "turn_text_prose_same_folder", sessionMode: "idle", runKind: "alive", expectedState: "healthy", expectLinked: false },
+      { name: "turn_text_prose_same_folder x complete x finished_old -> background_waiting + weak hint (no agy_finished_chat_stalled)", source: "turn_text_prose_same_folder", sessionMode: "complete_waiting", runKind: "finished_old", expectedState: "background_waiting", expectLinked: true, expectedConfidence: "weak" },
+      { name: "turn_text_prose_cross_folder x running_silent x alive -> silent_stall unlinked", source: "turn_text_prose_cross_folder", sessionMode: "running_silent", runKind: "alive", expectedState: "stalled", expectedReason: "silent_stall", expectLinked: false },
+      { name: "turn_text_prose_cross_folder x idle x alive -> healthy unlinked", source: "turn_text_prose_cross_folder", sessionMode: "idle", runKind: "alive", expectedState: "healthy", expectLinked: false },
+
+      // 7. weak_same_dir (panel-only on running; never promotes to delegated_running; never suppresses silent_stall; never attaches live to idle/input/error)
+      { name: "weak_same_dir x running_silent x alive -> silent_stall + weak panel hint", source: "weak_same_dir", sessionMode: "running_silent", runKind: "alive", expectedState: "stalled", expectedReason: "silent_stall", expectLinked: true, expectedConfidence: "weak" },
+      { name: "weak_same_dir x running_silent x dead -> silent_stall (never agy_process_dead)", source: "weak_same_dir", sessionMode: "running_silent", runKind: "dead", expectedState: "stalled", expectedReason: "silent_stall", expectLinked: true, expectedConfidence: "weak" },
+      { name: "weak_same_dir x idle x alive -> healthy unlinked", source: "weak_same_dir", sessionMode: "idle", runKind: "alive", expectedState: "healthy", expectLinked: false },
+      { name: "weak_same_dir x input x alive -> waiting_input unlinked", source: "weak_same_dir", sessionMode: "input", runKind: "alive", expectedState: "healthy", expectedReason: "waiting_input", expectLinked: false },
+      { name: "weak_same_dir x error x alive -> interrupted unlinked", source: "weak_same_dir", sessionMode: "error", runKind: "alive", expectedState: "interrupted", expectedReason: "turn_error", expectLinked: false },
+
+      // 8. non_agy_bg (e.g. helper.py -> stays background_waiting with agyRun: null)
+      { name: "non_agy_bg x complete x alive -> background_waiting unlinked", source: "non_agy_bg", sessionMode: "complete_waiting", runKind: "alive", expectedState: "background_waiting", expectLinked: false },
+    ];
+
+    cases.forEach((tc, idx) => {
+      clearHealthMonitorState();
+      const folder = `C:\\work\\matrix-ws-${idx}`;
+      const otherFolder = `C:\\work\\matrix-other-${idx}`;
+      const runId = `agy-mtx-${String(idx).padStart(2, "0")}-${tc.runKind}`;
+      const originCwd =
+        tc.source === "scratch_uuid"
+          ? `D:\\MockHome\\.copilot\\chats\\${scratchUuid}`
+          : tc.source === "tool_input_cross_folder" || tc.source === "turn_text_prose_cross_folder"
+            ? otherFolder
+            : folder;
+      const runCwd = tc.source === "scratch_uuid" ? path.join(runsDir, runId, "workspace") : originCwd;
+      createMatrixRun(runId, tc.runKind, originCwd, runCwd, 15);
+      const runs = scanRecentAgyRuns(tNow, 32, { runsDir, checkPid }).filter((r) => r.runId === runId);
+
+      const isScratch = tc.source === "scratch_uuid";
+      const isIdle = tc.sessionMode === "idle";
+      const isInput = tc.sessionMode === "input";
+      const isError = tc.sessionMode === "error";
+      const isComplete = tc.sessionMode === "complete_waiting" || isIdle;
+      const isProseOnly =
+        tc.source === "turn_text_prose_same_folder" || tc.source === "turn_text_prose_cross_folder";
+      const bgWork =
+        tc.source === "bg_explicit"
+          ? [{ id: "sh:1", kind: "shell", label: "agy", command: `python agy-runner.py run --run-id ${runId} --cwd ${folder}`, startedAt: new Date(tNow - 16 * 60_000).toISOString() }]
+          : tc.source === "bg_dir"
+            ? [{ id: "sh:1", kind: "shell", label: "agy", command: `python agy-runner.py run --brief-file b.md --cwd ${folder}`, startedAt: new Date(tNow - 16 * 60_000).toISOString() }]
+            : tc.source === "non_agy_bg"
+              ? [{ id: "sh:helper", kind: "shell", label: "Helper", command: "py -3.13 helper.py ask --prompt-file q.txt", startedAt: new Date(tNow - 16 * 60_000).toISOString() }]
+              : [];
+
+      const detail: SessionDetail = {
+        resource: isScratch ? `ahp-session:/${scratchUuid}` : `ahp-session:/mtx-sess-${idx}`,
+        chatUri: `ahp-chat:/mtx-c-${idx}`,
+        defaultChat: `ahp-chat:/mtx-c-${idx}`,
+        title: tc.name,
+        provider: "copilotcli",
+        status: isInput
+          ? SessionStatus.InputNeeded
+          : isError
+            ? SessionStatus.Error
+            : isIdle
+              ? SessionStatus.Idle
+              : SessionStatus.InProgress,
+        statusKey: isInput ? "input" : isError ? "error" : isIdle ? "idle" : "running",
+        statusLabel: isInput ? "input" : isError ? "error" : isIdle ? "idle" : "running",
+        folder: isScratch ? "(workspaceless)" : folder,
+        folderName: isScratch ? null : path.basename(folder),
+        workspaceless: isScratch,
+        model: "gpt-4.1",
+        createdAt: new Date(tNow - 30 * 60_000).toISOString(),
+        modifiedAt: new Date(isIdle ? tNow - 14 * 60_000 : tNow - 16 * 60_000).toISOString(),
+        chats: [],
+        inputNeeded: isInput
+          ? [{ id: `in-${idx}`, kind: "chatInput", chatUri: `ahp-chat:/mtx-c-${idx}`, label: "请确认" }]
+          : [],
+        pendingMessages: [],
+        backgroundWork: bgWork,
+        turns: [
+          {
+            id: `t-mtx-${idx}`,
+            turnNumber: 1,
+            startedAt: new Date(tNow - 16 * 60_000).toISOString(),
+            userText: "run task",
+            model: "gpt-4.1",
+            toolCalls:
+              tc.sessionMode === "running_server_tool"
+                ? [{ id: "tc-srv", name: "powershell", displayName: "PowerShell", arg: "cargo build", status: "running", contributorKind: "server" }]
+                : [],
+            agyRunIds: tc.source === "tool_input_valid" || tc.source === "tool_input_cross_folder" ? [runId] : undefined,
+            assistantParts: isProseOnly ? [`报告中提到了运行 ID: ${runId}`] : [],
+            finalAssistantText: isProseOnly ? `报告中提到了运行 ID: ${runId}` : "",
+            inputRequests: [],
+            errors: isError ? ["Turn failed"] : [],
+            state: isError ? "error" : isComplete ? "complete" : "running",
+          },
+        ],
+        totalTurns: 1,
+        turnOffset: 0,
+        source: "ahp",
+        activity: null,
+      };
+
+      const h = evaluateDetailHealth(detail, { nowMs: tNow, agyRuns: runs, agyRunsDir: runsDir, agyCheckPid: checkPid });
+      assert.equal(h.state, tc.expectedState, `[matrix #${idx}: ${tc.name}] expected state=${tc.expectedState}, got ${h.state} (reason=${h.reasonCode}, agy=${h.agyRun?.runId}/${h.agyRun?.matchConfidence}/${h.agyRun?.matchReason})`);
+      if (tc.expectedReason) {
+        assert.equal(h.reasonCode, tc.expectedReason, `[matrix #${idx}: ${tc.name}] expected reasonCode=${tc.expectedReason}, got ${h.reasonCode}`);
+      }
+      if (tc.expectLinked) {
+        assert.equal(h.agyRun?.runId, runId, `[matrix #${idx}: ${tc.name}] expected linked runId=${runId}`);
+        if (tc.expectedConfidence) {
+          assert.equal(h.agyRun?.matchConfidence, tc.expectedConfidence, `[matrix #${idx}: ${tc.name}] expected confidence=${tc.expectedConfidence}`);
+        }
+      } else {
+        assert.equal(h.agyRun ?? null, null, `[matrix #${idx}: ${tc.name}] expected agyRun=null, got ${h.agyRun?.runId}`);
+      }
+    });
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmpAgy, { recursive: true, force: true });
+  }
+});
+
+
+test("delegated runs integration degrades gracefully without error when VSC_DELEGATED_RUNS_DIR is off or missing", async () => {
+  clearHealthMonitorState();
+  const prevDel = process.env.VSC_DELEGATED_RUNS_DIR;
+  try {
+    process.env.VSC_DELEGATED_RUNS_DIR = "off";
+    assert.deepEqual(scanRecentAgyRuns(Date.now()), []);
+    const resOff = await handleGetAgyRunProgress({ runId: "demo-run-001" });
+    assert.equal(resOff.found, false);
+    assert.equal(resOff.run, null);
+
+    process.env.VSC_DELEGATED_RUNS_DIR = path.join(os.tmpdir(), "nonexistent-delegated-runs-dir-99999");
+    assert.deepEqual(scanRecentAgyRuns(Date.now()), []);
+    const resMissing = await handleGetAgyRunProgress({ runId: "demo-run-001" });
+    assert.equal(resMissing.found, false);
+    assert.equal(resMissing.run, null);
+
+    // Invalid traversal runId still fails closed even when disabled
+    process.env.VSC_DELEGATED_RUNS_DIR = "off";
+    await assert.rejects(() => handleGetAgyRunProgress({ runId: "../escape" }), /INVALID_RUN_ID|非法/);
+  } finally {
+    clearHealthMonitorState();
+    if (prevDel === undefined) delete process.env.VSC_DELEGATED_RUNS_DIR;
+    else process.env.VSC_DELEGATED_RUNS_DIR = prevDel;
+  }
+});
+
+test("sanitizePushStatus python_missing ordering, neutral backgroundWork label classification, and ^prefix blockedModels parity", () => {
+  // M-1: skipped:python not found maps to skipped:python_missing (not skipped:helper_missing)
+  assert.equal(sanitizePushStatus("skipped:python not found"), "skipped:python_missing");
+  assert.equal(sanitizePushStatus("skipped:Python runtime unavailable"), "skipped:python_missing");
+  assert.equal(sanitizePushStatus("skipped:push helper not configured"), "skipped:helper_missing");
+  assert.equal(sanitizePushStatus("skipped:push-helper.mjs not found"), "skipped:helper_missing");
+  assert.equal(sanitizePushStatus("skipped:rate_limited"), "skipped:other");
+
+  // M-2: classifyBackgroundWorkAgy has no hardcoded private helper names; commandless unknown labels stay "unknown"
+  assert.equal(
+    classifyBackgroundWorkAgy({ id: "bw-1", kind: "shell", label: "External Helper", command: "" }),
+    "unknown",
+  );
+  assert.equal(
+    classifyBackgroundWorkAgy({ id: "bw-2", kind: "shell", label: "External Helper", command: "py -3.13 helper.py ask --prompt-file q.txt" }),
+    "non_agy",
+  );
+  assert.equal(
+    classifyBackgroundWorkAgy({ id: "bw-3", kind: "shell", label: "Antigravity", command: "" }),
+    "agy",
+  );
+  const prevLauncher = process.env.VSC_DELEGATED_LAUNCHER;
+  try {
+    process.env.VSC_DELEGATED_LAUNCHER = "custom-delegate.py";
+    assert.equal(
+      classifyBackgroundWorkAgy({ id: "bw-4", kind: "shell", label: "custom-delegate", command: "" }),
+      "agy",
+    );
+    assert.equal(
+      classifyBackgroundWorkAgy({ id: "bw-5", kind: "shell", label: "Task", command: "python custom-delegate.py run --run-id demo-01" }),
+      "agy",
+    );
+    assert.equal(
+      classifyBackgroundWorkAgy({ id: "bw-6", kind: "shell", label: "Task", command: "python custom-delegate.py progress demo-01" }),
+      "non_agy",
+    );
+  } finally {
+    if (prevLauncher === undefined) delete process.env.VSC_DELEGATED_LAUNCHER;
+    else process.env.VSC_DELEGATED_LAUNCHER = prevLauncher;
+  }
+
+  // L-1a: shared isPolicyBlockedModelId supports ^prefix rules in parity with server protocol.mjs
+  assert.equal(isPolicyBlockedModelId("auto", ["^auto"]), true);
+  assert.equal(isPolicyBlockedModelId("auto-router", ["^auto"]), true);
+  assert.equal(isPolicyBlockedModelId("claude-auto-coder", ["^auto"], "Claude Auto Coder"), false);
+  assert.equal(isPolicyBlockedModelId("gpt-4.1", ["^auto"], "Auto Router"), true);
+});

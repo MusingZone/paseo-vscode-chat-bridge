@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 460" width="1060" height="460" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">VS Code Chat Bridge Architecture</title>
+  <desc id="arch-desc">How Paseo mobile and PC clients talk to the running VS Code Agent Host through Paseo's end-to-end encrypted daemon connection (direct on LAN or via relay) and a local named pipe or UNIX socket, with read-only SQLite/JSONL fallback and optional status-only phone pushes via Expo Push Service.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cardBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#172033"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1060" height="460" rx="16" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1058" height="458" rx="15" fill="none" stroke="#334155" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="30" y="38" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="18" font-weight="700">VS Code Chat Bridge — Architecture &amp; Data Flow</text>
+  <text x="30" y="60" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="13">No extra plugin port · Connection token stays in RAM · Read-only storage fallback · Optional status-only push</text>
+
+  <!-- Your PC Boundary -->
+  <rect x="336" y="76" width="698" height="360" rx="14" fill="#0b1220" stroke="#334155" stroke-dasharray="6 4" stroke-width="1.3"/>
+  <text x="356" y="100" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5" font-weight="600" letter-spacing="0.4">YOUR PC (WINDOWS / MACOS / LINUX)</text>
+
+  <!-- Column 1 Top: Paseo App (Phone & PC) -->
+  <rect x="26" y="96" width="244" height="202" rx="12" fill="url(#cardBlue)" stroke="#38bdf8" stroke-width="1.4"/>
+  <rect x="26" y="96" width="244" height="6" rx="3" fill="url(#accentBlue)"/>
+  <text x="44" y="126" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="15" font-weight="700">Paseo App (Phone / PC)</text>
+  <text x="44" y="146" fill="#7dd3fc" font-family="Consolas, ui-monospace, monospace" font-size="12">index.client.tsx + client/*</text>
+  <line x1="44" y1="158" x2="252" y2="158" stroke="#334155" stroke-width="1"/>
+  <text x="44" y="180" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Attention-first chat list</text>
+  <text x="44" y="202" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Safe Markdown &amp; table preview</text>
+  <text x="44" y="224" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Answer &amp; approve in one tap</text>
+  <text x="44" y="246" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• New chat, Steer, Queue &amp; drafts</text>
+  <text x="44" y="268" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Push tap → target chat (≥ 0.18)</text>
+  <text x="44" y="288" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">E2E encrypted: LAN or Paseo relay</text>
+
+  <!-- Column 1 Bottom: Expo Push Service (Optional) -->
+  <rect x="26" y="324" width="244" height="112" rx="12" fill="#1c2434" stroke="#fbbf24" stroke-width="1.3"/>
+  <text x="44" y="349" fill="#fde68a" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="14" font-weight="700">Expo Push Service (Optional)</text>
+  <text x="44" y="370" fill="#fbbf24" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">via user pushScript → APNs / FCM</text>
+  <text x="44" y="392" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">• Title + status word ONLY</text>
+  <text x="44" y="413" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">• Zero chat prose or tokens</text>
+
+  <!-- Column 2 Top: Paseo Daemon + Plugin Subprocess -->
+  <rect x="356" y="114" width="320" height="202" rx="12" fill="url(#cardBlue)" stroke="#818cf8" stroke-width="1.4"/>
+  <text x="374" y="140" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="15" font-weight="700">Paseo Daemon &amp; Plugin Server</text>
+  <text x="374" y="160" fill="#a5b4fc" font-family="Consolas, ui-monospace, monospace" font-size="12">paseo daemon → index.server.ts</text>
+  <line x1="374" y1="172" x2="658" y2="172" stroke="#334155" stroke-width="1"/>
+  <text x="374" y="194" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Paired E2E host tunnel &amp; Zod RPCs</text>
+  <text x="374" y="216" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Optimistic CAS draft store</text>
+  <text x="374" y="238" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Turn health &amp; stall watchdog</text>
+  <text x="374" y="260" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Read-only delegated run reader</text>
+  <rect x="374" y="276" width="284" height="26" rx="6" fill="#0f172a" stroke="#475569" stroke-width="1"/>
+  <text x="386" y="294" fill="#cbd5e1" font-family="Consolas, ui-monospace, monospace" font-size="12">Shared Core: server/lib/*.mjs</text>
+
+  <!-- Column 2 Bottom: Standalone CLI -->
+  <rect x="356" y="334" width="320" height="86" rx="12" fill="#172033" stroke="#64748b" stroke-width="1.2"/>
+  <text x="374" y="359" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="14" font-weight="700">Standalone CLI &amp; AI Skill</text>
+  <text x="374" y="380" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="12">cli/vsc.mjs · cli/vsc.cmd</text>
+  <text x="374" y="402" fill="#cbd5e1" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">ls · show · tail · wait · new · answer · approve</text>
+
+  <!-- Column 3 Top: VS Code on PC -->
+  <rect x="758" y="114" width="256" height="176" rx="12" fill="url(#cardBlue)" stroke="#34d399" stroke-width="1.4"/>
+  <text x="776" y="140" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="15" font-weight="700">VS Code on Your PC</text>
+  <text x="776" y="160" fill="#6ee7b7" font-family="Consolas, ui-monospace, monospace" font-size="12">Agent Host (AHP 1.0–1.2)</text>
+  <line x1="776" y1="172" x2="996" y2="172" stroke="#334155" stroke-width="1"/>
+  <text x="776" y="194" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Local named pipe / socket</text>
+  <text x="776" y="216" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Native Copilot chats &amp; tools</text>
+  <text x="776" y="238" fill="#e2e8f0" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">• Live deltas &amp; approvals</text>
+  <text x="776" y="264" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">Continue on PC anytime</text>
+
+  <!-- Column 3 Bottom: Read-Only Local State -->
+  <rect x="758" y="308" width="256" height="112" rx="12" fill="#172033" stroke="#64748b" stroke-width="1.2"/>
+  <text x="776" y="333" fill="#f8fafc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="14" font-weight="700">Read-Only Local State</text>
+  <text x="776" y="356" fill="#cbd5e1" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">• agent-host.db (SQLite ro)</text>
+  <text x="776" y="378" fill="#cbd5e1" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">• events.jsonl transcripts</text>
+  <text x="776" y="400" fill="#cbd5e1" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">• Delegated runs dir (optional)</text>
+
+  <!-- Arrows -->
+  <!-- Paseo App <-> Paseo Daemon -->
+  <line x1="272" y1="196" x2="352" y2="196" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arrowCyan)" marker-start="url(#arrowCyan)"/>
+  <rect x="275" y="150" width="74" height="36" rx="5" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="312" y="166" text-anchor="middle" fill="#7dd3fc" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12" font-weight="600">E2E Tunnel</text>
+  <text x="312" y="181" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">LAN / Relay</text>
+
+  <!-- Plugin Server <-> VS Code AHP -->
+  <line x1="678" y1="196" x2="754" y2="196" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+  <rect x="680" y="150" width="74" height="36" rx="5" fill="#0b1220" stroke="#1e293b" stroke-width="1"/>
+  <text x="717" y="166" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12" font-weight="600">Local Pipe</text>
+  <text x="717" y="181" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12">JSON-RPC</text>
+
+  <!-- CLI -> VS Code AHP -->
+  <path d="M 676 364 C 718 364, 714 242, 754 242" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrowGreen)"/>
+
+  <!-- Server/CLI -> Read-Only State -->
+  <line x1="678" y1="286" x2="754" y2="338" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  <line x1="676" y1="382" x2="754" y2="382" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+
+  <!-- Server -> Expo Push Service -> Paseo App -->
+  <path d="M 356 276 C 308 276, 314 374, 274 374" fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrowAmber)"/>
+  <line x1="148" y1="324" x2="148" y2="302" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrowAmber)"/>
+</svg>

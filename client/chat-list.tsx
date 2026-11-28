@@ -1,0 +1,1146 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { useSubscription } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState, FlatList, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  sessionsWatchSub,
+  type SessionSummary,
+  type SessionsWatchEvent,
+} from "../shared/contracts";
+import {
+  filterSessionSummaries,
+  formatRelativeTimeZh,
+  normalizePathForMatch,
+  shortIdFromUri,
+  statusDisplayLabel,
+  type SessionFilterMode,
+} from "../shared/formatters";
+import { hasMemoryChatDraft } from "./chat-draft-store";
+import { ImeSafeTextInput } from "./ime-text-input";
+import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
+
+export interface ChatListProps {
+  theme: PluginTheme;
+  compact: boolean;
+  selectedSessionUri: string | null;
+  workspaceDirectory?: string | null;
+  refreshNonce: number;
+  hasDraft?: boolean;
+  query?: string;
+  onQueryChange?: (value: string) => void;
+  filter?: SessionFilterMode;
+  onFilterChange?: (value: SessionFilterMode) => void;
+  onlyWorkspaceFolder?: boolean;
+  onOnlyWorkspaceFolderChange?: (value: boolean) => void;
+  onRequestRefresh: () => void;
+  onSelectSession: (session: SessionSummary) => void;
+  onOpenNewChat: () => void;
+}
+
+interface SnapshotState {
+  sessions: SessionSummary[];
+  totalCount: number;
+  codeVersion: string | null;
+  protocolVersion: string | null;
+  fallback: boolean;
+  versionWarning: string | null;
+  updatedAt: string | null;
+  disconnectedReason: string | null;
+  reconnecting: boolean;
+  retryAttempt: number | null;
+  retryMaxAttempts: number | null;
+  receivedOnce: boolean;
+}
+
+const INITIAL_STATE: SnapshotState = {
+  sessions: [],
+  totalCount: 0,
+  codeVersion: null,
+  protocolVersion: null,
+  fallback: false,
+  versionWarning: null,
+  updatedAt: null,
+  disconnectedReason: null,
+  reconnecting: false,
+  retryAttempt: null,
+  retryMaxAttempts: null,
+  receivedOnce: false,
+};
+
+function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
+  return (
+    a.resource === b.resource &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.statusKey === b.statusKey &&
+    a.modifiedAt === b.modifiedAt &&
+    a.model === b.model &&
+    a.chatCount === b.chatCount &&
+    a.folder === b.folder &&
+    a.workspaceless === b.workspaceless &&
+    (a.health?.state ?? "") === (b.health?.state ?? "") &&
+    (a.health?.label ?? "") === (b.health?.label ?? "") &&
+    (a.health?.agyRun?.runId ?? "") === (b.health?.agyRun?.runId ?? "") &&
+    Boolean(a.health?.agyRun?.alive) === Boolean(b.health?.agyRun?.alive) &&
+    (a.health?.agyRun?.status ?? "") === (b.health?.agyRun?.status ?? "") &&
+    (a.health?.agyRun?.healthState ?? "") === (b.health?.agyRun?.healthState ?? "") &&
+    (a.health?.agyRun?.steps ?? null) === (b.health?.agyRun?.steps ?? null) &&
+    (a.health?.agyRun?.toolSteps ?? null) === (b.health?.agyRun?.toolSteps ?? null)
+  );
+}
+
+/**
+ * Reuses existing `SessionSummary` object references for unchanged rows so
+ * memoized `SessionRow` cards never flicker during background AHP events.
+ */
+function mergeStableSessions(
+  prev: readonly SessionSummary[],
+  incoming: readonly SessionSummary[],
+): SessionSummary[] {
+  if (prev.length === 0) return [...incoming];
+  const prevByUri = new Map(prev.map((s) => [s.resource, s]));
+  let allSame = prev.length === incoming.length;
+  const merged = incoming.map((s, idx) => {
+    const old = prevByUri.get(s.resource);
+    if (old && sessionRowEqual(old, s)) {
+      if (prev[idx] !== old) allSame = false;
+      return old;
+    }
+    allSame = false;
+    return s;
+  });
+  return allSame ? (prev as SessionSummary[]) : merged;
+}
+
+interface SessionRowProps {
+  item: SessionSummary;
+  selected: boolean;
+  emphasized?: boolean;
+  hasChatDraft: boolean;
+  theme: PluginTheme;
+  compact: boolean;
+  onSelect: (session: SessionSummary) => void;
+}
+
+const SessionRow = memo(function SessionRow({
+  item,
+  selected,
+  emphasized,
+  hasChatDraft,
+  theme,
+  compact,
+  onSelect,
+}: SessionRowProps) {
+  const toneColor = statusColor(item.statusKey, theme);
+  const ago = formatRelativeTimeZh(item.modifiedAt);
+  const shortId = shortIdFromUri(item.resource);
+  const health = item.health;
+  const healthTone =
+    health?.state === "interrupted"
+      ? theme.colors.statusDanger
+      : health?.state === "stalled" || health?.state === "stalled_client_tool"
+        ? theme.colors.statusWarning
+        : health?.state === "delegated_running" ||
+            health?.state === "background_waiting" ||
+            health?.state === "tool_long_running"
+          ? theme.colors.accent
+          : health?.state === "tool_running"
+            ? theme.colors.foregroundMuted
+            : null;
+  const showHealthPill = Boolean(healthTone && health?.label);
+
+  const cardBorder = selected
+    ? theme.colors.accent
+    : health?.state === "interrupted"
+      ? theme.colors.statusDanger
+      : item.statusKey === "input" || health?.state === "stalled" || health?.state === "stalled_client_tool"
+        ? theme.colors.statusWarning
+        : theme.colors.border;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${item.title}，${statusDisplayLabel(item.statusKey)}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityState={{ selected }}
+      testID={`vsc-session-row-${shortId}`}
+      onPress={() => onSelect(item)}
+      style={{
+        minHeight: 72,
+        padding: compact ? 12 : 14,
+        borderRadius: 12,
+        borderWidth: emphasized ? 2 : 1,
+        borderColor: cardBorder,
+        backgroundColor: selected || emphasized ? theme.colors.surface2 : theme.colors.surface1,
+        gap: 8,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <Text
+          style={{
+            flex: 1,
+            color: theme.colors.foreground,
+            fontSize: 15,
+            fontWeight: "600",
+            lineHeight: 20,
+          }}
+          numberOfLines={2}
+        >
+          {item.title}
+        </Text>
+        {ago ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 2 }}>
+            {ago}
+          </Text>
+        ) : null}
+      </View>
+
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: toneColor,
+          }}
+        >
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: toneColor }} />
+          <Text style={{ fontSize: 12, fontWeight: "600", color: toneColor }}>
+            {statusDisplayLabel(item.statusKey)}
+          </Text>
+        </View>
+
+        {showHealthPill && healthTone ? (
+          <View
+            testID={`vsc-session-health-${shortId}`}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: healthTone,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "700", color: healthTone }}>
+              {health?.label}
+            </Text>
+          </View>
+        ) : null}
+
+        {hasChatDraft ? (
+          <View
+            testID={`vsc-session-draft-badge-${shortId}`}
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+              草稿
+            </Text>
+          </View>
+        ) : null}
+
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            maxWidth: compact ? 200 : 220,
+          }}
+        >
+          <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+            {item.workspaceless ? "无工作区" : (item.folderName || item.folder)}
+          </Text>
+        </View>
+
+        {item.model ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+            {item.model}
+          </Text>
+        ) : null}
+
+        <Text style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11 }}>
+          {shortId}
+        </Text>
+      </View>
+    </Pressable>
+  );
+});
+
+export function ChatList({
+  theme,
+  compact,
+  selectedSessionUri,
+  workspaceDirectory,
+  refreshNonce,
+  hasDraft,
+  query: controlledQuery,
+  onQueryChange,
+  filter: controlledFilter,
+  onFilterChange,
+  onlyWorkspaceFolder: controlledOnlyWorkspaceFolder,
+  onOnlyWorkspaceFolderChange,
+  onRequestRefresh,
+  onSelectSession,
+  onOpenNewChat,
+}: ChatListProps) {
+  const [state, setState] = useState<SnapshotState>(INITIAL_STATE);
+  const [localQuery, setLocalQuery] = useState("");
+  const [searchResetRev, setSearchResetRev] = useState(0);
+  const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
+  const [localOnlyWorkspaceFolder, setLocalOnlyWorkspaceFolder] = useState(false);
+
+  const query = controlledQuery ?? localQuery;
+  const setQuery = onQueryChange ?? setLocalQuery;
+  const filter = controlledFilter ?? localFilter;
+  const setFilter = onFilterChange ?? setLocalFilter;
+  const onlyWorkspaceFolder = controlledOnlyWorkspaceFolder ?? localOnlyWorkspaceFolder;
+  const setOnlyWorkspaceFolder = onOnlyWorkspaceFolderChange ?? setLocalOnlyWorkspaceFolder;
+
+  const clearSearch = useCallback(() => {
+    setQuery("");
+    setSearchResetRev((n) => n + 1);
+  }, [setQuery]);
+
+  const handleEvent = useCallback((event: SessionsWatchEvent) => {
+    if (event.type === "snapshot") {
+      setState((prev) => {
+        const nextSessions = mergeStableSessions(prev.sessions, event.sessions);
+        if (
+          prev.receivedOnce &&
+          prev.sessions === nextSessions &&
+          prev.totalCount === event.totalCount &&
+          prev.fallback === event.fallback &&
+          prev.versionWarning === event.versionWarning &&
+          prev.disconnectedReason === null &&
+          !prev.reconnecting
+        ) {
+          return prev;
+        }
+        return {
+          sessions: nextSessions,
+          totalCount: event.totalCount,
+          codeVersion: event.codeVersion,
+          protocolVersion: event.protocolVersion,
+          fallback: event.fallback,
+          versionWarning: event.versionWarning,
+          updatedAt: event.updatedAt,
+          disconnectedReason: null,
+          reconnecting: false,
+          retryAttempt: null,
+          retryMaxAttempts: null,
+          receivedOnce: true,
+        };
+      });
+    } else {
+      setState((prev) => ({
+        ...prev,
+        disconnectedReason: event.reason,
+        reconnecting: Boolean(event.reconnecting),
+        retryAttempt: typeof event.attempt === "number" ? event.attempt : null,
+        retryMaxAttempts: typeof event.maxAttempts === "number" ? event.maxAttempts : null,
+        updatedAt: event.updatedAt,
+        receivedOnce: true,
+      }));
+    }
+  }, []);
+
+  const subInput = useMemo(() => ({ nonce: refreshNonce }), [refreshNonce]);
+  const subscription = useSubscription(sessionsWatchSub, subInput, handleEvent);
+
+  const flatListRef = useRef<FlatList<SessionSummary>>(null);
+  const [focusedInputUri, setFocusedInputUri] = useState<string | null>(null);
+  const pendingFocusOnInputRef = useRef(true);
+  const searchFocusedRef = useRef(false);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const listScrollOffsetYRef = useRef(0);
+  const lastAutoScrolledInputKeyRef = useRef<string | null>(null);
+
+  const needsResumeRetryRef = useRef(false);
+  needsResumeRetryRef.current = Boolean(
+    state.disconnectedReason || state.fallback || subscription.status === "error",
+  );
+  const onRequestRefreshRef = useRef(onRequestRefresh);
+  onRequestRefreshRef.current = onRequestRefresh;
+
+  const activeCount = useMemo(
+    () => state.sessions.filter((s) => s.active).length,
+    [state.sessions],
+  );
+  const inputSessions = useMemo(
+    () =>
+      state.sessions
+        .filter((s) => s.statusKey === "input")
+        .sort((a, b) => (Date.parse(b.modifiedAt || "") || 0) - (Date.parse(a.modifiedAt || "") || 0)),
+    [state.sessions],
+  );
+  const inputCount = inputSessions.length;
+  const latestInputSession = inputSessions[0] ?? null;
+  const latestInputKey = latestInputSession
+    ? `${latestInputSession.resource}:${latestInputSession.modifiedAt || ""}:${latestInputSession.status}`
+    : null;
+  const latestInputUriRef = useRef<string | null>(null);
+  latestInputUriRef.current = latestInputSession?.resource ?? null;
+  const latestInputKeyRef = useRef<string | null>(null);
+  latestInputKeyRef.current = latestInputKey;
+
+  const tryAutoScrollToTopForInput = useCallback((key: string | null) => {
+    if (!key) return;
+    // Never yank scroll position while the user is typing in search, filtering
+    // by a search query, deliberately browsing lower in the list, or when we
+    // already scrolled to top for this exact unchanged needs-input prompt.
+    if (searchFocusedRef.current) return;
+    if (queryRef.current.trim().length > 0) return;
+    if (listScrollOffsetYRef.current > 40) return;
+    if (lastAutoScrolledInputKeyRef.current === key) return;
+    lastAutoScrolledInputKeyRef.current = key;
+    try {
+      flatListRef.current?.scrollToOffset?.({ offset: 0, animated: false });
+    } catch {
+      // ignore if list is not scrolled/mounted
+    }
+  }, []);
+
+  // On mount and when returning from background with a new/updated needs-input
+  // chat, highlight and scroll to the top pinned chat — without disrupting active
+  // search typing or lower-list browsing.
+  useEffect(() => {
+    if (!latestInputSession) {
+      setFocusedInputUri(null);
+      return;
+    }
+    if (pendingFocusOnInputRef.current || lastAutoScrolledInputKeyRef.current !== latestInputKey) {
+      pendingFocusOnInputRef.current = false;
+      setFocusedInputUri(latestInputSession.resource);
+      tryAutoScrollToTopForInput(latestInputKey);
+      return;
+    }
+    if (focusedInputUri && !inputSessions.some((s) => s.resource === focusedInputUri)) {
+      setFocusedInputUri(null);
+    }
+  }, [latestInputSession, latestInputKey, inputSessions, focusedInputUri, tryAutoScrollToTopForInput]);
+
+  useEffect(() => {
+    if (typeof AppState?.addEventListener !== "function") return;
+    let prev = AppState.currentState ?? "active";
+    const sub = AppState.addEventListener("change", (next) => {
+      const resumed = (prev === "background" || prev === "inactive") && next === "active";
+      prev = next;
+      if (resumed) {
+        if (latestInputUriRef.current && latestInputKeyRef.current) {
+          if (lastAutoScrolledInputKeyRef.current !== latestInputKeyRef.current) {
+            setFocusedInputUri(latestInputUriRef.current);
+          }
+          tryAutoScrollToTopForInput(latestInputKeyRef.current);
+        }
+        if (needsResumeRetryRef.current) {
+          onRequestRefreshRef.current();
+        }
+      }
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [tryAutoScrollToTopForInput]);
+
+  const workspaceHasChats = useMemo(() => {
+    if (!workspaceDirectory) return false;
+    const norm = normalizePathForMatch(workspaceDirectory);
+    return state.sessions.some((s) => !s.workspaceless && normalizePathForMatch(s.folder) === norm);
+  }, [state.sessions, workspaceDirectory]);
+
+  // Pin `statusKey === "input"` sessions at the very top of the filtered list
+  // while preserving relative recency within both groups.
+  const filteredSessions = useMemo(() => {
+    const base = filterSessionSummaries(state.sessions, {
+      query,
+      filter,
+      folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
+    });
+    const pinnedInput: SessionSummary[] = [];
+    const rest: SessionSummary[] = [];
+    for (const s of base) {
+      if (s.statusKey === "input") pinnedInput.push(s);
+      else rest.push(s);
+    }
+    return pinnedInput.length > 0 ? [...pinnedInput, ...rest] : base;
+  }, [state.sessions, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
+
+  const styles = useMemo(() => {
+    const pad = compact ? 12 : 16;
+    return {
+      container: {
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: theme.colors.surface0,
+      },
+      header: {
+        paddingHorizontal: pad,
+        paddingTop: pad,
+        paddingBottom: 10,
+        gap: 10,
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+      },
+      topRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+      },
+      titleBlock: {
+        flex: 1,
+        minWidth: 0,
+        gap: 2,
+      },
+      heading: {
+        color: theme.colors.foreground,
+        fontSize: compact ? 18 : 19,
+        fontWeight: "700" as const,
+      },
+      liveRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+      },
+      liveDot: {
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+      },
+      liveText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+      },
+      headerActions: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
+      iconBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 6,
+      },
+      primaryBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        backgroundColor: theme.colors.accent,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 6,
+      },
+      primaryBtnText: {
+        color: theme.colors.accentForeground,
+        fontSize: 14,
+        fontWeight: "600" as const,
+      },
+      searchRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        minHeight: MIN_TOUCH_TARGET,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+        paddingHorizontal: 10,
+        gap: 8,
+      },
+      searchInput: {
+        flex: 1,
+        minHeight: MIN_TOUCH_TARGET,
+        backgroundColor: "transparent",
+        borderWidth: 0,
+        color: theme.colors.foreground,
+        fontSize: 14,
+        paddingVertical: 8,
+      },
+      clearBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      chipsScroll: {
+        flexGrow: 0,
+      },
+      chipsContent: {
+        flexDirection: "row" as const,
+        gap: 8,
+        paddingVertical: 2,
+      },
+      chip: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 22,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 6,
+      },
+      chipActive: {
+        backgroundColor: theme.colors.accent,
+        borderColor: theme.colors.accent,
+      },
+      chipWarnBorder: {
+        borderColor: theme.colors.statusWarning,
+      },
+      chipText: {
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "500" as const,
+      },
+      chipTextActive: {
+        color: theme.colors.accentForeground,
+        fontWeight: "600" as const,
+      },
+      bannerWarn: {
+        marginHorizontal: pad,
+        marginTop: 10,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface1,
+        gap: 4,
+      },
+      pinnedInputBanner: {
+        marginHorizontal: pad,
+        marginTop: 10,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1.5,
+        borderColor: theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface1,
+        gap: 8,
+      },
+      pinnedInputTop: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+      },
+      pinnedInputTitleRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        flex: 1,
+        minWidth: 0,
+      },
+      pinnedInputBadge: {
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface2,
+      },
+      pinnedInputBadgeText: {
+        color: theme.colors.statusWarning,
+        fontSize: 11,
+        fontWeight: "700" as const,
+      },
+      pinnedInputActions: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
+      pinnedInputCta: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        backgroundColor: theme.colors.accent,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 6,
+      },
+      bannerError: {
+        marginHorizontal: pad,
+        marginTop: 10,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.statusDanger,
+        backgroundColor: theme.colors.surface1,
+        gap: 8,
+      },
+      bannerTitle: {
+        color: theme.colors.foreground,
+        fontSize: 14,
+        fontWeight: "600" as const,
+      },
+      bannerBody: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 13,
+        lineHeight: 18,
+      },
+      listContent: {
+        padding: pad,
+        paddingBottom: compact ? 32 : 24,
+        gap: 10,
+      },
+      centerState: {
+        flex: 1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        padding: 24,
+        gap: 12,
+      },
+      centerTitle: {
+        color: theme.colors.foreground,
+        fontSize: 16,
+        fontWeight: "600" as const,
+        textAlign: "center" as const,
+      },
+      centerBody: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 13,
+        lineHeight: 20,
+        textAlign: "center" as const,
+        maxWidth: 320,
+      },
+      secondaryBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 18,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 8,
+      },
+      secondaryBtnText: {
+        color: theme.colors.foreground,
+        fontSize: 14,
+        fontWeight: "600" as const,
+      },
+    };
+  }, [theme, compact]);
+
+  const liveBadge = useMemo(() => {
+    if (subscription.status === "error") {
+      return { color: theme.colors.statusDanger, label: "订阅出错" };
+    }
+    if (state.disconnectedReason) {
+      return {
+        color: theme.colors.statusWarning,
+        label: state.reconnecting
+          ? state.retryAttempt && state.retryMaxAttempts
+            ? `自动重连中 (${state.retryAttempt}/${state.retryMaxAttempts})…`
+            : "VS Code 未连接 · 自动重连中…"
+          : "VS Code 未连接（点刷新重连）",
+      };
+    }
+    if (subscription.status === "connecting" && !state.receivedOnce) {
+      return { color: theme.colors.foregroundMuted, label: "正在连接…" };
+    }
+    if (state.fallback) {
+      return {
+        color: theme.colors.statusWarning,
+        label: `单次快照（非实时）· ${state.totalCount} 个对话`,
+      };
+    }
+    if (subscription.status === "live") {
+      return {
+        color: theme.colors.statusSuccess,
+        label: `实时同步 · ${state.totalCount} 个对话`,
+      };
+    }
+    return { color: theme.colors.foregroundMuted, label: "已暂停，点刷新重连" };
+  }, [
+    subscription.status,
+    state.disconnectedReason,
+    state.reconnecting,
+    state.retryAttempt,
+    state.retryMaxAttempts,
+    state.receivedOnce,
+    state.fallback,
+    state.totalCount,
+    theme,
+  ]);
+
+  const handleSelectSessionRow = useCallback(
+    (session: SessionSummary) => {
+      if (focusedInputUri === session.resource) {
+        setFocusedInputUri(null);
+      }
+      onSelectSession(session);
+    },
+    [focusedInputUri, onSelectSession],
+  );
+
+  const renderItem = useCallback(
+    ({ item }: { item: SessionSummary }) => (
+      <SessionRow
+        item={item}
+        selected={item.resource === selectedSessionUri}
+        emphasized={item.resource === focusedInputUri}
+        hasChatDraft={hasMemoryChatDraft(item.resource)}
+        theme={theme}
+        compact={compact}
+        onSelect={handleSelectSessionRow}
+      />
+    ),
+    [selectedSessionUri, focusedInputUri, theme, compact, handleSelectSessionRow],
+  );
+
+  const keyExtractor = useCallback((item: SessionSummary) => item.resource, []);
+
+  const isLoading = !state.receivedOnce && subscription.status === "connecting";
+  const isDisconnected = Boolean(state.disconnectedReason) && state.sessions.length === 0;
+  const subError = subscription.status === "error" ? subscription.error.message : null;
+
+  return (
+    <View style={styles.container} testID="vsc-chat-list">
+      <View style={styles.header}>
+        <View style={styles.topRow}>
+          <View style={styles.titleBlock}>
+            <Text style={styles.heading}>VS Code 对话</Text>
+            <View style={styles.liveRow}>
+              <View style={[styles.liveDot, { backgroundColor: liveBadge.color }]} />
+              <Text style={styles.liveText} numberOfLines={1}>
+                {liveBadge.label}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="刷新对话列表"
+              testID="vsc-list-refresh"
+              style={styles.iconBtn}
+              onPress={onRequestRefresh}
+            >
+              <Icon name="RefreshCw" size={18} color={theme.colors.foreground} />
+              {!compact ? <Text style={styles.chipText}>刷新</Text> : null}
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={hasDraft ? "继续编辑新建草稿" : "新建 VS Code 对话"}
+              testID="vsc-list-new-chat"
+              style={styles.primaryBtn}
+              onPress={onOpenNewChat}
+            >
+              <Icon name={hasDraft ? "FileText" : "Plus"} size={18} color={theme.colors.accentForeground} />
+              <Text style={styles.primaryBtnText}>{hasDraft ? "草稿" : "新建"}</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.searchRow}>
+          <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
+          <ImeSafeTextInput
+            accessibilityLabel="搜索对话标题、目录或 ID"
+            testID="vsc-list-search"
+            style={styles.searchInput}
+            placeholder="搜索标题、目录、模型或 ID…"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            initialValue={query}
+            resetRevision={searchResetRev}
+            onFocus={() => {
+              searchFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              searchFocusedRef.current = false;
+            }}
+            onChangeText={setQuery}
+          />
+          {query ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清除搜索"
+              testID="vsc-list-search-clear"
+              style={styles.clearBtn}
+              onPress={clearSearch}
+            >
+              <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.chipsScroll}
+          contentContainerStyle={styles.chipsContent}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: filter === "all" }}
+            testID="vsc-filter-all"
+            style={[styles.chip, filter === "all" ? styles.chipActive : null]}
+            onPress={() => setFilter("all")}
+          >
+            <Text style={[styles.chipText, filter === "all" ? styles.chipTextActive : null]}>
+              全部 ({state.sessions.length})
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: filter === "active" }}
+            testID="vsc-filter-active"
+            style={[styles.chip, filter === "active" ? styles.chipActive : null]}
+            onPress={() => setFilter("active")}
+          >
+            <Text style={[styles.chipText, filter === "active" ? styles.chipTextActive : null]}>
+              进行中 ({activeCount})
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: filter === "input" }}
+            testID="vsc-filter-input"
+            style={[
+              styles.chip,
+              inputCount > 0 && filter !== "input" ? styles.chipWarnBorder : null,
+              filter === "input" ? styles.chipActive : null,
+            ]}
+            onPress={() => setFilter("input")}
+          >
+            <Text style={[styles.chipText, filter === "input" ? styles.chipTextActive : null]}>
+              需输入 ({inputCount})
+            </Text>
+          </Pressable>
+          {workspaceDirectory ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: onlyWorkspaceFolder }}
+              testID="vsc-filter-workspace"
+              style={[styles.chip, onlyWorkspaceFolder ? styles.chipActive : null]}
+              onPress={() => setOnlyWorkspaceFolder(!onlyWorkspaceFolder)}
+            >
+              <Icon
+                name="Folder"
+                size={14}
+                color={onlyWorkspaceFolder ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+              />
+              <Text style={[styles.chipText, onlyWorkspaceFolder ? styles.chipTextActive : null]}>
+                当前工作区{workspaceHasChats ? "" : " (0)"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </ScrollView>
+      </View>
+
+      {latestInputSession ? (
+        <View style={styles.pinnedInputBanner} testID="vsc-needs-input-banner">
+          <View style={styles.pinnedInputTop}>
+            <View style={styles.pinnedInputTitleRow}>
+              <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
+              <Text style={styles.bannerTitle} numberOfLines={1}>
+                需要输入（{inputCount} 个对话等待处理）
+              </Text>
+            </View>
+            {focusedInputUri === latestInputSession.resource ? (
+              <View style={styles.pinnedInputBadge} testID="vsc-needs-input-focused-badge">
+                <Text style={styles.pinnedInputBadgeText}>最新待处理</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text style={styles.bannerBody} numberOfLines={2}>
+            {latestInputSession.title}
+            {" · "}
+            {shortIdFromUri(latestInputSession.resource)}
+            {formatRelativeTimeZh(latestInputSession.modifiedAt)
+              ? ` · ${formatRelativeTimeZh(latestInputSession.modifiedAt)}`
+              : ""}
+          </Text>
+          <View style={styles.pinnedInputActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`立即处理 ${latestInputSession.title}`}
+              testID="vsc-needs-input-open-latest"
+              style={styles.pinnedInputCta}
+              onPress={() => handleSelectSessionRow(latestInputSession)}
+            >
+              <Text style={styles.primaryBtnText}>立即处理</Text>
+            </Pressable>
+            {inputCount > 1 || filter !== "input" || Boolean(query.trim()) ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-needs-input-filter-all"
+                style={styles.secondaryBtn}
+                onPress={() => {
+                  clearSearch();
+                  setFilter("input");
+                  setOnlyWorkspaceFolder(false);
+                  try {
+                    flatListRef.current?.scrollToOffset?.({ offset: 0, animated: false });
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                <Text style={styles.secondaryBtnText}>仅看需输入 ({inputCount})</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+
+      {state.fallback || state.versionWarning ? (
+        <View style={styles.bannerWarn} testID="vsc-list-fallback-banner">
+          <Text style={styles.bannerTitle}>
+            {state.fallback ? "单次降级快照（非实时同步）" : "协议版本提示"}
+          </Text>
+          <Text style={styles.bannerBody}>
+            {state.fallback
+              ? `当前已降级为只读单次快照，不会自动流式更新；请点击“刷新”手动获取最新列表。${state.versionWarning ? `（${state.versionWarning}）` : ""}`
+              : state.versionWarning}
+          </Text>
+          {state.fallback ? (
+            <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
+              <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+              <Text style={styles.secondaryBtnText}>手动刷新快照</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {subError ? (
+        <View style={styles.bannerError} testID="vsc-list-error">
+          <Text style={styles.bannerTitle}>连接订阅失败</Text>
+          <Text style={styles.bannerBody}>{subError}</Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
+            <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+            <Text style={styles.secondaryBtnText}>重试连接</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {state.disconnectedReason && state.sessions.length > 0 ? (
+        <View style={styles.bannerWarn} testID="vsc-list-disconnected-banner">
+          <Text style={styles.bannerTitle}>
+            {state.reconnecting ? "实时连接已断开 · 正在自动重连" : "实时连接已断开"}
+          </Text>
+          <Text style={styles.bannerBody}>
+            {state.disconnectedReason}
+            {state.reconnecting && state.retryAttempt && state.retryMaxAttempts
+              ? `（第 ${state.retryAttempt}/${state.retryMaxAttempts} 次退避重试）`
+              : state.reconnecting
+                ? "（页面打开期间将自动重连）"
+                : "（自动重试已暂停，请确认 VS Code 已启动后手动重试）"}
+          </Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
+            <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+            <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {isLoading ? (
+        <View style={styles.centerState} testID="vsc-list-loading">
+          <Icon name="RefreshCw" size={28} color={theme.colors.foregroundMuted} />
+          <Text style={styles.centerTitle}>正在连接 VS Code…</Text>
+          <Text style={styles.centerBody}>正在通过本机 Agent Host 管道读取对话列表。</Text>
+        </View>
+      ) : isDisconnected ? (
+        <View style={styles.centerState} testID="vsc-list-disconnected">
+          <Icon name="WifiOff" size={30} color={theme.colors.statusWarning} />
+          <Text style={styles.centerTitle}>
+            {state.reconnecting ? "VS Code 未连接 · 正在自动重连…" : "VS Code 未运行或未连接"}
+          </Text>
+          <Text style={styles.centerBody}>
+            {state.disconnectedReason || "请先在电脑端打开 VS Code，然后点击下方重试。"}
+            {state.reconnecting && state.retryAttempt && state.retryMaxAttempts
+              ? `\n正在退避重连（第 ${state.retryAttempt}/${state.retryMaxAttempts} 次），也可手动立即重试。`
+              : !state.reconnecting
+                ? "\n自动重连已暂停，请在电脑端启动 VS Code 后点击重新连接。"
+                : ""}
+          </Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
+            <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+            <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
+          </Pressable>
+        </View>
+      ) : filteredSessions.length === 0 ? (
+        <View style={styles.centerState} testID="vsc-list-empty">
+          <Icon name="MessageSquareCode" size={28} color={theme.colors.foregroundMuted} />
+          <Text style={styles.centerTitle}>没有匹配的对话</Text>
+          <Text style={styles.centerBody}>
+            {query || filter !== "all" || onlyWorkspaceFolder
+              ? "尝试清空搜索词或切换筛选条件。"
+              : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
+          </Text>
+          {query || filter !== "all" || onlyWorkspaceFolder ? (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.secondaryBtn}
+              onPress={() => {
+                clearSearch();
+                setFilter("all");
+                setOnlyWorkspaceFolder(false);
+              }}
+            >
+              <Text style={styles.secondaryBtnText}>清除筛选</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : (
+        <FlatList
+          ref={flatListRef}
+          testID="vsc-chat-flatlist"
+          data={filteredSessions}
+          keyExtractor={keyExtractor}
+          renderItem={renderItem}
+          contentContainerStyle={styles.listContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          scrollEventThrottle={64}
+          onScroll={(e) => {
+            const y = e?.nativeEvent?.contentOffset?.y;
+            if (typeof y === "number" && Number.isFinite(y)) {
+              listScrollOffsetYRef.current = Math.max(0, y);
+            }
+          }}
+        />
+      )}
+    </View>
+  );
+}

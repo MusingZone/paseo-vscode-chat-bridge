@@ -1,0 +1,73 @@
+{
+  "name": "paseo-vscode-chat-bridge",
+  "version": "0.1.0",
+  "description": "Mobile-first Paseo plugin and zero-dependency Node CLI for browsing, live-streaming, answering, and starting native VS Code Agent Host chats.",
+  "license": "MIT",
+  "author": "MusingZone <musingzone@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MusingZone/paseo-vscode-chat-bridge.git"
+  },
+  "homepage": "https://github.com/MusingZone/paseo-vscode-chat-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/MusingZone/paseo-vscode-chat-bridge/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "vscode",
+    "copilot",
+    "agent-host",
+    "mobile",
+    "cli"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "vsc": "./cli/vsc.mjs"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/",
+    "cli/vsc.mjs",
+    "cli/vsc.cmd"
+  ],
+  "imports": {
+    "#bridge/*": {
+      "types": "./server/lib/*.d.ts",
+      "default": "./server/lib/*.mjs"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:plugin": "tsc -p tsconfig.test.json && node --import ./tests/mock-env.mjs --test tests/.compiled/tests/markdown.test.js tests/.compiled/tests/contracts-server.test.js tests/.compiled/tests/components.test.js",
+    "test:cli": "node --test cli/test/bridge.test.mjs",
+    "privacy-scan": "node tools/privacy-scan.mjs",
+    "screenshots": "tsc -p tsconfig.test.json && node --import ./tests/mock-env.mjs tools/render-screenshots.mjs",
+    "test": "npm run typecheck && npm run test:plugin && npm run test:cli && npm run privacy-scan",
+    "contract": "node cli/test/contract.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.17.4",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.15.0",
+    "@types/react": "~19.2.0",
+    "@types/react-test-renderer": "^19.1.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "react-test-renderer": "19.1.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

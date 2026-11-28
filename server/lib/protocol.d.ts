@@ -1,0 +1,242 @@
+export interface EndpointSocket {
+  type: 'socket';
+  path: string;
+}
+
+export interface EndpointTcp {
+  type: 'tcp';
+  host: string;
+  port: number;
+}
+
+export interface EndpointEntry {
+  schemaVersion: number;
+  type: 'editor' | 'standalone';
+  pid: number;
+  instanceId: string;
+  protocolVersion: string;
+  connectionToken: string;
+  endpoint: EndpointSocket | EndpointTcp;
+}
+
+export interface StatusInfo {
+  key: 'input' | 'running' | 'error' | 'idle' | 'unknown';
+  word: string;
+  shortWord: string;
+  glyph: string;
+  isActive: boolean;
+  isRead: boolean;
+  isArchived: boolean;
+  bits: number;
+}
+
+export interface ProtocolVersionCheck {
+  known: boolean;
+  version: string;
+  parsed?: { major: number; minor: number; patch: number };
+  reason?: string;
+}
+
+export interface AhpModelEntry {
+  id: string;
+  name?: string;
+  policyState?: string;
+  configSchema?: {
+    properties?: {
+      thinkingLevel?: {
+        enum?: string[];
+      };
+    };
+  };
+}
+
+export interface AhpChatSummary {
+  resource: string;
+  title?: string;
+  status?: number;
+  createdAt?: string;
+  modifiedAt?: string;
+  interactivity?: string;
+  origin?: {
+    kind?: string;
+    chat?: string;
+    parentChat?: string;
+    toolCallId?: string;
+    [key: string]: unknown;
+  };
+}
+
+export interface AhpSessionSummary {
+  resource: string;
+  defaultChat?: string;
+  provider?: string;
+  title?: string;
+  status?: number;
+  workingDirectories?: string[];
+  chats?: AhpChatSummary[];
+  createdAt?: string;
+  modifiedAt?: string;
+  _meta?: {
+    workspaceless?: boolean;
+    'vscode.external'?: boolean;
+    'vscode.promptCache'?: { modelId?: string };
+    [key: string]: unknown;
+  };
+}
+
+export interface AhpActionEnvelope {
+  channel?: string;
+  seq?: number;
+  origin?: { clientId?: string; clientSeq?: number };
+  rejectionReason?: string;
+  action?: {
+    type: string;
+    [key: string]: unknown;
+  };
+}
+
+export interface AhpNotificationMessage {
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface AhpSnapshotResponse<T = Record<string, unknown>> {
+  snapshot?: {
+    resource?: string;
+    fromSeq?: number;
+    state?: T;
+  };
+}
+
+export interface ModelSelection {
+  id: string;
+  config?: { thinkingLevel: string };
+}
+
+export const ROOT_CHANNEL: string;
+export const DEFAULT_MODEL_ID: string;
+export const NO_RUNNING_HOST_MESSAGE: string;
+export const SessionStatus: {
+  readonly Idle: number;
+  readonly Error: number;
+  readonly InProgress: number;
+  readonly InputNeeded: number;
+  readonly IsRead: number;
+  readonly IsArchived: number;
+};
+
+export const ActionType: {
+  readonly SessionReady: string;
+  readonly SessionCreationFailed: string;
+  readonly SessionChatAdded: string;
+  readonly SessionChatRemoved: string;
+  readonly SessionChatUpdated: string;
+  readonly SessionTitleChanged: string;
+  readonly SessionActivityChanged: string;
+  readonly SessionActiveClientSet: string;
+  readonly SessionActiveClientRemoved: string;
+  readonly SessionInputNeededSet: string;
+  readonly SessionInputNeededRemoved: string;
+  readonly ChatTurnStarted: string;
+  readonly ChatDelta: string;
+  readonly ChatResponsePart: string;
+  readonly ChatToolCallStart: string;
+  readonly ChatToolCallDelta: string;
+  readonly ChatToolCallReady: string;
+  readonly ChatToolCallConfirmed: string;
+  readonly ChatToolCallComplete: string;
+  readonly ChatToolCallResultConfirmed: string;
+  readonly ChatToolCallAuthRequired: string;
+  readonly ChatToolCallAuthResolved: string;
+  readonly ChatTurnComplete: string;
+  readonly ChatTurnCancelled: string;
+  readonly ChatError: string;
+  readonly ChatActivityChanged: string;
+  readonly ChatUsage: string;
+  readonly ChatReasoning: string;
+  readonly ChatPendingMessageSet: string;
+  readonly ChatPendingMessageRemoved: string;
+  readonly ChatQueuedMessagesReordered: string;
+  readonly ChatInputRequested: string;
+  readonly ChatInputAnswerChanged: string;
+  readonly ChatInputCompleted: string;
+};
+
+export const INPUT_RESPONSE_SOURCE_META_KEY: string;
+export const PERMISSION_DECISION_SOURCE_META_KEY: string;
+
+export class BridgeError extends Error {
+  code: string;
+  exitCode: number;
+  details?: unknown;
+  constructor(message: string, opts?: { code?: string; exitCode?: number; details?: unknown });
+}
+
+export class AhpClient {
+  clientId: string;
+  readonly closed: boolean;
+  initResult: { protocolVersion?: string; snapshots?: Array<{ resource: string; state?: Record<string, unknown> }> } | null;
+  rootState: { agents?: Array<{ provider: string; models?: AhpModelEntry[] }> } | null;
+  static connect(endpoint: EndpointEntry, opts?: { initialSubscriptions?: string[]; timeoutMs?: number }): Promise<AhpClient>;
+  onNotification(fn: (msg: AhpNotificationMessage) => void): () => void;
+  onClose(fn: () => void): () => void;
+  request<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<T>;
+  notify(method: string, params?: Record<string, unknown>): void;
+  dispatchAction(channel: string, action: Record<string, unknown>): number;
+  dispatchActionAndWait(channel: string, action: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<AhpActionEnvelope>;
+  listSessions(): Promise<AhpSessionSummary[]>;
+  subscribe<T = Record<string, unknown>>(channel: string, opts?: Record<string, unknown>): Promise<AhpSnapshotResponse<T>>;
+  unsubscribe(channel: string): void;
+  createSession(opts: { channel: string; provider?: string; workingDirectories?: string[] }): Promise<Record<string, unknown>>;
+  createChat(opts: { channel: string; chat: string; title?: string; initialMessage?: Record<string, unknown> }): Promise<Record<string, unknown>>;
+  getProviderModels(provider?: string): AhpModelEntry[];
+  close(): void;
+}
+
+export function checkProtocolVersion(version: string | null | undefined): ProtocolVersionCheck;
+export function classifyStatus(status: number | undefined): StatusInfo;
+export function isStatusActive(status: number | undefined): boolean;
+export function findMatchingBlockedModelRule(
+  modelOrId: AhpModelEntry | string | null | undefined,
+  blockedModels?: readonly string[],
+): string | null;
+export function isModelEligible(model: AhpModelEntry | null | undefined, blockedModels?: readonly string[]): boolean;
+export function validateModelPolicy(
+  modelId: string | null | undefined,
+  availableModels?: AhpModelEntry[] | null,
+  opts?: { blockedModels?: readonly string[] },
+): string;
+export function buildModelSelection(modelId: string, thinkingLevel?: string | null, availableModels?: AhpModelEntry[] | null): ModelSelection;
+export function buildInputAnswerEntry(question: Record<string, unknown> | undefined, rawAnswer: unknown): Record<string, unknown>;
+export function buildInputCompletedAction(opts: {
+  requestId: string;
+  response?: 'accept' | 'decline' | 'cancel';
+  answers?: Record<string, unknown>;
+}): Record<string, unknown>;
+export function buildToolCallConfirmAction(opts: {
+  turnId: string;
+  toolCallId: string;
+  approved: boolean;
+  isResultConfirmation?: boolean;
+  selectedOptionId?: string | null;
+  reason?: string;
+  reasonMessage?: string | null;
+}): Record<string, unknown>;
+export function buildPendingMessageSetAction(opts: {
+  id: string;
+  kind?: 'steering' | 'queued';
+  text: string;
+  model?: ModelSelection | null;
+}): Record<string, unknown>;
+export function buildPendingMessageRemovedAction(opts: {
+  id: string;
+  kind?: 'steering' | 'queued';
+}): Record<string, unknown>;
+export function buildQueuedMessagesReorderedAction(opts: { order: string[] }): Record<string, unknown>;
+export function buildActiveClientRemovedAction(opts: { clientId: string }): Record<string, unknown>;
+export function vscodeUriToFsPath(uri: string): string;
+export function fsPathToVscodeUri(fsPath: string): string;
+export function normalizeDirKey(dirPath: string): string;
+export function discoverEndpoints(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry[];
+export function requireEndpoint(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry;
+export function redactEndpoint(entry: EndpointEntry): EndpointEntry;

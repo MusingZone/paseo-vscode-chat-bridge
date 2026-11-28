@@ -1,0 +1,970 @@
+/**
+ * Runtime environment helpers: CLI binary discovery (`code`, `paseo`, `python`),
+ * machine-local state/config under %LOCALAPPDATA%\vscode-chat-bridge,
+ * silent UTF-8 subprocess invocation, and phone push helper.
+ */
+
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { BridgeError, NO_RUNNING_HOST_MESSAGE } from './protocol.mjs';
+
+const execFileAsync = promisify(execFile);
+
+// ─── Machine-local state & config (outside cloud-synced workspace folders) ──
+
+export function getStateDir() {
+  if (process.env.VSC_BRIDGE_STATE_DIR) {
+    return process.env.VSC_BRIDGE_STATE_DIR;
+  }
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'vscode-chat-bridge');
+  }
+  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  return path.join(base, 'vscode-chat-bridge');
+}
+
+export function getConfigPath() {
+  return path.join(getStateDir(), 'config.json');
+}
+
+export function getLastLsPath() {
+  return path.join(getStateDir(), 'last-ls.json');
+}
+
+export function getDraftPath() {
+  return path.join(getStateDir(), 'draft.json');
+}
+
+export function getChatDraftsPath() {
+  return path.join(getStateDir(), 'chat-drafts.json');
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function readJsonObjectStrict(filePath, label) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { exists: false, data: null };
+    }
+    throw new BridgeError(
+      `Failed to read ${label} (${err?.code || err?.message || 'I/O error'}). Existing file was not modified.`,
+      { code: 'DRAFT_STORAGE_ERROR' },
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BridgeError(
+      `${label} is corrupted (invalid JSON). Refusing to overwrite existing draft data.`,
+      { code: 'DRAFT_STORAGE_ERROR' },
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new BridgeError(
+      `${label} has invalid structure (expected JSON object). Refusing to overwrite existing draft data.`,
+      { code: 'DRAFT_STORAGE_ERROR' },
+    );
+  }
+  return { exists: true, data: parsed };
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw new BridgeError(
+      `Failed to persist draft storage (${err?.code || err?.message || 'write error'}).`,
+      { code: 'DRAFT_STORAGE_ERROR' },
+    );
+  }
+}
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+export function readAllChatDraftEntries() {
+  const p = getChatDraftsPath();
+  const { exists, data } = readJsonObjectStrict(p, 'chat-drafts.json');
+  return exists && data ? data : {};
+}
+
+export function readAllChatDrafts() {
+  const entries = readAllChatDraftEntries();
+  const live = {};
+  for (const [k, v] of Object.entries(entries)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+    if (isPlainObject(v) && !v._tombstone) {
+      live[k] = v;
+    }
+  }
+  return live;
+}
+
+export function readChatDraftEntry(sessionUri) {
+  if (!sessionUri || typeof sessionUri !== 'string' || FORBIDDEN_OBJECT_KEYS.has(sessionUri)) {
+    return null;
+  }
+  const entries = readAllChatDraftEntries();
+  if (!Object.hasOwn(entries, sessionUri)) return null;
+  const entry = entries[sessionUri];
+  return isPlainObject(entry) ? entry : null;
+}
+
+export function readChatDraft(sessionUri) {
+  const entry = readChatDraftEntry(sessionUri);
+  if (!entry || entry._tombstone) return null;
+  return entry;
+}
+
+/**
+ * Persist a chat draft or an ordered clear tombstone without silently evicting
+ * other sessions' drafts or overwriting corrupted draft storage.
+ */
+export function writeChatDraft(sessionUri, draft, clearMeta = null) {
+  if (!sessionUri || typeof sessionUri !== 'string' || FORBIDDEN_OBJECT_KEYS.has(sessionUri)) return;
+  const p = getChatDraftsPath();
+  // Always read strictly first so corrupted/unreadable files are NEVER silently clobbered.
+  const all = readAllChatDraftEntries();
+  if (!draft) {
+    if (clearMeta && typeof clearMeta === 'object') {
+      all[sessionUri] = {
+        sessionUri,
+        _tombstone: true,
+        updatedAt: typeof clearMeta.updatedAt === 'string' ? clearMeta.updatedAt : new Date().toISOString(),
+        ...(typeof clearMeta.revision === 'number' ? { revision: clearMeta.revision } : {}),
+        ...(typeof clearMeta.clientId === 'string' && clearMeta.clientId ? { clientId: clearMeta.clientId } : {}),
+      };
+    } else {
+      if (!Object.hasOwn(all, sessionUri)) return;
+      delete all[sessionUri];
+    }
+  } else {
+    const next = { ...draft, sessionUri };
+    delete next._tombstone;
+    all[sessionUri] = next;
+  }
+  if (Object.keys(all).length === 0) {
+    try {
+      fs.rmSync(p, { force: true });
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        throw new BridgeError(
+          `Failed to clear draft storage (${err?.code || err?.message || 'remove error'}).`,
+          { code: 'DRAFT_STORAGE_ERROR' },
+        );
+      }
+    }
+    return;
+  }
+  writeJsonAtomic(p, all);
+}
+
+export function readComposeDraftEntry() {
+  const p = getDraftPath();
+  const { exists, data } = readJsonObjectStrict(p, 'draft.json');
+  return exists && data ? data : null;
+}
+
+export function readComposeDraft() {
+  const entry = readComposeDraftEntry();
+  if (!entry || entry._tombstone) return null;
+  return entry;
+}
+
+export function writeComposeDraft(draft, clearMeta = null) {
+  const p = getDraftPath();
+  // Verify existing file is readable/valid before mutating so corruption is surfaced, not overwritten.
+  readJsonObjectStrict(p, 'draft.json');
+  if (!draft) {
+    if (clearMeta && typeof clearMeta === 'object') {
+      writeJsonAtomic(p, {
+        _tombstone: true,
+        updatedAt: typeof clearMeta.updatedAt === 'string' ? clearMeta.updatedAt : new Date().toISOString(),
+        ...(typeof clearMeta.revision === 'number' ? { revision: clearMeta.revision } : {}),
+        ...(typeof clearMeta.clientId === 'string' && clearMeta.clientId ? { clientId: clearMeta.clientId } : {}),
+      });
+      return;
+    }
+    try {
+      fs.rmSync(p, { force: true });
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        throw new BridgeError(
+          `Failed to clear compose draft (${err?.code || err?.message || 'remove error'}).`,
+          { code: 'DRAFT_STORAGE_ERROR' },
+        );
+      }
+    }
+    return;
+  }
+  const next = { ...draft };
+  delete next._tombstone;
+  writeJsonAtomic(p, next);
+}
+
+export function readConfig() {
+  const p = getConfigPath();
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeConfig(config) {
+  const p = getConfigPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, p);
+}
+
+export function readLastLs() {
+  const p = getLastLsPath();
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    const obj = JSON.parse(raw);
+    return Array.isArray(obj?.items) ? obj.items : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeLastLs(items) {
+  const p = getLastLsPath();
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const slim = items.map((item, i) => ({
+      index: i + 1,
+      resource: item.resource,
+      defaultChat: item.defaultChat || null,
+      title: item.title || '',
+      workingDirectories: item.workingDirectories || [],
+    }));
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ updatedAt: new Date().toISOString(), items: slim }, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, p);
+  } catch {
+    // Non-fatal cache write error
+  }
+}
+
+// ─── Silent UTF-8 subprocess helpers ────────────────────────────────────────
+
+function quoteCmdArg(arg) {
+  const s = String(arg);
+  if (s.length === 0) return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Invoke a `.cmd` / `.bat` shim on Windows without PowerShell and without
+ * flashing a console window (`windowsHide: true`), decoding stdout as UTF-8.
+ */
+export function buildSpawnSpec(binPath, args) {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+    const cmdLine = `"${quoteCmdArg(binPath)} ${args.map(quoteCmdArg).join(' ')}"`;
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', cmdLine],
+      options: { windowsHide: true, windowsVerbatimArguments: true },
+    };
+  }
+  return {
+    command: binPath,
+    args,
+    options: { windowsHide: true },
+  };
+}
+
+export async function runSilent(binPath, args, { timeoutMs = 30000, maxBuffer = 20 * 1024 * 1024, env } = {}) {
+  const spec = buildSpawnSpec(binPath, args);
+  const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
+    ...spec.options,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
+  return { stdout, stderr };
+}
+
+export function spawnSilent(binPath, args, { env } = {}) {
+  const spec = buildSpawnSpec(binPath, args);
+  return spawn(spec.command, spec.args, {
+    ...spec.options,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: env ? { ...process.env, ...env } : process.env,
+  });
+}
+
+// ─── Runtime binary location (never hardcode user paths) ────────────────────
+
+function findInPath(names) {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // skip unreadable PATH entries
+      }
+    }
+  }
+  return null;
+}
+
+export function locateCodeCli() {
+  if (process.env.VSC_CODE_CLI && fs.existsSync(process.env.VSC_CODE_CLI)) {
+    return process.env.VSC_CODE_CLI;
+  }
+  const fromPath = findInPath(process.platform === 'win32' ? ['code.cmd', 'code.exe'] : ['code']);
+  if (fromPath) return fromPath;
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft VS Code', 'bin', 'code.cmd'),
+      process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft VS Code', 'bin', 'code.cmd'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  } else if (process.platform === 'darwin') {
+    const mac = '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code';
+    if (fs.existsSync(mac)) return mac;
+  }
+  return null;
+}
+
+export function locatePaseoCli() {
+  if (process.env.PASEO_CLI_PATH && fs.existsSync(process.env.PASEO_CLI_PATH)) {
+    return process.env.PASEO_CLI_PATH;
+  }
+  const fromPath = findInPath(process.platform === 'win32' ? ['paseo.cmd', 'paseo.exe'] : ['paseo']);
+  if (fromPath) return fromPath;
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Paseo', 'resources', 'bin', 'paseo.cmd'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Paseo', 'resources', 'bin', 'paseo.cmd'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return null;
+}
+
+export function locatePython() {
+  if (process.env.VSC_PYTHON && fs.existsSync(process.env.VSC_PYTHON)) {
+    return process.env.VSC_PYTHON;
+  }
+  return findInPath(process.platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3', 'python']);
+}
+
+export function getBlockedModels(cfg = readConfig()) {
+  if (process.env.VSC_BLOCKED_MODELS !== undefined) {
+    const raw = process.env.VSC_BLOCKED_MODELS.trim();
+    if (!raw || raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none') return [];
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (Array.isArray(cfg?.blockedModels)) {
+    return cfg.blockedModels
+      .filter((s) => typeof s === 'string')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export function getDelegatedLaunchers(cfg = readConfig()) {
+  if (process.env.VSC_DELEGATED_LAUNCHER !== undefined) {
+    const raw = process.env.VSC_DELEGATED_LAUNCHER.trim();
+    if (!raw || raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none') return [];
+    return raw
+      .split(',')
+      .map((s) => path.basename(s.trim()))
+      .filter(Boolean);
+  }
+  if (Array.isArray(cfg?.delegatedLauncher)) {
+    return cfg.delegatedLauncher
+      .filter((s) => typeof s === 'string')
+      .map((s) => path.basename(s.trim()))
+      .filter(Boolean);
+  }
+  if (typeof cfg?.delegatedLauncher === 'string') {
+    const raw = cfg.delegatedLauncher.trim();
+    if (!raw || raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none') return [];
+    return raw
+      .split(',')
+      .map((s) => path.basename(s.trim()))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export function getDelegatedRunsDir(cfg = readConfig()) {
+  if (process.env.VSC_DELEGATED_RUNS_DIR !== undefined) {
+    const raw = process.env.VSC_DELEGATED_RUNS_DIR.trim();
+    if (!raw || raw.toLowerCase() === 'off') return '';
+    return path.resolve(raw);
+  }
+  if (process.env.AGY_RUN_STATE_DIR !== undefined) {
+    const raw = process.env.AGY_RUN_STATE_DIR.trim();
+    if (!raw || raw.toLowerCase() === 'off') return '';
+    return path.join(path.resolve(raw), 'runs');
+  }
+  if (typeof cfg?.delegatedRunsDir === 'string') {
+    const raw = cfg.delegatedRunsDir.trim();
+    if (!raw || raw.toLowerCase() === 'off') return '';
+    if (raw.toLowerCase() !== 'auto') return path.resolve(raw);
+  }
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(localAppData, 'agy-run', 'runs');
+  }
+  const stateBase = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  return path.join(stateBase, 'agy-run', 'runs');
+}
+
+export function locatePushHelper() {
+  if (process.env.VSC_PUSH_SCRIPT !== undefined) {
+    const configured = process.env.VSC_PUSH_SCRIPT.trim();
+    if (!configured || configured.toLowerCase() === 'off') return null;
+    return fs.existsSync(configured) ? configured : null;
+  }
+  const cfg = readConfig();
+  if (typeof cfg.pushScript === 'string') {
+    const configured = cfg.pushScript.trim();
+    if (!configured || configured.toLowerCase() === 'off') return null;
+    if (configured.toLowerCase() !== 'auto') {
+      return fs.existsSync(configured) ? configured : null;
+    }
+  }
+  const stateDir = getStateDir();
+  const candidates = [
+    path.join(stateDir, 'push-helper.mjs'),
+    path.join(stateDir, 'push-helper.js'),
+    path.join(stateDir, 'push-helper.py'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+// ─── VS Code CLI wrappers ───────────────────────────────────────────────────
+
+let cachedCodeVersion = undefined;
+
+export async function getCodeVersion() {
+  if (cachedCodeVersion !== undefined) return cachedCodeVersion;
+  const codeCli = locateCodeCli();
+  if (!codeCli) {
+    cachedCodeVersion = null;
+    return null;
+  }
+  try {
+    const { stdout } = await runSilent(codeCli, ['--version'], { timeoutMs: 8000 });
+    const lines = stdout.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    cachedCodeVersion = {
+      version: lines[0] || 'unknown',
+      commit: lines[1] || 'unknown',
+      arch: lines[2] || 'unknown',
+    };
+  } catch {
+    cachedCodeVersion = null;
+  }
+  return cachedCodeVersion;
+}
+
+/**
+ * Fallback session listing via `code agent ps --json -a`.
+ * Used when endpoint protocol version is unknown.
+ */
+export async function runCodeAgentPs({ all = true } = {}) {
+  const codeCli = locateCodeCli();
+  if (!codeCli) {
+    throw new BridgeError('VS Code CLI (`code`) not found.', { code: 'CODE_CLI_NOT_FOUND' });
+  }
+  const args = ['agent', 'ps', '--json'];
+  if (all) args.push('-a');
+  try {
+    const { stdout } = await runSilent(codeCli, args, { timeoutMs: 15000 });
+    const parsed = JSON.parse(stdout);
+    if (Array.isArray(parsed)) {
+      // Multi-host format: [{ host, sessions, error }] or single-host [SessionSummary]
+      if (parsed.length > 0 && parsed[0] && 'host' in parsed[0]) {
+        const allSessions = parsed.flatMap((h) => (Array.isArray(h.sessions) ? h.sessions : []));
+        allSessions.sort((a, b) => Date.parse(b.modifiedAt || 0) - Date.parse(a.modifiedAt || 0));
+        return allSessions;
+      }
+      return parsed;
+    }
+    return [];
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || '');
+    if (/no running agent host|no agent host/i.test(msg)) {
+      throw new BridgeError(NO_RUNNING_HOST_MESSAGE, { code: 'NO_RUNNING_HOST' });
+    }
+    throw new BridgeError(`code agent ps failed: ${msg.trim().split(/\r?\n/)[0]}`, { code: 'CODE_PS_ERROR' });
+  }
+}
+
+export async function runCodeAgentStop(sessionUri) {
+  const codeCli = locateCodeCli();
+  if (!codeCli) {
+    throw new BridgeError('VS Code CLI (`code`) not found.', { code: 'CODE_CLI_NOT_FOUND' });
+  }
+  const { stdout } = await runSilent(codeCli, ['agent', 'stop', sessionUri], { timeoutMs: 15000 });
+  return stdout.trim();
+}
+
+export function spawnCodeAgentLogs(sessionUri) {
+  const codeCli = locateCodeCli();
+  if (!codeCli) {
+    throw new BridgeError('VS Code CLI (`code`) not found.', { code: 'CODE_CLI_NOT_FOUND' });
+  }
+  return spawnSilent(codeCli, ['agent', 'logs', sessionUri]);
+}
+
+// ─── Phone push (status line ONLY: title + state, no chat content) ──────────
+
+let phonePushTransport = null;
+
+/**
+ * Override the phone push transport (primarily for hermetic tests).
+ * Pass `null` to restore the default transport. Returns a restore callback.
+ */
+export function setPhonePushTransport(transport) {
+  const prev = phonePushTransport;
+  phonePushTransport = typeof transport === 'function' ? transport : null;
+  return () => {
+    phonePushTransport = prev;
+  };
+}
+
+/**
+ * True when running inside automated tests (`node --test` or `VSC_TEST_HERMETIC=1`).
+ * Prevents tests from ever invoking a real push helper, reading
+ * user push tokens, creating Paseo terminals, or emitting Expo pushes.
+ */
+export function isHermeticTestRuntime() {
+  return Boolean(
+    process.env.VSC_TEST_HERMETIC === '1' ||
+    process.env.NODE_TEST_CONTEXT ||
+    process.execArgv.includes('--test')
+  );
+}
+
+export const PASEO_PLUGIN_ID = 'vscode-chat-bridge';
+export const PASEO_CHATS_SCREEN_ID = 'chats';
+export const MAX_SESSION_URI_CHARS = 512;
+export const MAX_PLUGIN_NOTIFICATION_OPEN_BYTES = 1024;
+export const MAX_PLUGIN_NOTIFICATION_DATA_BYTES = 1024;
+
+/**
+ * Validate a VS Code Agent Host session URI using the exact same rules as
+ * `paseo-plugin/shared/formatters.ts` (`sanitizeSessionUriParam`):
+ * `ahp-session:/<non-empty, non-slash-only suffix>`, <= 512 chars,
+ * no whitespace/control characters, and no Expo push tokens.
+ */
+export function sanitizeSessionUriParam(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SESSION_URI_CHARS) return null;
+  if (!trimmed.startsWith('ahp-session:/')) return null;
+  const rest = trimmed.slice('ahp-session:/'.length);
+  if (!rest) return null;
+  let hasNonSlash = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    if (rest.charCodeAt(i) !== 0x2f /* '/' */) {
+      hasNonSlash = true;
+      break;
+    }
+  }
+  if (!hasNonSlash) return null;
+  const expoTokenPrefix = 'Exponent' + 'PushToken[';
+  if (trimmed.includes(expoTokenPrefix)) return null;
+  if (/[\u0000-\u0020\u007f-\u009f\s]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+const ALLOWED_PUSH_REASON_MAP = new Map([
+  ['input', 'input'],
+  ['chatinput', 'chatInput'],
+  ['needs_input', 'input'],
+  ['needs input', 'input'],
+  ['toolconfirmation', 'toolConfirmation'],
+  ['toolauthentication', 'toolAuthentication'],
+  ['stalled', 'stalled'],
+  ['stalled_client_tool', 'stalled_client_tool'],
+  ['interrupted', 'interrupted'],
+  ['done', 'done'],
+  ['error', 'error'],
+  ['cancelled', 'cancelled'],
+  ['disconnected', 'disconnected'],
+]);
+
+/**
+ * Map any caller-provided status/kind label onto a strict allow-listed reason token
+ * so arbitrary text or chat prose can never enter notification `data`.
+ */
+export function sanitizePushReasonTag(kind) {
+  if (typeof kind !== 'string' || !kind.trim()) return 'update';
+  const mapped = ALLOWED_PUSH_REASON_MAP.get(kind.trim().toLowerCase());
+  return mapped || 'update';
+}
+
+/**
+ * Build Paseo 0.18+ plugin notification Expo `data` payload verified against
+ * Paseo 0.18.1 (`websocket-server.js` `sendPluginNotification` and client
+ * `parseNotificationOpenTarget` / `openPluginNotification`). Contains ONLY
+ * routing IDs (`pluginId`, `notificationId`, `screenId`, `session`, `notif`)
+ * and an allow-listed `reason` tag — NEVER chat prose or tokens.
+ */
+export function buildPluginPushData({
+  sessionUri = null,
+  guideKind = null,
+  notificationId = null,
+  pluginId = PASEO_PLUGIN_ID,
+  screenId = PASEO_CHATS_SCREEN_ID,
+} = {}) {
+  const rawPluginId = typeof pluginId === 'string' ? pluginId.trim() : '';
+  const safePluginId =
+    rawPluginId && rawPluginId.length <= 128 && !/[\u0000-\u0020\u007f-\u009f\s]/.test(rawPluginId)
+      ? rawPluginId
+      : PASEO_PLUGIN_ID;
+  const rawScreenId = typeof screenId === 'string' ? screenId.trim() : '';
+  const safeScreenId =
+    rawScreenId && rawScreenId.length <= 128 && !/[\u0000-\u0020\u007f-\u009f\s]/.test(rawScreenId)
+      ? rawScreenId
+      : PASEO_CHATS_SCREEN_ID;
+  const rawNotif = typeof notificationId === 'string' ? notificationId.trim() : '';
+  let notifId =
+    rawNotif && rawNotif.length <= 128 && !/[\u0000-\u0020\u007f-\u009f\s]/.test(rawNotif)
+      ? rawNotif
+      : `vsc-${crypto.randomUUID()}`;
+  const safeSession = sanitizeSessionUriParam(sessionUri);
+  const reason = sanitizePushReasonTag(guideKind);
+
+  const buildListOpen = (targetScreenId, targetNotifId) => ({
+    type: 'screen',
+    screenId: targetScreenId,
+    params: { list: '1', notif: targetNotifId },
+  });
+
+  let open = safeSession
+    ? {
+        type: 'screen',
+        screenId: safeScreenId,
+        params: { session: safeSession, notif: notifId },
+      }
+    : buildListOpen(safeScreenId, notifId);
+  let data = safeSession ? { reason, session: safeSession } : { reason };
+
+  // Enforce Paseo 0.18.1 UTF-8 byte limits (<= 1024 bytes each for open and data).
+  // If either exceeds 1024 UTF-8 bytes (e.g. multi-byte UTF-8 session URI), strip
+  // `session` and keep an explicit list marker + navigation key (`list: "1"`, `notif`).
+  if (
+    Buffer.byteLength(JSON.stringify(open), 'utf8') > MAX_PLUGIN_NOTIFICATION_OPEN_BYTES ||
+    Buffer.byteLength(JSON.stringify(data), 'utf8') > MAX_PLUGIN_NOTIFICATION_DATA_BYTES
+  ) {
+    open = buildListOpen(safeScreenId, notifId);
+    data = { reason };
+    if (Buffer.byteLength(JSON.stringify(open), 'utf8') > MAX_PLUGIN_NOTIFICATION_OPEN_BYTES) {
+      notifId = `vsc-${crypto.randomUUID()}`;
+      open = buildListOpen(PASEO_CHATS_SCREEN_ID, notifId);
+    }
+    if (Buffer.byteLength(JSON.stringify(data), 'utf8') > MAX_PLUGIN_NOTIFICATION_DATA_BYTES) {
+      data = { reason };
+    }
+  }
+
+  return {
+    kind: 'plugin',
+    pluginId: safePluginId,
+    notificationId: notifId,
+    open,
+    data,
+  };
+}
+
+export function formatPushStatusLine(title, state) {
+  const safeTitle = String(title || '(untitled)').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+  const safeState = String(state || 'done').replace(/[\r\n]+/g, ' ').trim().slice(0, 40);
+  return `${safeTitle} — ${safeState}`;
+}
+
+function extractShortSessionId(sessionUri) {
+  if (!sessionUri || typeof sessionUri !== 'string') return '';
+  const trimmed = sessionUri.trim();
+  const idx = trimmed.lastIndexOf('/');
+  const raw = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8);
+}
+
+/**
+ * Build a privacy-safe terminal guide displayed when tapping a phone push on
+ * Paseo 0.17.4 (which opens the push detail terminal instead of a plugin screen;
+ * Paseo 0.18+ taps route straight to the plugin chat screen via `kind: "plugin"`).
+ * Contains ONLY sanitized title, status, optional short ID, shortest UI path into
+ * the plugin, and generic CLI commands — NEVER chat prose, question text, tool
+ * arguments, or push tokens.
+ */
+export function buildPushTerminalGuideText({ title, state, sessionIdShort = '', kind = null } = {}) {
+  const safeTitle = String(title || '(untitled)').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+  const safeState = String(state || 'done').replace(/[\r\n]+/g, ' ').trim().slice(0, 40);
+  const shortId = String(sessionIdShort || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16);
+  const lowerKind = String(kind || '').trim().toLowerCase();
+  const lowerState = safeState.toLowerCase();
+  const isToolConfirm =
+    lowerKind === 'toolconfirmation' ||
+    lowerKind === 'toolauthentication' ||
+    /工具调用|授权|确认/.test(safeState);
+  const isInput =
+    isToolConfirm ||
+    lowerKind === 'input' ||
+    lowerKind === 'chatinput' ||
+    lowerKind === 'needs_input' ||
+    lowerState.includes('needs input') ||
+    /等待(?:你的)?回答|需输入|需要处理/.test(safeState);
+
+  const lines = [
+    '[VS Code 对话提醒 — 下一步操作]',
+    `对话：${safeTitle}`,
+    `状态：${safeState}`,
+  ];
+  if (shortId) {
+    lines.push(`会话 ID：${shortId}`);
+  }
+  lines.push('');
+  lines.push('最快回到插件处理：');
+  if (isInput) {
+    lines.push('1. 可直接点当前工作区的「VS Code 对话」标签页，或打开 Paseo 侧边栏 → 点击顶部「VS Code 对话」');
+    lines.push('2. 列表顶部已置顶高亮「需输入」对话，点击「立即处理」直达');
+    lines.push('   （若之前停留在其他对话，顶部会弹出切换提示；桌面端可按 Ctrl+K → 打开 VS Code 对话）');
+  } else {
+    lines.push('1. 可直接点当前工作区的「VS Code 对话」标签页，或打开 Paseo 侧边栏 → 点击顶部「VS Code 对话」');
+    lines.push(`2. 在列表中点开「${safeTitle}」查看最新状态`);
+    lines.push('   （桌面端可按 Ctrl+K → 打开 VS Code 对话）');
+  }
+
+  if (shortId) {
+    lines.push('');
+    lines.push('也可在此终端使用 CLI 操作（仅按 ID，本提示不含聊天正文）：');
+    lines.push(`  vsc show ${shortId}`);
+    if (isToolConfirm) {
+      lines.push(`  vsc approve ${shortId}`);
+      lines.push(`  vsc deny ${shortId}`);
+    } else if (isInput) {
+      lines.push(`  vsc answer ${shortId}`);
+    }
+  }
+  lines.push('');
+  lines.push('提示：手机端升级至 Paseo 0.18+ 后，点击推送将直达该对话详情页。');
+  return lines.join('\n') + '\n';
+}
+
+export function writePushTerminalGuideFile(guideText, { nowMs = Date.now(), maxFiles = 20, maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+  try {
+    const dir = path.join(getStateDir(), 'push-notes');
+    fs.mkdirSync(dir, { recursive: true });
+    const fileName = `push-${nowMs}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.txt`;
+    const filePath = path.join(dir, fileName);
+    fs.writeFileSync(filePath, guideText, 'utf8');
+    try {
+      const entries = fs.readdirSync(dir)
+        .filter((name) => name.startsWith('push-') && name.endsWith('.txt'))
+        .map((name) => {
+          const full = path.join(dir, name);
+          let mtimeMs = 0;
+          try { mtimeMs = fs.statSync(full).mtimeMs; } catch {}
+          return { full, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (let i = 0; i < entries.length; i += 1) {
+        if (i >= maxFiles || (entries[i].mtimeMs > 0 && nowMs - entries[i].mtimeMs > maxAgeMs)) {
+          try { fs.rmSync(entries[i].full, { force: true }); } catch {}
+        }
+      }
+    } catch {}
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
+export function buildPushHelperArgs({
+  pushScript,
+  prefix = '【VS Code】',
+  cwd = null,
+  guidePath = null,
+  dataJson = null,
+  fallbackTerminal = false,
+  message,
+}) {
+  const args = [pushScript, '--prefix', prefix];
+  if (cwd && typeof cwd === 'string' && cwd.trim()) {
+    args.push('--cwd', cwd.trim());
+  }
+  if (guidePath && typeof guidePath === 'string' && guidePath.trim()) {
+    args.push('--show-file', guidePath.trim());
+  }
+  if (dataJson && typeof dataJson === 'string' && dataJson.trim()) {
+    args.push('--data-json', dataJson.trim());
+    if (fallbackTerminal) {
+      args.push('--fallback-terminal');
+    }
+  }
+  args.push('--', message);
+  return args;
+}
+
+/**
+ * Classify a phone push result into an explicit delivery state so callers
+ * never confuse a failed or skipped attempt with delivered or helper-queued.
+ * @returns {'delivered' | 'queued' | 'skipped' | 'blocked' | 'failed'}
+ */
+export function classifyPushDelivery(res) {
+  const status = String(res?.status || '').trim();
+  const lower = status.toLowerCase();
+  if (lower === 'blocked:test-runner' || lower.startsWith('blocked:')) return 'blocked';
+  if (lower === 'disabled' || lower.startsWith('skipped:')) return 'skipped';
+  if (lower === 'queued' || lower.startsWith('queued:')) return 'queued';
+  if (res?.ok === true) return 'delivered';
+  return 'failed';
+}
+
+export async function sendPhonePush({
+  title,
+  state,
+  prefix = '【VS Code】',
+  cwd,
+  sessionUri = null,
+  guideKind = null,
+  notificationId = null,
+}) {
+  const message = formatPushStatusLine(title, state);
+  const sessionIdShort = extractShortSessionId(sessionUri);
+  const pluginData = buildPluginPushData({
+    sessionUri,
+    guideKind,
+    notificationId,
+  });
+  const guideText = buildPushTerminalGuideText({
+    title,
+    state,
+    sessionIdShort,
+    kind: guideKind,
+  });
+  if (phonePushTransport) {
+    try {
+      const res = await phonePushTransport({
+        title,
+        state,
+        prefix,
+        cwd: cwd ?? null,
+        message,
+        sessionUri: sessionUri ?? null,
+        sessionIdShort: sessionIdShort || null,
+        notificationId: pluginData.notificationId,
+        pluginData,
+        guideText,
+      });
+      const status = String(res?.status || (res?.ok ? 'pushed' : 'failed'));
+      const ok = Boolean(res?.ok);
+      const delivery = classifyPushDelivery({ ok, status });
+      return {
+        ok,
+        status,
+        delivery,
+        message: res?.message ?? message,
+      };
+    } catch (err) {
+      const status = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status,
+        delivery: 'failed',
+        message,
+      };
+    }
+  }
+  if (process.env.VSC_DISABLE_PHONE_PUSH === '1') {
+    return { ok: false, status: 'disabled', delivery: 'skipped', message };
+  }
+  if (isHermeticTestRuntime()) {
+    return { ok: false, status: 'blocked:test-runner', delivery: 'blocked', message };
+  }
+  const pushScript = locatePushHelper();
+  if (!pushScript) {
+    return { ok: false, status: 'skipped:push helper not configured', delivery: 'skipped', message };
+  }
+  const ext = path.extname(pushScript).toLowerCase();
+  const isNodeHelper = ext === '.mjs' || ext === '.js' || ext === '.cjs';
+  const isPythonHelper = ext === '.py';
+  let runnerBin = pushScript;
+  if (isNodeHelper) {
+    runnerBin = process.execPath;
+  } else if (isPythonHelper) {
+    const python = locatePython();
+    if (!python) {
+      return { ok: false, status: 'skipped:python not found', delivery: 'skipped', message };
+    }
+    runnerBin = python;
+  }
+  const guidePath = writePushTerminalGuideFile(guideText);
+  const fullArgs = buildPushHelperArgs({
+    pushScript,
+    prefix,
+    cwd,
+    guidePath,
+    dataJson: JSON.stringify(pluginData),
+    fallbackTerminal: true,
+    message,
+  });
+  const invokeArgs = isNodeHelper || isPythonHelper ? fullArgs : fullArgs.slice(1);
+  try {
+    const { stdout } = await runSilent(runnerBin, invokeArgs, {
+      timeoutMs: 45000,
+      env: isPythonHelper ? { PYTHONIOENCODING: 'utf-8' } : undefined,
+    });
+    const out = stdout.trim().split(/\r?\n/).pop() || '';
+    const ok = out === 'pushed';
+    const status = out || 'unknown';
+    return { ok, status, delivery: classifyPushDelivery({ ok, status }), message };
+  } catch (err) {
+    const out = String(err?.stdout || err?.stderr || err?.message || '').trim().split(/\r?\n/).pop() || 'push failed';
+    return { ok: false, status: out, delivery: 'failed', message };
+  }
+}

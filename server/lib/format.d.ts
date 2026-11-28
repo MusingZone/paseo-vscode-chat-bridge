@@ -1,0 +1,62 @@
+import type { AhpSessionSummary } from './protocol.js';
+
+export interface NormalizedToolCall {
+  id: string;
+  name: string;
+  displayName?: string;
+  arg: string;
+  status: string;
+  contributorKind?: string | null;
+  contributorClientId?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface NormalizedTurnUsage {
+  model: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  credits: number | null;
+  sessionCredits: number | null;
+  cost: number | null;
+  durationMs: number | null;
+}
+
+export interface NormalizedTurn {
+  id: string;
+  startedAt: string | null;
+  userText: string;
+  model: string | null;
+  usage?: NormalizedTurnUsage | null;
+  toolCalls: NormalizedToolCall[];
+  assistantParts: string[];
+  reasoningParts?: string[];
+  agyRunIds?: string[];
+  finalAssistantText: string;
+  inputRequests: string[];
+  errors: string[];
+  state: string;
+}
+
+export function orderSessionsForList(sessions: AhpSessionSummary[]): AhpSessionSummary[];
+export function folderLabelForSession(session: AhpSessionSummary): string;
+export function fullFolderForSession(session: AhpSessionSummary): string;
+export interface ExtractAgyRunIdsOptions {
+  runsDir?: string | null;
+  knownRunIds?: ReadonlySet<string> | null;
+}
+
+export function isValidAgyRunIdToken(raw: unknown): raw is string;
+export function isAgyCapableToolName(name: unknown): boolean;
+export function isDedicatedAgyLaunchToolName(name: unknown): boolean;
+export function isAgyLaunchCommand(raw: unknown): boolean;
+export function isAgyReadonlyCommand(text: unknown): boolean;
+export function isDelegatedLauncherLabel(label: unknown): boolean;
+export function stripPowerShellHereStrings(text: string): string;
+export function extractExplicitLaunchAgyRunIdsFromText(text: string): string[];
+export function extractExplicitLaunchAgyRunIdsFromValue(raw: unknown): string[];
+export function extractAgyRunIdsFromText(text: string, opts?: ExtractAgyRunIdsOptions): string[];
+export function extractAgyRunIdsFromValue(raw: unknown, opts?: ExtractAgyRunIdsOptions): string[];
+export function normalizeAhpTurn(turn: Record<string, unknown>, opts?: { active?: boolean }): NormalizedTurn;
+export function extractTurnUsage(rawUsage: unknown): NormalizedTurnUsage | null;
+export function extractStringOrMarkdown(val: unknown): string;

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Privacy and secret scan
+        run: npm run privacy-scan
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Paseo plugin unit and component tests
+        run: npm run test:plugin
+      - name: Standalone CLI unit tests
+        run: npm run test:cli

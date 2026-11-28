@@ -1,0 +1,238 @@
+export interface BridgeConfig {
+  defaultModel?: string;
+  defaultThinking?: string;
+  blockedModels?: string[];
+  pushScript?: string;
+  delegatedRunsDir?: string;
+  delegatedLauncher?: string | string[];
+  provider?: string;
+  notifyOnStall?: boolean;
+  stallMinutes?: number;
+  /**
+   * Opt-in (default `false`): also emit Paseo 0.18+ `server.notifications.send`
+   * alongside direct Expo pushes so active desktop/web clients receive OS notifications.
+   * Disabled by default because Paseo 0.18.1's `sendPluginNotification` also pushes via
+   * Expo when no desktop/web client was active in the last 3 minutes, which would send
+   * duplicate pushes to mobile unless `vscode-chat-bridge` is muted in mobile Paseo settings.
+   */
+  enablePaseoDesktopNotifications?: boolean;
+}
+
+export interface PreservedComposeDraftRecord {
+  id: string;
+  title: string;
+  prompt: string;
+  cwd: string;
+  workspaceless: boolean;
+  model: string;
+  thinking: string | null;
+  savedAt: string;
+  sourceRevision?: number | null;
+  reason?: string;
+}
+
+export interface ComposeDraftRecord {
+  title: string;
+  prompt: string;
+  cwd: string;
+  workspaceless: boolean;
+  model: string;
+  thinking: string | null;
+  preservedDrafts?: PreservedComposeDraftRecord[];
+  revision?: number;
+  clientId?: string;
+  updatedAt: string;
+}
+
+export interface DraftTombstoneRecord {
+  _tombstone: true;
+  sessionUri?: string;
+  revision?: number;
+  clientId?: string;
+  updatedAt: string;
+}
+
+export interface DraftClearMeta {
+  revision?: number;
+  clientId?: string;
+  updatedAt?: string;
+}
+
+export interface PendingMessageOriginRecord {
+  id: string;
+  kind: 'steering' | 'queued';
+  originalTextHash: string;
+  originalTextPreview?: string;
+}
+
+export interface PreservedQueueEditRecord {
+  id: string;
+  kind: 'steering' | 'queued';
+  text: string;
+  model?: string | null;
+  thinking?: string | null;
+  originalTextHash?: string;
+  originalTextPreview?: string;
+  savedAt: string;
+  reason?: string;
+}
+
+export interface PreservedChatDraftSnapshotRecord {
+  id: string;
+  prompt: string;
+  model: string | null;
+  thinking: string | null;
+  mode?: 'send' | 'steer' | 'queue';
+  sourcePending?: PendingMessageOriginRecord | null;
+  inputDrafts?: Record<string, Record<string, {
+    selected?: string;
+    selectedMany?: string[];
+    freeform?: string;
+    text?: string;
+    booleanValue?: boolean;
+  }>>;
+  preservedEdits?: PreservedQueueEditRecord[];
+  savedAt: string;
+  sourceRevision?: number | null;
+  reason?: string;
+}
+
+export interface ChatDraftRecord {
+  sessionUri: string;
+  prompt: string;
+  model: string | null;
+  thinking: string | null;
+  mode?: 'send' | 'steer' | 'queue';
+  sourcePending?: PendingMessageOriginRecord | null;
+  activePreservedEditId?: string | null;
+  inputDrafts?: Record<string, Record<string, {
+    selected?: string;
+    selectedMany?: string[];
+    freeform?: string;
+    text?: string;
+    booleanValue?: boolean;
+  }>>;
+  preservedEdits?: PreservedQueueEditRecord[];
+  conflictSnapshots?: PreservedChatDraftSnapshotRecord[];
+  revision?: number;
+  clientId?: string;
+  updatedAt: string;
+}
+
+export type StoredChatDraftEntry = (ChatDraftRecord & { _tombstone?: false }) | DraftTombstoneRecord;
+export type StoredComposeDraftEntry = (ComposeDraftRecord & { _tombstone?: false }) | DraftTombstoneRecord;
+
+export function readConfig(): BridgeConfig;
+export function writeConfig(config: BridgeConfig): void;
+export function getBlockedModels(cfg?: BridgeConfig): string[];
+export function getDelegatedLaunchers(cfg?: BridgeConfig): string[];
+export function getDelegatedRunsDir(cfg?: BridgeConfig): string;
+export function getConfigPath(): string;
+export function getDraftPath(): string;
+export function getChatDraftsPath(): string;
+export function readComposeDraftEntry(): StoredComposeDraftEntry | null;
+export function readComposeDraft(): ComposeDraftRecord | null;
+export function writeComposeDraft(draft: ComposeDraftRecord | null, clearMeta?: DraftClearMeta | null): void;
+export function readAllChatDraftEntries(): Record<string, StoredChatDraftEntry>;
+export function readAllChatDrafts(): Record<string, ChatDraftRecord>;
+export function readChatDraftEntry(sessionUri: string): StoredChatDraftEntry | null;
+export function readChatDraft(sessionUri: string): ChatDraftRecord | null;
+export function writeChatDraft(sessionUri: string, draft: ChatDraftRecord | null, clearMeta?: DraftClearMeta | null): void;
+export function getCodeVersion(): Promise<{ version: string; commit: string; arch: string } | null>;
+export const PASEO_PLUGIN_ID: string;
+export const PASEO_CHATS_SCREEN_ID: string;
+export const MAX_SESSION_URI_CHARS: number;
+export const MAX_PLUGIN_NOTIFICATION_OPEN_BYTES: number;
+export const MAX_PLUGIN_NOTIFICATION_DATA_BYTES: number;
+
+export function sanitizeSessionUriParam(raw: unknown): string | null;
+
+export interface PluginPushDataPayload {
+  kind: 'plugin';
+  pluginId: string;
+  notificationId: string;
+  open: {
+    type: 'screen';
+    screenId: string;
+    params: Record<string, string>;
+  };
+  data: {
+    session?: string;
+    reason: string;
+  };
+}
+
+export interface PhonePushRequest {
+  title: string;
+  state: string;
+  prefix: string;
+  cwd: string | null;
+  message: string;
+  sessionUri?: string | null;
+  sessionIdShort?: string | null;
+  notificationId?: string;
+  pluginData?: PluginPushDataPayload;
+  guideText?: string;
+}
+
+export type PushDeliveryState = 'delivered' | 'queued' | 'skipped' | 'blocked' | 'failed';
+
+export interface PhonePushResult {
+  ok: boolean;
+  status: string;
+  delivery?: PushDeliveryState;
+  message?: string;
+}
+
+export type PhonePushTransport = (req: PhonePushRequest) => Promise<PhonePushResult> | PhonePushResult;
+
+export function classifyPushDelivery(res: Pick<PhonePushResult, 'ok' | 'status'> | null | undefined): PushDeliveryState;
+export function setPhonePushTransport(transport: PhonePushTransport | null): () => void;
+export function isHermeticTestRuntime(): boolean;
+export function locatePushHelper(): string | null;
+export function sanitizePushReasonTag(kind?: string | null): string;
+export function buildPluginPushData(opts?: {
+  sessionUri?: string | null;
+  guideKind?: string | null;
+  notificationId?: string | null;
+  pluginId?: string;
+  screenId?: string;
+}): PluginPushDataPayload;
+export function formatPushStatusLine(title: string, state: string): string;
+export function buildPushTerminalGuideText(opts?: {
+  title?: string;
+  state?: string;
+  sessionIdShort?: string | null;
+  kind?: string | null;
+}): string;
+export function writePushTerminalGuideFile(
+  guideText: string,
+  opts?: { nowMs?: number; maxFiles?: number; maxAgeMs?: number },
+): string | null;
+export function buildPushHelperArgs(opts: {
+  pushScript: string;
+  prefix?: string;
+  cwd?: string | null;
+  guidePath?: string | null;
+  dataJson?: string | null;
+  fallbackTerminal?: boolean;
+  message: string;
+}): string[];
+export function sendPhonePush(opts: {
+  title: string;
+  state: string;
+  prefix?: string;
+  /** VS Code workspace folder for Paseo notification routing.  When set and not empty,
+   *  the push helper receives `--cwd <folder>` so tapping the notification on Paseo 0.17.4
+   *  opens the correct workspace.  Pass undefined/null for workspaceless chats. */
+  cwd?: string | null;
+  /** Optional AHP session URI used for Paseo 0.18+ direct plugin screen routing
+   *  (`open.screen: "chats"`, `params.session`) and to derive the 8-char short ID for
+   *  the Paseo 0.17.4 privacy-safe terminal guide. */
+  sessionUri?: string | null;
+  /** Optional status category (`input`, `toolConfirmation`, `stalled`, etc.) mapped onto
+   *  a strict allow-list for plugin routing `data.reason` and the 0.17.4 terminal guide. */
+  guideKind?: string | null;
+  /** Optional deterministic or pre-generated notificationId for Paseo 0.18+ routing. */
+  notificationId?: string | null;
+}): Promise<PhonePushResult>;

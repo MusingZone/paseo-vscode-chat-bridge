@@ -1,0 +1,684 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import {
+  type PluginScreenProps,
+  type PluginWorkspacePanelProps,
+  useRpc,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState, BackHandler, Pressable, Text, View } from "react-native";
+import { getComposeDraftRpc, listSessionsRpc, type SessionSummary } from "../shared/contracts";
+import {
+  sanitizeSessionUriParam,
+  shortIdFromUri,
+  type SessionFilterMode,
+} from "../shared/formatters";
+import { ChatDetail } from "./chat-detail";
+import { ChatList } from "./chat-list";
+import {
+  hasMemoryComposeDraft,
+  NewChatComposer,
+  syncMemoryComposeDraft,
+  type CreatedChatInfo,
+} from "./new-chat-modal";
+import { MIN_TOUCH_TARGET } from "./styles";
+
+export interface VscodeChatsShellProps {
+  theme: PluginTheme;
+  compact: boolean;
+  workspaceDirectory?: string | null;
+  initialSessionUri?: string | null;
+  /** Distinct navigation token (e.g. notificationId from `params.notif`) so repeated push taps
+   *  for the same session or repeated list-fallback notifications always trigger navigation. */
+  initialNavigationKey?: string | null;
+  /** True when navigation explicitly targets the chat list (e.g. `params.list === "1"`,
+   *  stripped/absent notification session, or invalid `params.session`) so the shell clears
+   *  persisted detail/composer state instead of restoring an unrelated old session. */
+  forceListNavigation?: boolean;
+  openComposeOnMount?: boolean;
+}
+
+export interface PluginNotificationOpenEventLike {
+  readonly type: "opened";
+  readonly notificationId?: string;
+  readonly data?: Readonly<Record<string, unknown>>;
+}
+
+let fallbackNotificationNavSeq = 0;
+
+function nextFallbackNotificationNavKey(): string {
+  fallbackNotificationNavSeq += 1;
+  return `vsc-notif-fallback-${fallbackNotificationNavSeq}`;
+}
+
+function sanitizeNotificationIdParam(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return "";
+  if (/[\u0000-\u0020\u007f-\u009f\s]/.test(trimmed)) return "";
+  return trimmed;
+}
+
+export function buildNotificationOpenScreenInput(event: PluginNotificationOpenEventLike): {
+  screenId: string;
+  params: Record<string, string>;
+} {
+  const validSession = sanitizeSessionUriParam(event?.data?.session);
+  const notifId = sanitizeNotificationIdParam(event?.notificationId) || nextFallbackNotificationNavKey();
+  if (validSession) {
+    return {
+      screenId: "chats",
+      params: { session: validSession, notif: notifId },
+    };
+  }
+  return {
+    screenId: "chats",
+    params: { list: "1", notif: notifId },
+  };
+}
+
+interface PersistedShellNavState {
+  selectedSessionUri: string | null;
+  selectedTitle: string | undefined;
+  newChatOpen: boolean;
+  listQuery: string;
+  listFilter: SessionFilterMode;
+  onlyWorkspaceFolder: boolean;
+}
+
+/**
+ * Module-level navigation mirror so if iOS native edge-swipe pops the Paseo
+ * plugin route (Paseo 0.17.4's Stack.Screen does not expose `gestureEnabled: false`
+ * to plugin screens), re-entering "VS Code 对话" lands directly back on the same
+ * chat/composer with filters and drafts intact.
+ */
+let persistedNavState: PersistedShellNavState = {
+  selectedSessionUri: null,
+  selectedTitle: undefined,
+  newChatOpen: false,
+  listQuery: "",
+  listFilter: "all",
+  onlyWorkspaceFolder: false,
+};
+
+export function resetShellNavigationStateForTests(): void {
+  fallbackNotificationNavSeq = 0;
+  persistedNavState = {
+    selectedSessionUri: null,
+    selectedTitle: undefined,
+    newChatOpen: false,
+    listQuery: "",
+    listFilter: "all",
+    onlyWorkspaceFolder: false,
+  };
+}
+
+export const MAX_DISMISSED_INPUT_KEYS = 50;
+
+export function recordDismissedInputKey(
+  keys: Set<string>,
+  key: string,
+  maxKeys = MAX_DISMISSED_INPUT_KEYS,
+): void {
+  // Refresh insertion order so capacity eviction drops the least-recently dismissed key.
+  keys.delete(key);
+  keys.add(key);
+  while (keys.size > maxKeys) {
+    const oldest = keys.values().next().value;
+    if (oldest === undefined) break;
+    keys.delete(oldest);
+  }
+}
+
+function buildNeedsInputPromptKey(session: SessionSummary): string {
+  return `${session.resource}:${session.modifiedAt || ""}:${session.status}:${session.chatCount}`;
+}
+
+export function VscodeChatsShell({
+  theme,
+  compact,
+  workspaceDirectory,
+  initialSessionUri,
+  initialNavigationKey = null,
+  forceListNavigation = false,
+  openComposeOnMount,
+}: VscodeChatsShellProps) {
+  const hasExplicitRawInitialSession = typeof initialSessionUri === "string";
+  const safeInitialSessionUri = hasExplicitRawInitialSession
+    ? sanitizeSessionUriParam(initialSessionUri)
+    : null;
+  const shouldForceList =
+    forceListNavigation || (hasExplicitRawInitialSession && safeInitialSessionUri === null);
+  const effectiveNavKey =
+    initialNavigationKey ||
+    (shouldForceList
+      ? `list:${hasExplicitRawInitialSession ? initialSessionUri.slice(0, 64) : "1"}`
+      : null);
+
+  const [selectedSessionUri, setSelectedSessionUri] = useState<string | null>(() => {
+    if (shouldForceList) {
+      persistedNavState = {
+        ...persistedNavState,
+        selectedSessionUri: null,
+        selectedTitle: undefined,
+        newChatOpen: false,
+      };
+      return null;
+    }
+    return safeInitialSessionUri || persistedNavState.selectedSessionUri;
+  });
+  const [selectedTitle, setSelectedTitle] = useState<string | undefined>(() =>
+    shouldForceList
+      ? undefined
+      : safeInitialSessionUri && safeInitialSessionUri !== persistedNavState.selectedSessionUri
+        ? undefined
+        : persistedNavState.selectedTitle,
+  );
+  const [newChatOpen, setNewChatOpen] = useState<boolean>(() =>
+    shouldForceList
+      ? false
+      : openComposeOnMount
+        ? true
+        : safeInitialSessionUri
+          ? false
+          : persistedNavState.newChatOpen,
+  );
+  const [hasComposeDraft, setHasComposeDraft] = useState(() => hasMemoryComposeDraft());
+  const [listRefreshNonce, setListRefreshNonce] = useState(0);
+  // Lifted filter UI state so compact list -> detail -> back (or accidental unmount) preserves filters
+  const [listQuery, setListQuery] = useState(() => persistedNavState.listQuery);
+  const [listFilter, setListFilter] = useState<SessionFilterMode>(() => persistedNavState.listFilter);
+  const [onlyWorkspaceFolder, setOnlyWorkspaceFolder] = useState(
+    () => persistedNavState.onlyWorkspaceFolder,
+  );
+  const [foregroundInputPrompt, setForegroundInputPrompt] = useState<SessionSummary | null>(null);
+  const [detailInputActive, setDetailInputActive] = useState(false);
+  const dismissedInputKeysRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const selectedSessionUriRef = useRef(selectedSessionUri);
+  selectedSessionUriRef.current = selectedSessionUri;
+  const newChatOpenRef = useRef(newChatOpen);
+  newChatOpenRef.current = newChatOpen;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchSessions = useRpc(listSessionsRpc);
+  const fetchSessionsRef = useRef(fetchSessions);
+  fetchSessionsRef.current = fetchSessions;
+
+  // On mount (when returning to a previously opened chat) and on AppState foreground
+  // resume, check whether another VS Code session currently needs user input so the
+  // user gets a 1-tap jump banner even when Paseo 0.17.4 push-tap cannot deep-link
+  // straight into that chat. Tracks a bounded set of dismissed prompt keys so
+  // dismissing one session never hides other waiting sessions, stale banners clear
+  // once handled elsewhere, and dismissed sessions never re-pop while unchanged.
+  const checkForegroundNeedsInput = useCallback(async () => {
+    const activeUri = selectedSessionUriRef.current;
+    if (!activeUri || newChatOpenRef.current) return;
+    const res = await fetchSessionsRef.current({ active: true }).catch(() => null);
+    if (!mountedRef.current || !res || !res.connected || !Array.isArray(res.sessions)) return;
+    const currentUri = selectedSessionUriRef.current;
+    if (!currentUri || newChatOpenRef.current) return;
+
+    // Prune dismissed keys for sessions that are no longer waiting for input
+    // across the active session list so old keys do not accumulate or stick.
+    const liveInputKeys = new Set<string>();
+    for (const s of res.sessions) {
+      if (s.statusKey === "input") {
+        liveInputKeys.add(buildNeedsInputPromptKey(s));
+      }
+    }
+    for (const dismissedKey of Array.from(dismissedInputKeysRef.current)) {
+      if (!liveInputKeys.has(dismissedKey)) {
+        dismissedInputKeysRef.current.delete(dismissedKey);
+      }
+    }
+
+    const candidates = res.sessions
+      .filter((s) => s.statusKey === "input" && s.resource !== currentUri)
+      .sort((a, b) => (Date.parse(b.modifiedAt || "") || 0) - (Date.parse(a.modifiedAt || "") || 0));
+
+    const nextPrompt =
+      candidates.find((s) => !dismissedInputKeysRef.current.has(buildNeedsInputPromptKey(s))) ?? null;
+    setForegroundInputPrompt(nextPrompt);
+  }, []);
+
+  useEffect(() => {
+    if (selectedSessionUri && !newChatOpen) {
+      void checkForegroundNeedsInput();
+    } else {
+      setForegroundInputPrompt(null);
+      setDetailInputActive(false);
+    }
+  }, [selectedSessionUri, newChatOpen, checkForegroundNeedsInput]);
+
+  useEffect(() => {
+    if (typeof AppState?.addEventListener !== "function") return;
+    let prev = AppState.currentState ?? "active";
+    const sub = AppState.addEventListener("change", (next) => {
+      const resumed = (prev === "background" || prev === "inactive") && next === "active";
+      prev = next;
+      if (resumed) {
+        // Keep dismissedInputKeysRef intact so pulling down Notification Center /
+        // Control Center or copying text does NOT re-pop unchanged dismissed prompts.
+        void checkForegroundNeedsInput();
+      }
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [checkForegroundNeedsInput]);
+
+  // Sync in-plugin navigation mirror on every state change
+  useEffect(() => {
+    persistedNavState = {
+      selectedSessionUri,
+      selectedTitle,
+      newChatOpen,
+      listQuery,
+      listFilter,
+      onlyWorkspaceFolder,
+    };
+  }, [selectedSessionUri, selectedTitle, newChatOpen, listQuery, listFilter, onlyWorkspaceFolder]);
+
+  // Intercept Android hardware back / system back gesture for in-plugin navigation
+  useEffect(() => {
+    if (typeof BackHandler?.addEventListener !== "function") return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (newChatOpen) {
+        setNewChatOpen(false);
+        return true;
+      }
+      if (compact && selectedSessionUri) {
+        setSelectedSessionUri(null);
+        return true;
+      }
+      return false;
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [newChatOpen, compact, selectedSessionUri]);
+
+  const fetchDraft = useRpc(getComposeDraftRpc);
+  const initialDraftQuery = useQuery({
+    queryKey: ["vsc-compose-draft"],
+    queryFn: () => fetchDraft({}).catch(() => ({ draft: null })),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  useEffect(() => {
+    if (newChatOpen) return;
+    const diskDraft = initialDraftQuery.data?.draft ?? null;
+    if (diskDraft && (diskDraft.title.trim() || diskDraft.prompt.trim())) {
+      syncMemoryComposeDraft(diskDraft);
+      setHasComposeDraft(true);
+    }
+  }, [initialDraftQuery.data, newChatOpen]);
+
+  const prevInitialSessionRef = useRef(safeInitialSessionUri);
+  const prevInitialNavKeyRef = useRef(effectiveNavKey);
+  const prevForceListRef = useRef(shouldForceList);
+  useEffect(() => {
+    const sessionChanged = prevInitialSessionRef.current !== safeInitialSessionUri;
+    const navKeyChanged =
+      Boolean(effectiveNavKey) && prevInitialNavKeyRef.current !== effectiveNavKey;
+    const forceListBecameTrue = shouldForceList && !prevForceListRef.current;
+
+    prevInitialSessionRef.current = safeInitialSessionUri;
+    prevInitialNavKeyRef.current = effectiveNavKey;
+    prevForceListRef.current = shouldForceList;
+
+    if (shouldForceList) {
+      if (forceListBecameTrue || navKeyChanged || sessionChanged) {
+        persistedNavState = {
+          ...persistedNavState,
+          selectedSessionUri: null,
+          selectedTitle: undefined,
+          newChatOpen: false,
+        };
+        setSelectedSessionUri(null);
+        setSelectedTitle(undefined);
+        setNewChatOpen(false);
+        setForegroundInputPrompt(null);
+      }
+      return;
+    }
+
+    if (safeInitialSessionUri && (sessionChanged || navKeyChanged)) {
+      if (sessionChanged || selectedSessionUriRef.current !== safeInitialSessionUri) {
+        setSelectedTitle(undefined);
+      }
+      setSelectedSessionUri(safeInitialSessionUri);
+      if (!openComposeOnMount) {
+        setNewChatOpen(false);
+      }
+      setForegroundInputPrompt((prev) => (prev?.resource === safeInitialSessionUri ? null : prev));
+    }
+  }, [safeInitialSessionUri, shouldForceList, effectiveNavKey, openComposeOnMount]);
+
+  useEffect(() => {
+    if (openComposeOnMount && !shouldForceList) {
+      setNewChatOpen(true);
+    }
+  }, [openComposeOnMount, shouldForceList]);
+
+  const handleSelectSession = useCallback((session: SessionSummary) => {
+    setSelectedSessionUri(session.resource);
+    setSelectedTitle(session.title);
+  }, []);
+
+  const handleRefreshList = useCallback(() => {
+    setListRefreshNonce((n) => n + 1);
+  }, []);
+
+  // Avoid tearing down the live sessionsWatchSub in wide split-screen mode on every turn action;
+  // root/* push notifications already update ChatList without restarting the AHP socket.
+  const handleDetailListSync = useCallback(() => {
+    if (compact) {
+      setListRefreshNonce((n) => n + 1);
+    }
+  }, [compact]);
+
+  const handleCreated = useCallback((created: CreatedChatInfo) => {
+    setSelectedSessionUri(created.resource);
+    setSelectedTitle(created.title);
+    setListRefreshNonce((n) => n + 1);
+  }, []);
+
+  const styles = useMemo(
+    () => ({
+      root: {
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: theme.colors.surface0,
+      },
+      splitRow: {
+        flex: 1,
+        minHeight: 0,
+        flexDirection: "row" as const,
+      },
+      listPane: {
+        width: 360,
+        borderRightWidth: 1,
+        borderRightColor: theme.colors.border,
+        minHeight: 0,
+      },
+      detailPane: {
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
+      },
+      emptyDetail: {
+        flex: 1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        padding: 32,
+        gap: 12,
+      },
+      emptyTitle: {
+        color: theme.colors.foreground,
+        fontSize: 17,
+        fontWeight: "600" as const,
+        textAlign: "center" as const,
+      },
+      emptyBody: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 14,
+        lineHeight: 20,
+        textAlign: "center" as const,
+        maxWidth: 340,
+      },
+      newBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 18,
+        borderRadius: 10,
+        backgroundColor: theme.colors.accent,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        gap: 8,
+      },
+      newBtnText: {
+        color: theme.colors.accentForeground,
+        fontSize: 14,
+        fontWeight: "600" as const,
+      },
+      fgInputBanner: {
+        paddingHorizontal: compact ? 12 : 16,
+        paddingVertical: 10,
+        borderBottomWidth: 1.5,
+        borderBottomColor: theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface1,
+        gap: 8,
+      },
+      fgInputHeader: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
+      fgInputTitle: {
+        flex: 1,
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "700" as const,
+      },
+      fgInputActions: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
+      fgInputSwitchBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        backgroundColor: theme.colors.accent,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      fgInputDismissBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      fgInputDismissText: {
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+    }),
+    [theme, compact],
+  );
+
+  return (
+    <View style={styles.root} testID={compact ? "vsc-shell-compact" : "vsc-shell-wide"}>
+      {foregroundInputPrompt &&
+      selectedSessionUri &&
+      foregroundInputPrompt.resource !== selectedSessionUri &&
+      !newChatOpen &&
+      !detailInputActive ? (
+        <View style={styles.fgInputBanner} testID="vsc-shell-needs-input-prompt">
+          <View style={styles.fgInputHeader}>
+            <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
+            <Text style={styles.fgInputTitle} numberOfLines={2}>
+              有其他对话需要输入：{foregroundInputPrompt.title}（{shortIdFromUri(foregroundInputPrompt.resource)}）
+            </Text>
+          </View>
+          <View style={styles.fgInputActions}>
+            <Pressable
+              accessibilityRole="button"
+              testID="vsc-shell-switch-needs-input"
+              style={styles.fgInputSwitchBtn}
+              onPress={() => {
+                const target = foregroundInputPrompt;
+                setForegroundInputPrompt(null);
+                setSelectedSessionUri(target.resource);
+                setSelectedTitle(target.title);
+              }}
+            >
+              <Text style={styles.newBtnText}>立即切换处理</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              testID="vsc-shell-dismiss-needs-input"
+              style={styles.fgInputDismissBtn}
+              onPress={() => {
+                recordDismissedInputKey(
+                  dismissedInputKeysRef.current,
+                  buildNeedsInputPromptKey(foregroundInputPrompt),
+                );
+                setForegroundInputPrompt(null);
+              }}
+            >
+              <Text style={styles.fgInputDismissText}>稍后</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+      {newChatOpen ? (
+        <NewChatComposer
+          open={newChatOpen}
+          onOpenChange={setNewChatOpen}
+          theme={theme}
+          compact={compact}
+          preferredFolder={workspaceDirectory}
+          onCreated={handleCreated}
+          onDraftPresenceChange={setHasComposeDraft}
+        />
+      ) : compact ? (
+        selectedSessionUri ? (
+          <ChatDetail
+            theme={theme}
+            compact
+            sessionUri={selectedSessionUri}
+            initialTitle={selectedTitle}
+            onBack={() => setSelectedSessionUri(null)}
+            onListRefreshNeeded={handleDetailListSync}
+            onInputInteractionActiveChange={setDetailInputActive}
+          />
+        ) : (
+          <ChatList
+            theme={theme}
+            compact
+            selectedSessionUri={selectedSessionUri}
+            workspaceDirectory={workspaceDirectory}
+            refreshNonce={listRefreshNonce}
+            hasDraft={hasComposeDraft}
+            query={listQuery}
+            onQueryChange={setListQuery}
+            filter={listFilter}
+            onFilterChange={setListFilter}
+            onlyWorkspaceFolder={onlyWorkspaceFolder}
+            onOnlyWorkspaceFolderChange={setOnlyWorkspaceFolder}
+            onRequestRefresh={handleRefreshList}
+            onSelectSession={handleSelectSession}
+            onOpenNewChat={() => setNewChatOpen(true)}
+          />
+        )
+      ) : (
+        <View style={styles.splitRow}>
+          <View style={styles.listPane}>
+            <ChatList
+              theme={theme}
+              compact={false}
+              selectedSessionUri={selectedSessionUri}
+              workspaceDirectory={workspaceDirectory}
+              refreshNonce={listRefreshNonce}
+              hasDraft={hasComposeDraft}
+              query={listQuery}
+              onQueryChange={setListQuery}
+              filter={listFilter}
+              onFilterChange={setListFilter}
+              onlyWorkspaceFolder={onlyWorkspaceFolder}
+              onOnlyWorkspaceFolderChange={setOnlyWorkspaceFolder}
+              onRequestRefresh={handleRefreshList}
+              onSelectSession={handleSelectSession}
+              onOpenNewChat={() => setNewChatOpen(true)}
+            />
+          </View>
+          <View style={styles.detailPane}>
+            {selectedSessionUri ? (
+              <ChatDetail
+                theme={theme}
+                compact={false}
+                sessionUri={selectedSessionUri}
+                initialTitle={selectedTitle}
+                onListRefreshNeeded={handleDetailListSync}
+                onInputInteractionActiveChange={setDetailInputActive}
+              />
+            ) : (
+              <View style={styles.emptyDetail} testID="vsc-detail-placeholder">
+                <Icon name="MessageSquareCode" size={34} color={theme.colors.foregroundMuted} />
+                <Text style={styles.emptyTitle}>选择一个 VS Code 对话</Text>
+                <Text style={styles.emptyBody}>
+                  从左侧列表点选任意对话查看 Markdown 预览、工具调用、回答问题与实时回复，或直接发起一个原生 VS Code 对话。
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.newBtn}
+                  onPress={() => setNewChatOpen(true)}
+                >
+                  <Icon name="Plus" size={18} color={theme.colors.accentForeground} />
+                  <Text style={styles.newBtnText}>
+                    {hasComposeDraft ? "继续新建草稿" : "新建 VS Code 对话"}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+export function VscodeChatsScreen({ theme, layout, params }: PluginScreenProps) {
+  const safeParams = params ?? {};
+  const hasExplicitSession = typeof safeParams.session === "string";
+  const validSession = hasExplicitSession ? sanitizeSessionUriParam(safeParams.session) : null;
+  const notifKey = sanitizeNotificationIdParam(safeParams.notif);
+  const explicitListNavigation =
+    safeParams.list === "1" ||
+    (hasExplicitSession && validSession === null) ||
+    (Boolean(notifKey) && validSession === null);
+  const navigationKey =
+    notifKey ||
+    (explicitListNavigation
+      ? `list:${hasExplicitSession ? String(safeParams.session).slice(0, 64) : "1"}`
+      : null);
+
+  return (
+    <VscodeChatsShell
+      theme={theme}
+      compact={layout.compact}
+      initialSessionUri={validSession}
+      initialNavigationKey={navigationKey}
+      forceListNavigation={explicitListNavigation}
+      openComposeOnMount={explicitListNavigation ? false : safeParams.compose === "1"}
+    />
+  );
+}
+
+export function VscodeChatsPanel({ theme, layout, workspaceId }: PluginWorkspacePanelProps) {
+  const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  return (
+    <VscodeChatsShell
+      theme={theme}
+      compact={layout.compact}
+      workspaceDirectory={workspaceDir}
+    />
+  );
+}

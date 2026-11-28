@@ -1,0 +1,815 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const StatusKeySchema = z.enum(["input", "running", "error", "idle", "unknown"]);
+export type StatusKey = z.infer<typeof StatusKeySchema>;
+
+export const ChatSummarySchema = z.object({
+  resource: z.string(),
+  title: z.string(),
+  status: z.number(),
+  statusKey: StatusKeySchema,
+  statusLabel: z.string(),
+  modifiedAt: z.string().nullable(),
+  isDefault: z.boolean().optional(),
+  interactivity: z.string().nullable().optional(),
+  originKind: z.string().nullable().optional(),
+  parentChat: z.string().nullable().optional(),
+  toolCallId: z.string().nullable().optional(),
+});
+export type ChatSummary = z.infer<typeof ChatSummarySchema>;
+
+export const AgyRunHealthStateSchema = z.enum([
+  "running",
+  "completed",
+  "warning",
+  "failed",
+  "stalled",
+  "dead",
+  "unknown",
+]);
+export type AgyRunHealthState = z.infer<typeof AgyRunHealthStateSchema>;
+
+export const AgyRunStatusSchema = z.object({
+  runId: z.string(),
+  alive: z.boolean(),
+  status: z.string(),
+  model: z.string().nullable(),
+  requestedModel: z.string().nullable().optional(),
+  cwd: z.string().nullable(),
+  originCwd: z.string().nullable().optional(),
+  startedAt: z.string().nullable(),
+  updatedAt: z.string().nullable(),
+  lastActivityAt: z.string().nullable().optional(),
+  lastActivitySecondsAgo: z.number().nullable().optional(),
+  elapsedSeconds: z.number().nullable(),
+  lastLine: z.string().nullable(),
+  steps: z.number().nullable().optional(),
+  toolSteps: z.number().nullable(),
+  activeActivity: z.string().nullable().optional(),
+  changesSummary: z.string().nullable(),
+  warnings: z.array(z.string()).optional(),
+  errorMessage: z.string().nullable().optional(),
+  finishedReason: z.string().nullable().optional(),
+  healthState: AgyRunHealthStateSchema.optional(),
+  stallReason: z.string().nullable().optional(),
+  matchConfidence: z.enum(["exact", "weak"]).optional(),
+  matchReason: z.string().nullable().optional(),
+});
+export type AgyRunStatus = z.infer<typeof AgyRunStatusSchema>;
+
+export const AgyProgressEntrySchema = z.object({
+  seq: z.number().nullable(),
+  ts: z.string().nullable(),
+  elapsedSeconds: z.number().nullable(),
+  kind: z.string(),
+  summary: z.string(),
+});
+export type AgyProgressEntry = z.infer<typeof AgyProgressEntrySchema>;
+
+export const AgyRunProgressSchema = z.object({
+  runId: z.string(),
+  alive: z.boolean(),
+  status: z.string(),
+  healthState: AgyRunHealthStateSchema,
+  model: z.string().nullable(),
+  requestedModel: z.string().nullable().optional(),
+  startedAt: z.string().nullable(),
+  updatedAt: z.string().nullable(),
+  lastActivityAt: z.string().nullable(),
+  lastActivitySecondsAgo: z.number().nullable(),
+  elapsedSeconds: z.number().nullable(),
+  steps: z.number().nullable(),
+  toolSteps: z.number().nullable(),
+  activeActivity: z.string().nullable(),
+  changesSummary: z.string().nullable(),
+  finishedReason: z.string().nullable(),
+  warnings: z.array(z.string()),
+  errorMessage: z.string().nullable(),
+  stallReason: z.string().nullable().optional(),
+  entries: z.array(AgyProgressEntrySchema),
+});
+export type AgyRunProgress = z.infer<typeof AgyRunProgressSchema>;
+
+export const BackgroundWorkItemSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  label: z.string().nullable().optional(),
+  command: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  shellId: z.string().nullable().optional(),
+  attachment: z.string().nullable().optional(),
+});
+export type BackgroundWorkItem = z.infer<typeof BackgroundWorkItemSchema>;
+
+export const SessionHealthStateSchema = z.enum([
+  "healthy",
+  "tool_running",
+  "tool_long_running",
+  "background_waiting",
+  "stalled",
+  "stalled_client_tool",
+  "interrupted",
+  "delegated_running",
+]);
+export type SessionHealthState = z.infer<typeof SessionHealthStateSchema>;
+
+export const SessionHealthSchema = z.object({
+  state: SessionHealthStateSchema,
+  label: z.string(),
+  detail: z.string().nullable(),
+  reasonCode: z.string().nullable().optional(),
+  stalledSeconds: z.number().nullable().optional(),
+  stuckToolName: z.string().nullable().optional(),
+  stuckClientId: z.string().nullable().optional(),
+  canRetry: z.boolean().optional(),
+  retryPrompt: z.string().nullable().optional(),
+  agyRun: AgyRunStatusSchema.nullable().optional(),
+});
+export type SessionHealth = z.infer<typeof SessionHealthSchema>;
+
+export const SessionSummarySchema = z.object({
+  resource: z.string(),
+  defaultChat: z.string().nullable(),
+  title: z.string(),
+  provider: z.string(),
+  status: z.number(),
+  statusKey: StatusKeySchema,
+  statusLabel: z.string(),
+  active: z.boolean(),
+  folder: z.string(),
+  folderName: z.string().nullable(),
+  workspaceless: z.boolean(),
+  workingDirectories: z.array(z.string()),
+  chatCount: z.number(),
+  chats: z.array(ChatSummarySchema),
+  model: z.string().nullable(),
+  external: z.boolean(),
+  createdAt: z.string().nullable(),
+  modifiedAt: z.string().nullable(),
+  health: SessionHealthSchema.nullable().optional(),
+});
+export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
+export const ToolCallSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  displayName: z.string(),
+  arg: z.string(),
+  status: z.string(),
+  contributorKind: z.string().nullable().optional(),
+  contributorClientId: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
+});
+export type ToolCall = z.infer<typeof ToolCallSchema>;
+
+export const TurnUsageSchema = z.object({
+  model: z.string().nullable(),
+  inputTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  cacheReadTokens: z.number().nullable(),
+  credits: z.number().nullable(),
+  sessionCredits: z.number().nullable(),
+  cost: z.number().nullable(),
+  durationMs: z.number().nullable(),
+});
+export type TurnUsage = z.infer<typeof TurnUsageSchema>;
+
+export const SessionUsageSchema = z.object({
+  totalCredits: z.number().nullable(),
+  totalInputTokens: z.number().nullable(),
+  totalOutputTokens: z.number().nullable(),
+  totalCacheReadTokens: z.number().nullable(),
+  totalCost: z.number().nullable(),
+  hasCredits: z.boolean(),
+});
+export type SessionUsage = z.infer<typeof SessionUsageSchema>;
+
+export const TurnSchema = z.object({
+  id: z.string(),
+  turnNumber: z.number().int().positive(),
+  startedAt: z.string().nullable(),
+  userText: z.string(),
+  model: z.string().nullable(),
+  usage: TurnUsageSchema.nullable().optional(),
+  toolCalls: z.array(ToolCallSchema),
+  assistantParts: z.array(z.string()),
+  reasoningParts: z.array(z.string()).optional(),
+  agyRunIds: z.array(z.string()).optional(),
+  finalAssistantText: z.string(),
+  inputRequests: z.array(z.string()),
+  errors: z.array(z.string()),
+  state: z.string(),
+});
+export type Turn = z.infer<typeof TurnSchema>;
+
+export const PendingMessageSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["steering", "queued"]),
+  text: z.string(),
+  model: z.string().nullable().optional(),
+  thinking: z.string().nullable().optional(),
+});
+export type PendingMessage = z.infer<typeof PendingMessageSchema>;
+
+export const InputQuestionOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().nullable().optional(),
+});
+export type InputQuestionOption = z.infer<typeof InputQuestionOptionSchema>;
+
+export const InputQuestionKindSchema = z.enum([
+  "single-select",
+  "multi-select",
+  "text",
+  "boolean",
+  "number",
+  "integer",
+]);
+export type InputQuestionKind = z.infer<typeof InputQuestionKindSchema>;
+
+export const InputQuestionSchema = z.object({
+  id: z.string(),
+  kind: InputQuestionKindSchema,
+  title: z.string().nullable().optional(),
+  message: z.string(),
+  description: z.string().nullable().optional(),
+  required: z.boolean().optional(),
+  allowFreeformInput: z.boolean().optional(),
+  options: z.array(InputQuestionOptionSchema).optional(),
+  defaultValue: z.union([z.string(), z.number(), z.boolean()]).nullable().optional(),
+});
+export type InputQuestion = z.infer<typeof InputQuestionSchema>;
+
+export const ToolConfirmOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().nullable().optional(),
+  kind: z.string().nullable().optional(),
+});
+export type ToolConfirmOption = z.infer<typeof ToolConfirmOptionSchema>;
+
+export const PlanReviewSchema = z.object({
+  title: z.string().nullable(),
+  content: z.string(),
+  planUri: z.string().nullable().optional(),
+});
+export type PlanReviewInfo = z.infer<typeof PlanReviewSchema>;
+
+export const ShellAuthInfoSchema = z.object({
+  program: z.string().nullable(),
+  prompt: z.string().nullable(),
+  command: z.string().nullable(),
+});
+export type ShellAuthInfo = z.infer<typeof ShellAuthInfoSchema>;
+
+export const InputNeededItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["chatInput", "toolConfirmation", "toolAuthentication", "other"]),
+  chatUri: z.string().nullable(),
+  label: z.string(),
+  // chatInput fields
+  requestId: z.string().nullable().optional(),
+  title: z.string().nullable().optional(),
+  message: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  url: z.string().nullable().optional(),
+  planReview: PlanReviewSchema.nullable().optional(),
+  shellAuth: ShellAuthInfoSchema.nullable().optional(),
+  questions: z.array(InputQuestionSchema).optional(),
+  // toolConfirmation fields
+  turnId: z.string().nullable().optional(),
+  toolCallId: z.string().nullable().optional(),
+  toolName: z.string().nullable().optional(),
+  toolDisplayName: z.string().nullable().optional(),
+  toolInput: z.string().nullable().optional(),
+  confirmationTitle: z.string().nullable().optional(),
+  confirmationMessage: z.string().nullable().optional(),
+  invocationMessage: z.string().nullable().optional(),
+  disclaimer: z.string().nullable().optional(),
+  riskAssessment: z.string().nullable().optional(),
+  isResultConfirmation: z.boolean().optional(),
+  toolOptions: z.array(ToolConfirmOptionSchema).optional(),
+});
+export type InputNeededItem = z.infer<typeof InputNeededItemSchema>;
+
+export const ActiveClientSchema = z.object({
+  clientId: z.string(),
+  toolsCount: z.number(),
+});
+export type ActiveClient = z.infer<typeof ActiveClientSchema>;
+
+export const SessionDetailSchema = z.object({
+  resource: z.string(),
+  defaultChat: z.string().nullable().optional(),
+  chatUri: z.string().nullable(),
+  title: z.string(),
+  provider: z.string(),
+  status: z.number(),
+  statusKey: StatusKeySchema,
+  statusLabel: z.string(),
+  folder: z.string(),
+  folderName: z.string().nullable(),
+  workspaceless: z.boolean(),
+  model: z.string().nullable(),
+  modifiedAt: z.string().nullable(),
+  createdAt: z.string().nullable(),
+  chats: z.array(ChatSummarySchema),
+  activeClients: z.array(ActiveClientSchema).optional(),
+  inputNeeded: z.array(InputNeededItemSchema),
+  pendingMessages: z.array(PendingMessageSchema).optional(),
+  backgroundWork: z.array(BackgroundWorkItemSchema).optional(),
+  turns: z.array(TurnSchema),
+  totalTurns: z.number().int().nonnegative(),
+  turnOffset: z.number().int().nonnegative(),
+  source: z.string(),
+  activity: z.string().nullable(),
+  sessionUsage: SessionUsageSchema.nullable().optional(),
+  health: SessionHealthSchema.nullable().optional(),
+});
+export type SessionDetail = z.infer<typeof SessionDetailSchema>;
+
+export const ModelOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  policyState: z.string().nullable(),
+  thinkingLevels: z.array(z.string()),
+  isDefault: z.boolean(),
+});
+export type ModelOption = z.infer<typeof ModelOptionSchema>;
+
+export const FolderOptionSchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  lastModified: z.string().nullable(),
+  sessionCount: z.number(),
+});
+export type FolderOption = z.infer<typeof FolderOptionSchema>;
+
+export const PreservedComposeDraftSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  prompt: z.string(),
+  cwd: z.string(),
+  workspaceless: z.boolean(),
+  model: z.string(),
+  thinking: z.string().nullable(),
+  savedAt: z.string(),
+  sourceRevision: z.number().int().nonnegative().nullable().optional(),
+  reason: z.string().optional(),
+});
+export type PreservedComposeDraft = z.infer<typeof PreservedComposeDraftSchema>;
+
+export const ComposeDraftSchema = z.object({
+  title: z.string(),
+  prompt: z.string(),
+  cwd: z.string(),
+  workspaceless: z.boolean(),
+  model: z.string(),
+  thinking: z.string().nullable(),
+  preservedDrafts: z.array(PreservedComposeDraftSchema).optional(),
+  revision: z.number().int().nonnegative().optional(),
+  clientId: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ComposeDraft = z.infer<typeof ComposeDraftSchema>;
+
+export const QuestionDraftStateSchema = z.object({
+  selected: z.string().optional(),
+  selectedMany: z.array(z.string()).optional(),
+  freeform: z.string().optional(),
+  text: z.string().optional(),
+  booleanValue: z.boolean().optional(),
+});
+export type QuestionDraftState = z.infer<typeof QuestionDraftStateSchema>;
+
+export const PendingMessageOriginSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(["steering", "queued"]),
+  originalTextHash: z.string().min(1),
+  originalTextPreview: z.string().optional(),
+});
+export type PendingMessageOrigin = z.infer<typeof PendingMessageOriginSchema>;
+
+export const PreservedQueueEditSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["steering", "queued"]),
+  text: z.string(),
+  model: z.string().nullable().optional(),
+  thinking: z.string().nullable().optional(),
+  originalTextHash: z.string().optional(),
+  originalTextPreview: z.string().optional(),
+  savedAt: z.string(),
+  reason: z.string().optional(),
+});
+export type PreservedQueueEdit = z.infer<typeof PreservedQueueEditSchema>;
+
+export const PreservedChatDraftSnapshotSchema = z.object({
+  id: z.string(),
+  prompt: z.string(),
+  model: z.string().nullable(),
+  thinking: z.string().nullable(),
+  mode: z.enum(["send", "steer", "queue"]).optional(),
+  sourcePending: PendingMessageOriginSchema.nullable().optional(),
+  inputDrafts: z.record(z.string(), z.record(z.string(), QuestionDraftStateSchema)).optional(),
+  preservedEdits: z.array(PreservedQueueEditSchema).optional(),
+  savedAt: z.string(),
+  sourceRevision: z.number().int().nonnegative().nullable().optional(),
+  reason: z.string().optional(),
+});
+export type PreservedChatDraftSnapshot = z.infer<typeof PreservedChatDraftSnapshotSchema>;
+
+export const ChatDraftSchema = z.object({
+  sessionUri: z.string(),
+  prompt: z.string(),
+  model: z.string().nullable(),
+  thinking: z.string().nullable(),
+  mode: z.enum(["send", "steer", "queue"]).optional(),
+  sourcePending: PendingMessageOriginSchema.nullable().optional(),
+  activePreservedEditId: z.string().nullable().optional(),
+  inputDrafts: z.record(z.string(), z.record(z.string(), QuestionDraftStateSchema)).optional(),
+  preservedEdits: z.array(PreservedQueueEditSchema).optional(),
+  conflictSnapshots: z.array(PreservedChatDraftSnapshotSchema).optional(),
+  revision: z.number().int().nonnegative().optional(),
+  clientId: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ChatDraft = z.infer<typeof ChatDraftSchema>;
+
+export const QuestionAnswerInputSchema = z.object({
+  skipped: z.boolean().optional(),
+  selected: z.string().optional(),
+  selectedMany: z.array(z.string()).optional(),
+  freeform: z.string().optional(),
+  text: z.string().optional(),
+  booleanValue: z.boolean().optional(),
+  numberValue: z.number().optional(),
+});
+export type QuestionAnswerInput = z.infer<typeof QuestionAnswerInputSchema>;
+
+// ─── RPC Contracts ──────────────────────────────────────────────────────────
+
+export const listSessionsRpc = defineRpc({
+  name: "vsc.sessions.list",
+  input: z.object({
+    active: z.boolean().optional(),
+    cwd: z.string().optional(),
+  }),
+  output: z.object({
+    connected: z.boolean(),
+    hostError: z.string().nullable(),
+    codeVersion: z.string().nullable(),
+    protocolVersion: z.string().nullable(),
+    fallback: z.boolean(),
+    versionWarning: z.string().nullable(),
+    totalCount: z.number(),
+    sessions: z.array(SessionSummarySchema),
+    updatedAt: z.string(),
+  }),
+});
+
+export const getSessionDetailRpc = defineRpc({
+  name: "vsc.session.detail",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    turns: z.number().int().min(1).max(50).optional(),
+  }),
+  output: z.object({
+    detail: SessionDetailSchema,
+    fallback: z.boolean(),
+    versionWarning: z.string().nullable(),
+    updatedAt: z.string(),
+  }),
+});
+
+export const getAgyRunProgressRpc = defineRpc({
+  name: "vsc.agy.progress",
+  input: z.object({
+    runId: z.string().min(1).max(120),
+    maxEntries: z.number().int().min(1).max(15).optional(),
+  }),
+  output: z.object({
+    found: z.boolean(),
+    run: AgyRunProgressSchema.nullable(),
+    updatedAt: z.string(),
+  }),
+});
+
+export const getComposeOptionsRpc = defineRpc({
+  name: "vsc.compose.options",
+  input: z.object({
+    provider: z.string().optional(),
+  }),
+  output: z.object({
+    connected: z.boolean(),
+    hostError: z.string().nullable(),
+    provider: z.string(),
+    defaultModel: z.string().nullable(),
+    defaultThinking: z.string().nullable(),
+    blockedModels: z.array(z.string()).optional(),
+    models: z.array(ModelOptionSchema),
+    folders: z.array(FolderOptionSchema),
+  }),
+});
+
+export const createChatRpc = defineRpc({
+  name: "vsc.chat.create",
+  input: z.object({
+    requestId: z.string().min(1),
+    cwd: z.string().nullable().optional(),
+    workspaceless: z.boolean().optional(),
+    prompt: z.string().min(1),
+    title: z.string().optional(),
+    model: z.string().min(1),
+    thinking: z.string().nullable().optional(),
+    provider: z.string().optional(),
+  }),
+  output: z.object({
+    title: z.string(),
+    resource: z.string(),
+    chatUri: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    modelId: z.string(),
+    thinking: z.string().nullable(),
+    workspaceless: z.boolean(),
+    folder: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const sendFollowUpRpc = defineRpc({
+  name: "vsc.chat.send",
+  input: z.object({
+    requestId: z.string().min(1),
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    prompt: z.string().min(1),
+    model: z.string().optional(),
+    thinking: z.string().nullable().optional(),
+    mode: z.enum(["send", "steer", "queue"]).optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    chatUri: z.string(),
+    turnId: z.string(),
+    pendingId: z.string().nullable().optional(),
+    mode: z.enum(["turn", "steering", "queued"]).optional(),
+    title: z.string(),
+    model: z.string(),
+    thinking: z.string().nullable(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const editPendingMessageRpc = defineRpc({
+  name: "vsc.pending.edit",
+  input: z.object({
+    requestId: z.string().min(1),
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    id: z.string().min(1),
+    kind: z.enum(["steering", "queued"]),
+    prompt: z.string().min(1),
+    model: z.string().optional(),
+    thinking: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    chatUri: z.string(),
+    id: z.string(),
+    kind: z.enum(["steering", "queued"]),
+    text: z.string(),
+    model: z.string().nullable().optional(),
+    thinking: z.string().nullable().optional(),
+    message: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const removePendingMessageRpc = defineRpc({
+  name: "vsc.pending.remove",
+  input: z.object({
+    requestId: z.string().min(1),
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    id: z.string().min(1),
+    kind: z.enum(["steering", "queued"]),
+    expectedTextHash: z.string().optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    chatUri: z.string(),
+    id: z.string(),
+    kind: z.enum(["steering", "queued"]),
+    removed: z.boolean().optional(),
+    status: z.enum(["removed", "already_consumed", "content_mismatch"]).optional(),
+    message: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const releaseActiveClientRpc = defineRpc({
+  name: "vsc.client.release",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    clientId: z.string().min(1),
+  }),
+  output: z.object({
+    resource: z.string(),
+    clientId: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const stopChatRpc = defineRpc({
+  name: "vsc.chat.stop",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    title: z.string(),
+    cancelled: z.number(),
+    message: z.string(),
+  }),
+});
+
+export const answerInputRpc = defineRpc({
+  name: "vsc.input.answer",
+  input: z.object({
+    requestId: z.string().min(1),
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    inputRequestId: z.string().min(1),
+    response: z.enum(["accept", "decline", "cancel"]),
+    answers: z.record(z.string(), QuestionAnswerInputSchema).optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    chatUri: z.string(),
+    inputRequestId: z.string(),
+    response: z.enum(["accept", "decline", "cancel"]),
+    message: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const confirmToolRpc = defineRpc({
+  name: "vsc.tool.confirm",
+  input: z.object({
+    requestId: z.string().min(1),
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    turnId: z.string().min(1),
+    toolCallId: z.string().min(1),
+    approved: z.boolean(),
+    isResultConfirmation: z.boolean().optional(),
+    selectedOptionId: z.string().nullable().optional(),
+    reasonMessage: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    resource: z.string(),
+    chatUri: z.string(),
+    turnId: z.string(),
+    toolCallId: z.string(),
+    approved: z.boolean(),
+    message: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+
+export const getComposeDraftRpc = defineRpc({
+  name: "vsc.draft.get",
+  input: z.object({}),
+  output: z.object({
+    draft: ComposeDraftSchema.nullable(),
+    currentRevision: z.number().int().nonnegative().nullable().optional(),
+    currentUpdatedAt: z.string().nullable().optional(),
+  }),
+});
+
+export const DraftSaveReasonSchema = z.enum(["ok", "stale", "conflict", "storage_error"]);
+export type DraftSaveReason = z.infer<typeof DraftSaveReasonSchema>;
+
+export const saveComposeDraftRpc = defineRpc({
+  name: "vsc.draft.save",
+  input: z.object({
+    draft: ComposeDraftSchema.nullable(),
+    revision: z.number().int().nonnegative().optional(),
+    updatedAt: z.string().optional(),
+    clientId: z.string().optional(),
+    expectedRevision: z.number().int().nonnegative().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    discardRecoverySnapshotIds: z.array(z.string().min(1)).optional(),
+  }),
+  output: z.object({
+    saved: z.boolean(),
+    reason: DraftSaveReasonSchema.optional(),
+    currentRevision: z.number().int().nonnegative().nullable().optional(),
+    currentUpdatedAt: z.string().nullable().optional(),
+    currentDraft: ComposeDraftSchema.nullable().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const getChatDraftRpc = defineRpc({
+  name: "vsc.chat-draft.get",
+  input: z.object({
+    sessionUri: z.string().min(1),
+  }),
+  output: z.object({
+    draft: ChatDraftSchema.nullable(),
+    currentRevision: z.number().int().nonnegative().nullable().optional(),
+    currentUpdatedAt: z.string().nullable().optional(),
+  }),
+});
+
+export const saveChatDraftRpc = defineRpc({
+  name: "vsc.chat-draft.save",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    draft: ChatDraftSchema.nullable(),
+    revision: z.number().int().nonnegative().optional(),
+    updatedAt: z.string().optional(),
+    clientId: z.string().optional(),
+    expectedRevision: z.number().int().nonnegative().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    discardRecoverySnapshotIds: z.array(z.string().min(1)).optional(),
+  }),
+  output: z.object({
+    saved: z.boolean(),
+    reason: DraftSaveReasonSchema.optional(),
+    currentRevision: z.number().int().nonnegative().nullable().optional(),
+    currentUpdatedAt: z.string().nullable().optional(),
+    currentDraft: ChatDraftSchema.nullable().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+// ─── Live AHP Subscriptions (only open while mounted) ───────────────────────
+
+export const SessionsWatchEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("snapshot"),
+    codeVersion: z.string().nullable(),
+    protocolVersion: z.string().nullable(),
+    fallback: z.boolean(),
+    versionWarning: z.string().nullable(),
+    totalCount: z.number(),
+    sessions: z.array(SessionSummarySchema),
+    updatedAt: z.string(),
+  }),
+  z.object({
+    type: z.literal("disconnected"),
+    reason: z.string(),
+    reconnecting: z.boolean().optional(),
+    retryInMs: z.number().int().nonnegative().optional(),
+    attempt: z.number().int().nonnegative().optional(),
+    maxAttempts: z.number().int().nonnegative().optional(),
+    updatedAt: z.string(),
+  }),
+]);
+export type SessionsWatchEvent = z.infer<typeof SessionsWatchEventSchema>;
+
+export const sessionsWatchSub = defineSubscription({
+  name: "vsc.sessions.watch",
+  input: z.object({
+    nonce: z.number().int().nonnegative(),
+  }),
+  event: SessionsWatchEventSchema,
+});
+
+export const ChatWatchEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("snapshot"),
+    detail: SessionDetailSchema,
+    fallback: z.boolean(),
+    versionWarning: z.string().nullable(),
+    updatedAt: z.string(),
+  }),
+  z.object({
+    type: z.literal("disconnected"),
+    reason: z.string(),
+    reconnecting: z.boolean().optional(),
+    retryInMs: z.number().int().nonnegative().optional(),
+    attempt: z.number().int().nonnegative().optional(),
+    maxAttempts: z.number().int().nonnegative().optional(),
+    updatedAt: z.string(),
+  }),
+]);
+export type ChatWatchEvent = z.infer<typeof ChatWatchEventSchema>;
+
+export const chatWatchSub = defineSubscription({
+  name: "vsc.chat.watch",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    maxTurns: z.number().int().min(1).max(50),
+    nonce: z.number().int().nonnegative(),
+  }),
+  event: ChatWatchEventSchema,
+});

@@ -1,0 +1,2170 @@
+/**
+ * High-level command implementations for the Paseo <-> VS Code chat bridge.
+ * Designed to be called by the `vsc` CLI and imported directly by a future
+ * Phase 4 Paseo plugin.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ActionType,
+  AhpClient,
+  BridgeError,
+  buildActiveClientRemovedAction,
+  buildInputAnswerEntry,
+  buildInputCompletedAction,
+  buildModelSelection,
+  buildPendingMessageRemovedAction,
+  buildPendingMessageSetAction,
+  buildQueuedMessagesReorderedAction,
+  buildToolCallConfirmAction,
+  checkProtocolVersion,
+  classifyStatus,
+  DEFAULT_MODEL_ID,
+  fsPathToVscodeUri,
+  isModelEligible,
+  isStatusActive,
+  normalizeDirKey,
+  requireEndpoint,
+  ROOT_CHANNEL,
+  SessionStatus,
+  validateModelPolicy,
+  vscodeUriToFsPath,
+} from './protocol.mjs';
+import {
+  getBlockedModels,
+  getCodeVersion,
+  getConfigPath,
+  readConfig,
+  readLastLs,
+  runCodeAgentPs,
+  runCodeAgentStop,
+  sendPhonePush,
+  spawnCodeAgentLogs,
+  writeConfig,
+  writeLastLs,
+} from './runtime.mjs';
+import { lookupSessionChatsReadOnly, readSdkTranscript, stripPowerShellHereStrings } from './store.mjs';
+import {
+  folderLabelForSession,
+  formatCreatedChat,
+  formatFolderList,
+  formatModelList,
+  formatSessionDetail,
+  formatSessionList,
+  formatTailAction,
+  formatTailHeader,
+  formatTailText,
+  fullFolderForSession,
+  normalizeAhpTurn,
+  orderSessionsForList,
+  outputContext,
+  truncateWidth,
+} from './format.mjs';
+import { resolveSessionRef } from './ref.mjs';
+
+const DEFAULT_PROVIDER = 'copilotcli';
+const DEFAULT_LS_LIMIT = 15;
+
+// ─── Shared host & version-drift helper ─────────────────────────────────────
+
+export async function connectWithVersionCheck({ requireKnownForWrite = false, initialSubscriptions = [ROOT_CHANNEL], endpointOptions = {} } = {}) {
+  const [codeVersion, endpoint] = await Promise.all([
+    getCodeVersion(),
+    Promise.resolve().then(() => requireEndpoint(endpointOptions)),
+  ]);
+  const versionCheck = checkProtocolVersion(endpoint.protocolVersion);
+
+  if (!versionCheck.known && requireKnownForWrite) {
+    const codeVerStr = codeVersion ? `VS Code ${codeVersion.version}` : 'VS Code';
+    throw new BridgeError(
+      `Refused write command: ${codeVerStr} reports ${versionCheck.reason}`,
+      { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
+    );
+  }
+
+  if (!versionCheck.known) {
+    return {
+      codeVersion,
+      endpoint,
+      versionCheck,
+      client: null,
+      fallback: true,
+    };
+  }
+
+  const client = await AhpClient.connect(endpoint, { initialSubscriptions });
+  // Also validate negotiated protocolVersion from initialize response
+  const negotiated = client.initResult?.protocolVersion || endpoint.protocolVersion;
+  const negCheck = checkProtocolVersion(negotiated);
+  if (!negCheck.known && requireKnownForWrite) {
+    client.close();
+    throw new BridgeError(
+      `Refused write command: negotiated ${negCheck.reason}`,
+      { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
+    );
+  }
+
+  return {
+    codeVersion,
+    endpoint,
+    versionCheck: negCheck,
+    client,
+    fallback: !negCheck.known,
+  };
+}
+
+async function fetchAllSessions(ctx) {
+  if (ctx.client && !ctx.fallback) {
+    return ctx.client.listSessions();
+  }
+  return runCodeAgentPs({ all: true });
+}
+
+function readPromptOption({ prompt, promptFile }) {
+  if (prompt !== undefined && promptFile !== undefined) {
+    throw new BridgeError('Specify either --prompt or --prompt-file, not both.', { code: 'INVALID_ARGS' });
+  }
+  if (promptFile !== undefined) {
+    if (promptFile === '-') {
+      const text = fs.readFileSync(0, 'utf8');
+      if (!text.trim()) throw new BridgeError('Prompt from stdin is empty.', { code: 'EMPTY_PROMPT' });
+      return text;
+    }
+    if (!fs.existsSync(promptFile)) {
+      throw new BridgeError(`Prompt file not found: ${promptFile}`, { code: 'FILE_NOT_FOUND' });
+    }
+    const text = fs.readFileSync(promptFile, 'utf8');
+    if (!text.trim()) throw new BridgeError(`Prompt file is empty: ${promptFile}`, { code: 'EMPTY_PROMPT' });
+    return text;
+  }
+  if (typeof prompt === 'string' && prompt.trim()) {
+    return prompt;
+  }
+  throw new BridgeError('Prompt is required (use --prompt TEXT or --prompt-file FILE).', { code: 'PROMPT_REQUIRED' });
+}
+
+function filterSessions(sessions, { active = false, cwd } = {}) {
+  let out = sessions;
+  if (active) {
+    out = out.filter((s) => isStatusActive(s.status));
+  }
+  if (cwd) {
+    const hasSep = /[\\/]/.test(cwd);
+    const targetNorm = hasSep ? normalizeDirKey(cwd) : cwd.toLowerCase();
+    out = out.filter((s) => {
+      if (s._meta?.workspaceless) return false;
+      const wds = s.workingDirectories || [];
+      return wds.some((wd) => {
+        if (hasSep) return normalizeDirKey(wd) === targetNorm;
+        const base = path.basename(vscodeUriToFsPath(wd).replace(/[\\/]+$/, '')).toLowerCase();
+        return base === targetNorm || base.includes(targetNorm);
+      });
+    });
+  }
+  return out;
+}
+
+// ─── `vsc ls` & reusable session-list API ───────────────────────────────────
+
+export function serializeSessionSummary(s, index = 0) {
+  const st = classifyStatus(s.status);
+  return {
+    index: index + 1,
+    resource: s.resource,
+    defaultChat: s.defaultChat || null,
+    title: s.title || '',
+    provider: s.provider,
+    status: s.status,
+    statusLabel: st.word,
+    active: isStatusActive(s.status),
+    folder: fullFolderForSession(s),
+    folderName: folderLabelForSession(s) || null,
+    workspaceless: Boolean(s._meta?.workspaceless),
+    workingDirectories: s.workingDirectories || [],
+    chatCount: (s.chats || []).length,
+    chats: s.chats || [],
+    model: s._meta?.['vscode.promptCache']?.modelId || null,
+    external: Boolean(s._meta?.['vscode.external']),
+    createdAt: s.createdAt,
+    modifiedAt: s.modifiedAt,
+  };
+}
+
+export async function fetchBridgeSessions(opts = {}) {
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const allSessions = await fetchAllSessions(ctx);
+    const filtered = orderSessionsForList(filterSessions(allSessions, { active: opts.active, cwd: opts.cwd }));
+    const limit = opts.all ? filtered.length : (opts.limit || DEFAULT_LS_LIMIT);
+    const shown = filtered.slice(0, limit);
+    if (opts.updateLastLs && shown.length > 0) {
+      writeLastLs(shown);
+    }
+    return {
+      codeVersion: ctx.codeVersion?.version || null,
+      protocolVersion: ctx.endpoint.protocolVersion,
+      fallback: ctx.fallback,
+      versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
+      count: shown.length,
+      totalCount: filtered.length,
+      sessions: shown.map((s, i) => serializeSessionSummary(s, i)),
+      rawShown: shown,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdLs(opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const res = await fetchBridgeSessions({ ...opts, updateLastLs: true });
+  if (res.fallback && !opts.json && res.versionWarning) {
+    io.stderr.write(`Warning: ${res.versionWarning}\n`);
+  }
+  if (opts.json) {
+    const payload = {
+      codeVersion: res.codeVersion,
+      protocolVersion: res.protocolVersion,
+      count: res.count,
+      totalCount: res.totalCount,
+      sessions: res.sessions,
+    };
+    io.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+    return 0;
+  }
+
+  io.stdout.write(formatSessionList(res.rawShown, {
+    totalCount: res.totalCount,
+    ...outputContext(io.stdout, { width: opts.width }),
+  }) + '\n');
+  return 0;
+}
+
+// ─── `vsc show REF` ─────────────────────────────────────────────────────────
+
+function selectChatFromSession(sessionChats, defaultChat, explicitChatRef) {
+  if (!explicitChatRef) {
+    return defaultChat || sessionChats?.[0]?.resource || null;
+  }
+  const q = String(explicitChatRef).trim();
+  if (/^\d+$/.test(q)) {
+    const idx = Number(q);
+    if (idx >= 1 && idx <= (sessionChats?.length || 0)) {
+      return sessionChats[idx - 1].resource;
+    }
+    throw new BridgeError(`Chat index ${idx} out of range (session has ${sessionChats?.length || 0} chats).`, {
+      code: 'CHAT_NOT_FOUND',
+    });
+  }
+  const exact = (sessionChats || []).find((c) => c.resource === q);
+  if (exact) return exact.resource;
+  const qLower = q.toLowerCase();
+  const matches = (sessionChats || []).filter((c) => {
+    const id = c.resource.split('/').pop().toLowerCase();
+    return id.startsWith(qLower) || (c.title || '').toLowerCase().includes(qLower);
+  });
+  if (matches.length === 1) return matches[0].resource;
+  if (matches.length > 1) {
+    throw new BridgeError(`Ambiguous --chat "${q}" matches ${matches.length} chats in this session.`, {
+      code: 'CHAT_AMBIGUOUS',
+    });
+  }
+  throw new BridgeError(`Chat "${q}" not found in this session.`, { code: 'CHAT_NOT_FOUND' });
+}
+
+/**
+ * Collect pending interactive input requests (`chatInput`, `toolConfirmation`,
+ * `toolAuthentication`, etc.) from both `SessionState.inputNeeded` and
+ * `ChatState.activeTurn.responseParts`, deduplicated by request/tool ID.
+ */
+export function collectPendingInputs(sessState, chatState, fallbackChatUri = null) {
+  const out = [];
+  const seenChatInputIds = new Set();
+  const seenToolCallIds = new Set();
+
+  for (const raw of sessState?.inputNeeded || []) {
+    if (!raw || typeof raw !== 'object' || raw.kind === 'toolClientExecution') continue;
+    out.push(raw);
+    if (raw.kind === 'chatInput' && raw.request?.id) {
+      seenChatInputIds.add(raw.request.id);
+    } else if (raw.kind === 'toolConfirmation' && raw.toolCall?.toolCallId) {
+      seenToolCallIds.add(raw.toolCall.toolCallId);
+    }
+  }
+
+  const activeTurn = chatState?.activeTurn;
+  if (activeTurn && Array.isArray(activeTurn.responseParts)) {
+    for (const part of activeTurn.responseParts) {
+      if (part?.kind === 'inputRequest' && !part.response && part.request) {
+        const reqId = part.request.id || `active-input-${out.length}`;
+        if (!seenChatInputIds.has(reqId)) {
+          seenChatInputIds.add(reqId);
+          out.push({
+            id: `chatInput:${fallbackChatUri || ''}:${reqId}`,
+            kind: 'chatInput',
+            chat: fallbackChatUri,
+            request: { ...part.request, id: reqId },
+          });
+        }
+      } else if (
+        part?.kind === 'toolCall' &&
+        part.toolCall &&
+        (part.toolCall.status === 'pending-confirmation' || part.toolCall.status === 'pending-result-confirmation')
+      ) {
+        const tcId = part.toolCall.toolCallId;
+        if (tcId && !seenToolCallIds.has(tcId)) {
+          seenToolCallIds.add(tcId);
+          out.push({
+            id: `toolConfirmation:${fallbackChatUri || ''}:${activeTurn.id || ''}:${tcId}`,
+            kind: 'toolConfirmation',
+            chat: fallbackChatUri,
+            turnId: activeTurn.id || null,
+            toolCall: part.toolCall,
+          });
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+export function extractPendingMessages(chatState) {
+  const out = [];
+  const seen = new Set();
+  const pushOne = (pm, fallbackKind) => {
+    if (!pm || typeof pm !== 'object' || typeof pm.id !== 'string' || !pm.id) return;
+    // VS Code can mirror the steering message into queuedMessages; list each id once.
+    if (seen.has(pm.id)) return;
+    seen.add(pm.id);
+    const text = typeof pm.message?.text === 'string' ? pm.message.text : '';
+    const kind = pm.kind === 'steering' || pm.kind === 'queued' ? pm.kind : fallbackKind;
+    const model = pm.message?.model?.id || null;
+    const thinking = pm.message?.model?.config?.thinkingLevel || null;
+    out.push({ id: pm.id, kind, text, model, thinking });
+  };
+  if (chatState?.steeringMessage) pushOne(chatState.steeringMessage, 'steering');
+  if (Array.isArray(chatState?.queuedMessages)) {
+    for (const pm of chatState.queuedMessages) pushOne(pm, 'queued');
+  }
+  return out;
+}
+
+export function extractBackgroundWork(chatState) {
+  const rawList = Array.isArray(chatState?.backgroundWork) ? chatState.backgroundWork : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+    const kind = typeof item.kind === 'string' && item.kind.trim() ? item.kind.trim() : 'background';
+    const key = id || `${kind}:${out.length}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const meta = item._meta && typeof item._meta === 'object' ? item._meta : null;
+    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim().slice(0, 200) : null;
+    let command = null;
+    if (typeof item.command === 'string' && item.command.trim()) {
+      let rawCmd = item.command.trim();
+      if (rawCmd.length > 2000) {
+        const stripped = stripPowerShellHereStrings(rawCmd).trim();
+        if (stripped) rawCmd = stripped;
+      }
+      command = rawCmd.length > 2000 ? `${rawCmd.slice(0, 1200)}\n...\n${rawCmd.slice(-795)}` : rawCmd;
+    }
+    const startedAt = typeof item.startedAt === 'string' && item.startedAt.trim() ? item.startedAt.trim() : null;
+    const shellId = typeof meta?.['vscode.copilot.shellId'] === 'string' && meta['vscode.copilot.shellId'].trim()
+      ? meta['vscode.copilot.shellId'].trim()
+      : null;
+    const attachment = typeof meta?.['vscode.copilot.shellAttachment'] === 'string' && meta['vscode.copilot.shellAttachment'].trim()
+      ? meta['vscode.copilot.shellAttachment'].trim()
+      : null;
+    out.push({
+      id: id || key,
+      kind,
+      label,
+      command,
+      startedAt,
+      shellId,
+      attachment,
+    });
+  }
+  return out;
+}
+
+export function resolveOptionalConfigThinking(resolvedModel, explicitThinking, configDefaultThinking, availableModels) {
+  if (explicitThinking) return explicitThinking;
+  if (!configDefaultThinking) return null;
+  const entry = Array.isArray(availableModels) ? availableModels.find((m) => m.id === resolvedModel) : null;
+  const allowed = entry?.configSchema?.properties?.thinkingLevel?.enum;
+  const level = String(configDefaultThinking).trim().toLowerCase();
+  if (Array.isArray(allowed) && allowed.includes(level)) return level;
+  return null;
+}
+
+export async function fetchSessionDetail(ref, opts = {}) {
+  const maxTurns = Number.isInteger(opts.turns) && opts.turns > 0 ? opts.turns : 5;
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    let detail = {
+      resource: summary.resource,
+      defaultChat: summary.defaultChat || null,
+      chatUri: resolved.chatUri || summary.defaultChat || summary.chats?.[0]?.resource || null,
+      title: summary.title || '',
+      provider: summary.provider,
+      status: summary.status,
+      statusLabel: classifyStatus(summary.status).word,
+      folder: fullFolderForSession(summary),
+      workspaceless: Boolean(summary._meta?.workspaceless),
+      model: summary._meta?.['vscode.promptCache']?.modelId || null,
+      modifiedAt: summary.modifiedAt,
+      createdAt: summary.createdAt,
+      chats: summary.chats || [],
+      activeClients: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [],
+      turns: [],
+      totalTurns: 0,
+      turnOffset: 0,
+      source: 'ahp',
+    };
+
+    if (ctx.client && !ctx.fallback) {
+      const sessSub = await ctx.client.subscribe(summary.resource);
+      const sessState = sessSub?.snapshot?.state;
+      if (sessState) {
+        if (sessState.title) detail.title = sessState.title;
+        if (sessState.defaultChat) detail.defaultChat = sessState.defaultChat;
+        if (typeof sessState.status === 'number') {
+          detail.status = sessState.status;
+          detail.statusLabel = classifyStatus(sessState.status).word;
+        }
+        if (Array.isArray(sessState.chats) && sessState.chats.length > 0) {
+          detail.chats = sessState.chats;
+        }
+        if (Array.isArray(sessState.activeClients)) {
+          detail.activeClients = sessState.activeClients.map((c) => ({
+            clientId: String(c?.clientId || ''),
+            toolsCount: Array.isArray(c?.tools) ? c.tools.length : 0,
+          })).filter((c) => c.clientId);
+        }
+        if (Array.isArray(sessState.inputNeeded)) {
+          detail.inputNeeded = sessState.inputNeeded.filter((r) => r.kind !== 'toolClientExecution');
+        }
+        const targetChat = selectChatFromSession(
+          detail.chats,
+          resolved.chatUri || sessState.defaultChat || summary.defaultChat,
+          opts.chat
+        );
+        detail.chatUri = targetChat;
+
+        if (targetChat) {
+          const chatSub = await ctx.client.subscribe(targetChat, { view: { turns: maxTurns } });
+          const chatState = chatSub?.snapshot?.state;
+          detail.inputNeeded = collectPendingInputs(sessState, chatState, targetChat);
+          if (chatState) {
+            detail.pendingMessages = extractPendingMessages(chatState);
+            detail.backgroundWork = extractBackgroundWork(chatState);
+            if (chatState.modifiedAt) detail.modifiedAt = chatState.modifiedAt;
+            const allRawTurns = Array.isArray(chatState.turns) ? chatState.turns : [];
+            const rawTurns = allRawTurns.slice(-maxTurns);
+            const normalized = rawTurns.map((t) => normalizeAhpTurn(t, { active: false }));
+            if (chatState.activeTurn) {
+              normalized.push(normalizeAhpTurn(chatState.activeTurn, { active: true }));
+            }
+            const activeCount = chatState.activeTurn ? 1 : 0;
+            const hostTotal =
+              typeof chatState.totalTurns === 'number'
+                ? chatState.totalTurns
+                : typeof chatState.totalTurnCount === 'number'
+                  ? chatState.totalTurnCount
+                  : typeof chatState.turnCount === 'number'
+                    ? chatState.turnCount
+                    : null;
+            const totalTurns = Math.max(hostTotal ?? 0, allRawTurns.length + activeCount, normalized.length);
+            const hostOffset =
+              typeof chatState.turnOffset === 'number'
+                ? chatState.turnOffset
+                : typeof chatState.turnsOffset === 'number'
+                  ? chatState.turnsOffset
+                  : null;
+            detail.turns = normalized;
+            detail.totalTurns = totalTurns;
+            detail.turnOffset = hostOffset !== null ? Math.max(0, hostOffset) : Math.max(0, totalTurns - normalized.length);
+            // Infer model from most recent turn if not in promptCache
+            for (let i = normalized.length - 1; i >= 0; i--) {
+              if (normalized[i].model) {
+                detail.model = normalized[i].model;
+                break;
+              }
+            }
+          }
+          ctx.client.unsubscribe(targetChat);
+        }
+      }
+      ctx.client.unsubscribe(summary.resource);
+    }
+
+    // Fallback or model enrichment via strictly read-only agent-host.db + events.jsonl
+    if (ctx.fallback || detail.turns.length === 0 || !detail.model) {
+      const dbRows = await lookupSessionChatsReadOnly(summary.resource);
+      if (dbRows.length > 0) {
+        const primaryRow = (detail.chatUri && dbRows.find((r) => r.chatUri === detail.chatUri)) || dbRows[0];
+        if (!detail.model && primaryRow.modelId) detail.model = primaryRow.modelId;
+        if (ctx.fallback || detail.turns.length === 0) {
+          const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
+          if (transcript) {
+            if (!detail.model && transcript.model) detail.model = transcript.model;
+            if (detail.turns.length === 0 && transcript.turns.length > 0) {
+              detail.turns = transcript.turns;
+              detail.totalTurns = typeof transcript.totalTurns === 'number'
+                ? Math.max(transcript.totalTurns, transcript.turns.length)
+                : transcript.turns.length;
+              detail.turnOffset = Math.max(0, detail.totalTurns - transcript.turns.length);
+              detail.source = 'events.jsonl';
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      detail,
+      fallback: ctx.fallback,
+      versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdShow(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const res = await fetchSessionDetail(ref, opts);
+  if (res.fallback && !opts.json && res.versionWarning) {
+    io.stderr.write(`Warning: ${res.versionWarning}\n`);
+  }
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(res.detail, null, 2) + '\n');
+    return 0;
+  }
+
+  io.stdout.write(formatSessionDetail(res.detail, {
+    allText: Boolean(opts.allText),
+    ...outputContext(io.stdout, { width: opts.width }),
+  }) + '\n');
+  return 0;
+}
+
+// ─── `vsc tail REF` ─────────────────────────────────────────────────────────
+
+export async function cmdTail(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const ctx = await connectWithVersionCheck({ requireKnownForWrite: false, initialSubscriptions: [] });
+  let child = null;
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    if (ctx.fallback || !ctx.client) {
+      if (!opts.raw) {
+        io.stderr.write(`Warning: ${ctx.versionCheck.reason}\n`);
+        io.stdout.write(`Tailing (fallback): ${summary.title || '(untitled)'} [${summary.resource}]\n`);
+      }
+      return await new Promise((resolve) => {
+        child = spawnCodeAgentLogs(summary.resource);
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => io.stdout.write(chunk));
+        child.stderr.on('data', (chunk) => io.stderr.write(chunk));
+
+        let timer = null;
+        const stop = () => {
+          if (timer) clearTimeout(timer);
+          try { child?.kill(); } catch {}
+          resolve(0);
+        };
+        const onSig = () => stop();
+        process.once('SIGINT', onSig);
+        process.once('SIGTERM', onSig);
+        if (opts.duration > 0) {
+          timer = setTimeout(() => {
+            process.off('SIGINT', onSig);
+            process.off('SIGTERM', onSig);
+            stop();
+          }, opts.duration * 1000);
+        }
+        child.once('close', () => {
+          if (timer) clearTimeout(timer);
+          process.off('SIGINT', onSig);
+          process.off('SIGTERM', onSig);
+          resolve(0);
+        });
+      });
+    }
+
+    const client = ctx.client;
+    const subscribedChats = new Set();
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const out = outputContext(io.stdout, { width: opts.width });
+    if (!opts.raw) {
+      io.stdout.write(formatTailHeader(sessState?.title || summary.title, sessState?.status ?? summary.status, out) + '\n');
+    }
+
+    const chatsToSub = new Set();
+    if (resolved.chatUri) chatsToSub.add(resolved.chatUri);
+    else if (sessState?.defaultChat) chatsToSub.add(sessState.defaultChat);
+    for (const c of sessState?.chats || []) {
+      if (isStatusActive(c.status) || chatsToSub.size === 0) chatsToSub.add(c.resource);
+    }
+    for (const chatUri of chatsToSub) {
+      await client.subscribe(chatUri, { view: { turns: 1 } });
+      subscribedChats.add(chatUri);
+    }
+
+    // Coalesce streaming markdown deltas into complete lines (only flush partial lines after 900ms idle or on event/finish)
+    let deltaBuf = '';
+    let deltaFlushTimer = null;
+    const flushCompleteLines = () => {
+      while (true) {
+        const nl = deltaBuf.indexOf('\n');
+        if (nl === -1) break;
+        const line = deltaBuf.slice(0, nl).replace(/\r$/, '');
+        deltaBuf = deltaBuf.slice(nl + 1);
+        if (line.length > 0) {
+          io.stdout.write(formatTailText(line, out) + '\n');
+        }
+      }
+    };
+    const flushDelta = () => {
+      if (deltaFlushTimer) {
+        clearTimeout(deltaFlushTimer);
+        deltaFlushTimer = null;
+      }
+      flushCompleteLines();
+      if (!deltaBuf) return;
+      const line = deltaBuf.replace(/\r$/, '');
+      deltaBuf = '';
+      if (line.length > 0) {
+        io.stdout.write(formatTailText(line, out) + '\n');
+      }
+    };
+
+    return await new Promise((resolve) => {
+      let done = false;
+      let durationTimer = null;
+
+      const finish = () => {
+        if (done) return;
+        done = true;
+        flushDelta();
+        if (durationTimer) clearTimeout(durationTimer);
+        process.off('SIGINT', onSig);
+        process.off('SIGTERM', onSig);
+        offNotif();
+        offClose();
+        for (const c of subscribedChats) {
+          try { client.unsubscribe(c); } catch {}
+        }
+        try { client.unsubscribe(summary.resource); } catch {}
+        resolve(0);
+      };
+
+      const onSig = () => finish();
+      process.once('SIGINT', onSig);
+      process.once('SIGTERM', onSig);
+
+      if (opts.duration > 0) {
+        durationTimer = setTimeout(finish, opts.duration * 1000);
+      }
+
+      const offClose = client.onClose(finish);
+      const offNotif = client.onNotification((msg) => {
+        if (msg.method !== 'action') return;
+        const env = msg.params;
+        if (env?.channel !== summary.resource && !subscribedChats.has(env?.channel)) return;
+
+        // Subscribe dynamically if a new chat is spawned in this session
+        if (env.action?.type === ActionType.SessionChatAdded && env.action.summary?.resource) {
+          const newChat = env.action.summary.resource;
+          if (!subscribedChats.has(newChat)) {
+            subscribedChats.add(newChat);
+            client.subscribe(newChat, { view: { turns: 1 } }).catch(() => {});
+          }
+        }
+
+        if (opts.raw) {
+          io.stdout.write(JSON.stringify(env) + '\n');
+          return;
+        }
+
+        if (env.action?.type === ActionType.ChatDelta && typeof env.action.content === 'string') {
+          deltaBuf += env.action.content;
+          flushCompleteLines();
+          if (deltaBuf.length >= 160) {
+            flushDelta();
+          } else if (deltaBuf.length > 0) {
+            if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
+            deltaFlushTimer = setTimeout(flushDelta, 900);
+          }
+          return;
+        }
+
+        flushDelta();
+        const formatted = formatTailAction(env, new Date(), out);
+        if (formatted) {
+          io.stdout.write(formatted + '\n');
+        }
+      });
+    });
+  } finally {
+    if (child) {
+      try { child.kill(); } catch {}
+    }
+    ctx.client?.close();
+  }
+}
+
+// ─── Shared waiter for `vsc wait`, `vsc new --wait`, `vsc send --wait` ──────
+
+export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, timeoutSec = 0, push = false, expectTurnStart = false, turnId = null }, io) {
+  let currentTitle = title || '(untitled)';
+  let pushed = false;
+
+  const maybePush = async (stateLabel) => {
+    if (!push || pushed) return null;
+    pushed = true;
+    const res = await sendPhonePush({
+      title: currentTitle,
+      state: stateLabel,
+      sessionUri,
+      guideKind: stateLabel === 'needs input' ? 'input' : stateLabel,
+    });
+    if (!res.ok) {
+      io.stderr.write(`Push note: ${res.status}\n`);
+    }
+    return res;
+  };
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let targetChat = chatUri;
+
+    const finish = async (exitCode, stateLabel) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+      offNotif();
+      offClose();
+      if (exitCode === 0 || exitCode === 2 || stateLabel === 'error') {
+        await maybePush(stateLabel);
+      }
+      resolve({ exitCode, state: stateLabel, title: currentTitle });
+    };
+
+    const onSig = () => finish(130, 'interrupted');
+    process.once('SIGINT', onSig);
+    process.once('SIGTERM', onSig);
+
+    if (timeoutSec > 0) {
+      timer = setTimeout(() => finish(124, 'timeout'), timeoutSec * 1000);
+    }
+
+    const offClose = client.onClose(() => finish(1, 'disconnected'));
+    const offNotif = client.onNotification((msg) => {
+      if (msg.method === 'root/sessionSummaryChanged') {
+        const p = msg.params;
+        if (p?.session === sessionUri || p?.summary?.resource === sessionUri) {
+          const stBits = p?.summary?.status ?? p?.changes?.status;
+          if (p?.summary?.title) currentTitle = p.summary.title;
+          if (typeof stBits === 'number') {
+            if ((stBits & SessionStatus.InputNeeded) === SessionStatus.InputNeeded) {
+              finish(2, 'needs input');
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.method !== 'action') return;
+      const env = msg.params;
+      if (!env) return;
+      const action = env.action;
+      if (!action) return;
+
+      if (env.channel === sessionUri) {
+        if (action.type === ActionType.SessionTitleChanged && action.title) {
+          currentTitle = action.title;
+        } else if (action.type === ActionType.SessionInputNeededSet && action.request?.kind !== 'toolClientExecution') {
+          finish(2, 'needs input');
+        }
+        return;
+      }
+
+      if (!targetChat || env.channel !== targetChat) return;
+      if (turnId && action.turnId && action.turnId !== turnId) return;
+
+      switch (action.type) {
+        case ActionType.ChatTurnComplete:
+          finish(0, 'done');
+          break;
+        case ActionType.ChatTurnCancelled:
+          finish(0, 'cancelled');
+          break;
+        case ActionType.ChatError:
+          finish(1, 'error');
+          break;
+        case ActionType.ChatInputRequested:
+          finish(2, 'needs input');
+          break;
+        case ActionType.ChatToolCallReady:
+          if (!action.confirmed) finish(2, 'needs input');
+          break;
+        case ActionType.ChatToolCallAuthRequired:
+          finish(2, 'needs input');
+          break;
+        default:
+          break;
+      }
+    });
+
+    // Register the listener before snapshots; they also cover fast turns that
+    // ended before createChat or dispatchActionAndWait returned.
+    (async () => {
+      const sessSub = await client.subscribe(sessionUri);
+      if (settled) return;
+      const sessState = sessSub?.snapshot?.state;
+      if (!sessState) throw new BridgeError('Session subscription returned no state.', { code: 'INVALID_SNAPSHOT' });
+      if (sessState?.title) currentTitle = sessState.title;
+      targetChat ||= sessState?.defaultChat || sessState?.chats?.[0]?.resource;
+
+      const pendingInputs = (sessState?.inputNeeded || []).filter((r) => r.kind !== 'toolClientExecution');
+      if (pendingInputs.length > 0 || ((sessState?.status ?? 0) & SessionStatus.InputNeeded) === SessionStatus.InputNeeded) {
+        await finish(2, 'needs input');
+        return;
+      }
+
+      if (targetChat) {
+        const chatSub = await client.subscribe(targetChat, { view: { turns: 1 } });
+        if (settled) return;
+        const chatState = chatSub?.snapshot?.state;
+        if (!chatState) throw new BridgeError('Chat subscription returned no state.', { code: 'INVALID_SNAPSHOT' });
+        const active = chatState?.activeTurn;
+        if (active && (!turnId || active.id === turnId)) {
+          for (const p of active.responseParts || []) {
+            if ((p.kind === 'inputRequest' && !p.response) ||
+                (p.kind === 'toolCall' && (p.toolCall?.status === 'pending-confirmation' || p.toolCall?.status === 'pending-result-confirmation'))) {
+              await finish(2, 'needs input');
+              return;
+            }
+          }
+          return;
+        }
+
+        const lastTurn = chatState?.turns?.at(-1);
+        if (lastTurn && (!turnId || lastTurn.id === turnId)) {
+          if (!['complete', 'cancelled', 'error'].includes(lastTurn.state)) {
+            throw new BridgeError(`Unknown completed turn state "${lastTurn.state}".`, { code: 'INVALID_SNAPSHOT' });
+          }
+          const state = lastTurn.state === 'error' ? 'error' : lastTurn.state === 'cancelled' ? 'cancelled' : 'done';
+          await finish(state === 'error' ? 1 : 0, state);
+          return;
+        }
+        if (expectTurnStart) return;
+        const status = chatState?.status ?? sessState?.status;
+        const st = classifyStatus(status);
+        if (st.key === 'error') await finish(1, 'error');
+        else if (!isStatusActive(status)) await finish(0, 'done');
+      } else if (!expectTurnStart) {
+        const st = classifyStatus(sessState?.status);
+        if (st.key === 'error') await finish(1, 'error');
+        else if (!isStatusActive(sessState?.status)) await finish(0, 'done');
+      }
+    })().catch((err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+      offNotif();
+      offClose();
+      reject(err);
+    });
+  });
+}
+
+// ─── `vsc wait REF` ─────────────────────────────────────────────────────────
+
+/** Final line of wait/new/send: `<title> — <state>` (same words as the phone push). */
+function writeTurnResult(io, result, json, extra = {}) {
+  if (json) {
+    io.stdout.write(JSON.stringify({ ...extra, title: result.title, state: result.state, exitCode: result.exitCode }, null, 2) + '\n');
+  } else {
+    io.stdout.write(`${result.title} — ${result.state}\n`);
+  }
+}
+
+export async function cmdWait(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const timeoutSec = opts.timeout > 0 ? Number(opts.timeout) : 0;
+  const ctx = await connectWithVersionCheck({ requireKnownForWrite: false, initialSubscriptions: [ROOT_CHANNEL] });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+    const chatUri = resolved.chatUri || summary.defaultChat || summary.chats?.[0]?.resource;
+
+    if (ctx.fallback || !ctx.client) {
+      // Fallback polling via `code agent ps --json -a`
+      io.stderr.write(`Warning: ${ctx.versionCheck.reason}\n`);
+      const deadline = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : Infinity;
+      while (true) {
+        const list = await runCodeAgentPs({ all: true });
+        const cur = list.find((s) => s.resource === summary.resource);
+        if (!cur) throw new BridgeError(`Session disappeared: ${summary.resource}`, { code: 'SESSION_GONE' });
+        const st = classifyStatus(cur.status);
+        const title = cur.title || '(untitled)';
+        let result = null;
+        if (st.key === 'input') result = { exitCode: 2, state: 'needs input', title };
+        else if (st.key === 'error') result = { exitCode: 1, state: 'error', title };
+        else if (st.key !== 'running') result = { exitCode: 0, state: 'done', title };
+        else if (Date.now() >= deadline) result = { exitCode: 124, state: 'timeout', title };
+        if (result) {
+          if (opts.push && result.exitCode !== 124) {
+            const pushResult = await sendPhonePush({
+              title,
+              state: result.state,
+              sessionUri: summary.resource,
+              guideKind: result.state === 'needs input' ? 'input' : result.state,
+            });
+            if (!pushResult.ok) io.stderr.write(`Push note: ${pushResult.status}\n`);
+          }
+          writeTurnResult(io, result, opts.json, { resource: summary.resource });
+          return result.exitCode;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    const result = await waitForTurnOnClient(
+      ctx.client,
+      {
+        sessionUri: summary.resource,
+        chatUri,
+        title: summary.title,
+        timeoutSec,
+        push: Boolean(opts.push),
+        expectTurnStart: false,
+      },
+      io
+    );
+    writeTurnResult(io, result, opts.json, { resource: summary.resource, chatUri });
+    return result.exitCode;
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+// ─── `vsc stop REF` & reusable stop API ─────────────────────────────────────
+
+export async function stopBridgeChat(ref, opts = {}) {
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    if (ctx.fallback || !ctx.client) {
+      const out = await runCodeAgentStop(summary.resource);
+      return {
+        resource: summary.resource,
+        title: summary.title || '',
+        cancelled: 1,
+        fallback: true,
+        versionWarning: ctx.versionCheck.reason,
+        fallbackMessage: out || `Stop requested for ${summary.title || summary.resource}`,
+      };
+    }
+
+    const client = ctx.client;
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const activeChats = (sessState?.chats || [])
+      .filter((c) => ((c.status || 0) & SessionStatus.InProgress) !== 0)
+      .map((c) => c.resource);
+
+    const requestedChat = opts.chat
+      ? selectChatFromSession(sessState?.chats || summary.chats || [], resolved.chatUri || sessState?.defaultChat || summary.defaultChat, opts.chat)
+      : resolved.chatUri;
+    if (requestedChat && !activeChats.includes(requestedChat)) {
+      activeChats.unshift(requestedChat);
+    }
+
+    let cancelledCount = 0;
+    for (const chatUri of activeChats) {
+      const chatSub = await client.subscribe(chatUri, { view: { turns: 1 } });
+      const activeTurn = chatSub?.snapshot?.state?.activeTurn;
+      if (activeTurn) {
+        const startedMs = Date.parse(activeTurn.startedAt || '');
+        const duration = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+        await client.dispatchActionAndWait(chatUri, {
+          type: ActionType.ChatTurnCancelled,
+          turnId: activeTurn.id,
+          duration,
+        });
+        cancelledCount += 1;
+      }
+      client.unsubscribe(chatUri);
+    }
+    client.unsubscribe(summary.resource);
+
+    return {
+      resource: summary.resource,
+      title: summary.title || '',
+      cancelled: cancelledCount,
+      fallback: false,
+      versionWarning: null,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdStop(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const res = await stopBridgeChat(ref, opts);
+  if (res.fallback) {
+    if (res.versionWarning) io.stderr.write(`Warning: ${res.versionWarning}\n`);
+    if (opts.json) {
+      io.stdout.write(JSON.stringify({ resource: res.resource, title: res.title, cancelled: res.cancelled }, null, 2) + '\n');
+    } else {
+      io.stdout.write(`${res.fallbackMessage}\n`);
+    }
+    return 0;
+  }
+
+  const name = res.title || res.resource;
+  if (opts.json) {
+    io.stdout.write(JSON.stringify({ resource: res.resource, title: res.title, cancelled: res.cancelled }, null, 2) + '\n');
+  } else if (res.cancelled === 0) {
+    io.stdout.write(`Nothing to stop: "${name}" has no running turn.\n`);
+  } else {
+    io.stdout.write(`Stopped ${res.cancelled === 1 ? 'the running turn' : `${res.cancelled} running turns`} on "${name}".\n`);
+  }
+  return 0;
+}
+
+// ─── `vsc new` & reusable create-chat API ───────────────────────────────────
+
+export async function createBridgeChat(opts = {}) {
+  const hasCwd = typeof opts.cwd === 'string' && opts.cwd.trim().length > 0;
+  const explicitNoFolder = Boolean(opts.workspaceless || opts.noFolder);
+  if (hasCwd && explicitNoFolder) {
+    throw new BridgeError('Cannot combine --cwd with --no-folder.', { code: 'INVALID_ARGS' });
+  }
+  const workspaceless = explicitNoFolder || !hasCwd;
+
+  let cwdPath = null;
+  let dirUri = null;
+  if (!workspaceless) {
+    cwdPath = path.resolve(opts.cwd);
+    let stat;
+    try {
+      stat = fs.statSync(cwdPath);
+    } catch {
+      throw new BridgeError(
+        `Folder does not exist: ${cwdPath} (vsc new never creates folders; run \`vsc folders\` to see known workspaces or omit --cwd for a workspaceless chat).`,
+        { code: 'CWD_NOT_FOUND' }
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new BridgeError(`Not a directory: ${cwdPath}`, { code: 'CWD_NOT_DIR' });
+    }
+    dirUri = fsPathToVscodeUri(cwdPath);
+  }
+
+  const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+  const config = readConfig();
+  const blockedModels = getBlockedModels(config);
+  const requestedModel = opts.model || config.defaultModel || DEFAULT_MODEL_ID;
+  validateModelPolicy(requestedModel, null, { blockedModels });
+
+  const provider = opts.provider || config.provider || DEFAULT_PROVIDER;
+
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+  });
+
+  try {
+    const client = ctx.client;
+    const availableModels = client.getProviderModels(provider);
+    const resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
+    const thinking = resolveOptionalConfigThinking(
+      resolvedModel,
+      opts.thinking || null,
+      opts.model ? null : config.defaultThinking,
+      availableModels
+    );
+    const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
+
+    const sessionId = crypto.randomUUID();
+    const sessionUri = `ahp-session:/${sessionId}`;
+
+    await client.createSession({
+      channel: sessionUri,
+      provider,
+      ...(dirUri ? { workingDirectories: [dirUri] } : {}),
+    });
+
+    let defaultChat;
+    try {
+      const sessSub = await client.subscribe(sessionUri);
+      const sessState = sessSub?.snapshot?.state;
+      defaultChat = sessState?.defaultChat || sessState?.chats?.[0]?.resource;
+      if (!defaultChat) {
+        throw new BridgeError(`Session created (${sessionUri}) but no defaultChat was returned.`, {
+          code: 'NO_DEFAULT_CHAT',
+        });
+      }
+
+      await client.subscribe(defaultChat, { view: { turns: 1 } });
+
+      const explicitTitle = opts.title && String(opts.title).trim() ? String(opts.title).trim() : null;
+      if (explicitTitle) {
+        await client.dispatchActionAndWait(sessionUri, {
+          type: ActionType.SessionTitleChanged,
+          title: explicitTitle,
+        });
+      }
+
+      await client.createChat({
+        channel: sessionUri,
+        chat: defaultChat,
+        ...(explicitTitle ? { title: explicitTitle } : {}),
+        initialMessage: {
+          text: prompt,
+          origin: { kind: 'user' },
+          model: modelSelection,
+        },
+      });
+    } catch (err) {
+      // Clean up orphan empty session if starting the initial turn failed
+      try {
+        await client.request('disposeSession', { channel: sessionUri }, { timeoutMs: 5000 });
+      } catch {
+        // best-effort rollback
+      }
+      throw err;
+    }
+
+    const explicitTitle = opts.title && String(opts.title).trim() ? String(opts.title).trim() : null;
+
+    const displayTitle = explicitTitle || truncateWidth(prompt, 48);
+    const resultInfo = {
+      title: displayTitle,
+      resource: sessionUri,
+      chatUri: defaultChat,
+      provider,
+      model: modelSelection.config ? `${resolvedModel} · ${modelSelection.config.thinkingLevel}` : resolvedModel,
+      modelId: resolvedModel,
+      thinking: modelSelection.config?.thinkingLevel || null,
+      workspaceless,
+      folder: workspaceless ? '(workspaceless)' : cwdPath,
+      folderUri: dirUri,
+      logsCommand: `code agent logs ${sessionUri}`,
+      openCommand: `code agent logs ${sessionUri}`,
+    };
+
+    if (opts.onCreated) {
+      await opts.onCreated(resultInfo, client);
+    }
+    return resultInfo;
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdNew(opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const shouldWait = Boolean(opts.wait || opts.push);
+  let waitResult = null;
+  const resultInfo = await createBridgeChat({
+    ...opts,
+    onCreated: async (info, client) => {
+      if (!opts.json) {
+        io.stdout.write(formatCreatedChat(info, { wait: shouldWait, ...outputContext(io.stdout, { width: opts.width }) }) + '\n');
+      }
+      if (shouldWait) {
+        waitResult = await waitForTurnOnClient(
+          client,
+          {
+            sessionUri: info.resource,
+            chatUri: info.chatUri,
+            title: info.title,
+            timeoutSec: opts.timeout > 0 ? Number(opts.timeout) : 0,
+            push: Boolean(opts.push),
+            expectTurnStart: true,
+          },
+          io
+        );
+      }
+    },
+  });
+
+  const cliInfo = {
+    title: waitResult ? waitResult.title : resultInfo.title,
+    resource: resultInfo.resource,
+    chatUri: resultInfo.chatUri,
+    provider: resultInfo.provider,
+    model: resultInfo.model,
+    workspaceless: resultInfo.workspaceless,
+    folder: resultInfo.folder,
+    folderUri: resultInfo.folderUri,
+    logsCommand: resultInfo.logsCommand,
+    openCommand: resultInfo.openCommand,
+    ...(waitResult ? { state: waitResult.state, exitCode: waitResult.exitCode } : {}),
+  };
+
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(cliInfo, null, 2) + '\n');
+  } else if (waitResult) {
+    writeTurnResult(io, waitResult, false);
+  }
+  return waitResult ? waitResult.exitCode : 0;
+}
+
+// ─── `vsc send REF` & reusable follow-up / steer / queue API ────────────────
+
+export async function sendBridgeFollowUp(ref, opts = {}) {
+  const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+  const mode = opts.mode || (opts.steer ? 'steer' : opts.queue ? 'queue' : 'send');
+  if (!['send', 'steer', 'queue'].includes(mode)) {
+    throw new BridgeError(`Invalid send mode "${mode}" (expected send, steer, or queue).`, { code: 'INVALID_ARGS' });
+  }
+  const config = readConfig();
+  const blockedModels = getBlockedModels(config);
+  if (opts.model) {
+    validateModelPolicy(opts.model, null, { blockedModels });
+  }
+
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+  });
+
+  try {
+    const client = ctx.client;
+    const sessions = await client.listSessions();
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const chatUri = selectChatFromSession(
+      sessState?.chats || summary.chats || [],
+      resolved.chatUri || sessState?.defaultChat || summary.defaultChat,
+      opts.chat
+    );
+    if (!chatUri) {
+      throw new BridgeError(`No chat found inside session ${summary.resource}.`, { code: 'CHAT_NOT_FOUND' });
+    }
+
+    const chatSub = await client.subscribe(chatUri, { view: { turns: 2 } });
+    const chatState = chatSub?.snapshot?.state;
+    const isRunning = Boolean(chatState?.activeTurn || ((chatState?.status ?? 0) & SessionStatus.InProgress) !== 0);
+
+    // Safety guard (PLAN §7): plain `send` refuses while a turn is running; `steer` and `queue` use native AHP pendingMessageSet.
+    if (isRunning && mode === 'send') {
+      throw new BridgeError(
+        `Refused: a turn is currently running on "${summary.title || summary.resource}". Use --steer or --queue to inject/queue, or wait (\`vsc wait\`) / stop (\`vsc stop\`) first.`,
+        { code: 'TURN_IN_PROGRESS' }
+      );
+    }
+
+    const lastTurnModelRaw = chatState?.turns?.at(-1)?.usage?.model
+      || chatState?.turns?.at(-1)?.message?.model?.id
+      || summary._meta?.['vscode.promptCache']?.modelId;
+    const lastTurnModel =
+      lastTurnModelRaw && isModelEligible({ id: lastTurnModelRaw }, blockedModels)
+        ? lastTurnModelRaw
+        : null;
+    const requestedModel = opts.model || config.defaultModel || lastTurnModel || DEFAULT_MODEL_ID;
+    const provider = summary.provider || DEFAULT_PROVIDER;
+    const availableModels = client.getProviderModels(provider);
+    const resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
+    const thinking = resolveOptionalConfigThinking(
+      resolvedModel,
+      opts.thinking || null,
+      !opts.model && config.defaultModel ? config.defaultThinking : null,
+      availableModels
+    );
+    const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
+
+    let turnId = '';
+    let pendingId = null;
+    let deliveryMode = 'turn';
+
+    if (isRunning && (mode === 'steer' || mode === 'queue')) {
+      const kind = mode === 'steer' ? 'steering' : 'queued';
+      pendingId = opts.pendingId || crypto.randomUUID();
+      deliveryMode = kind;
+      await client.dispatchActionAndWait(
+        chatUri,
+        buildPendingMessageSetAction({
+          id: pendingId,
+          kind,
+          text: prompt,
+          model: modelSelection,
+        })
+      );
+    } else {
+      turnId = crypto.randomUUID();
+      await client.dispatchActionAndWait(chatUri, {
+        type: ActionType.ChatTurnStarted,
+        turnId,
+        startedAt: new Date().toISOString(),
+        message: {
+          text: prompt,
+          origin: { kind: 'user' },
+          model: modelSelection,
+        },
+      });
+    }
+
+    const resultInfo = {
+      resource: summary.resource,
+      chatUri,
+      turnId,
+      pendingId,
+      mode: deliveryMode,
+      title: summary.title || '',
+      model: resolvedModel,
+      thinking: modelSelection.config?.thinkingLevel || null,
+    };
+
+    if (opts.onSent) {
+      await opts.onSent(resultInfo, client);
+    }
+    return resultInfo;
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function updateBridgePendingMessage(ref, opts = {}) {
+  const id = String(opts.id || '').trim();
+  const kind = opts.kind || 'queued';
+  if (!id) throw new BridgeError('Missing pending message id.', { code: 'INVALID_ARGS' });
+  // Validate prompt option eagerly so callers get clear usage feedback before fail-closed error
+  readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+  if (opts.model) validateModelPolicy(opts.model, null, { blockedModels: getBlockedModels() });
+
+  // Installed VS Code AHP 1.2.x implements `chat/pendingMessageSet` strictly as an
+  // unconditional upsert with NO server-enforced atomic compare-and-set (CAS).
+  // A client-side snapshot precheck, late action listener, or compensating
+  // `chat/pendingMessageRemoved` cannot close the race: the host can immediately
+  // consume and execute a re-inserted item before rollback arrives.
+  // Fail closed without dispatching ANY mutating wire action.
+  const refLabel = String(ref || '').trim() || '<ref>';
+  throw new BridgeError(
+    `In-place pending-message editing is disabled (${kind} "${id}"): VS Code AHP 1.2.x chat/pendingMessageSet is an unconditional upsert without server-enforced atomic compare-and-set (CAS), so updating in place can recreate and accidentally execute an already-consumed message. Remove the queued item with \`vsc queue ${refLabel} rm ${id}\` if still pending, or send a new follow-up with \`vsc send ${refLabel} --queue\` / \`--steer\`.`,
+    { code: 'PENDING_EDIT_UNSUPPORTED' }
+  );
+}
+
+export async function removeBridgePendingMessage(ref, opts = {}) {
+  const id = String(opts.id || '').trim();
+  const kind = opts.kind || 'queued';
+  if (!id) throw new BridgeError('Missing pending message id.', { code: 'INVALID_ARGS' });
+
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const client = ctx.client;
+    const sessions = await client.listSessions();
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const chatUri = selectChatFromSession(
+      sessState?.chats || summary.chats || [],
+      resolved.chatUri || sessState?.defaultChat || summary.defaultChat,
+      opts.chat
+    );
+    if (!chatUri) throw new BridgeError(`No chat found inside session ${summary.resource}.`, { code: 'CHAT_NOT_FOUND' });
+
+    const chatSub = await client.subscribe(chatUri, { view: { turns: 1 } });
+    const expectedTextHash =
+      typeof opts.expectedTextHash === 'string' && opts.expectedTextHash.trim()
+        ? opts.expectedTextHash.trim().toLowerCase()
+        : null;
+
+    if (expectedTextHash) {
+      const pending = extractPendingMessages(chatSub?.snapshot?.state);
+      const matched = pending.find((pm) => pm.id === id && pm.kind === kind);
+      if (!matched) {
+        return {
+          resource: summary.resource,
+          chatUri,
+          id,
+          kind,
+          title: summary.title || '',
+          removed: false,
+          status: 'already_consumed',
+        };
+      }
+      const actualHash = crypto
+        .createHash('sha256')
+        .update(String(matched.text || ''), 'utf8')
+        .digest('hex');
+      if (actualHash !== expectedTextHash) {
+        return {
+          resource: summary.resource,
+          chatUri,
+          id,
+          kind,
+          title: summary.title || '',
+          removed: false,
+          status: 'content_mismatch',
+        };
+      }
+    }
+
+    await client.dispatchActionAndWait(
+      chatUri,
+      buildPendingMessageRemovedAction({ id, kind })
+    );
+    return {
+      resource: summary.resource,
+      chatUri,
+      id,
+      kind,
+      title: summary.title || '',
+      removed: true,
+      status: 'removed',
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function releaseBridgeActiveClient(ref, opts = {}) {
+  const clientId = String(opts.clientId || '').trim();
+  if (!clientId) throw new BridgeError('Missing clientId to release.', { code: 'INVALID_ARGS' });
+
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const client = ctx.client;
+    const sessions = await client.listSessions();
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+    await client.subscribe(summary.resource);
+    await client.dispatchActionAndWait(
+      summary.resource,
+      buildActiveClientRemovedAction({ clientId })
+    );
+    return {
+      resource: summary.resource,
+      title: summary.title || '',
+      clientId,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdSend(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const shouldWait = Boolean(opts.wait || opts.push);
+  let waitResult = null;
+  const resultInfo = await sendBridgeFollowUp(ref, {
+    ...opts,
+    onSent: async (info, client) => {
+      if (shouldWait) {
+        waitResult = await waitForTurnOnClient(
+          client,
+          {
+            sessionUri: info.resource,
+            chatUri: info.chatUri,
+            title: info.title,
+            timeoutSec: opts.timeout > 0 ? Number(opts.timeout) : 0,
+            push: Boolean(opts.push),
+            expectTurnStart: info.mode === 'turn',
+            turnId: info.turnId || null,
+          },
+          io
+        );
+      }
+    },
+  });
+
+  if (opts.json) {
+    io.stdout.write(JSON.stringify({
+      resource: resultInfo.resource,
+      chatUri: resultInfo.chatUri,
+      turnId: resultInfo.turnId,
+      pendingId: resultInfo.pendingId,
+      mode: resultInfo.mode,
+      model: resultInfo.model,
+      thinking: resultInfo.thinking,
+      ...(waitResult ? { state: waitResult.state, exitCode: waitResult.exitCode } : {}),
+    }, null, 2) + '\n');
+  } else if (waitResult) {
+    writeTurnResult(io, waitResult, false);
+  } else if (resultInfo.mode === 'steering') {
+    io.stdout.write(`Steered "${resultInfo.title || resultInfo.resource}" (${resultInfo.model}, id=${resultInfo.pendingId}).\n`);
+  } else if (resultInfo.mode === 'queued') {
+    io.stdout.write(`Queued on "${resultInfo.title || resultInfo.resource}" (${resultInfo.model}, id=${resultInfo.pendingId}).\n`);
+  } else {
+    io.stdout.write(`Sent to "${resultInfo.title || resultInfo.resource}" (${resultInfo.model}).\n`);
+  }
+
+  return waitResult ? waitResult.exitCode : 0;
+}
+
+export async function cmdQueue(ref, subcmd = 'ls', args = [], opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const action = (subcmd || 'ls').toLowerCase();
+  if (action === 'ls' || action === 'list') {
+    const res = await fetchSessionDetail(ref, { turns: 1, chat: opts.chat, endpointOptions: opts.endpointOptions });
+    const pending = res.detail.pendingMessages || [];
+    if (opts.json) {
+      io.stdout.write(JSON.stringify({ resource: res.detail.resource, chatUri: res.detail.chatUri, pendingMessages: pending }, null, 2) + '\n');
+      return 0;
+    }
+    if (pending.length === 0) {
+      io.stdout.write(`No steering or queued messages on "${res.detail.title || res.detail.resource}".\n`);
+      return 0;
+    }
+    for (const [i, pm] of pending.entries()) {
+      const tag = pm.kind === 'steering' ? 'steer' : 'queued';
+      io.stdout.write(`${i + 1}. ${tag} ${pm.id.slice(0, 8)}  ${truncateWidth(pm.text, 60)}\n`);
+    }
+    return 0;
+  }
+  if (action === 'rm' || action === 'remove' || action === 'del') {
+    const id = args[0] || opts.id;
+    const kind = opts.steer ? 'steering' : 'queued';
+    const res = await removeBridgePendingMessage(ref, { id, kind, chat: opts.chat, endpointOptions: opts.endpointOptions });
+    if (opts.json) io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    else io.stdout.write(`Removed ${kind} message ${res.id} on "${res.title || res.resource}".\n`);
+    return 0;
+  }
+  if (action === 'edit' || action === 'set') {
+    const id = args[0] || opts.id;
+    const kind = opts.steer ? 'steering' : 'queued';
+    const res = await updateBridgePendingMessage(ref, {
+      id,
+      kind,
+      prompt: opts.prompt,
+      promptFile: opts.promptFile,
+      model: opts.model,
+      thinking: opts.thinking,
+      chat: opts.chat,
+      endpointOptions: opts.endpointOptions,
+    });
+    if (opts.json) io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    else io.stdout.write(`Updated ${kind} message ${res.id} on "${res.title || res.resource}".\n`);
+    return 0;
+  }
+  throw new BridgeError(`Unknown queue subcommand "${subcmd}". Use: ls, edit <id>, rm <id>.`, { code: 'INVALID_ARGS' });
+}
+
+// ─── `vsc answer REF` & `vsc approve REF` (interactive input & tool approvals)
+
+export async function answerBridgeInput(ref, opts = {}) {
+  const response = opts.response || 'accept';
+  if (!['accept', 'decline', 'cancel'].includes(response)) {
+    throw new BridgeError(`Invalid response "${response}" (expected accept, decline, or cancel).`, {
+      code: 'INVALID_ARGS',
+    });
+  }
+
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+
+  try {
+    const client = ctx.client;
+    const sessions = await client.listSessions();
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const preferredChat = selectChatFromSession(
+      sessState?.chats || summary.chats || [],
+      resolved.chatUri || sessState?.defaultChat || summary.defaultChat,
+      opts.chat
+    );
+
+    let chatState = null;
+    if (preferredChat) {
+      const chatSub = await client.subscribe(preferredChat, { view: { turns: 1 } });
+      chatState = chatSub?.snapshot?.state || null;
+    }
+
+    const pendingAll = collectPendingInputs(sessState, chatState, preferredChat);
+    const chatInputs = pendingAll.filter((r) => r.kind === 'chatInput' && r.request?.id);
+
+    let chosen = null;
+    if (opts.requestId) {
+      chosen = chatInputs.find((r) => r.request.id === opts.requestId) || null;
+      if (!chosen) {
+        throw new BridgeError(
+          `No pending question with requestId "${opts.requestId}" on "${summary.title || summary.resource}".`,
+          { code: 'NO_PENDING_INPUT' }
+        );
+      }
+    } else if (chatInputs.length === 1) {
+      chosen = chatInputs[0];
+    } else if (chatInputs.length > 1) {
+      const sameChat = preferredChat ? chatInputs.filter((r) => !r.chat || r.chat === preferredChat) : chatInputs;
+      if (sameChat.length === 1) {
+        chosen = sameChat[0];
+      } else {
+        const ids = chatInputs.map((r) => r.request.id).join(', ');
+        throw new BridgeError(
+          `Multiple pending questions on "${summary.title || summary.resource}"; specify --request ID (${ids}).`,
+          { code: 'AMBIGUOUS_INPUT' }
+        );
+      }
+    }
+
+    if (!chosen) {
+      throw new BridgeError(
+        `No pending question waiting for an answer on "${summary.title || summary.resource}".`,
+        { code: 'NO_PENDING_INPUT' }
+      );
+    }
+
+    const targetChat = chosen.chat || preferredChat;
+    if (!targetChat) {
+      throw new BridgeError(`No chat URI found for pending input on ${summary.resource}.`, { code: 'CHAT_NOT_FOUND' });
+    }
+    if (targetChat !== preferredChat) {
+      await client.subscribe(targetChat, { view: { turns: 1 } });
+    }
+
+    const request = chosen.request;
+    const questions = Array.isArray(request.questions) ? request.questions : [];
+    let ahpAnswers;
+
+    if (response === 'accept') {
+      ahpAnswers = {};
+      if (questions.length > 0) {
+        const providedMap = opts.answers && typeof opts.answers === 'object' ? opts.answers : null;
+        if (!providedMap && opts.answer !== undefined) {
+          if (questions.length > 1) {
+            throw new BridgeError(
+              `This prompt has ${questions.length} questions (${questions.map((q) => q.id).join(', ')}); pass --answers-json '{"<id>":"..."}'.`,
+              { code: 'MULTIPLE_QUESTIONS' }
+            );
+          }
+          const q0 = questions[0];
+          const entry = buildInputAnswerEntry(q0, opts.answer);
+          if (q0.required !== false && entry.state === 'skipped') {
+            throw new BridgeError(`Missing required answer for "${q0.title || q0.message || q0.id}".`, {
+              code: 'ANSWER_REQUIRED',
+            });
+          }
+          ahpAnswers[q0.id] = entry;
+        } else if (providedMap) {
+          let submittedCount = 0;
+          for (const q of questions) {
+            let rawVal;
+            if (Object.hasOwn(providedMap, q.id)) rawVal = providedMap[q.id];
+            else if (q.title && Object.hasOwn(providedMap, q.title)) rawVal = providedMap[q.title];
+            else if (questions.length === 1 && Object.hasOwn(providedMap, 'answer')) rawVal = providedMap.answer;
+            const entry = buildInputAnswerEntry(q, rawVal);
+            if (q.required && entry.state === 'skipped') {
+              throw new BridgeError(`Missing required answer for "${q.title || q.message || q.id}".`, {
+                code: 'ANSWER_REQUIRED',
+              });
+            }
+            if (entry.state !== 'skipped') submittedCount += 1;
+            ahpAnswers[q.id] = entry;
+          }
+          if (submittedCount === 0) {
+            throw new BridgeError('At least one question must be answered (use --cancel to dismiss).', {
+              code: 'ANSWER_REQUIRED',
+            });
+          }
+        } else {
+          throw new BridgeError('An answer is required unless using --cancel or --decline.', {
+            code: 'ANSWER_REQUIRED',
+          });
+        }
+      } else if (opts.answers && typeof opts.answers === 'object') {
+        for (const [qid, rawVal] of Object.entries(opts.answers)) {
+          ahpAnswers[qid] = buildInputAnswerEntry({ id: qid, kind: 'text' }, rawVal);
+        }
+      } else if (opts.answer !== undefined && String(opts.answer).trim()) {
+        ahpAnswers.answer = buildInputAnswerEntry({ id: 'answer', kind: 'text' }, opts.answer);
+      }
+    }
+
+    const action = buildInputCompletedAction({
+      requestId: request.id,
+      response,
+      answers: ahpAnswers,
+    });
+    await client.dispatchActionAndWait(targetChat, action);
+
+    const resultInfo = {
+      resource: summary.resource,
+      chatUri: targetChat,
+      title: sessState?.title || summary.title || '',
+      requestId: request.id,
+      response,
+      answers: ahpAnswers || null,
+    };
+
+    if (opts.onAnswered) {
+      await opts.onAnswered(resultInfo, client);
+    }
+    return resultInfo;
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdAnswer(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const shouldWait = Boolean(opts.wait || opts.push);
+  let waitResult = null;
+  let parsedAnswers = opts.answers;
+  if (typeof opts.answersJson === 'string') {
+    try {
+      const obj = JSON.parse(opts.answersJson);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        throw new Error('must be a JSON object');
+      }
+      parsedAnswers = obj;
+    } catch (err) {
+      throw new BridgeError(`Invalid --answers-json: ${err?.message || err}`, { code: 'INVALID_ARGS' });
+    }
+  }
+  const response = opts.cancel ? 'cancel' : opts.decline ? 'decline' : 'accept';
+
+  const resultInfo = await answerBridgeInput(ref, {
+    requestId: opts.requestId,
+    chat: opts.chat,
+    response,
+    answer: opts.answer,
+    answers: parsedAnswers,
+    endpointOptions: opts.endpointOptions,
+    onAnswered: async (info, client) => {
+      if (shouldWait) {
+        waitResult = await waitForTurnOnClient(
+          client,
+          {
+            sessionUri: info.resource,
+            chatUri: info.chatUri,
+            title: info.title,
+            timeoutSec: opts.timeout > 0 ? Number(opts.timeout) : 0,
+            push: Boolean(opts.push),
+            expectTurnStart: true,
+          },
+          io
+        );
+      }
+    },
+  });
+
+  if (opts.json) {
+    io.stdout.write(JSON.stringify({
+      resource: resultInfo.resource,
+      chatUri: resultInfo.chatUri,
+      requestId: resultInfo.requestId,
+      response: resultInfo.response,
+      ...(waitResult ? { state: waitResult.state, exitCode: waitResult.exitCode } : {}),
+    }, null, 2) + '\n');
+  } else if (waitResult) {
+    writeTurnResult(io, waitResult, false);
+  } else {
+    const verb = response === 'accept' ? 'Answered' : response === 'decline' ? 'Declined' : 'Cancelled';
+    io.stdout.write(`${verb} pending question on "${resultInfo.title || resultInfo.resource}".\n`);
+  }
+  return waitResult ? waitResult.exitCode : 0;
+}
+
+export async function confirmBridgeToolCall(ref, opts = {}) {
+  const approved = Boolean(opts.approved);
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+
+  try {
+    const client = ctx.client;
+    const sessions = await client.listSessions();
+    const resolved = resolveSessionRef(ref, sessions, readLastLs());
+    const summary = resolved.session;
+
+    const sessSub = await client.subscribe(summary.resource);
+    const sessState = sessSub?.snapshot?.state;
+    const preferredChat = selectChatFromSession(
+      sessState?.chats || summary.chats || [],
+      resolved.chatUri || sessState?.defaultChat || summary.defaultChat,
+      opts.chat
+    );
+
+    let chatState = null;
+    if (preferredChat) {
+      const chatSub = await client.subscribe(preferredChat, { view: { turns: 1 } });
+      chatState = chatSub?.snapshot?.state || null;
+    }
+
+    const pendingAll = collectPendingInputs(sessState, chatState, preferredChat);
+    const toolConfs = pendingAll.filter((r) => r.kind === 'toolConfirmation' && r.toolCall?.toolCallId);
+
+    let chosen = null;
+    if (opts.toolCallId) {
+      chosen = toolConfs.find((r) => r.toolCall.toolCallId === opts.toolCallId) || null;
+      if (!chosen) {
+        throw new BridgeError(
+          `No pending tool confirmation with toolCallId "${opts.toolCallId}" on "${summary.title || summary.resource}".`,
+          { code: 'NO_PENDING_TOOL' }
+        );
+      }
+    } else if (toolConfs.length === 1) {
+      chosen = toolConfs[0];
+    } else if (toolConfs.length > 1) {
+      const sameChat = preferredChat ? toolConfs.filter((r) => !r.chat || r.chat === preferredChat) : toolConfs;
+      if (sameChat.length === 1) {
+        chosen = sameChat[0];
+      } else {
+        const ids = toolConfs.map((r) => `${r.toolCall.toolCallId} (${r.toolCall.toolName || 'tool'})`).join(', ');
+        throw new BridgeError(
+          `Multiple pending tool confirmations on "${summary.title || summary.resource}"; specify --tool ID (${ids}).`,
+          { code: 'AMBIGUOUS_TOOL' }
+        );
+      }
+    }
+
+    if (!chosen) {
+      throw new BridgeError(
+        `No pending tool confirmation on "${summary.title || summary.resource}".`,
+        { code: 'NO_PENDING_TOOL' }
+      );
+    }
+
+    const targetChat = chosen.chat || preferredChat;
+    if (!targetChat) {
+      throw new BridgeError(`No chat URI found for pending tool confirmation on ${summary.resource}.`, {
+        code: 'CHAT_NOT_FOUND',
+      });
+    }
+    let targetChatState = chatState;
+    if (targetChat !== preferredChat) {
+      const sub = await client.subscribe(targetChat, { view: { turns: 1 } });
+      targetChatState = sub?.snapshot?.state || null;
+    }
+
+    const turnId = opts.turnId || chosen.turnId || targetChatState?.activeTurn?.id;
+    if (!turnId) {
+      throw new BridgeError(`Could not determine active turnId for tool confirmation "${chosen.toolCall.toolCallId}".`, {
+        code: 'MISSING_TURN_ID',
+      });
+    }
+
+    const isResultConfirmation =
+      typeof opts.isResultConfirmation === 'boolean'
+        ? opts.isResultConfirmation
+        : chosen.toolCall.status === 'pending-result-confirmation';
+
+    const action = buildToolCallConfirmAction({
+      turnId,
+      toolCallId: chosen.toolCall.toolCallId,
+      approved,
+      isResultConfirmation,
+      selectedOptionId: opts.selectedOptionId || undefined,
+      reason: opts.reason || undefined,
+      reasonMessage: opts.reasonMessage || undefined,
+    });
+
+    await client.dispatchActionAndWait(targetChat, action);
+
+    const resultInfo = {
+      resource: summary.resource,
+      chatUri: targetChat,
+      title: sessState?.title || summary.title || '',
+      turnId,
+      toolCallId: chosen.toolCall.toolCallId,
+      toolName: chosen.toolCall.displayName || chosen.toolCall.toolName || 'tool',
+      approved,
+      isResultConfirmation,
+      selectedOptionId: opts.selectedOptionId || null,
+    };
+
+    if (opts.onConfirmed) {
+      await opts.onConfirmed(resultInfo, client);
+    }
+    return resultInfo;
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdApprove(ref, opts = {}, io = { stdout: process.stdout, stderr: process.stderr }) {
+  const shouldWait = Boolean(opts.wait || opts.push);
+  const approved = !opts.deny;
+  let waitResult = null;
+
+  const resultInfo = await confirmBridgeToolCall(ref, {
+    toolCallId: opts.toolCallId,
+    turnId: opts.turnId,
+    approved,
+    selectedOptionId: opts.optionId,
+    reasonMessage: opts.reason,
+    chat: opts.chat,
+    endpointOptions: opts.endpointOptions,
+    onConfirmed: async (info, client) => {
+      if (shouldWait) {
+        waitResult = await waitForTurnOnClient(
+          client,
+          {
+            sessionUri: info.resource,
+            chatUri: info.chatUri,
+            title: info.title,
+            timeoutSec: opts.timeout > 0 ? Number(opts.timeout) : 0,
+            push: Boolean(opts.push),
+            expectTurnStart: true,
+            turnId: info.turnId,
+          },
+          io
+        );
+      }
+    },
+  });
+
+  if (opts.json) {
+    io.stdout.write(JSON.stringify({
+      resource: resultInfo.resource,
+      chatUri: resultInfo.chatUri,
+      turnId: resultInfo.turnId,
+      toolCallId: resultInfo.toolCallId,
+      toolName: resultInfo.toolName,
+      approved: resultInfo.approved,
+      isResultConfirmation: resultInfo.isResultConfirmation,
+      ...(waitResult ? { state: waitResult.state, exitCode: waitResult.exitCode } : {}),
+    }, null, 2) + '\n');
+  } else if (waitResult) {
+    writeTurnResult(io, waitResult, false);
+  } else {
+    io.stdout.write(`${approved ? 'Approved' : 'Denied'} ${resultInfo.toolName} on "${resultInfo.title || resultInfo.resource}".\n`);
+  }
+  return waitResult ? waitResult.exitCode : 0;
+}
+
+// ─── `vsc models`, `vsc folders`, `vsc config` & reusable APIs ──────────────
+
+export async function fetchEligibleModels(opts = {}) {
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    if (ctx.fallback || !ctx.client) {
+      throw new BridgeError(`Cannot list models: ${ctx.versionCheck.reason}`, { code: 'PROTOCOL_VERSION_DRIFT' });
+    }
+    const cfg = readConfig();
+    const blockedModels = getBlockedModels(cfg);
+    const provider = opts.provider || DEFAULT_PROVIDER;
+    const allowed = ctx.client.getProviderModels(provider).filter((m) => isModelEligible(m, blockedModels));
+    return {
+      provider,
+      defaultModel: cfg.defaultModel || DEFAULT_MODEL_ID,
+      defaultThinking: cfg.defaultThinking || null,
+      blockedModels,
+      models: allowed,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdModels(opts = {}, io = { stdout: process.stdout }) {
+  const { provider, defaultModel, models: allowed } = await fetchEligibleModels(opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify({ provider, models: allowed }, null, 2) + '\n');
+    return 0;
+  }
+  if (allowed.length === 0) {
+    io.stdout.write(`No eligible models listed for provider "${provider}".\n`);
+    return 0;
+  }
+  io.stdout.write(formatModelList(allowed, { defaultModel, ...outputContext(io.stdout, { width: opts.width }) }) + '\n');
+  return 0;
+}
+
+export async function fetchKnownFolders(opts = {}) {
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [],
+    endpointOptions: opts.endpointOptions || {},
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const seen = new Map();
+    for (const s of sessions) {
+      if (s._meta?.workspaceless) continue;
+      for (const wd of s.workingDirectories || []) {
+        const fsPath = vscodeUriToFsPath(wd);
+        const key = normalizeDirKey(fsPath);
+        if (!seen.has(key)) {
+          seen.set(key, {
+            name: path.basename(fsPath.replace(/[\\/]+$/, '')) || fsPath,
+            path: fsPath,
+            lastModified: s.modifiedAt,
+            sessionCount: 1,
+          });
+        } else {
+          const f = seen.get(key);
+          f.sessionCount += 1;
+          if (Date.parse(s.modifiedAt) > Date.parse(f.lastModified)) f.lastModified = s.modifiedAt;
+        }
+      }
+    }
+    return [...seen.values()].sort((a, b) => (Date.parse(b.lastModified) || 0) - (Date.parse(a.lastModified) || 0));
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function cmdFolders(opts = {}, io = { stdout: process.stdout }) {
+  const folders = await fetchKnownFolders(opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(folders, null, 2) + '\n');
+    return 0;
+  }
+  io.stdout.write(formatFolderList(folders, outputContext(io.stdout, { width: opts.width })) + '\n');
+  return 0;
+}
+
+export async function cmdConfig(subcmd, args = [], io = { stdout: process.stdout }) {
+  const cfg = readConfig();
+  if (!subcmd || subcmd === 'show') {
+    io.stdout.write(
+      JSON.stringify(
+        {
+          path: getConfigPath(),
+          effectiveBlockedModels: getBlockedModels(cfg),
+          ...cfg,
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return 0;
+  }
+  if (subcmd === 'path') {
+    io.stdout.write(getConfigPath() + '\n');
+    return 0;
+  }
+  if (subcmd === 'set-model') {
+    const modelId = args[0];
+    const validated = validateModelPolicy(modelId, null, { blockedModels: getBlockedModels(cfg) });
+    cfg.defaultModel = validated;
+    writeConfig(cfg);
+    io.stdout.write(`Saved defaultModel = ${validated} (${getConfigPath()})\n`);
+    return 0;
+  }
+  if (subcmd === 'set-blocked-models') {
+    const raw = args.join(',').trim();
+    if (!raw) {
+      throw new BridgeError('Usage: vsc config set-blocked-models <pattern1,pattern2,...|off>', { code: 'INVALID_ARGS' });
+    }
+    if (raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none' || raw.toLowerCase() === 'clear') {
+      delete cfg.blockedModels;
+    } else {
+      const list = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      cfg.blockedModels = [...new Set(list)];
+    }
+    writeConfig(cfg);
+    io.stdout.write(`Saved blockedModels = ${JSON.stringify(cfg.blockedModels || [])} (${getConfigPath()})\n`);
+    return 0;
+  }
+  if (subcmd === 'set-thinking') {
+    const level = String(args[0] || '').trim().toLowerCase();
+    if (!['low', 'medium', 'high', 'xhigh', 'max', 'none', 'off'].includes(level)) {
+      throw new BridgeError('Usage: vsc config set-thinking low|medium|high|xhigh|max|off', { code: 'INVALID_ARGS' });
+    }
+    if (level === 'off') delete cfg.defaultThinking;
+    else cfg.defaultThinking = level;
+    writeConfig(cfg);
+    io.stdout.write(`Saved defaultThinking = ${cfg.defaultThinking || '(model default)'} (${getConfigPath()})\n`);
+    return 0;
+  }
+  if (subcmd === 'set-push-script') {
+    const scriptPath = String(args[0] || '').trim();
+    if (!scriptPath) {
+      throw new BridgeError('Usage: vsc config set-push-script <path|auto|off>', { code: 'INVALID_ARGS' });
+    }
+    if (scriptPath.toLowerCase() === 'auto') {
+      delete cfg.pushScript;
+    } else if (scriptPath.toLowerCase() === 'off') {
+      cfg.pushScript = 'off';
+    } else {
+      cfg.pushScript = path.resolve(scriptPath);
+    }
+    writeConfig(cfg);
+    io.stdout.write(`Saved pushScript = ${cfg.pushScript || '(auto)'} (${getConfigPath()})\n`);
+    return 0;
+  }
+  if (subcmd === 'set-runs-dir') {
+    const runsDir = String(args[0] || '').trim();
+    if (!runsDir) {
+      throw new BridgeError('Usage: vsc config set-runs-dir <path|auto|off>', { code: 'INVALID_ARGS' });
+    }
+    if (runsDir.toLowerCase() === 'auto') {
+      delete cfg.delegatedRunsDir;
+    } else if (runsDir.toLowerCase() === 'off') {
+      cfg.delegatedRunsDir = 'off';
+    } else {
+      cfg.delegatedRunsDir = path.resolve(runsDir);
+    }
+    writeConfig(cfg);
+    io.stdout.write(`Saved delegatedRunsDir = ${cfg.delegatedRunsDir || '(auto)'} (${getConfigPath()})\n`);
+    return 0;
+  }
+  throw new BridgeError(
+    `Unknown config subcommand "${subcmd}". Use: show, set-model <id>, set-blocked-models <list|off>, set-thinking <level|off>, set-push-script <path|auto|off>, set-runs-dir <path|auto|off>, path.`,
+    {
+      code: 'INVALID_ARGS',
+    },
+  );
+}

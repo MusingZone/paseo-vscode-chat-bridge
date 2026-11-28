@@ -1,0 +1,12 @@
+node_modules/
+tests/.compiled/
+dist/
+coverage/
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+# Local private development notes & denylist (never committed)
+JOURNAL.md
+HANDOFF.md
+.privacy-denylist
