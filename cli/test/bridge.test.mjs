@@ -32,6 +32,8 @@ import {
   INPUT_RESPONSE_SOURCE_META_KEY,
   isStatusActive,
   NO_RUNNING_HOST_MESSAGE,
+  normalizeDirKey,
+  pathBasenameCrossPlatform,
   PERMISSION_DECISION_SOURCE_META_KEY,
   PipeWebSocket,
   redactEndpoint,
@@ -75,6 +77,7 @@ import {
   displayWidth,
   extractAgyRunIdsFromText,
   extractTurnUsage,
+  folderLabelForSession,
   formatRelativeTime,
   formatSessionDetail,
   formatSessionList,
@@ -283,14 +286,26 @@ test('classifyStatus handles Idle, InProgress, InputNeeded, Error, IsRead, IsArc
 
 // ─── 3. URI conversion with spaces & Chinese characters ─────────────────────
 
-test('fsPathToVscodeUri and vscodeUriToFsPath roundtrip spaces and Chinese characters', () => {
-  if (process.platform === 'win32') {
-    const original = 'D:\\Projects\\demo\\vsc-bridge-test\\测试 folder 2';
-    const uri = fsPathToVscodeUri(original);
-    assert.equal(uri, 'file:///d%3A/Projects/demo/vsc-bridge-test/%E6%B5%8B%E8%AF%95%20folder%202');
-    const back = vscodeUriToFsPath(uri);
-    assert.equal(back, original);
-  }
+test('fsPathToVscodeUri and vscodeUriToFsPath roundtrip spaces and Chinese characters across Windows and POSIX paths', () => {
+  // Windows drive path works on all host OSes (win32, darwin, linux)
+  const winOriginal = 'D:\\Projects\\demo\\vsc-bridge-test\\测试 folder 2';
+  const winUri = fsPathToVscodeUri(winOriginal);
+  assert.equal(winUri, 'file:///d%3A/Projects/demo/vsc-bridge-test/%E6%B5%8B%E8%AF%95%20folder%202');
+  assert.equal(vscodeUriToFsPath(winUri), winOriginal);
+
+  // UNC path roundtrips cleanly on all host OSes
+  const uncOriginal = '\\\\fileserver\\share\\vsc-bridge-test\\测试 folder 2';
+  const uncUri = fsPathToVscodeUri(uncOriginal);
+  assert.equal(uncUri, 'file://fileserver/share/vsc-bridge-test/%E6%B5%8B%E8%AF%95%20folder%202');
+  assert.equal(vscodeUriToFsPath(uncUri), uncOriginal);
+
+  // Native host filesystem path roundtrips cleanly on the current OS
+  const nativeOriginal = path.join(os.tmpdir(), 'vsc-bridge-test', '测试 folder 2');
+  assert.equal(vscodeUriToFsPath(fsPathToVscodeUri(nativeOriginal)), nativeOriginal);
+
+  // Explicit POSIX file:// URI decodes cleanly on all host OSes
+  const posixUri = 'file:///workspace/demo/vsc-bridge-test/%E6%B5%8B%E8%AF%95%20folder%202';
+  assert.equal(vscodeUriToFsPath(posixUri), '/workspace/demo/vsc-bridge-test/测试 folder 2');
 });
 
 // ─── 4. Model policy tests (configurable blockedModels, default empty) ──────
@@ -3138,5 +3153,48 @@ test('applyHermeticEnv scrubs all ambient VSC_*, delegated, and push environment
   } finally {
     if (prevLauncher === undefined) delete process.env.VSC_DELEGATED_LAUNCHER;
     else process.env.VSC_DELEGATED_LAUNCHER = prevLauncher;
+  }
+});
+
+test('cross-platform folder labels, normalizeDirKey, and platform push-helper discovery work across Windows and POSIX', () => {
+  assert.equal(
+    folderLabelForSession({ workingDirectories: ['file:///d%3A/Projects/demo/paseo-vscode-bridge'] }),
+    'paseo-vscode-bridge',
+  );
+  assert.equal(
+    folderLabelForSession({ workingDirectories: ['file:///workspace/demo/paseo-vscode-bridge'] }),
+    'paseo-vscode-bridge',
+  );
+  assert.equal(pathBasenameCrossPlatform('C:\\w\\beta\\'), 'beta');
+  assert.equal(pathBasenameCrossPlatform('/workspace/w/beta/'), 'beta');
+  assert.equal(normalizeDirKey('C:\\Work\\Beta\\'), normalizeDirKey('file:///c%3A/work/beta'));
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-push-plat-'));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevPush = process.env.VSC_PUSH_SCRIPT;
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  process.env.VSC_BRIDGE_STATE_DIR = tmpState;
+  delete process.env.VSC_PUSH_SCRIPT;
+
+  try {
+    const shHelper = path.join(tmpState, 'push-helper.sh');
+    fs.writeFileSync(shHelper, '#!/bin/sh\necho pushed\n', 'utf8');
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    assert.equal(locatePushHelper(), shHelper);
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    assert.equal(locatePushHelper(), shHelper);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    assert.equal(locatePushHelper(), null);
+
+    const cmdHelper = path.join(tmpState, 'push-helper.cmd');
+    fs.writeFileSync(cmdHelper, '@echo pushed\r\n', 'utf8');
+    assert.equal(locatePushHelper(), cmdHelper);
+  } finally {
+    if (origPlatformDesc) Object.defineProperty(process, 'platform', origPlatformDesc);
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevPush === undefined) delete process.env.VSC_PUSH_SCRIPT;
+    else process.env.VSC_PUSH_SCRIPT = prevPush;
+    fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });

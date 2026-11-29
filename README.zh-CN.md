@@ -22,7 +22,7 @@
 ## 快速开始
 
 1. **安装并配对 Paseo**：在电脑和手机上安装 [Paseo](https://paseo.sh)（**≥ 0.17.4**，已在 **0.17.4** 与 **0.18.1** 上实测；手机端推荐 **0.18.0+** 以支持点击推送直达对话）并完成配对，开启插件开关（Paseo → **Settings → Plugins → Enable plugins**，或在 `~/.paseo/config.json` 中设置 `"pluginsEnabled": true`）。
-2. **保持电脑上 VS Code 打开**：打开桌面版 VS Code（**≥ 1.144**，已在 **1.147** 上实测；1.144 起内置 AHP v1.0 与 `code agent` 命令）并登录 GitHub Copilot。默认安装无需开启额外 VS Code 设置——在对话 Harness 选择器中保持默认的 **Copilot** 即可（仅在使用自定义 BYOK 模型端点时需开启 `"chat.agentHost.byokModels.enabled": true`），可在电脑终端运行 `code agent ps` 验证本地 Agent Host 已就绪（若使用独立 `vsc` 命令行，还需 Node.js **≥ 22.15**）。
+2. **保持电脑上 VS Code 打开**：在 **Windows、macOS 或 Linux** 电脑上打开桌面版 VS Code（**≥ 1.144**，已在 **1.147** 上实测；1.144 起内置 AHP v1.0 与 `code agent` 命令）并登录 GitHub Copilot。默认安装无需开启额外 VS Code 设置——在对话 Harness 选择器中保持默认的 **Copilot** 即可（仅在使用自定义 BYOK 模型端点时需开启 `"chat.agentHost.byokModels.enabled": true`），可在电脑终端运行 `code agent ps` 验证本地 Agent Host 已就绪（若使用独立 `vsc` 命令行，还需 Node.js **≥ 22.15**）。
 3. **安装插件**：
    ```bash
    paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
@@ -112,7 +112,7 @@ paseo plugin ls
 
 #### 1. 手机推送（`pushScript`）
 
-若希望在对话卡住、等待确认或运行 `vsc wait --push` 时收到不含正文的手机推送，可通过 `vsc config set-push-script <路径>` 配置一个 `.mjs`/`.js`（由 Node.js 执行）、`.py`（由 Python 执行）或可执行脚本。手机端使用 **Paseo 0.18+** 时，点击推送可直接跳进对应对话。
+若希望在对话卡住、等待确认或运行 `vsc wait --push` 时收到不含正文的手机推送，可通过 `vsc config set-push-script <路径>` 配置一个 `.mjs`/`.js`（由 Node.js 执行）、`.py`（由 Python 执行）、`.sh`/`.cmd` 或可执行脚本。手机端使用 **Paseo 0.18+** 时，点击推送可直接跳进对应对话。
 
 - **调用约定**：`helper [--prefix P] [--cwd DIR] [--show-file PATH] [--data-json JSON] [--fallback-terminal] -- "<标题> — <状态>"`
 - **返回约定**：发送成功时在标准输出最后一行输出 `pushed` 并以退出码 `0` 结束（离线入队可输出 `queued`）。

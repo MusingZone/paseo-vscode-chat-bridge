@@ -22,7 +22,7 @@
 ## Quick start
 
 1. **Install and pair Paseo:** Install [Paseo](https://paseo.sh) (**≥ 0.17.4**, tested on **0.17.4** and **0.18.1**; **0.18.0+** recommended on mobile for tap-to-open chat pushes) on your PC and phone, pair them, and enable plugins (**Settings → Plugins → Enable plugins**, or `"pluginsEnabled": true` in `~/.paseo/config.json`).
-2. **Keep desktop VS Code open:** Open desktop VS Code (**≥ 1.144**, tested on **1.147**; AHP v1.0 and `code agent` shipped in 1.144) with GitHub Copilot signed in. No extra VS Code setting is needed on default installs—just keep the default **Copilot** harness selected in the chat harness picker (enable `"chat.agentHost.byokModels.enabled": true` only if you use custom BYOK model endpoints), and run `code agent ps` on your PC to verify the Agent Host is active (Node.js **≥ 22.15** is also needed for the standalone `vsc` CLI).
+2. **Keep desktop VS Code open:** Open desktop VS Code on **Windows, macOS, or Linux** (**≥ 1.144**, tested on **1.147**; AHP v1.0 and `code agent` shipped in 1.144) with GitHub Copilot signed in. No extra VS Code setting is needed on default installs—just keep the default **Copilot** harness selected in the chat harness picker (enable `"chat.agentHost.byokModels.enabled": true` only if you use custom BYOK model endpoints), and run `code agent ps` on your PC to verify the Agent Host is active (Node.js **≥ 22.15** is also needed for the standalone `vsc` CLI).
 3. **Install the plugin:**
    ```bash
    paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
@@ -112,7 +112,7 @@ Neither integration is required—the plugin and `vsc` CLI work out of the box w
 
 #### 1. Phone push (`pushScript`)
 
-To receive status-only mobile push notifications on stall/input events or `vsc wait --push`, point `vsc config set-push-script <path>` at a small `.mjs`/`.js` (run with Node.js), `.py` (run with Python), or executable helper. When Paseo **0.18+** is installed on your phone, tapping the notification jumps straight into that VS Code chat.
+To receive status-only mobile push notifications on stall/input events or `vsc wait --push`, point `vsc config set-push-script <path>` at a small `.mjs`/`.js` (run with Node.js), `.py` (run with Python), `.sh`/`.cmd`, or executable helper. When Paseo **0.18+** is installed on your phone, tapping the notification jumps straight into that VS Code chat.
 
 - **Invocation contract:** `helper [--prefix P] [--cwd DIR] [--show-file PATH] [--data-json JSON] [--fallback-terminal] -- "<title> — <status>"`
 - **Expected stdout:** Print `pushed` on the last line and exit `0` when delivered (or `queued` if buffered offline).

@@ -4,8 +4,7 @@
  * uses colour only on a TTY when NO_COLOR is unset.
  */
 
-import path from 'node:path';
-import { classifyStatus, vscodeUriToFsPath } from './protocol.mjs';
+import { classifyStatus, pathBasenameCrossPlatform, vscodeUriToFsPath } from './protocol.mjs';
 import {
   extractAgyRunIdsFromText,
   extractAgyRunIdsFromValue,
@@ -216,8 +215,8 @@ export function folderLabelForSession(session) {
   if (session?._meta?.workspaceless) return '';
   const wds = session?.workingDirectories;
   if (!Array.isArray(wds) || wds.length === 0) return '';
-  const clean = vscodeUriToFsPath(wds[0]).replace(/[\\/]+$/, '');
-  return path.basename(clean) || clean;
+  const fsPath = vscodeUriToFsPath(wds[0]);
+  return pathBasenameCrossPlatform(fsPath) || fsPath;
 }
 
 export function fullFolderForSession(session) {

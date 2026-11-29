@@ -954,8 +954,10 @@ function isDirectChildDir(parent: string | null | undefined, child: string | nul
   if (!parent || !child) return false;
   const np = normalizeDirKey(parent).replace(/\\/g, "/");
   const nc = normalizeDirKey(child).replace(/\\/g, "/");
-  if (!np || !nc || !nc.startsWith(np + "/")) return false;
-  const rest = nc.slice(np.length + 1);
+  if (!np || !nc) return false;
+  const prefix = np === "/" ? "/" : `${np}/`;
+  if (!nc.startsWith(prefix)) return false;
+  const rest = nc.slice(prefix.length);
   return Boolean(rest && !rest.includes("/"));
 }
 

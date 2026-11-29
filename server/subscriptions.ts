@@ -1807,6 +1807,7 @@ export async function handleChatWatch(
       let subscribedChatUri: string | null = null;
       let deltaTimer: ReturnType<typeof setTimeout> | null = null;
       let resyncTimer: ReturnType<typeof setTimeout> | null = null;
+      let resyncNeeded = false;
       let healthTickTimer: ReturnType<typeof setInterval> | null = null;
       let inputRetryTimer: ReturnType<typeof setTimeout> | null = null;
       let attemptClosed = false;
@@ -1832,6 +1833,7 @@ export async function handleChatWatch(
           clearTimeout(resyncTimer);
           resyncTimer = null;
         }
+        resyncNeeded = false;
         if (healthTickTimer) {
           clearInterval(healthTickTimer);
           healthTickTimer = null;
@@ -2053,16 +2055,26 @@ export async function handleChatWatch(
         };
 
         const scheduleAuthoritativeResync = () => {
-          if (resyncTimer || attemptClosed || signal.aborted) return;
+          if (attemptClosed || signal.aborted || !resyncNeeded) return;
+          if (resyncTimer) {
+            clearTimeout(resyncTimer);
+            resyncTimer = null;
+          }
           resyncTimer = setTimeout(() => {
             resyncTimer = null;
-            if (attemptClosed || signal.aborted) return;
+            if (attemptClosed || signal.aborted || !resyncNeeded) return;
             const startedSeq = liveMutationSeq;
+            resyncNeeded = false;
             const prevChatUri = subscribedChatUri;
             void buildDetailSnapshotOnClient(client, input.sessionUri, liveDetail.chatUri, input.maxTurns)
               .then((fresh) => {
                 if (attemptClosed || signal.aborted) return;
-                if (liveMutationSeq !== startedSeq) return;
+                if (liveMutationSeq !== startedSeq) {
+                  if (resyncNeeded) {
+                    scheduleAuthoritativeResync();
+                  }
+                  return;
+                }
                 const keepActivity =
                   fresh.detail.statusKey === "running" || fresh.detail.statusKey === "input"
                     ? (fresh.detail.activity ?? liveDetail.activity)
@@ -2078,6 +2090,7 @@ export async function handleChatWatch(
                 // Keep existing live state if resync races with close
               });
           }, 180);
+          resyncTimer.unref?.();
         };
 
         handleLiveEnvelope = (env: AhpActionEnvelope) => {
@@ -2095,6 +2108,9 @@ export async function handleChatWatch(
             scheduleDeltaEmit();
           }
           if (outcome.needsResync) {
+            resyncNeeded = true;
+          }
+          if (resyncNeeded) {
             scheduleAuthoritativeResync();
           }
         };

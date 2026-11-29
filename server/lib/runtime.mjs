@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { BridgeError, NO_RUNNING_HOST_MESSAGE } from './protocol.mjs';
+import { BridgeError, NO_RUNNING_HOST_MESSAGE, pathBasenameCrossPlatform } from './protocol.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,11 +21,12 @@ export function getStateDir() {
     return process.env.VSC_BRIDGE_STATE_DIR;
   }
   if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(base, 'vscode-chat-bridge');
+    const base = process.env.LOCALAPPDATA || path.win32.join(os.homedir(), 'AppData', 'Local');
+    return path.win32.join(base, 'vscode-chat-bridge');
   }
-  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
-  return path.join(base, 'vscode-chat-bridge');
+  const home = process.env.HOME || os.homedir();
+  const base = process.env.XDG_STATE_HOME || path.posix.join(home, '.local', 'state');
+  return path.posix.join(base, 'vscode-chat-bridge');
 }
 
 export function getConfigPath() {
@@ -321,18 +322,26 @@ export function spawnSilent(binPath, args, { env } = {}) {
 
 // ─── Runtime binary location (never hardcode user paths) ────────────────────
 
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findInPath(names) {
   const pathEnv = process.env.PATH || process.env.Path || '';
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const name of names) {
       const candidate = path.join(dir, name);
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {
-        // skip unreadable PATH entries
+      if (isExecutableFile(candidate)) {
+        return candidate;
       }
     }
   }
@@ -348,16 +357,27 @@ export function locateCodeCli() {
 
   if (process.platform === 'win32') {
     const candidates = [
-      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft VS Code', 'bin', 'code.cmd'),
-      process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft VS Code', 'bin', 'code.cmd'),
-      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
+      process.env.ProgramFiles && path.win32.join(process.env.ProgramFiles, 'Microsoft VS Code', 'bin', 'code.cmd'),
+      process.env['ProgramFiles(x86)'] && path.win32.join(process.env['ProgramFiles(x86)'], 'Microsoft VS Code', 'bin', 'code.cmd'),
+      process.env.LOCALAPPDATA && path.win32.join(process.env.LOCALAPPDATA, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
     ].filter(Boolean);
     for (const c of candidates) {
       if (fs.existsSync(c)) return c;
     }
   } else if (process.platform === 'darwin') {
-    const mac = '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code';
-    if (fs.existsSync(mac)) return mac;
+    const home = process.env.HOME || os.homedir();
+    const candidates = [
+      '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code',
+      home && path.posix.join(home, 'Applications', 'Visual Studio Code.app', 'Contents', 'Resources', 'app', 'bin', 'code'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (isExecutableFile(c)) return c;
+    }
+  } else {
+    const candidates = ['/usr/share/code/bin/code', '/snap/bin/code'];
+    for (const c of candidates) {
+      if (isExecutableFile(c)) return c;
+    }
   }
   return null;
 }
@@ -371,11 +391,21 @@ export function locatePaseoCli() {
 
   if (process.platform === 'win32') {
     const candidates = [
-      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Paseo', 'resources', 'bin', 'paseo.cmd'),
-      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Paseo', 'resources', 'bin', 'paseo.cmd'),
+      process.env.ProgramFiles && path.win32.join(process.env.ProgramFiles, 'Paseo', 'resources', 'bin', 'paseo.cmd'),
+      process.env.LOCALAPPDATA && path.win32.join(process.env.LOCALAPPDATA, 'Programs', 'Paseo', 'resources', 'bin', 'paseo.cmd'),
     ].filter(Boolean);
     for (const c of candidates) {
       if (fs.existsSync(c)) return c;
+    }
+  } else {
+    const home = process.env.HOME || os.homedir();
+    const candidates = [
+      home && path.posix.join(home, '.paseo', 'bin', 'paseo'),
+      '/opt/homebrew/bin/paseo',
+      '/usr/local/bin/paseo',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (isExecutableFile(c)) return c;
     }
   }
   return null;
@@ -412,13 +442,13 @@ export function getDelegatedLaunchers(cfg = readConfig()) {
     if (!raw || raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none') return [];
     return raw
       .split(',')
-      .map((s) => path.basename(s.trim()))
+      .map((s) => pathBasenameCrossPlatform(s.trim()))
       .filter(Boolean);
   }
   if (Array.isArray(cfg?.delegatedLauncher)) {
     return cfg.delegatedLauncher
       .filter((s) => typeof s === 'string')
-      .map((s) => path.basename(s.trim()))
+      .map((s) => pathBasenameCrossPlatform(s.trim()))
       .filter(Boolean);
   }
   if (typeof cfg?.delegatedLauncher === 'string') {
@@ -426,7 +456,7 @@ export function getDelegatedLaunchers(cfg = readConfig()) {
     if (!raw || raw.toLowerCase() === 'off' || raw.toLowerCase() === 'none') return [];
     return raw
       .split(',')
-      .map((s) => path.basename(s.trim()))
+      .map((s) => pathBasenameCrossPlatform(s.trim()))
       .filter(Boolean);
   }
   return [];
@@ -449,11 +479,12 @@ export function getDelegatedRunsDir(cfg = readConfig()) {
     if (raw.toLowerCase() !== 'auto') return path.resolve(raw);
   }
   if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(localAppData, 'agy-run', 'runs');
+    const localAppData = process.env.LOCALAPPDATA || path.win32.join(os.homedir(), 'AppData', 'Local');
+    return path.win32.join(localAppData, 'agy-run', 'runs');
   }
-  const stateBase = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
-  return path.join(stateBase, 'agy-run', 'runs');
+  const home = process.env.HOME || os.homedir();
+  const stateBase = process.env.XDG_STATE_HOME || path.posix.join(home, '.local', 'state');
+  return path.posix.join(stateBase, 'agy-run', 'runs');
 }
 
 export function locatePushHelper() {
@@ -475,6 +506,9 @@ export function locatePushHelper() {
     path.join(stateDir, 'push-helper.mjs'),
     path.join(stateDir, 'push-helper.js'),
     path.join(stateDir, 'push-helper.py'),
+    ...(process.platform === 'win32'
+      ? [path.join(stateDir, 'push-helper.cmd'), path.join(stateDir, 'push-helper.bat')]
+      : [path.join(stateDir, 'push-helper.sh')]),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -933,15 +967,22 @@ export async function sendPhonePush({
   const ext = path.extname(pushScript).toLowerCase();
   const isNodeHelper = ext === '.mjs' || ext === '.js' || ext === '.cjs';
   const isPythonHelper = ext === '.py';
+  const isPosixShellHelper = process.platform !== 'win32' && ext === '.sh';
   let runnerBin = pushScript;
+  let needsScriptArg = false;
   if (isNodeHelper) {
     runnerBin = process.execPath;
+    needsScriptArg = true;
   } else if (isPythonHelper) {
     const python = locatePython();
     if (!python) {
       return { ok: false, status: 'skipped:python not found', delivery: 'skipped', message };
     }
     runnerBin = python;
+    needsScriptArg = true;
+  } else if (isPosixShellHelper && !isExecutableFile(pushScript)) {
+    runnerBin = findInPath(['bash', 'sh']) || '/bin/sh';
+    needsScriptArg = true;
   }
   const guidePath = writePushTerminalGuideFile(guideText);
   const fullArgs = buildPushHelperArgs({
@@ -953,7 +994,7 @@ export async function sendPhonePush({
     fallbackTerminal: true,
     message,
   });
-  const invokeArgs = isNodeHelper || isPythonHelper ? fullArgs : fullArgs.slice(1);
+  const invokeArgs = needsScriptArg ? fullArgs : fullArgs.slice(1);
   try {
     const { stdout } = await runSilent(runnerBin, invokeArgs, {
       timeoutMs: 45000,

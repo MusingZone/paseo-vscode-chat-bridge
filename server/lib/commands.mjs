@@ -26,6 +26,7 @@ import {
   isModelEligible,
   isStatusActive,
   normalizeDirKey,
+  pathBasenameCrossPlatform,
   requireEndpoint,
   ROOT_CHANNEL,
   SessionStatus,
@@ -158,7 +159,7 @@ function filterSessions(sessions, { active = false, cwd } = {}) {
       const wds = s.workingDirectories || [];
       return wds.some((wd) => {
         if (hasSep) return normalizeDirKey(wd) === targetNorm;
-        const base = path.basename(vscodeUriToFsPath(wd).replace(/[\\/]+$/, '')).toLowerCase();
+        const base = pathBasenameCrossPlatform(vscodeUriToFsPath(wd)).toLowerCase();
         return base === targetNorm || base.includes(targetNorm);
       });
     });
@@ -2044,7 +2045,7 @@ export async function fetchKnownFolders(opts = {}) {
         const key = normalizeDirKey(fsPath);
         if (!seen.has(key)) {
           seen.set(key, {
-            name: path.basename(fsPath.replace(/[\\/]+$/, '')) || fsPath,
+            name: pathBasenameCrossPlatform(fsPath) || fsPath,
             path: fsPath,
             lastModified: s.modifiedAt,
             sessionCount: 1,

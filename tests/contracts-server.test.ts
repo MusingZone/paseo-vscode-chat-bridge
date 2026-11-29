@@ -5,10 +5,22 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ActionType, BridgeError, DEFAULT_MODEL_ID, ROOT_CHANNEL, SessionStatus } from "#bridge/protocol";
+import {
+  ActionType,
+  BridgeError,
+  DEFAULT_MODEL_ID,
+  defaultUserDataDir,
+  normalizeDirKey,
+  pathBasenameCrossPlatform,
+  ROOT_CHANNEL,
+  SessionStatus,
+} from "#bridge/protocol";
 import { normalizeAhpTurn } from "#bridge/format";
 import {
   getChatDraftsPath,
+  getDelegatedLaunchers,
+  getDelegatedRunsDir,
+  getStateDir,
   locatePushHelper,
   readConfig,
   sanitizeSessionUriParam as runtimeSanitizeSessionUriParam,
@@ -38,6 +50,7 @@ import {
   handleSaveChatDraft,
   handleSaveComposeDraft,
   handleSendFollowUp,
+  mapSessionDetail,
   runOneShotWatchdogCheck,
 } from "../server/bridge-handlers";
 import {
@@ -3766,6 +3779,51 @@ test("handleChatWatch retries failed input-needed push on static session with fa
     },
   ];
   const activeApiRef: { current: { sendText: (t: string) => void } | null } = { current: null };
+  const emitChatInputRequested = (reqId: string, message: string) => {
+    const reqObj = { id: reqId, questions: [{ id: "q1", kind: "text", message }] };
+    initialStatus = SessionStatus.InputNeeded;
+    initialInputNeeded = [
+      ...initialInputNeeded.filter((x) => (x.request as { id?: string } | undefined)?.id !== reqId),
+      {
+        id: `chatInput:ahp-chat:/inretry-c1:${reqId}`,
+        kind: "chatInput",
+        chat: "ahp-chat:/inretry-c1",
+        request: reqObj,
+      },
+    ];
+    activeApiRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: "ahp-chat:/inretry-c1",
+          action: {
+            type: ActionType.ChatInputRequested,
+            turnId: "t-in-1",
+            request: reqObj,
+          },
+        },
+      }),
+    );
+  };
+  const emitChatInputCompleted = (reqId: string) => {
+    initialInputNeeded = initialInputNeeded.filter(
+      (x) => (x.request as { id?: string } | undefined)?.id !== reqId,
+    );
+    if (initialInputNeeded.length === 0) {
+      initialStatus = SessionStatus.InProgress;
+    }
+    activeApiRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: "ahp-chat:/inretry-c1",
+          action: { type: ActionType.ChatInputCompleted, requestId: reqId },
+        },
+      }),
+    );
+  };
 
   const server = createMockAhpServer(token, (api) => {
     activeApiRef.current = api;
@@ -3888,20 +3946,7 @@ test("handleChatWatch retries failed input-needed push on static session with fa
       assert.equal(pushCalls, 0);
 
       // Host transitions session to waiting-for-input, then stays completely static!
-      activeApiRef.current?.sendText(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "action",
-          params: {
-            channel: "ahp-chat:/inretry-c1",
-            action: {
-              type: ActionType.ChatInputRequested,
-              turnId: "t-in-1",
-              request: { id: "req-retry-1", questions: [{ id: "q1", kind: "text", message: "confirm?" }] },
-            },
-          },
-        }),
-      );
+      emitChatInputRequested("req-retry-1", "confirm?");
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(pushCalls, 1, "first input push attempt fires on live transition");
       assert.equal(timers.size, 1, "failed input push must schedule bounded retry timer on static session");
@@ -3913,35 +3958,13 @@ test("handleChatWatch retries failed input-needed push on static session with fa
 
       // 3. New input arrives -> attempt 1 fails -> input resolves before retry -> timer cancelled!
       pushBehavior = [{ ok: false, status: "failed:transient" }];
-      activeApiRef.current?.sendText(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "action",
-          params: {
-            channel: "ahp-chat:/inretry-c1",
-            action: {
-              type: ActionType.ChatInputRequested,
-              turnId: "t-in-1",
-              request: { id: "req-resolve-2", questions: [{ id: "q1", kind: "text", message: "second?" }] },
-            },
-          },
-        }),
-      );
+      emitChatInputRequested("req-resolve-2", "second?");
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(pushCalls, 3);
       assert.equal(timers.size, 1);
 
       // Resolve input before retry fires
-      activeApiRef.current?.sendText(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "action",
-          params: {
-            channel: "ahp-chat:/inretry-c1",
-            action: { type: ActionType.ChatInputCompleted, requestId: "req-resolve-2" },
-          },
-        }),
-      );
+      emitChatInputCompleted("req-resolve-2");
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(timers.size, 0, "resolving input must cancel pending retry timer");
 
@@ -3951,20 +3974,7 @@ test("handleChatWatch retries failed input-needed push on static session with fa
         { ok: false, status: "failed:2" },
         { ok: false, status: "failed:3" },
       ];
-      activeApiRef.current?.sendText(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "action",
-          params: {
-            channel: "ahp-chat:/inretry-c1",
-            action: {
-              type: ActionType.ChatInputRequested,
-              turnId: "t-in-1",
-              request: { id: "req-exhaust-3", questions: [{ id: "q1", kind: "text", message: "third?" }] },
-            },
-          },
-        }),
-      );
+      emitChatInputRequested("req-exhaust-3", "third?");
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(pushCalls, 4);
       assert.equal(timers.size, 1);
@@ -3975,24 +3985,15 @@ test("handleChatWatch retries failed input-needed push on static session with fa
       assert.equal(pushCalls, 6);
       assert.equal(timers.size, 0, "must stop scheduling after bounded retry exhaustion");
 
-      // 5. Abort/disposal cancels an active retry timer cleanly
+      // 5. Abort/disposal cancels an active retry timer cleanly (both before and after 180ms resync settles)
       pushBehavior = [{ ok: false, status: "failed:abort-case" }];
-      activeApiRef.current?.sendText(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          method: "action",
-          params: {
-            channel: "ahp-chat:/inretry-c1",
-            action: {
-              type: ActionType.ChatInputRequested,
-              turnId: "t-in-1",
-              request: { id: "req-abort-4", questions: [{ id: "q1", kind: "text", message: "fourth?" }] },
-            },
-          },
-        }),
-      );
+      emitChatInputRequested("req-abort-4", "fourth?");
       await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pushCalls, 7);
       assert.equal(timers.size, 1);
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(pushCalls, 7, "authoritative resync must not duplicate input push");
+      assert.equal(timers.size, 1, "authoritative resync must preserve pending input retry timer");
     } finally {
       abortLive.abort();
       await pLive.catch(() => {});
@@ -8775,7 +8776,7 @@ test("Round-2 Acceptance High 2 regression: weak directory match never masks gen
       statusKey: "running",
       statusLabel: "running",
       folder,
-      folderName: path.basename(folder),
+      folderName: pathBasenameCrossPlatform(folder),
       workspaceless: false,
       model: "claude-opus-4.6",
       createdAt: new Date(tNow - 60 * 60_000).toISOString(),
@@ -10129,7 +10130,7 @@ test("Decision Matrix table-driven coverage: Candidate Source x Session State x 
         statusKey: isInput ? "input" : isError ? "error" : isIdle ? "idle" : "running",
         statusLabel: isInput ? "input" : isError ? "error" : isIdle ? "idle" : "running",
         folder: isScratch ? "(workspaceless)" : folder,
-        folderName: isScratch ? null : path.basename(folder),
+        folderName: isScratch ? null : pathBasenameCrossPlatform(folder),
         workspaceless: isScratch,
         model: "gpt-4.1",
         createdAt: new Date(tNow - 30 * 60_000).toISOString(),
@@ -10260,4 +10261,325 @@ test("sanitizePushStatus python_missing ordering, neutral backgroundWork label c
   assert.equal(isPolicyBlockedModelId("auto-router", ["^auto"]), true);
   assert.equal(isPolicyBlockedModelId("claude-auto-coder", ["^auto"], "Claude Auto Coder"), false);
   assert.equal(isPolicyBlockedModelId("gpt-4.1", ["^auto"], "Auto Router"), true);
+});
+
+test("cross-platform path helpers and simulated win32/darwin/linux state & user-data resolution work consistently", () => {
+  // 1. pathBasenameCrossPlatform handles both Windows backslashes and POSIX forward slashes on any host OS
+  assert.equal(pathBasenameCrossPlatform("D:\\Projects\\demo\\paseo-vscode-bridge"), "paseo-vscode-bridge");
+  assert.equal(pathBasenameCrossPlatform("C:\\w\\beta\\"), "beta");
+  assert.equal(pathBasenameCrossPlatform("\\\\fileserver\\share\\repo-name\\"), "repo-name");
+  assert.equal(pathBasenameCrossPlatform("/workspace/demo/paseo-vscode-bridge/"), "paseo-vscode-bridge");
+  assert.equal(pathBasenameCrossPlatform("C:\\"), "C:\\");
+  assert.equal(pathBasenameCrossPlatform("/"), "/");
+  assert.equal(pathBasenameCrossPlatform(""), "");
+
+  // 2. mapSessionDetail computes folderName accurately for both Windows and POSIX paths
+  const baseRaw = {
+    resource: "ahp-session:/11111111-0000-0000-0000-000000000001",
+    defaultChat: null,
+    chatUri: null,
+    title: "Cross-Platform Folder Detail",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    statusLabel: "idle",
+    workspaceless: false,
+    model: "claude-sonnet-4.5",
+    modifiedAt: "2026-11-29T00:00:00Z",
+    createdAt: "2026-11-29T00:00:00Z",
+    chats: [],
+    activeClients: [],
+    inputNeeded: [],
+    pendingMessages: [],
+    backgroundWork: [],
+    turns: [],
+    totalTurns: 0,
+    turnOffset: 0,
+    source: "ahp",
+  };
+  assert.equal(mapSessionDetail({ ...baseRaw, folder: "D:\\Projects\\demo\\win-repo\\" }).folderName, "win-repo");
+  assert.equal(mapSessionDetail({ ...baseRaw, folder: "/workspace/demo/posix-repo/" }).folderName, "posix-repo");
+
+  // 3. Simulated process.platform resolution for defaultUserDataDir, getStateDir, getDelegatedRunsDir, and getDelegatedLaunchers
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, "platform");
+  const prevStateEnv = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevUserDataEnv = process.env.VSC_BRIDGE_USER_DATA_DIR;
+  const prevRunsEnv = process.env.VSC_DELEGATED_RUNS_DIR;
+  const prevAgyEnv = process.env.AGY_RUN_STATE_DIR;
+  const prevLauncherEnv = process.env.VSC_DELEGATED_LAUNCHER;
+  const prevHome = process.env.HOME;
+  const prevXdgConfig = process.env.XDG_CONFIG_HOME;
+  const prevXdgState = process.env.XDG_STATE_HOME;
+  const prevAppData = process.env.APPDATA;
+  const prevLocalAppData = process.env.LOCALAPPDATA;
+
+  try {
+    delete process.env.VSC_BRIDGE_STATE_DIR;
+    delete process.env.VSC_BRIDGE_USER_DATA_DIR;
+    delete process.env.VSC_DELEGATED_RUNS_DIR;
+    delete process.env.AGY_RUN_STATE_DIR;
+    delete process.env.XDG_CONFIG_HOME;
+    delete process.env.XDG_STATE_HOME;
+    process.env.HOME = "/workspace/mock-home";
+    process.env.APPDATA = "C:\\MockAppData\\Roaming";
+    process.env.LOCALAPPDATA = "C:\\MockAppData\\Local";
+    process.env.VSC_DELEGATED_LAUNCHER = "C:\\tools\\win-runner.py,/opt/bin/posix-runner.sh";
+
+    for (const simulated of ["linux", "darwin", "win32"] as const) {
+      Object.defineProperty(process, "platform", { value: simulated, configurable: true });
+      assert.deepEqual(getDelegatedLaunchers({}), ["win-runner.py", "posix-runner.sh"]);
+      assert.equal(normalizeDirKey("C:\\Work\\Alpha\\"), "c:/work/alpha");
+      assert.equal(normalizeDirKey("file:///c%3A/work/alpha"), "c:/work/alpha");
+
+      if (simulated === "linux") {
+        assert.equal(defaultUserDataDir(), "/workspace/mock-home/.config/Code");
+        assert.equal(getStateDir(), "/workspace/mock-home/.local/state/vscode-chat-bridge");
+        assert.equal(getDelegatedRunsDir({}), "/workspace/mock-home/.local/state/agy-run/runs");
+        assert.notEqual(normalizeDirKey("/workspace/CaseTest"), normalizeDirKey("/workspace/casetest"));
+      } else if (simulated === "darwin") {
+        assert.equal(defaultUserDataDir(), "/workspace/mock-home/Library/Application Support/Code");
+        assert.equal(getStateDir(), "/workspace/mock-home/.local/state/vscode-chat-bridge");
+        assert.equal(getDelegatedRunsDir({}), "/workspace/mock-home/.local/state/agy-run/runs");
+      } else {
+        assert.equal(defaultUserDataDir(), "C:\\MockAppData\\Roaming\\Code");
+        assert.equal(getStateDir(), "C:\\MockAppData\\Local\\vscode-chat-bridge");
+        assert.equal(getDelegatedRunsDir({}), "C:\\MockAppData\\Local\\agy-run\\runs");
+      }
+    }
+  } finally {
+    if (origPlatformDesc) Object.defineProperty(process, "platform", origPlatformDesc);
+    if (prevStateEnv === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevStateEnv;
+    if (prevUserDataEnv === undefined) delete process.env.VSC_BRIDGE_USER_DATA_DIR;
+    else process.env.VSC_BRIDGE_USER_DATA_DIR = prevUserDataEnv;
+    if (prevRunsEnv === undefined) delete process.env.VSC_DELEGATED_RUNS_DIR;
+    else process.env.VSC_DELEGATED_RUNS_DIR = prevRunsEnv;
+    if (prevAgyEnv === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgyEnv;
+    if (prevLauncherEnv === undefined) delete process.env.VSC_DELEGATED_LAUNCHER;
+    else process.env.VSC_DELEGATED_LAUNCHER = prevLauncherEnv;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdgConfig;
+    if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdgState;
+    if (prevAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = prevAppData;
+    if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocalAppData;
+  }
+});
+
+test("handleChatWatch debounces authoritative resync across sub-180ms bursts so fast Linux timers never clobber a newer live input request", async () => {
+  clearHealthMonitorState();
+  const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+  process.env.VSC_DISABLE_STALL_PUSH = "1";
+
+  const nowMs = Date.parse("2026-11-29T04:00:00Z");
+  let nextHandleId = 1;
+  const timers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextHandleId++;
+    timers.set(id, { dueMs: nowMs + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (h: ReturnType<typeof setTimeout>) => {
+    timers.delete(h as unknown as number);
+  };
+
+  let pushCalls = 0;
+  const restoreTransport = setPhonePushTransport(() => {
+    pushCalls += 1;
+    return { ok: false, status: "failed:sub180ms-burst" };
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-resync-burst-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-resync-burst-${crypto.randomUUID()}`
+      : path.join(tmp, "burst.sock");
+  const token = "burst-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "burst-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let hostStatus = SessionStatus.InProgress;
+  let hostInputNeeded: Array<Record<string, unknown>> = [];
+  let subscribeCalls = 0;
+  const apiRef: { current: MockClientApi | null } = { current: null };
+
+  const server = createMockAhpServer(token, (api) => {
+    apiRef.current = api;
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/burst-1",
+                  defaultChat: "ahp-chat:/burst-c1",
+                  provider: "copilotcli",
+                  title: "Resync Burst Session",
+                  status: hostStatus,
+                  modifiedAt: new Date(nowMs).toISOString(),
+                  chats: [{ resource: "ahp-chat:/burst-c1", title: "Main", status: hostStatus }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        subscribeCalls += 1;
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Resync Burst Session",
+                    status: hostStatus,
+                    defaultChat: "ahp-chat:/burst-c1",
+                    chats: [{ resource: "ahp-chat:/burst-c1", title: "Main", status: hostStatus }],
+                    inputNeeded: hostInputNeeded,
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: hostStatus,
+                    turns: [],
+                    activeTurn: { id: "t-burst-1", startedAt: new Date(nowMs).toISOString(), message: { text: "go" }, responseParts: [] },
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  const abort = new AbortController();
+  const watchPromise = handleChatWatch(
+    { sessionUri: "ahp-session:/burst-1", maxTurns: 5, nonce: 0 },
+    { paseo: {} as never, signal: abort.signal, push: async () => {} },
+    {
+      endpointOptions: { entriesDir },
+      healthTickMs: 60_000,
+      inputRetryDelayMs: 30_000,
+      inputMaxAttempts: 3,
+      now: () => nowMs,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    },
+  );
+
+  try {
+    await new Promise((r) => setTimeout(r, 50));
+    const initialSubscribes = subscribeCalls;
+
+    // 1. Input #1 arrives & resolves -> schedules 180ms authoritative resync at T=0
+    apiRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: "ahp-chat:/burst-c1",
+          action: {
+            type: ActionType.ChatInputRequested,
+            turnId: "t-burst-1",
+            request: { id: "b-req-1", questions: [{ id: "q1", kind: "text", message: "first?" }] },
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    apiRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: "ahp-chat:/burst-c1",
+          action: { type: ActionType.ChatInputCompleted, requestId: "b-req-1" },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 2. At ~T=120ms (<180ms!), Input #2 arrives -> must debounce the pending resync by a full 180ms!
+    const req2 = { id: "b-req-2", questions: [{ id: "q1", kind: "text", message: "second?" }] };
+    hostStatus = SessionStatus.InputNeeded;
+    hostInputNeeded = [{ id: "chatInput:ahp-chat:/burst-c1:b-req-2", kind: "chatInput", chat: "ahp-chat:/burst-c1", request: req2 }];
+    apiRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: "ahp-chat:/burst-c1",
+          action: {
+            type: ActionType.ChatInputRequested,
+            turnId: "t-burst-1",
+            request: req2,
+          },
+        },
+      }),
+    );
+    // Sleep 90ms (total ~210ms > original 180ms, but only 90ms since Input #2!)
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(subscribeCalls, initialSubscribes, "resync must be debounced past new live mutations");
+    assert.equal(timers.size, 1, "input retry timer must remain armed across original 180ms mark");
+
+    // Sleep another 140ms so the debounced resync actually executes and settles
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(subscribeCalls > initialSubscribes, "debounced resync eventually runs after quiet window");
+    assert.equal(timers.size, 1, "input retry timer stays armed after authoritative resync settles");
+    assert.equal(pushCalls, 2, "no duplicate push emitted by authoritative resync");
+  } finally {
+    abort.abort();
+    await watchPromise.catch(() => {});
+    restoreTransport();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+    if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

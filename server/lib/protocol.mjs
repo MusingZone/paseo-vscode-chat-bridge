@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
@@ -169,7 +170,8 @@ export function classifyStatus(status) {
  * Example (Windows): `D:\Projects\demo\测试 folder` -> `file:///d%3A/Projects/demo/%E6%B5%8B%E8%AF%95%20folder`
  */
 export function fsPathToVscodeUri(fsPath) {
-  const resolved = path.resolve(fsPath).replace(/\\/g, '/');
+  const isWinPath = /^[A-Za-z]:(?:[\\/]|$)/.test(fsPath) || /^\\\\[^\\]/.test(fsPath);
+  const resolved = (isWinPath ? path.win32.resolve(fsPath) : path.resolve(fsPath)).replace(/\\/g, '/');
   const winDrive = /^([A-Za-z]):(\/.*)?$/.exec(resolved);
   if (winDrive) {
     const drive = winDrive[1].toLowerCase();
@@ -227,10 +229,33 @@ export function vscodeUriToFsPath(uri) {
   }
 }
 
+/**
+ * Extract the terminal path segment across both Windows (`\`) and POSIX (`/`)
+ * separators regardless of the current host `process.platform`.
+ */
+export function pathBasenameCrossPlatform(fsPath) {
+  if (typeof fsPath !== 'string' || !fsPath) return '';
+  const trimmed = fsPath.replace(/[\\/]+$/, '');
+  if (!trimmed) return fsPath;
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
 export function normalizeDirKey(dirPath) {
-  const fsP = dirPath.startsWith('file://') ? vscodeUriToFsPath(dirPath) : path.resolve(dirPath);
-  const trimmed = fsP.replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return '';
+  const raw = dirPath.trim();
+  const isWinRaw = /^[A-Za-z]:(?:[\\/]|$)/.test(raw) || /^\\\\[^\\]/.test(raw);
+  const hostPath = process.platform === 'win32' ? path.win32 : path.posix;
+  const fsP = raw.startsWith('file://')
+    ? vscodeUriToFsPath(raw)
+    : isWinRaw
+      ? path.win32.normalize(raw)
+      : hostPath.resolve(raw);
+  const slashNorm = fsP.replace(/\\/g, '/');
+  const trimmed = slashNorm.length > 1 ? slashNorm.replace(/\/+$/, '') : slashNorm;
+  const isWinStyle = /^[A-Za-z]:(?:\/|$)/.test(trimmed) || trimmed.startsWith('//');
+  return process.platform === 'win32' || isWinStyle ? trimmed.toLowerCase() : trimmed;
 }
 
 // ─── Endpoint discovery (token stays strictly in process memory) ────────────
@@ -240,13 +265,15 @@ export function defaultUserDataDir() {
     return process.env.VSC_BRIDGE_USER_DATA_DIR;
   }
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA;
-    return appData ? path.join(appData, 'Code') : '';
+    const appData = process.env.APPDATA || path.win32.join(os.homedir(), 'AppData', 'Roaming');
+    return appData ? path.win32.join(appData, 'Code') : '';
   }
+  const home = process.env.HOME || os.homedir();
   if (process.platform === 'darwin') {
-    return path.join(process.env.HOME || '', 'Library', 'Application Support', 'Code');
+    return home ? path.posix.join(home, 'Library', 'Application Support', 'Code') : '';
   }
-  return path.join(process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || '', '.config'), 'Code');
+  const configBase = process.env.XDG_CONFIG_HOME || (home ? path.posix.join(home, '.config') : '');
+  return configBase ? path.posix.join(configBase, 'Code') : '';
 }
 
 export function defaultEndpointsDir() {

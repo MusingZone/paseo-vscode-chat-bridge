@@ -128,6 +128,7 @@ export function getBlockedModels(cfg?: BridgeConfig): string[];
 export function getDelegatedLaunchers(cfg?: BridgeConfig): string[];
 export function getDelegatedRunsDir(cfg?: BridgeConfig): string;
 export function getConfigPath(): string;
+export function getStateDir(): string;
 export function getDraftPath(): string;
 export function getChatDraftsPath(): string;
 export function readComposeDraftEntry(): StoredComposeDraftEntry | null;

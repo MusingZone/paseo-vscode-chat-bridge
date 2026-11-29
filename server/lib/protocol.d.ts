@@ -236,7 +236,10 @@ export function buildQueuedMessagesReorderedAction(opts: { order: string[] }): R
 export function buildActiveClientRemovedAction(opts: { clientId: string }): Record<string, unknown>;
 export function vscodeUriToFsPath(uri: string): string;
 export function fsPathToVscodeUri(fsPath: string): string;
+export function pathBasenameCrossPlatform(fsPath: string): string;
 export function normalizeDirKey(dirPath: string): string;
+export function defaultUserDataDir(): string;
+export function defaultEndpointsDir(): string;
 export function discoverEndpoints(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry[];
 export function requireEndpoint(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry;
 export function redactEndpoint(entry: EndpointEntry): EndpointEntry;

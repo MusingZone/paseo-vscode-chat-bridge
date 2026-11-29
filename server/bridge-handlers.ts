@@ -1,4 +1,3 @@
-import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   answerBridgeInput,
@@ -24,6 +23,7 @@ import {
   DEFAULT_MODEL_ID,
   isModelEligible,
   normalizeDirKey,
+  pathBasenameCrossPlatform,
   ROOT_CHANNEL,
   vscodeUriToFsPath,
   type AhpChatSummary,
@@ -570,7 +570,7 @@ export function mapSessionDetail(
     !detail.workspaceless && folder !== "(workspaceless)"
       ? folder.replace(/[\\/]+$/, "")
       : "";
-  const folderName = cleanFolder ? (path.basename(cleanFolder) || cleanFolder) : null;
+  const folderName = cleanFolder ? (pathBasenameCrossPlatform(cleanFolder) || cleanFolder) : null;
   const defaultChat = detail.defaultChat ?? detail.chats?.[0]?.resource ?? detail.chatUri ?? null;
 
   const rawTurns = detail.turns || [];
@@ -960,7 +960,7 @@ export async function handleGetComposeOptions(
           const existing = seen.get(key);
           if (!existing) {
             seen.set(key, {
-              name: path.basename(fsPath.replace(/[\\/]+$/, "")) || fsPath,
+              name: pathBasenameCrossPlatform(fsPath) || fsPath,
               path: fsPath,
               lastModified: s.modifiedAt ?? null,
               sessionCount: 1,
