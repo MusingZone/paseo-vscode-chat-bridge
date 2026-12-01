@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Keyboard, Platform, type View } from "react-native";
+import { useLatestRequestGuard } from "./request-guard";
 
 /**
  * Fallback top offset on iOS compact (Paseo `CompactHeader` ~51px + Dynamic Island
@@ -7,6 +8,35 @@ import { Keyboard, Platform, type View } from "react-native";
  * the bottom button bar half-covered by the iOS keyboard.
  */
 export const IOS_COMPACT_KEYBOARD_FALLBACK_OFFSET = 112;
+
+/**
+ * Resolves bottom footer padding dynamically using host-supplied safe-area insets when
+ * available, collapsing to compact 8px while the soft keyboard is visible, and falling
+ * back cleanly on older Paseo hosts that do not pass `layout.safeAreaInsets`.
+ */
+export function resolveBottomSafeAreaPadding(opts: {
+  compact: boolean;
+  keyboardActive: boolean;
+  hostBottomInset?: number | null;
+  platform?: string;
+  fallbackCompact?: number;
+  fallbackWide?: number;
+}): number {
+  if (opts.keyboardActive) return 8;
+  const widePad = opts.fallbackWide ?? 12;
+  if (
+    typeof opts.hostBottomInset === "number" &&
+    Number.isFinite(opts.hostBottomInset) &&
+    opts.hostBottomInset >= 0
+  ) {
+    return Math.max(widePad, Math.round(opts.hostBottomInset));
+  }
+  if (!opts.compact) return widePad;
+  const os = opts.platform ?? Platform.OS;
+  if (os === "android") return Math.min(opts.fallbackCompact ?? 20, 16);
+  if (os === "web") return widePad;
+  return opts.fallbackCompact ?? 22;
+}
 
 // Persist the last valid measured host header offset across detail/compose mounts so
 // first-entry keyboard avoidance starts accurate even if the initial transition frame
@@ -57,17 +87,29 @@ function readInitialKeyboardHeight(): number {
  */
 export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLayout {
   const containerRef = useRef<View | null>(null);
+  const requestGuard = useLatestRequestGuard(compact ? "compact" : "wide");
   const fallbackOffset =
     Platform.OS === "ios" ? (compact ? IOS_COMPACT_KEYBOARD_FALLBACK_OFFSET : 0) : 0;
   const [measuredTop, setMeasuredTop] = useState<number | null>(() =>
     Platform.OS === "ios" && compact ? cachedIosCompactTopOffset : null,
   );
   const measuredTopRef = useRef<number | null>(measuredTop);
-  measuredTopRef.current = measuredTop;
+  const prevCompactRef = useRef(compact);
+  useEffect(() => {
+    if (prevCompactRef.current === compact) return;
+    prevCompactRef.current = compact;
+    const nextInit = Platform.OS === "ios" && compact ? cachedIosCompactTopOffset : null;
+    measuredTopRef.current = nextInit;
+    setMeasuredTop(nextInit);
+  }, [compact]);
   const [keyboardVisible, setKeyboardVisible] = useState<boolean>(readInitialKeyboardVisible);
   const [keyboardHeight, setKeyboardHeight] = useState<number>(readInitialKeyboardHeight);
   const keyboardVisibleRef = useRef(keyboardVisible);
-  keyboardVisibleRef.current = keyboardVisible;
+
+  useLayoutEffect(() => {
+    measuredTopRef.current = measuredTop;
+    keyboardVisibleRef.current = keyboardVisible;
+  }, [measuredTop, keyboardVisible]);
 
   const measureTop = useCallback(() => {
     if (Platform.OS !== "ios") return;
@@ -75,11 +117,18 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
       | (View & { measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void })
       | null;
     if (!node || typeof node.measureInWindow !== "function") return;
+    const token = requestGuard.begin("measureTop", { compact });
     try {
       node.measureInWindow((_x, y) => {
-        if (typeof y === "number" && Number.isFinite(y) && y >= 20 && y <= 240) {
+        if (!requestGuard.isLatest(token)) return;
+        // Accept up to 360px so a temporary top banner (e.g. fgInputBanner above
+        // ChatDetail on Dynamic Island iPhones) is accurately offset instead of rejected,
+        // while caching into module-level `cachedIosCompactTopOffset` ONLY in the
+        // banner-free host-header range (<= 160px) so temporary banners never poison
+        // subsequent mounts like NewChatComposer.
+        if (typeof y === "number" && Number.isFinite(y) && y >= 20 && y <= 360) {
           const rounded = Math.round(y);
-          if (compact) {
+          if (token.snapshot.compact && rounded <= 160) {
             cachedIosCompactTopOffset = rounded;
           }
           measuredTopRef.current = rounded;
@@ -89,15 +138,46 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
     } catch {
       // Keep fallback offset if measureInWindow is unsupported in host environment
     }
-  }, [compact]);
+  }, [compact, requestGuard]);
 
   // Avoid re-measuring the host header top offset on focus or keyboard accessory-bar
   // frame changes (e.g. iOS Copy/Cut/Paste bar during text selection) once a valid
-  // top offset is already known. Orientation/container resizes still trigger `onContainerLayout`.
-  const measureTopIfUnset = useCallback(() => {
-    if (measuredTopRef.current !== null) return;
+  // banner-free top offset (<= 160px) is known. However, when a temporary top banner
+  // (e.g. fgInputBanner above ChatDetail, y > 160px) was pushing the container down,
+  // focusing an input hides that banner on the same frame — immediately re-measure
+  // (and once more on next rAF) so KAV never over-compensates by ~95px on frame 1!
+  const focusRafRef = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (focusRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const measureTopIfUnsetOrBannerShifted = useCallback(() => {
+    const cur = measuredTopRef.current;
+    if (cur !== null && cur <= 160) return;
+    if (cur !== null && cur > 160 && compact && cachedIosCompactTopOffset !== null) {
+      // Snap optimistically toward the known banner-free host offset before the
+      // native re-measure completes, eliminating first-frame ~95px KAV jump.
+      measuredTopRef.current = cachedIosCompactTopOffset;
+      setMeasuredTop(cachedIosCompactTopOffset);
+    }
     measureTop();
-  }, [measureTop]);
+    if (typeof requestAnimationFrame === "function") {
+      if (focusRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(focusRafRef.current);
+      }
+      const rafToken = requestGuard.begin("focusRaf");
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
+        if (!requestGuard.isLatest(rafToken)) return;
+        measureTop();
+      });
+    }
+  }, [compact, measureTop, requestGuard]);
 
   // Post-mount re-measurement: on first entry to a screen, navigation transitions
   // frequently emit `onLayout` while `measureInWindow` still reports `y = 0`.
@@ -105,11 +185,20 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
   // the real host header offset BEFORE the first keyboard show event arrives.
   useEffect(() => {
     if (Platform.OS !== "ios") return;
+    const mountToken = requestGuard.begin("mountMeasure");
     measureTop();
     const rafId =
-      typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => measureTop()) : null;
-    const t1 = setTimeout(() => measureTop(), 120);
-    const t2 = setTimeout(() => measureTop(), 320);
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (requestGuard.isScopeCurrent(mountToken)) measureTop();
+          })
+        : null;
+    const t1 = setTimeout(() => {
+      if (requestGuard.isScopeCurrent(mountToken)) measureTop();
+    }, 120);
+    const t2 = setTimeout(() => {
+      if (requestGuard.isScopeCurrent(mountToken)) measureTop();
+    }, 320);
     return () => {
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
@@ -117,13 +206,14 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
       clearTimeout(t1);
       clearTimeout(t2);
     };
-  }, [measureTop]);
+  }, [measureTop, requestGuard]);
 
   useEffect(() => {
     if (typeof Keyboard?.addListener !== "function") return;
     const onShow = (e: any) => {
+      if (!requestGuard.isMounted()) return;
       setKeyboardVisible(true);
-      measureTopIfUnset();
+      measureTopIfUnsetOrBannerShifted();
       const h = e?.endCoordinates?.height;
       if (typeof h === "number" && h > 0) {
         const roundedH = Math.round(h);
@@ -131,16 +221,18 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
       }
     };
     const onHide = () => {
+      if (!requestGuard.isMounted()) return;
       setKeyboardVisible(false);
       setKeyboardHeight((prev) => (prev === 0 ? prev : 0));
     };
     const onFrameChange = () => {
+      if (!requestGuard.isMounted()) return;
       // Do NOT call setKeyboardHeight or re-measure top Y on every keyboardDidChangeFrame
       // while the keyboard is already visible: on iOS, entering text selection or showing
       // the Edit/Predictive bar fires keyboardDidChangeFrame and would force unnecessary
       // re-renders + layout churn mid-selection (KAV tracks native keyboard frame itself).
-      if (keyboardVisibleRef.current) {
-        measureTopIfUnset();
+      if (keyboardVisibleRef.current && measuredTopRef.current === null) {
+        measureTop();
       }
     };
 
@@ -161,19 +253,19 @@ export function useMeasuredKeyboardOffset(compact: boolean): MeasuredKeyboardLay
         sub?.remove?.();
       }
     };
-  }, [measureTopIfUnset]);
+  }, [measureTop, measureTopIfUnsetOrBannerShifted, requestGuard]);
 
   const keyboardVerticalOffset =
     Platform.OS !== "ios"
       ? 0
       : measuredTop !== null
-        ? Math.max(measuredTop, compact ? 96 : 0)
+        ? Math.max(measuredTop, compact ? 64 : 0)
         : fallbackOffset;
 
   return {
     containerRef,
     onContainerLayout: measureTop,
-    onInputFocus: measureTopIfUnset,
+    onInputFocus: measureTopIfUnsetOrBannerShifted,
     keyboardVerticalOffset,
     keyboardVisible,
     keyboardHeight,

@@ -10,11 +10,13 @@ import {
   handleGetComposeDraft,
   handleGetComposeOptions,
   handleGetSessionDetail,
+  handleGetUiState,
   handleListSessions,
   handleReleaseActiveClient,
   handleRemovePendingMessage,
   handleSaveChatDraft,
   handleSaveComposeDraft,
+  handleSaveUiState,
   handleSendFollowUp,
   handleStopChat,
 } from "./server/bridge-handlers";
@@ -39,11 +41,13 @@ import {
   getComposeDraftRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
+  getUiStateRpc,
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
+  saveUiStateRpc,
   sendFollowUpRpc,
   sessionsWatchSub,
   stopChatRpc,
@@ -79,6 +83,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(saveComposeDraftRpc, (input) => handleSaveComposeDraft(input));
   server.handle(getChatDraftRpc, (input) => handleGetChatDraft(input));
   server.handle(saveChatDraftRpc, (input) => handleSaveChatDraft(input));
+  server.handle(getUiStateRpc, (input) => handleGetUiState(input));
+  server.handle(saveUiStateRpc, (input) => handleSaveUiState(input));
 
   server.handle(sessionsWatchSub, (input, ctx) => handleSessionsWatch(input, ctx));
   server.handle(chatWatchSub, (input, ctx) => handleChatWatch(input, ctx));

@@ -32,6 +32,7 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const IGNORED_ROOT_FILES = new Set([
+  ".git",
   "JOURNAL.md",
   "HANDOFF.md",
   ".privacy-denylist",

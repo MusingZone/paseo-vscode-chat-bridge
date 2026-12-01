@@ -1,6 +1,6 @@
 {
   "name": "paseo-vscode-chat-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mobile-first Paseo plugin and zero-dependency Node CLI for browsing, live-streaming, answering, and starting native VS Code Agent Host chats.",
   "license": "MIT",
   "author": "MusingZone <musingzone@gmail.com>",
@@ -32,6 +32,7 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
+    "images/*.png",
     "index.client.ts",
     "index.client.tsx",
     "index.server.ts",
@@ -49,12 +50,14 @@
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test:plugin": "tsc -p tsconfig.test.json && node --import ./tests/mock-env.mjs --test tests/.compiled/tests/markdown.test.js tests/.compiled/tests/contracts-server.test.js tests/.compiled/tests/components.test.js",
+    "setup:local": "node tools/dev-toolchain.mjs setup",
+    "typecheck": "node tools/dev-toolchain.mjs typecheck",
+    "test:plugin": "node tools/dev-toolchain.mjs test-plugin",
     "test:cli": "node --test cli/test/bridge.test.mjs",
+    "test:toolchain": "node --test tests/dev-toolchain.test.mjs",
     "privacy-scan": "node tools/privacy-scan.mjs",
-    "screenshots": "tsc -p tsconfig.test.json && node --import ./tests/mock-env.mjs tools/render-screenshots.mjs",
-    "test": "npm run typecheck && npm run test:plugin && npm run test:cli && npm run privacy-scan",
+    "screenshots": "node tools/dev-toolchain.mjs screenshots",
+    "test": "npm run typecheck && npm run test:plugin && npm run test:cli && npm run test:toolchain && npm run privacy-scan",
     "contract": "node cli/test/contract.mjs"
   },
   "devDependencies": {

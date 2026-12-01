@@ -1,8 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import type {
+  AgyConversationState,
   AgyProgressEntry,
   AgyRunHealthState,
   AgyRunProgress,
@@ -12,8 +13,10 @@ import {
   formatClockHm,
   formatDurationZh,
   formatRelativeTimeZh,
+  sliceCodePoints,
 } from "../shared/formatters";
-import { MONO_FONT } from "./styles";
+import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
+import { AnimatedCollapsiblePanel } from "./mobile-motion";
 
 export interface AgyTaskPanelProps {
   theme: PluginTheme;
@@ -141,6 +144,9 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
   const [entriesExpanded, setEntriesExpanded] = useState(true);
 
   const runId = progress?.runId || agyRun.runId;
+  useEffect(() => {
+    setEntriesExpanded(true);
+  }, [runId]);
   const alive = progress ? progress.alive : agyRun.alive;
   const status = progress?.status || agyRun.status;
   const healthState: AgyRunHealthState =
@@ -151,6 +157,22 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
   const lastActivitySecondsAgo = progress?.lastActivitySecondsAgo ?? agyRun.lastActivitySecondsAgo ?? null;
   const steps = progress?.steps ?? agyRun.steps ?? null;
   const toolSteps = progress?.toolSteps ?? agyRun.toolSteps ?? null;
+  const activeStage = progress?.activeStage ?? agyRun.activeStage ?? null;
+  const conversationId = progress?.conversationId ?? agyRun.conversationId ?? null;
+  const conversationState: AgyConversationState | null =
+    progress?.conversationState ??
+    agyRun.conversationState ??
+    (conversationId ? "ready" : alive ? "initializing" : null);
+  const convChipLabel =
+    conversationState === "ready" && conversationId
+      ? `会话 ${conversationId.slice(-8)}`
+      : conversationState === "initializing"
+        ? "会话初始化中"
+        : conversationState === "not_found"
+          ? "未找到指定会话 ID"
+          : conversationState === "missing" && !alive
+            ? "未生成会话 ID"
+            : null;
   const activeActivity = progress?.activeActivity ?? agyRun.activeActivity ?? null;
   const changesSummary = progress?.changesSummary ?? agyRun.changesSummary ?? null;
   const warnings = progress?.warnings ?? agyRun.warnings ?? [];
@@ -221,13 +243,19 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
       miniBtn: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
+        justifyContent: "center" as const,
         gap: 4,
-        paddingHorizontal: 8,
-        paddingVertical: 5,
+        minWidth: 58,
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
+      },
+      miniBtnDisabled: {
+        opacity: 0.5,
       },
       miniBtnText: {
         color: theme.colors.foregroundMuted,
@@ -272,6 +300,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         color: theme.colors.foreground,
         fontSize: 12,
         lineHeight: 18,
+        minHeight: 18,
       },
       summaryBox: {
         padding: 8,
@@ -300,6 +329,10 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         paddingTop: 6,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
+        maxHeight: 168,
+        minHeight: alive ? 72 : 0,
+      },
+      entriesContent: {
         gap: 5,
       },
       entryRow: {
@@ -338,7 +371,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         lineHeight: 17,
       },
     }),
-    [theme, healthState],
+    [theme, healthState, alive],
   );
 
   const statParts: string[] = [];
@@ -370,10 +403,11 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="刷新后台委派任务进度"
+            accessibilityState={{ disabled: isFetching, busy: isFetching }}
             testID="vsc-agy-refresh"
             disabled={isFetching}
             onPress={onRefresh}
-            style={styles.miniBtn}
+            style={[styles.miniBtn, isFetching ? styles.miniBtnDisabled : null]}
           >
             <Icon name="RefreshCw" size={12} color={theme.colors.foregroundMuted} />
             <Text style={styles.miniBtnText}>{isFetching ? "刷新中" : "刷新"}</Text>
@@ -381,6 +415,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={entriesExpanded ? "收起最近进度" : "展开最近进度"}
+            accessibilityState={{ expanded: entriesExpanded }}
             testID="vsc-agy-toggle-progress"
             onPress={() => setEntriesExpanded((v) => !v)}
             style={styles.miniBtn}
@@ -396,6 +431,25 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
             {runId}
           </Text>
         </View>
+        {convChipLabel ? (
+          <View style={styles.weakTag} testID="vsc-agy-conv-chip">
+            <Text
+              selectable={conversationState === "ready"}
+              style={
+                conversationState === "not_found"
+                  ? styles.errText
+                  : styles.weakTagText
+              }
+            >
+              {convChipLabel}
+            </Text>
+          </View>
+        ) : null}
+        {activeStage ? (
+          <View style={styles.weakTag} testID="vsc-agy-stage-chip">
+            <Text style={styles.weakTagText}>阶段: {activeStage}</Text>
+          </View>
+        ) : null}
         {agyRun.matchConfidence === "weak" ? (
           <View style={styles.weakTag} testID="vsc-agy-weak-match">
             <Text style={styles.weakTagText}>按目录关联</Text>
@@ -409,9 +463,9 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         </Text>
       ) : null}
 
-      {alive && activeActivity ? (
+      {alive ? (
         <Text style={styles.activeLine} numberOfLines={1} testID="vsc-agy-active">
-          当前：{activeActivity}
+          当前：{activeActivity || "后台运行中…"}
         </Text>
       ) : null}
 
@@ -424,12 +478,12 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
             </Text>
           ) : null}
           {stallReason ? (
-            <Text style={styles.warnText} testID="vsc-agy-stall-reason">
+            <Text selectable accessibilityRole="alert" style={styles.warnText} testID="vsc-agy-stall-reason">
               诊断：{stallReason}
             </Text>
           ) : null}
           {errorMessage ? (
-            <Text style={styles.errText} testID="vsc-agy-error" numberOfLines={3}>
+            <Text selectable accessibilityRole="alert" style={styles.errText} testID="vsc-agy-error">
               错误：{errorMessage}
             </Text>
           ) : null}
@@ -437,7 +491,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
             <View testID="vsc-agy-warnings" style={{ gap: 2 }}>
               <Text style={styles.warnText}>告警（{warnings.length}）：</Text>
               {warnings.map((w, idx) => (
-                <Text key={`${idx}-${w.slice(0, 24)}`} style={styles.warnText} numberOfLines={2}>
+                <Text key={`${idx}-${sliceCodePoints(w, 24)}`} selectable style={styles.warnText}>
                   · {w}
                 </Text>
               ))}
@@ -446,9 +500,21 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         </View>
       ) : null}
 
-      {entriesExpanded ? (
-        entries.length > 0 ? (
-          <View style={styles.entriesBox} testID="vsc-agy-progress-list">
+      <AnimatedCollapsiblePanel
+        open={entriesExpanded && (entries.length > 0 || Boolean(agyRun.lastLine))}
+        estimatedHeight={116}
+        maxAnimatedHeight={190}
+        testID="vsc-agy-progress-motion"
+      >
+        {entries.length > 0 ? (
+          <ScrollView
+            nestedScrollEnabled
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+            style={styles.entriesBox}
+            contentContainerStyle={styles.entriesContent}
+            testID="vsc-agy-progress-list"
+          >
             {entries.map((ent, idx) => {
               const kindStyle =
                 ent.kind === "cmd_failed" ||
@@ -471,13 +537,13 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
                 </View>
               );
             })}
-          </View>
+          </ScrollView>
         ) : agyRun.lastLine ? (
           <Text style={styles.metaText} numberOfLines={2} testID="vsc-agy-last-line">
             最新进度：{agyRun.lastLine}
           </Text>
-        ) : null
-      ) : null}
+        ) : null}
+      </AnimatedCollapsiblePanel>
     </View>
   );
 });

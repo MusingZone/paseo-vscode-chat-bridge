@@ -432,6 +432,7 @@ export async function fetchSessionDetail(ref, opts = {}) {
       workspaceless: Boolean(summary._meta?.workspaceless),
       model: summary._meta?.['vscode.promptCache']?.modelId || null,
       modifiedAt: summary.modifiedAt,
+      sessionModifiedAt: summary.modifiedAt || null,
       createdAt: summary.createdAt,
       chats: summary.chats || [],
       activeClients: [],
@@ -545,6 +546,7 @@ export async function fetchSessionDetail(ref, opts = {}) {
 
     return {
       detail,
+      sessions: sessions.map((s, i) => serializeSessionSummary(s, i)),
       fallback: ctx.fallback,
       versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
     };
@@ -1257,24 +1259,43 @@ export async function cmdNew(opts = {}, io = { stdout: process.stdout, stderr: p
 // ─── `vsc send REF` & reusable follow-up / steer / queue API ────────────────
 
 export async function sendBridgeFollowUp(ref, opts = {}) {
-  const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
-  const mode = opts.mode || (opts.steer ? 'steer' : opts.queue ? 'queue' : 'send');
-  if (!['send', 'steer', 'queue'].includes(mode)) {
-    throw new BridgeError(`Invalid send mode "${mode}" (expected send, steer, or queue).`, { code: 'INVALID_ARGS' });
-  }
-  const config = readConfig();
-  const blockedModels = getBlockedModels(config);
-  if (opts.model) {
-    validateModelPolicy(opts.model, null, { blockedModels });
-  }
+  let sendPhase = 'pre_dispatch';
+  const markPreDispatchError = (err) => {
+    if (err instanceof BridgeError) {
+      err.details = {
+        ...(err.details && typeof err.details === 'object' ? err.details : {}),
+        sendPhase: 'pre_dispatch',
+        dispatched: false,
+      };
+    } else if (err && typeof err === 'object') {
+      try {
+        err.sendPhase = 'pre_dispatch';
+      } catch {
+        // non-extensible error object
+      }
+    }
+    return err;
+  };
 
-  const ctx = await connectWithVersionCheck({
-    requireKnownForWrite: true,
-    initialSubscriptions: [ROOT_CHANNEL],
-    endpointOptions: opts.endpointOptions || {},
-  });
-
+  let ctx = null;
   try {
+    const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+    const mode = opts.mode || (opts.steer ? 'steer' : opts.queue ? 'queue' : 'send');
+    if (!['send', 'steer', 'queue'].includes(mode)) {
+      throw new BridgeError(`Invalid send mode "${mode}" (expected send, steer, or queue).`, { code: 'INVALID_ARGS' });
+    }
+    const config = readConfig();
+    const blockedModels = getBlockedModels(config);
+    if (opts.model) {
+      validateModelPolicy(opts.model, null, { blockedModels });
+    }
+
+    ctx = await connectWithVersionCheck({
+      requireKnownForWrite: true,
+      initialSubscriptions: [ROOT_CHANNEL],
+      endpointOptions: opts.endpointOptions || {},
+    });
+
     const client = ctx.client;
     const sessions = await client.listSessions();
     const resolved = resolveSessionRef(ref, sessions, readLastLs());
@@ -1282,14 +1303,16 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
 
     const sessSub = await client.subscribe(summary.resource);
     const sessState = sessSub?.snapshot?.state;
+    const defaultChatUri = sessState?.defaultChat || summary.defaultChat || null;
     const chatUri = selectChatFromSession(
       sessState?.chats || summary.chats || [],
-      resolved.chatUri || sessState?.defaultChat || summary.defaultChat,
+      resolved.chatUri || defaultChatUri,
       opts.chat
     );
     if (!chatUri) {
       throw new BridgeError(`No chat found inside session ${summary.resource}.`, { code: 'CHAT_NOT_FOUND' });
     }
+    const isDefaultChat = Boolean(defaultChatUri && chatUri === defaultChatUri);
 
     const chatSub = await client.subscribe(chatUri, { view: { turns: 2 } });
     const chatState = chatSub?.snapshot?.state;
@@ -1325,51 +1348,147 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
     let turnId = '';
     let pendingId = null;
     let deliveryMode = 'turn';
+    let reconciled = false;
 
-    if (isRunning && (mode === 'steer' || mode === 'queue')) {
-      const kind = mode === 'steer' ? 'steering' : 'queued';
-      pendingId = opts.pendingId || crypto.randomUUID();
-      deliveryMode = kind;
-      await client.dispatchActionAndWait(
-        chatUri,
-        buildPendingMessageSetAction({
-          id: pendingId,
-          kind,
-          text: prompt,
-          model: modelSelection,
-        })
-      );
-    } else {
-      turnId = crypto.randomUUID();
-      await client.dispatchActionAndWait(chatUri, {
-        type: ActionType.ChatTurnStarted,
-        turnId,
-        startedAt: new Date().toISOString(),
-        message: {
-          text: prompt,
-          origin: { kind: 'user' },
-          model: modelSelection,
-        },
+    const verifyDispatchedInState = (state) => {
+      if (!state || typeof state !== 'object') return false;
+      if (deliveryMode === 'turn') {
+        if (state.activeTurn?.id === turnId) return true;
+        return Array.isArray(state.turns) && state.turns.some((t) => t?.id === turnId);
+      }
+      return extractPendingMessages(state).some((pm) => pm.id === pendingId);
+    };
+
+    const reconcileAfterLostAck = async () => {
+      if (!client.closed) {
+        try {
+          const checkSub = await client.subscribe(chatUri, { view: { turns: 5 } });
+          if (verifyDispatchedInState(checkSub?.snapshot?.state)) {
+            return true;
+          }
+        } catch {
+          // Fall through to fresh read-only probe below
+        }
+      }
+      let reconCtx = null;
+      try {
+        reconCtx = await connectWithVersionCheck({
+          requireKnownForWrite: false,
+          initialSubscriptions: [],
+          endpointOptions: opts.endpointOptions || {},
+        });
+        if (reconCtx?.client && !reconCtx.fallback) {
+          const checkSub = await reconCtx.client.subscribe(chatUri, { view: { turns: 5 } });
+          if (verifyDispatchedInState(checkSub?.snapshot?.state)) {
+            return true;
+          }
+        }
+      } catch {
+        // Host remained unreachable during bounded read-only verification
+      } finally {
+        reconCtx?.client?.close();
+      }
+      return false;
+    };
+
+    const actionToDispatch = isRunning && (mode === 'steer' || mode === 'queue')
+      ? (() => {
+          const kind = mode === 'steer' ? 'steering' : 'queued';
+          pendingId = opts.pendingId || crypto.randomUUID();
+          deliveryMode = kind;
+          return buildPendingMessageSetAction({
+            id: pendingId,
+            kind,
+            text: prompt,
+            model: modelSelection,
+          });
+        })()
+      : (() => {
+          turnId = opts.turnId || crypto.randomUUID();
+          return {
+            type: ActionType.ChatTurnStarted,
+            turnId,
+            startedAt: new Date().toISOString(),
+            message: {
+              text: prompt,
+              origin: { kind: 'user' },
+              model: modelSelection,
+            },
+          };
+        })();
+
+    if (client.closed) {
+      throw new BridgeError('Connection to VS Code agent host closed', {
+        code: 'CONNECTION_CLOSED',
+        details: { sendPhase: 'pre_dispatch', dispatched: false },
       });
+    }
+
+    sendPhase = 'dispatching';
+    try {
+      await client.dispatchActionAndWait(chatUri, actionToDispatch);
+    } catch (dispatchErr) {
+      if (dispatchErr?.code === 'ACTION_REJECTED') {
+        if (dispatchErr instanceof BridgeError) {
+          dispatchErr.details = {
+            ...(dispatchErr.details && typeof dispatchErr.details === 'object' ? dispatchErr.details : {}),
+            sendPhase: 'rejected',
+            dispatched: true,
+          };
+        }
+        throw dispatchErr;
+      }
+      if (dispatchErr?.details?.dispatched === false) {
+        sendPhase = 'pre_dispatch';
+        throw markPreDispatchError(dispatchErr);
+      }
+      const confirmedByHost = await reconcileAfterLostAck();
+      if (!confirmedByHost) {
+        throw new BridgeError(
+          `消息已发出但宿主确认回执中断，接收状态待核实，请勿盲目重发以免重复 [SEND_ACCEPTANCE_UNCERTAIN]`,
+          {
+            code: 'SEND_ACCEPTANCE_UNCERTAIN',
+            details: {
+              sendPhase: 'post_dispatch',
+              dispatched: true,
+              sessionUri: summary.resource,
+              chatUri,
+              isDefaultChat,
+              turnId: turnId || null,
+              pendingId,
+              mode: deliveryMode,
+              cause: dispatchErr?.message || String(dispatchErr),
+            },
+          }
+        );
+      }
+      reconciled = true;
     }
 
     const resultInfo = {
       resource: summary.resource,
       chatUri,
+      isDefaultChat,
       turnId,
       pendingId,
       mode: deliveryMode,
       title: summary.title || '',
       model: resolvedModel,
       thinking: modelSelection.config?.thinkingLevel || null,
+      ...(reconciled ? { reconciled: true } : {}),
     };
 
     if (opts.onSent) {
       await opts.onSent(resultInfo, client);
     }
     return resultInfo;
+  } catch (err) {
+    if (sendPhase === 'pre_dispatch') {
+      throw markPreDispatchError(err);
+    }
+    throw err;
   } finally {
-    ctx.client?.close();
+    ctx?.client?.close();
   }
 }
 

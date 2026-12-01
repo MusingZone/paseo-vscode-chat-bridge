@@ -36,10 +36,10 @@
 | --- | --- |
 | **Attention first** | Chats that need your input—then running ones—sort to the top, with a one-tap banner when a chat asks for attention. |
 | **Answer & approve** | Reply to agent questions (single/multi-select, free text, boolean, numbers, plan review) and allow or deny tool calls on your phone. |
-| **Readable on a phone** | Clean sanitized Markdown, code blocks, and GFM tables with Paseo dark/light theme support and a one-tap **源码** (*Raw*) toggle. |
-| **Start or steer** | Start a chat in any recent folder or without a folder; pick an available model and thinking level; steer or queue follow-ups mid-turn with a 10-minute undo banner. |
-| **Drafts never lost** | Unsent prompts save automatically on Back or app switch; concurrent edits from two devices keep both copies instead of overwriting. |
-| **Turn health & alerts** | Tells normal tool calls, async shells, and optional [delegated background runs](docs/HEALTH-MATRIX.md#what-is-a-delegated-run) apart from stuck turns, with optional status-only phone pushes. |
+| **Readable on a phone** | Clean sanitized Markdown, code blocks, and GFM tables with Paseo dark/light theme support, per-chat reading position restoration (latest at bottom on first visit, restored scroll offset on reopen), and a decluttered header with Preview/**源码** (*Raw*) switching in the `⋯` overflow menu. |
+| **Start or steer** | Start a chat in any recent folder or without a folder; remembers your last explicitly used valid model and thinking level across chats without silently changing an existing chat's model; steer or queue follow-ups mid-turn with a 10-minute undo banner. |
+| **Drafts protected** | Unsent prompts save automatically on Back or app switch; concurrent edits from two devices surface a conflict card with side-by-side "Keep Both" recovery instead of silent overwrites. |
+| **Turn health & dismissible history errors** | Distinguishes normal tool calls, async shells, and optional [delegated background runs](docs/HEALTH-MATRIX.md#what-is-a-delegated-run) from stalled turns, lets you acknowledge past ended failures to clear persistent red emphasis without hiding new errors or deleting history, and supports optional status-only phone pushes. |
 | **Standalone `vsc` CLI** | Zero-dependency Node.js CLI (`cli/vsc.mjs`) with narrow-screen CJK formatting and `--json` output for scripts and AI agents. |
 
 | Streaming Detail & Delegated Progress | Draft-Safe New Chat |
@@ -208,8 +208,9 @@ Full details: [SECURITY.md](SECURITY.md).
 
 - **Desktop VS Code must be running.** Waking a closed VS Code instance remotely is out of scope; write actions require a live local Agent Host endpoint.
 - **Interactive OAuth / MCP sign-in (`toolAuthentication`).** Browser sign-in flows for MCP tools still need to be completed on your PC in VS Code.
-- **iOS left-edge swipe-back (`@getpaseo/plugin@0.17.4`).** Paseo's plugin SDK cannot intercept iOS's system edge-swipe gesture. Re-opening **VS Code 对话** restores your last session and unsent drafts.
+- **iOS left-edge swipe-back (`@getpaseo/plugin@0.17.4`).** Paseo's plugin SDK cannot intercept iOS's system edge-swipe gesture. Re-opening **VS Code 对话** restores your last session, per-chat reading position, and unsent drafts.
 - **Queued message editing.** Because AHP 1.2's `chat/pendingMessageSet` lacks atomic compare-and-set, editing a queued item converts it into a composer draft and removes the original item by hash only after your edited message is sent.
+- **Multi-device concurrent draft edits.** Draft conflict detection uses single-daemon server revisions and surfaces a manual conflict card ("Keep Both" or confirmed overwrite) rather than automatic 3-way merge; rapid millisecond-level cross-device races or multiple independent daemon writers to the same state directory are outside guaranteed zero-loss bounds.
 
 </details>
 

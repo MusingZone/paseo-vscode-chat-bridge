@@ -1,7 +1,27 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import test from "node:test";
 import type { Turn } from "../shared/contracts";
-import { getTurnReasoningText, getTurnReplyText } from "../shared/formatters";
+import {
+  DEFAULT_BOUNDED_MAP_MAX,
+  countGraphemes,
+  formatRelativeTimeZh,
+  formatSessionUsageLine,
+  formatTurnUsageLine,
+  getTurnDisplayParts,
+  getTurnReasoningText,
+  getTurnReplyText,
+  hasMoreGraphemesThan,
+  hashPendingMessageText,
+  normalizePathForMatch,
+  setBoundedMapEntry,
+  sliceCodePoints,
+  sliceGraphemes,
+  toolStatusDisplay,
+  truncateCodePoints,
+  truncateGraphemes,
+} from "../shared/formatters";
+import { resolveBottomSafeAreaPadding } from "../client/keyboard-layout";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
 
 test("sanitizeMarkdownForPreview preserves genuine GFM headings, emphasis, links, lists, fenced code, and tables", () => {
@@ -531,4 +551,185 @@ test("sanitizeMarkdownForPreview neutralizes HTML-entity, hex, named-entity, bac
     "```",
   ].join("\n");
   assert.equal(sanitizeMarkdownForPreview(safeDoc), safeDoc);
+});
+
+test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 parity, fenced reasoning markers, NaN/negative guards, and root path normalization", () => {
+  // 1. Active tool statuses ("streaming", "in-progress", "executing") must NOT render as completed
+  for (const activeStatus of ["streaming", "in-progress", "executing", "running"]) {
+    const disp = toolStatusDisplay(activeStatus);
+    assert.equal(disp.tone, "active", `${activeStatus} must have active tone`);
+    assert.equal(disp.symbol, "…");
+    assert.equal(disp.label, "运行中");
+  }
+  assert.equal(toolStatusDisplay("complete").tone, "ok");
+
+  // 2. Lone UTF-16 surrogates in hashPendingMessageText must match Node's UTF-8 SHA-256 bit-for-bit
+  const loneHigh = "before\uD800after";
+  const loneLow = "before\uDC00after";
+  const validPair = "emoji 😀 中文";
+  for (const sample of [loneHigh, loneLow, validPair, "\uD800\uD800\uDC00"]) {
+    const expected = crypto.createHash("sha256").update(sample, "utf8").digest("hex");
+    assert.equal(hashPendingMessageText(sample), expected, `SHA-256 parity failed for ${JSON.stringify(sample)}`);
+  }
+
+  // 3. Inline reasoning markers inside Markdown fenced code blocks stay in reply (never extracted as reasoning),
+  //    and malformed unclosed marker on completed turn does not swallow subsequent genuine closed reasoning.
+  const baseTurn: Turn = {
+    id: "t-audit-fmt",
+    turnNumber: 1,
+    startedAt: "2026-11-29T05:00:00Z",
+    userText: "explain markers",
+    model: "claude-opus-4.5",
+    finalAssistantText: "",
+    state: "complete",
+    toolCalls: [],
+    assistantParts: [],
+    reasoningParts: [],
+    inputRequests: [],
+    errors: [],
+  };
+  const fencedTurn: Turn = {
+    ...baseTurn,
+    assistantParts: [
+      "【思考】真实思考【/思考】\n示例：\n```md\n【思考】代码块内原文【/思考】\n```\n正文结束",
+    ],
+  };
+  const parts = getTurnDisplayParts(fencedTurn);
+  assert.equal(parts.reasoning, "真实思考");
+  assert.ok(parts.reply.includes("【思考】代码块内原文【/思考】"), "fenced code block markers must stay untouched in reply");
+  assert.equal(getTurnReplyText(fencedTurn), parts.reply);
+  assert.equal(getTurnReasoningText(fencedTurn), parts.reasoning);
+
+  const postUnclosedTurn: Turn = {
+    ...baseTurn,
+    assistantParts: ["提到未闭合的 [思考] 标签，之后【思考】第二段有效思考【/思考】正文结论"],
+  };
+  const parts2 = getTurnDisplayParts(postUnclosedTurn);
+  assert.equal(parts2.reasoning, "第二段有效思考");
+  assert.ok(parts2.reply.includes("正文结论"));
+
+  // 4. NaN / Infinity / negative numbers never render "NaN" or negative timestamps
+  assert.equal(
+    formatTurnUsageLine({
+      model: "m",
+      inputTokens: Number.NaN,
+      outputTokens: Number.POSITIVE_INFINITY,
+      cacheReadTokens: null,
+      credits: Number.NaN,
+      sessionCredits: null,
+      cost: -5,
+      durationMs: Number.NaN,
+    }),
+    "",
+  );
+  assert.equal(
+    formatSessionUsageLine({
+      totalCredits: Number.POSITIVE_INFINITY,
+      totalInputTokens: Number.NaN,
+      totalOutputTokens: -1,
+      totalCacheReadTokens: null,
+      totalCost: Number.NaN,
+      hasCredits: true,
+    }),
+    "",
+  );
+  assert.equal(formatRelativeTimeZh("not-a-date"), "");
+
+  // 5. Root path "/" is preserved rather than stripped to ""
+  assert.equal(normalizePathForMatch("/"), "/");
+  assert.equal(normalizePathForMatch("///"), "/");
+  assert.equal(normalizePathForMatch("/repo/sub/"), "/repo/sub");
+});
+
+test("Rework L2 & L3: sliceCodePoints/truncateCodePoints never split UTF-16 surrogate pairs, and setBoundedMapEntry enforces LRU capacity with eviction guards", () => {
+  const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  // Emoji (🚀 = 2 UTF-16 code units) & CJK Extension B (𠮷 = 2 UTF-16 code units) right at truncation boundary
+  const emojiBoundary = `${"a".repeat(79)}🚀尾`;
+  const sliced80 = sliceCodePoints(emojiBoundary, 80);
+  assert.equal(sliced80, `${"a".repeat(79)}🚀`);
+  assert.equal(loneSurrogateRe.test(sliced80), false, "must never leave lone surrogate at Emoji boundary");
+
+  const cjkExtB = `${"中".repeat(9)}𠮷后面`;
+  const trunc10 = truncateCodePoints(cjkExtB, 10);
+  assert.equal(trunc10, `${"中".repeat(9)}𠮷…`);
+  assert.equal(loneSurrogateRe.test(trunc10), false, "must never leave lone surrogate at CJK Ext-B boundary");
+
+  assert.equal(truncateCodePoints("短文本🚀", 10), "短文本🚀", "must not append ellipsis when not truncated");
+  assert.equal(sliceCodePoints("abc", 0), "");
+
+  // Bounded LRU Map helper enforces maxEntries & respects canEvict guard
+  assert.equal(DEFAULT_BOUNDED_MAP_MAX, 256);
+  const m = new Map<string, { pinned: boolean; v: number }>();
+  setBoundedMapEntry(m, "pinned-0", { pinned: true, v: 0 }, 3, (_k, val) => !val.pinned);
+  setBoundedMapEntry(m, "k1", { pinned: false, v: 1 }, 3, (_k, val) => !val.pinned);
+  setBoundedMapEntry(m, "k2", { pinned: false, v: 2 }, 3, (_k, val) => !val.pinned);
+  // Refresh k1 so k2 becomes oldest evictable
+  setBoundedMapEntry(m, "k1", { pinned: false, v: 10 }, 3, (_k, val) => !val.pinned);
+  setBoundedMapEntry(m, "k3", { pinned: false, v: 3 }, 3, (_k, val) => !val.pinned);
+  assert.equal(m.size, 3);
+  assert.equal(m.has("pinned-0"), true, "pinned/in-flight key must never be evicted");
+  assert.equal(m.has("k2"), false, "oldest unpinned LRU key must be evicted first");
+  assert.equal(m.get("k1")?.v, 10);
+  assert.equal(m.has("k3"), true);
+});
+
+test("Rework2 M5 & Proactive: Grapheme-cluster helpers preserve flags/ZWJ/combining/skin-tone clusters consistently and resolveBottomSafeAreaPadding honors host inset", () => {
+  // Regional indicator flag 🇨🇳 (2 code points, 4 UTF-16 units, 1 grapheme)
+  assert.equal(countGraphemes("abc🇨🇳def"), 7);
+  assert.equal(sliceGraphemes("abc🇨🇳def", 4), "abc🇨🇳");
+  assert.equal(truncateGraphemes("abc🇨🇳def", 4), "abc🇨🇳…");
+  assert.equal(hasMoreGraphemesThan("abc🇨🇳", 4), false);
+  assert.equal(hasMoreGraphemesThan("abc🇨🇳!", 4), true);
+
+  // ZWJ family 👨‍👩‍👧‍👦 (7 code points, 11 UTF-16 units, 1 grapheme)
+  const family = "👨‍👩‍👧‍👦";
+  assert.equal(countGraphemes(`a${family}b`), 3);
+  assert.equal(sliceGraphemes(`a${family}b`, 2), `a${family}`);
+  assert.equal(truncateGraphemes(`a${family}b`, 2), `a${family}…`);
+  // 200 family emojis = 2200 UTF-16 code units, yet ONLY 200 graphemes -> must NOT trigger spurious truncation at limit 360!
+  const manyFamilies = family.repeat(200);
+  assert.ok(manyFamilies.length > 360);
+  assert.equal(hasMoreGraphemesThan(manyFamilies, 360), false);
+  assert.equal(truncateGraphemes(manyFamilies, 360), manyFamilies);
+
+  // Combining accent e\u0301 & variation selector ❤️ & skin-tone modifier 👍🏽
+  assert.equal(countGraphemes("abce\u0301x"), 5);
+  assert.equal(sliceGraphemes("abce\u0301x", 4), "abce\u0301");
+  assert.equal(sliceGraphemes("ok❤️!", 3), "ok❤️");
+  assert.equal(sliceGraphemes("go👍🏽!", 3), "go👍🏽");
+
+  // Backward-compatible aliases also preserve grapheme clusters
+  assert.equal(sliceCodePoints("abc🇨🇳def", 4), "abc🇨🇳");
+  assert.equal(truncateCodePoints(`a${family}b`, 2), `a${family}…`);
+
+  // setBoundedMapEntry invokes onEvict atomically for every evicted key
+  const evicted: string[] = [];
+  const capMap = new Map<string, number>();
+  setBoundedMapEntry(capMap, "a", 1, 2, undefined, (k) => evicted.push(k));
+  setBoundedMapEntry(capMap, "b", 2, 2, undefined, (k) => evicted.push(k));
+  setBoundedMapEntry(capMap, "c", 3, 2, undefined, (k) => evicted.push(k));
+  assert.deepEqual(evicted, ["a"]);
+
+  // resolveBottomSafeAreaPadding honors host inset when provided, collapses to 8 when keyboard active
+  assert.equal(
+    resolveBottomSafeAreaPadding({ compact: true, keyboardActive: true, hostBottomInset: 34 }),
+    8,
+  );
+  assert.equal(
+    resolveBottomSafeAreaPadding({ compact: true, keyboardActive: false, hostBottomInset: 34 }),
+    34,
+  );
+  assert.equal(
+    resolveBottomSafeAreaPadding({ compact: true, keyboardActive: false, hostBottomInset: 0 }),
+    12,
+  );
+  assert.equal(
+    resolveBottomSafeAreaPadding({ compact: true, keyboardActive: false, hostBottomInset: null, fallbackCompact: 22 }),
+    22,
+  );
+  assert.equal(
+    resolveBottomSafeAreaPadding({ compact: false, keyboardActive: false, hostBottomInset: null }),
+    12,
+  );
 });

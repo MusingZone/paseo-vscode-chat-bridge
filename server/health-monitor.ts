@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
 import { extractAgyRunIdsFromText } from "#bridge/format";
+import { normalizeDirKey } from "#bridge/protocol";
 import {
   buildPluginPushData,
   classifyPushDelivery,
   formatPushStatusLine,
   isHermeticTestRuntime,
   readConfig,
+  readUiState,
   sendPhonePush,
+  type AcknowledgedFailureRecord,
   type PushDeliveryState,
 } from "#bridge/runtime";
 import type {
@@ -21,6 +24,8 @@ import {
   AGY_RECENT_WINDOW_MS,
   classifyBackgroundWorkAgy,
   clearAgyRunsCache,
+  expandAgyRunFamilyIds,
+  extractPendingExplicitBgRunId,
   extractSessionOriginChatId,
   getAgyRunsDir,
   isRunCausallyValidForBgWork,
@@ -31,6 +36,7 @@ import {
   readAgyRunProgressById,
   readAgyRunStatusById,
   resolveSafeAgyRunDir,
+  resolveSessionIdentityIds,
   scanRecentAgyRuns,
 } from "./agy-runs";
 
@@ -63,6 +69,8 @@ export interface HealthEvalOptions {
   longToolThresholdMs?: number;
   agyRuns?: AgyRunStatus[];
   excludedAgyRunIds?: ReadonlySet<string>;
+  sameFolderActiveSessionCount?: number;
+  agentHostDbPath?: string;
   allowDirectDiskLookup?: boolean;
   agyRunsDir?: string;
   agyHeartbeatStallMs?: number;
@@ -208,8 +216,46 @@ interface ActiveWatchdogEntry {
 
 const USER_STOP_SUPPRESS_TTL_MS = 30_000;
 
+interface CachedSessionHealthEntry {
+  health: SessionHealth;
+  updatedAtMs: number;
+  sourceModifiedAtMs: number | null;
+  chatModifiedAtMs: number | null;
+  sessionModifiedAtMs: number | null;
+  chatModifiedAt: string | null;
+  sessionModifiedAt: string | null;
+  chatUri: string | null;
+  sourceStatusKey: SessionDetail["statusKey"] | null;
+}
+
+export interface FailureAckChangeEvent {
+  sessionUri: string;
+  chatUri: string | null;
+  record: AcknowledgedFailureRecord | null;
+}
+
 const sessionProgressMap = new Map<string, TrackedProgress>();
-const cachedHealthBySession = new Map<string, { health: SessionHealth; updatedAtMs: number }>();
+const cachedHealthBySession = new Map<string, CachedSessionHealthEntry>();
+const failureAckListeners = new Set<(event: FailureAckChangeEvent) => void>();
+
+export function subscribeFailureAckChanges(
+  listener: (event: FailureAckChangeEvent) => void,
+): () => void {
+  failureAckListeners.add(listener);
+  return () => {
+    failureAckListeners.delete(listener);
+  };
+}
+
+export function emitFailureAckChange(event: FailureAckChangeEvent): void {
+  for (const listener of [...failureAckListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // isolate subscriber failures
+    }
+  }
+}
 export interface HealthNotifyOutcome {
   pushed: boolean;
   queued: boolean;
@@ -358,9 +404,12 @@ export function getRecentHealthDiagnostics(): readonly HealthNotifyDiagnostic[] 
   return [...recentDiagnostics];
 }
 
+const observedSameFolderActiveMap = new Map<string, { count: number; updatedAtMs: number }>();
+
 export function clearHealthMonitorState(): void {
   sessionProgressMap.clear();
   cachedHealthBySession.clear();
+  observedSameFolderActiveMap.clear();
   deliveredAlerts.clear();
   inFlightAlerts.clear();
   failedAlertAttempts.clear();
@@ -383,6 +432,240 @@ export function markUserStoppedSession(sessionUri: string, nowMs = Date.now()): 
     const oldest = userStoppedSessions.keys().next().value;
     if (oldest) userStoppedSessions.delete(oldest);
   }
+}
+
+export function computeInterruptedFailureKey(params: {
+  lastTurnId?: string | null;
+  reasonCode: string;
+  detailText?: string | null;
+  modifiedAt?: string | null;
+}): string {
+  const turnPart = params.lastTurnId?.trim()
+    ? `turn:${params.lastTurnId.trim()}`
+    : `mod:${params.modifiedAt?.trim() || "none"}`;
+  const reasonPart = params.reasonCode.trim() || "interrupted";
+  const detailHash = crypto
+    .createHash("sha256")
+    .update((params.detailText || "").trim(), "utf8")
+    .digest("hex")
+    .slice(0, 12);
+  return `${turnPart}|${reasonPart}|${detailHash}`;
+}
+
+export function computeSummaryErrorFailureKey(modifiedAt?: string | null): string {
+  return `summary:${modifiedAt?.trim() || "none"}|session_error`;
+}
+
+export function makeFailureAckStorageKey(sessionUri: string, chatUri?: string | null): string {
+  const s = sessionUri.trim();
+  const c = chatUri?.trim() || "";
+  return c ? `${s}\u0000${c}` : s;
+}
+
+function resolveDetailDefaultChatUri(
+  detail: Pick<SessionDetail, "defaultChat" | "chats">,
+): string | null {
+  return (
+    detail.defaultChat?.trim() ||
+    detail.chats?.find((c) => c.isDefault)?.resource?.trim() ||
+    null
+  );
+}
+
+export function isDetailForPrimaryChat(
+  detail: Pick<SessionDetail, "chatUri" | "defaultChat" | "chats">,
+): boolean {
+  const defaultChat = resolveDetailDefaultChatUri(detail);
+  const chatUri = detail.chatUri?.trim() || null;
+  if (!defaultChat || !chatUri) return true;
+  return chatUri === defaultChat;
+}
+
+function parseTimestampMs(ts?: string | null): number | null {
+  if (!ts || typeof ts !== "string") return null;
+  const trimmed = ts.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function timestampsMatch(a?: string | null, b?: string | null): boolean {
+  const ta = a?.trim() || "";
+  const tb = b?.trim() || "";
+  if (!ta || !tb) return false;
+  if (ta === tb) return true;
+  const ma = parseTimestampMs(ta);
+  const mb = parseTimestampMs(tb);
+  return ma !== null && mb !== null && ma === mb;
+}
+
+function extractSummaryFailureKeyTimestamp(failureKey: string): string | null {
+  if (!failureKey.startsWith("summary:")) return null;
+  const sep = failureKey.indexOf("|");
+  const raw = (
+    sep >= 0 ? failureKey.slice("summary:".length, sep) : failureKey.slice("summary:".length)
+  ).trim();
+  if (!raw || raw === "none") return null;
+  return raw;
+}
+
+function isErrorLikeFailureKey(failureKey: string): boolean {
+  return (
+    failureKey.startsWith("summary:") ||
+    failureKey.includes("|turn_error|") ||
+    failureKey.includes("|session_error|")
+  );
+}
+
+export function doesAckRecordMatchFailure(
+  ack:
+    | Pick<AcknowledgedFailureRecord, "failureKey" | "summaryModifiedAt" | "chatModifiedAt">
+    | null
+    | undefined,
+  candidate: {
+    failureKey: string | null | undefined;
+    summaryModifiedAt?: string | null;
+    chatModifiedAt?: string | null;
+  },
+): boolean {
+  const incomingKey = candidate.failureKey?.trim() || "";
+  const storedKey = ack?.failureKey?.trim() || "";
+  if (!ack || !storedKey || !incomingKey) return false;
+
+  // 1. Exact failureKey match (always authoritative)
+  if (storedKey === incomingKey) return true;
+
+  // 2. Bidirectional reconciliation between summary:<ts>|session_error and detail
+  //    turn:/mod: error keys. Never cross-match two distinct detail-level keys!
+  const incomingIsSummary = incomingKey.startsWith("summary:");
+  const storedIsSummary = storedKey.startsWith("summary:");
+  if (!incomingIsSummary && !storedIsSummary) {
+    return false;
+  }
+  if (!isErrorLikeFailureKey(storedKey) || !isErrorLikeFailureKey(incomingKey)) {
+    return false;
+  }
+
+  const storedChatMod = ack.chatModifiedAt?.trim() || null;
+  const storedSummaryMod = ack.summaryModifiedAt?.trim() || null;
+  const storedFallbackTs = storedIsSummary ? extractSummaryFailureKeyTimestamp(storedKey) : null;
+
+  const incomingChatMod = candidate.chatModifiedAt?.trim() || null;
+  const incomingSummaryMod = candidate.summaryModifiedAt?.trim() || null;
+  const incomingFallbackTs = incomingIsSummary ? extractSummaryFailureKeyTimestamp(incomingKey) : null;
+
+  // Prefer authoritative chat-level timestamp when both sides provide it:
+  // immune to session-level metadata bumps (e.g. SessionStatus.IsRead) while strictly
+  // surfacing any new turn/error immediately.
+  if (storedChatMod && incomingChatMod) {
+    return timestampsMatch(storedChatMod, incomingChatMod);
+  }
+
+  if (storedChatMod) {
+    if (storedSummaryMod && incomingSummaryMod) {
+      return timestampsMatch(storedSummaryMod, incomingSummaryMod);
+    }
+    const incomingRef = incomingSummaryMod ?? incomingFallbackTs;
+    if (incomingRef) {
+      return (
+        timestampsMatch(storedChatMod, incomingRef) ||
+        (storedSummaryMod ? timestampsMatch(storedSummaryMod, incomingRef) : false)
+      );
+    }
+    return false;
+  }
+
+  // Legacy/minimal stored record without chatModifiedAt (e.g. list summary with empty chats[]
+  // or legacy record written before chatModifiedAt existed):
+  const storedRef = storedSummaryMod ?? storedFallbackTs;
+  if (!storedRef) return false;
+  if (incomingChatMod && timestampsMatch(incomingChatMod, storedRef)) return true;
+  if (incomingSummaryMod && timestampsMatch(incomingSummaryMod, storedRef)) return true;
+  if (incomingFallbackTs && timestampsMatch(incomingFallbackTs, storedRef)) return true;
+  return false;
+}
+
+export function isFailureAcknowledgedForSession(
+  sessionUri: string,
+  failureKey: string | null | undefined,
+  summaryModifiedAt?: string | null,
+  opts?: {
+    chatModifiedAt?: string | null;
+    chatUri?: string | null;
+    defaultChatUri?: string | null;
+  },
+): boolean {
+  if (!sessionUri || !failureKey) return false;
+  try {
+    const uiState = readUiState();
+    const map = uiState.acknowledgedFailures;
+    if (!map) return false;
+    const trimmedSession = sessionUri.trim();
+    const trimmedChat = opts?.chatUri?.trim() || null;
+    const trimmedDefault = opts?.defaultChatUri?.trim() || null;
+    const isNonDefaultChat = Boolean(
+      trimmedChat && trimmedDefault && trimmedChat !== trimmedDefault,
+    );
+    const candidate = {
+      failureKey,
+      summaryModifiedAt: summaryModifiedAt ?? null,
+      chatModifiedAt: opts?.chatModifiedAt ?? null,
+    };
+    if (isNonDefaultChat && trimmedChat) {
+      const scopedKey = makeFailureAckStorageKey(trimmedSession, trimmedChat);
+      if (!Object.hasOwn(map, scopedKey)) return false;
+      return doesAckRecordMatchFailure(map[scopedKey], candidate);
+    }
+    if (
+      Object.hasOwn(map, trimmedSession) &&
+      doesAckRecordMatchFailure(map[trimmedSession], candidate)
+    ) {
+      return true;
+    }
+    const primaryChat = trimmedChat || trimmedDefault;
+    if (primaryChat) {
+      const primaryScopedKey = makeFailureAckStorageKey(trimmedSession, primaryChat);
+      if (
+        Object.hasOwn(map, primaryScopedKey) &&
+        doesAckRecordMatchFailure(map[primaryScopedKey], candidate)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function syncAcknowledgedFailureInHealthCache(
+  sessionUri: string,
+  record: AcknowledgedFailureRecord | null,
+  chatUri?: string | null,
+): void {
+  const trimmedSession = sessionUri.trim();
+  const cached = cachedHealthBySession.get(trimmedSession);
+  if (!cached || cached.health.state !== "interrupted") return;
+  const trimmedChat = chatUri?.trim() || null;
+  // cachedHealthBySession stores primary-chat health only; non-default peer/stage
+  // acknowledgements must never overwrite or clear the main chat's cached state.
+  if (trimmedChat && (!cached.chatUri || trimmedChat !== cached.chatUri)) {
+    return;
+  }
+  const ack =
+    record !== null &&
+    doesAckRecordMatchFailure(record, {
+      failureKey: cached.health.failureKey ?? null,
+      summaryModifiedAt: cached.sessionModifiedAt,
+      chatModifiedAt: cached.chatModifiedAt,
+    });
+  cachedHealthBySession.set(trimmedSession, {
+    ...cached,
+    health: {
+      ...cached.health,
+      acknowledged: ack,
+    },
+  });
 }
 
 function isRecentlyUserStopped(sessionUri: string, nowMs: number): boolean {
@@ -491,11 +774,12 @@ function buildDelegatedRunningHealth(matchedAgy: AgyRunStatus): SessionHealth {
     typeof matchedAgy.elapsedSeconds === "number"
       ? `已运行 ${formatMinutesLabel(matchedAgy.elapsedSeconds)}`
       : "运行中";
+  const stageTag = matchedAgy.activeStage ? `，阶段 ${matchedAgy.activeStage}` : "";
   const weakTag = matchedAgy.matchConfidence === "weak" ? "，按目录关联" : "";
   return {
     state: "delegated_running",
     label: "委派任务运行中",
-    detail: `${matchedAgy.model || "后台任务"}（${matchedAgy.runId}，${elapsedStr}${weakTag}）${matchedAgy.lastLine ? ` · ${matchedAgy.lastLine}` : ""}`,
+    detail: `${matchedAgy.model || "后台任务"}（${matchedAgy.runId}，${elapsedStr}${stageTag}${weakTag}）${matchedAgy.lastLine ? ` · ${matchedAgy.lastLine}` : ""}`,
     reasonCode: "delegated_agy",
     stalledSeconds: null,
     canRetry: false,
@@ -536,9 +820,87 @@ function buildBackgroundWaitingHealth(
   };
 }
 
+function isAuthoritativeExactAgyMatch(run: AgyRunStatus): boolean {
+  return (
+    run.matchConfidence === "exact" &&
+    Boolean(run.runId) &&
+    run.matchReason !== "background_work_dir"
+  );
+}
+
+export function countSameFolderActiveSessions(
+  sessions: readonly Pick<SessionSummary, "resource" | "folder" | "workspaceless" | "statusKey">[],
+  target: Pick<SessionSummary, "resource" | "folder" | "workspaceless">,
+  nowMs = Date.now(),
+): number {
+  if (target.workspaceless || !target.folder || target.folder === "(workspaceless)") {
+    return 1;
+  }
+  const targetKey = normalizeDirKey(target.folder);
+  if (!targetKey) return 1;
+  const activeUris = new Set<string>();
+  for (const s of sessions) {
+    if (s.workspaceless || !s.folder || s.folder === "(workspaceless)") continue;
+    if (s.statusKey !== "running") continue;
+    if (normalizeDirKey(s.folder) === targetKey) {
+      activeUris.add(s.resource);
+    }
+  }
+  const count = Math.max(1, activeUris.size);
+  observedSameFolderActiveMap.set(targetKey, { count, updatedAtMs: nowMs });
+  if (observedSameFolderActiveMap.size > 120) {
+    const oldest = observedSameFolderActiveMap.keys().next().value;
+    if (oldest) observedSameFolderActiveMap.delete(oldest);
+  }
+  return count;
+}
+
+export function getObservedSameFolderActiveCount(
+  folder: string | null | undefined,
+  workspaceless: boolean | undefined,
+  minUpdatedAtMs: number,
+  nowMs = Date.now(),
+): number | null {
+  if (workspaceless || !folder || folder === "(workspaceless)") return 1;
+  const key = normalizeDirKey(folder);
+  if (!key) return null;
+  const entry = observedSameFolderActiveMap.get(key);
+  if (!entry) return null;
+  if (entry.updatedAtMs < minUpdatedAtMs) return null;
+  if (nowMs < entry.updatedAtMs || nowMs - entry.updatedAtMs >= 2 * 60_000) return null;
+  return entry.count;
+}
+
+export function stripClaimedAgyFromCachedSessionHealth(sessionUri: string, runId: string): void {
+  const cached = cachedHealthBySession.get(sessionUri);
+  if (!cached || !cached.health.agyRun) return;
+  if (
+    cached.health.agyRun.runId !== runId &&
+    cached.health.agyRun.parentRunId !== runId &&
+    cached.health.agyRun.activeChildRunId !== runId
+  ) {
+    return;
+  }
+  if (
+    cached.health.state === "delegated_running" ||
+    cached.health.reasonCode === "agy_stalled" ||
+    cached.health.reasonCode === "agy_process_dead" ||
+    cached.health.reasonCode === "agy_finished_chat_stalled"
+  ) {
+    cachedHealthBySession.delete(sessionUri);
+  } else {
+    cachedHealthBySession.set(sessionUri, {
+      ...cached,
+      health: { ...cached.health, agyRun: null },
+    });
+  }
+}
+
 function collectExactClaimedAgyRunIds(
   excludeSessionUri: string,
   nowMs: number,
+  knownRuns: readonly AgyRunStatus[],
+  runsDir?: string,
   extra?: ReadonlySet<string>,
 ): Set<string> {
   const claimed = new Set<string>(extra ? [...extra] : []);
@@ -546,8 +908,10 @@ function collectExactClaimedAgyRunIds(
     if (uri === excludeSessionUri) continue;
     if (nowMs < entry.updatedAtMs || nowMs - entry.updatedAtMs >= AGY_RECENT_WINDOW_MS) continue;
     const run = entry.health.agyRun;
-    if (run && run.matchConfidence === "exact" && run.runId) {
-      claimed.add(run.runId);
+    if (run && isAuthoritativeExactAgyMatch(run)) {
+      for (const id of expandAgyRunFamilyIds(run, knownRuns, runsDir)) {
+        claimed.add(id);
+      }
     }
   }
   return claimed;
@@ -555,44 +919,50 @@ function collectExactClaimedAgyRunIds(
 
 /**
  * Collects all `runId -> Set<sessionUri>` exact claims across a list of sessions
- * (from already-attached exact health, per-session scratch UUID `origin_cwd`, and
- * fresh cached exact diagnoses) so list-level weak matching never steals a run
- * owned via exact match by another session.
+ * (from already-attached authoritative exact health, per-session scratch/SDK UUID
+ * `origin_cwd`, and fresh cached exact diagnoses) across full parent+child run
+ * families so list-level weak or directory matching never steals another chat's run.
  */
 export function collectListExactAgyClaims(
   sessions: readonly Pick<SessionSummary, "resource" | "health">[],
   agyRuns: readonly AgyRunStatus[],
   nowMs = Date.now(),
+  opts?: { runsDir?: string; agentHostDbPath?: string },
 ): Map<string, Set<string>> {
   const claims = new Map<string, Set<string>>();
-  const addClaim = (runId: string, uri: string) => {
-    if (!runId || !uri) return;
-    let owners = claims.get(runId);
-    if (!owners) {
-      owners = new Set<string>();
-      claims.set(runId, owners);
+  const addClaimFamily = (
+    run: Pick<AgyRunStatus, "runId" | "parentRunId" | "activeChildRunId">,
+    uri: string,
+  ) => {
+    if (!run.runId || !uri) return;
+    for (const fid of expandAgyRunFamilyIds(run, agyRuns, opts?.runsDir)) {
+      let owners = claims.get(fid);
+      if (!owners) {
+        owners = new Set<string>();
+        claims.set(fid, owners);
+      }
+      owners.add(uri);
     }
-    owners.add(uri);
   };
 
   for (const [uri, entry] of cachedHealthBySession.entries()) {
     if (nowMs < entry.updatedAtMs || nowMs - entry.updatedAtMs >= AGY_RECENT_WINDOW_MS) continue;
     const run = entry.health.agyRun;
-    if (run && run.matchConfidence === "exact" && run.runId) {
-      addClaim(run.runId, uri);
+    if (run && isAuthoritativeExactAgyMatch(run)) {
+      addClaimFamily(run, uri);
     }
   }
 
   for (const s of sessions) {
     const run = s.health?.agyRun;
-    if (run && run.matchConfidence === "exact" && run.runId) {
-      addClaim(run.runId, s.resource);
+    if (run && isAuthoritativeExactAgyMatch(run)) {
+      addClaimFamily(run, s.resource);
     }
-    const sid = extractSessionOriginChatId(s.resource);
-    if (sid && agyRuns.length > 0) {
+    const sessionIds = resolveSessionIdentityIds(s.resource, opts?.agentHostDbPath);
+    if (sessionIds.length > 0 && agyRuns.length > 0) {
       for (const r of agyRuns) {
-        if (originCwdMatchesSessionId(r.originCwd, sid)) {
-          addClaim(r.runId, s.resource);
+        if (originCwdMatchesSessionId(r.originCwd, sessionIds)) {
+          addClaimFamily(r, s.resource);
         }
       }
     }
@@ -773,6 +1143,21 @@ function evaluateExactAgyForWaitingSession(params: {
     return buildDelegatedRunningHealth(exactAgy);
   }
 
+  if (!exactAgy.alive && exactAgyRelevant && exactHealth === "unknown") {
+    if (hasBackgroundWork) {
+      return buildBackgroundWaitingHealth(
+        detail,
+        nowMs,
+        lastActivityMs,
+        exactAgy,
+        `关联的委派任务（${exactAgy.runId}）元数据暂不可用或状态未知，正在等待后台任务状态更新。`,
+      );
+    }
+    // Never falsely claim the delegated process "ended (ok)" when metadata is unknown/unreadable;
+    // fall through so active server tools or genuine silent_stall (>= stallMs) evaluate accurately.
+    return null;
+  }
+
   // Exact agy run already reached a terminal state (summary.json / finished_at exists)
   if (!exactAgy.alive && exactAgyRelevant) {
     const agyFinishedMs = Date.parse(exactAgy.updatedAt || exactAgy.lastActivityAt || "");
@@ -867,7 +1252,13 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       idleStallMs: opts.agyIdleStallMs,
       checkPid: opts.agyCheckPid,
     });
-  const excludedRunIds = collectExactClaimedAgyRunIds(detail.resource, nowMs, opts.excludedAgyRunIds);
+  const excludedRunIds = collectExactClaimedAgyRunIds(
+    detail.resource,
+    nowMs,
+    runs,
+    opts.agyRunsDir,
+    opts.excludedAgyRunIds,
+  );
   const matchedAgy = matchAgyRunForSession(
     {
       sessionUri: detail.resource,
@@ -888,16 +1279,31 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       idleStallMs: opts.agyIdleStallMs,
       checkPid: opts.agyCheckPid,
       excludedRunIds,
+      sameFolderActiveSessionCount: opts.sameFolderActiveSessionCount,
+      agentHostDbPath: opts.agentHostDbPath,
     },
   );
+  const pendingExplicitRunId = !matchedAgy
+    ? extractPendingExplicitBgRunId({
+        backgroundWork: detail.backgroundWork,
+        runs,
+        runsDir: opts.agyRunsDir,
+        nowMs,
+      })
+    : null;
 
+  const isPrimaryChat = isDetailForPrimaryChat(detail);
+  const defaultChatUri = resolveDetailDefaultChatUri(detail);
+  const progressScopeKey = isPrimaryChat
+    ? detail.resource
+    : makeFailureAckStorageKey(detail.resource, detail.chatUri);
   const lastTurn = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : undefined;
   const retryPrompt = lastTurn?.userText?.trim() ? lastTurn.userText.trim() : null;
   const trackedMs =
     opts.lastProgressMs !== undefined
       ? opts.lastProgressMs
-      : recordSessionTurnProgress(detail.resource, lastTurn, nowMs);
-  const trackedRecord = lastTurn ? sessionProgressMap.get(detail.resource) : undefined;
+      : recordSessionTurnProgress(progressScopeKey, lastTurn, nowMs);
+  const trackedRecord = lastTurn ? sessionProgressMap.get(progressScopeKey) : undefined;
   const modifiedMs = Date.parse(detail.modifiedAt || "");
   const startedMs = Date.parse(lastTurn?.startedAt || "");
   const effectiveTrackedMs =
@@ -964,7 +1370,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         retryPrompt,
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
 
@@ -992,7 +1398,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         retryPrompt,
       });
       if (exactResult) {
-        cacheHealth(detail.resource, exactResult, nowMs);
+        cacheDetailHealthIfPrimary(detail, exactResult, nowMs);
         return exactResult;
       }
     }
@@ -1006,8 +1412,11 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         nowMs,
         lastActivityMs,
         allBgExplicitlyNonAgy ? null : matchedAgy,
+        pendingExplicitRunId
+          ? `正在等待委派任务（${pendingExplicitRunId}）启动或获取工作区锁，期间对话无新输出属正常现象。`
+          : undefined,
       );
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
 
@@ -1031,7 +1440,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
           retryPrompt: null,
           agyRun: matchedAgy,
         };
-        cacheHealth(detail.resource, health, nowMs);
+        cacheDetailHealthIfPrimary(detail, health, nowMs);
         return health;
       }
       if (idleMs >= showToolNoticeMs) {
@@ -1047,7 +1456,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
           retryPrompt: null,
           agyRun: matchedAgy,
         };
-        cacheHealth(detail.resource, health, nowMs);
+        cacheDetailHealthIfPrimary(detail, health, nowMs);
         return health;
       }
       health = {
@@ -1057,7 +1466,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         reasonCode: "none",
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
 
@@ -1076,13 +1485,30 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         retryPrompt,
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
   }
 
   // 2. Check ended turns that died / errored / silently interrupted (e.g. Turn #10 cancelled, Turn #11 failed tool + empty reply)
   if (!isRunning && !waitingForUser && lastTurn) {
+    const activeChatSummary =
+      detail.chatUri && Array.isArray(detail.chats)
+        ? detail.chats.find((c) => c.resource === detail.chatUri)
+        : undefined;
+    const chatHasErrorStatus = isPrimaryChat
+      ? detail.statusKey === "error"
+      : activeChatSummary?.statusKey === "error";
+    const detailSummaryModAt = isPrimaryChat
+      ? (detail.sessionModifiedAt ?? detail.modifiedAt ?? null)
+      : null;
+    const detailChatModAt = detail.modifiedAt ?? activeChatSummary?.modifiedAt ?? null;
+    const ackLookupOpts = {
+      chatModifiedAt: detailChatModAt,
+      chatUri: detail.chatUri,
+      defaultChatUri,
+    };
+
     const replyText = [lastTurn.finalAssistantText, ...(lastTurn.assistantParts || [])]
       .map((s) => s.trim())
       .filter(Boolean)
@@ -1097,8 +1523,20 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
           Boolean(tc.errorMessage),
       );
 
-    if (detail.statusKey === "error" || lastTurn.state === "error") {
+    if (chatHasErrorStatus || lastTurn.state === "error") {
       const reason = lastTurn.errors[0] || failedTool?.errorMessage || "本轮执行遇到错误并已终止。";
+      const failureKey = computeInterruptedFailureKey({
+        lastTurnId: lastTurn.id,
+        reasonCode: "turn_error",
+        detailText: reason,
+        modifiedAt: detail.modifiedAt,
+      });
+      const acknowledged = isFailureAcknowledgedForSession(
+        detail.resource,
+        failureKey,
+        detailSummaryModAt,
+        ackLookupOpts,
+      );
       health = {
         state: "interrupted",
         label: "已中断（执行出错）",
@@ -1109,9 +1547,11 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         stuckClientId: failedTool?.contributorClientId || null,
         canRetry: Boolean(retryPrompt),
         retryPrompt,
+        failureKey,
+        acknowledged,
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
 
@@ -1119,6 +1559,18 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       const reason = failedTool
         ? `本轮在执行「${failedTool.displayName || failedTool.name}」时被中断，未产生回复。`
         : "上一轮已被取消或中断，未产生最终回复。";
+      const failureKey = computeInterruptedFailureKey({
+        lastTurnId: lastTurn.id,
+        reasonCode: "cancelled_empty",
+        detailText: reason,
+        modifiedAt: detail.modifiedAt,
+      });
+      const acknowledged = isFailureAcknowledgedForSession(
+        detail.resource,
+        failureKey,
+        detailSummaryModAt,
+        ackLookupOpts,
+      );
       health = {
         state: "interrupted",
         label: "已中断",
@@ -1129,15 +1581,29 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         stuckClientId: failedTool?.contributorClientId || null,
         canRetry: Boolean(retryPrompt),
         retryPrompt,
+        failureKey,
+        acknowledged,
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
 
     if (lastTurn.state === "complete" && !replyText && failedTool) {
       const errText = failedTool.errorMessage || `工具「${failedTool.displayName || failedTool.name}」执行失败`;
       const isDisconnect = /disconnect|interrupt|cancel/i.test(errText);
+      const failureKey = computeInterruptedFailureKey({
+        lastTurnId: lastTurn.id,
+        reasonCode: "tool_failed_empty",
+        detailText: errText,
+        modifiedAt: detail.modifiedAt,
+      });
+      const acknowledged = isFailureAcknowledgedForSession(
+        detail.resource,
+        failureKey,
+        detailSummaryModAt,
+        ackLookupOpts,
+      );
       health = {
         state: "interrupted",
         label: isDisconnect ? "已中断（客户端断连）" : "已中断（工具失败）",
@@ -1148,9 +1614,11 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
         stuckClientId: failedTool.contributorClientId || null,
         canRetry: Boolean(retryPrompt),
         retryPrompt,
+        failureKey,
+        acknowledged,
         agyRun: matchedAgy,
       };
-      cacheHealth(detail.resource, health, nowMs);
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
       return health;
     }
   }
@@ -1174,7 +1642,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       retryPrompt,
     });
     if (exactResult) {
-      cacheHealth(detail.resource, exactResult, nowMs);
+      cacheDetailHealthIfPrimary(detail, exactResult, nowMs);
       return exactResult;
     }
   }
@@ -1197,7 +1665,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
     canPromoteIdleToDelegated
   ) {
     health = buildDelegatedRunningHealth(exactAgy);
-    cacheHealth(detail.resource, health, nowMs);
+    cacheDetailHealthIfPrimary(detail, health, nowMs);
     return health;
   }
 
@@ -1207,8 +1675,11 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       nowMs,
       Number.isFinite(modifiedMs) ? modifiedMs : nowMs,
       allBgExplicitlyNonAgy ? null : matchedAgy,
+      pendingExplicitRunId
+        ? `正在等待委派任务（${pendingExplicitRunId}）启动或获取工作区锁，期间对话无新输出属正常现象。`
+        : undefined,
     );
-    cacheHealth(detail.resource, health, nowMs);
+    cacheDetailHealthIfPrimary(detail, health, nowMs);
     return health;
   }
 
@@ -1220,7 +1691,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       matchedAgy,
       "本轮回复已结束，对话仍在等待后台任务完成通知。",
     );
-    cacheHealth(detail.resource, health, nowMs);
+    cacheDetailHealthIfPrimary(detail, health, nowMs);
     return health;
   }
 
@@ -1231,12 +1702,56 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
     reasonCode: waitingForUser ? "waiting_input" : "none",
     agyRun: matchedAgy,
   };
-  cacheHealth(detail.resource, health, nowMs);
+  cacheDetailHealthIfPrimary(detail, health, nowMs);
   return health;
 }
 
-function cacheHealth(sessionUri: string, health: SessionHealth, nowMs: number): void {
-  cachedHealthBySession.set(sessionUri, { health, updatedAtMs: nowMs });
+function cacheDetailHealthIfPrimary(
+  detail: SessionDetail,
+  health: SessionHealth,
+  nowMs: number,
+): void {
+  if (!isDetailForPrimaryChat(detail)) return;
+  const defaultChatMeta =
+    detail.chats?.find((c) => c.isDefault) ??
+    (detail.chats?.length === 1 ? detail.chats[0] : undefined);
+  const chatModifiedAt = detail.modifiedAt ?? defaultChatMeta?.modifiedAt ?? null;
+  const sessionModifiedAt = detail.sessionModifiedAt ?? detail.modifiedAt ?? null;
+  const chatUri = detail.chatUri ?? resolveDetailDefaultChatUri(detail);
+  cacheHealth(detail.resource, health, nowMs, {
+    chatModifiedAt,
+    sessionModifiedAt,
+    chatUri,
+    sourceStatusKey: detail.statusKey,
+  });
+}
+
+function cacheHealth(
+  sessionUri: string,
+  health: SessionHealth,
+  nowMs: number,
+  meta?: {
+    chatModifiedAt?: string | null;
+    sessionModifiedAt?: string | null;
+    chatUri?: string | null;
+    sourceStatusKey?: SessionDetail["statusKey"] | null;
+  },
+): void {
+  const chatMod = meta?.chatModifiedAt?.trim() || null;
+  const sessMod = meta?.sessionModifiedAt?.trim() || null;
+  const chatModMs = parseTimestampMs(chatMod);
+  const sessModMs = parseTimestampMs(sessMod);
+  cachedHealthBySession.set(sessionUri, {
+    health,
+    updatedAtMs: nowMs,
+    sourceModifiedAtMs: chatModMs ?? sessModMs,
+    chatModifiedAtMs: chatModMs,
+    sessionModifiedAtMs: sessModMs,
+    chatModifiedAt: chatMod,
+    sessionModifiedAt: sessMod,
+    chatUri: meta?.chatUri?.trim() || null,
+    sourceStatusKey: meta?.sourceStatusKey ?? null,
+  });
   if (cachedHealthBySession.size > 120) {
     const oldest = cachedHealthBySession.keys().next().value;
     if (oldest) cachedHealthBySession.delete(oldest);
@@ -1264,7 +1779,13 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
       idleStallMs: opts.agyIdleStallMs,
       checkPid: opts.agyCheckPid,
     });
-  const excludedRunIds = collectExactClaimedAgyRunIds(summary.resource, nowMs, opts.excludedAgyRunIds);
+  const excludedRunIds = collectExactClaimedAgyRunIds(
+    summary.resource,
+    nowMs,
+    runs,
+    opts.agyRunsDir,
+    opts.excludedAgyRunIds,
+  );
   const matchedAgy = matchAgyRunForSession(
     {
       sessionUri: summary.resource,
@@ -1276,7 +1797,12 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
     },
     runs,
     nowMs,
-    { allowDirectDiskLookup: false, excludedRunIds },
+    {
+      allowDirectDiskLookup: false,
+      excludedRunIds,
+      sameFolderActiveSessionCount: opts.sameFolderActiveSessionCount,
+      agentHostDbPath: opts.agentHostDbPath,
+    },
   );
   const agyLiveHealthy = Boolean(matchedAgy?.alive && (matchedAgy.healthState ?? "running") === "running");
   const matchedIsExact = matchedAgy?.matchConfidence === "exact";
@@ -1286,33 +1812,115 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
     if (inScan) return inScan;
     const allowDisk = opts.allowDirectDiskLookup ?? (opts.agyRuns === undefined || Boolean(opts.agyRunsDir));
     if (allowDisk) {
-      return readAgyRunStatusById(runId, {
+      const fromDisk = readAgyRunStatusById(runId, {
         nowMs,
         runsDir: opts.agyRunsDir,
         heartbeatStallMs: opts.agyHeartbeatStallMs,
         idleStallMs: opts.agyIdleStallMs,
         checkPid: opts.agyCheckPid,
       });
+      if (fromDisk?.isChildStage && fromDisk.parentRunId) {
+        const rootInScan = runs.find((r) => r.runId === fromDisk.parentRunId);
+        if (rootInScan && (rootInScan.alive || !fromDisk.alive)) return rootInScan;
+        const rootFromDisk = readAgyRunStatusById(fromDisk.parentRunId, {
+          nowMs,
+          runsDir: opts.agyRunsDir,
+          heartbeatStallMs: opts.agyHeartbeatStallMs,
+          idleStallMs: opts.agyIdleStallMs,
+          checkPid: opts.agyCheckPid,
+        });
+        if (rootFromDisk && (rootFromDisk.alive || !fromDisk.alive)) return rootFromDisk;
+      }
+      return fromDisk;
     }
     return null;
   };
 
   // Reuse recent detail-level diagnosis (including background_waiting / tool_running / delegated_running / stalled),
-  // ALWAYS verifying fresh liveness for cached exact `agyRun`s so deaths/stalls/completions surface immediately.
+  // ALWAYS verifying fresh liveness for cached exact `agyRun`s and invalidating stale stall warnings
+  // whenever authoritative newer chat activity arrives (including fallback, reconnect, and >6-session paths).
   const cached = cachedHealthBySession.get(summary.resource);
   if (cached && nowMs >= cached.updatedAtMs && nowMs - cached.updatedAtMs < 5 * 60_000) {
     const c = cached.health;
-    const cachedHasExactAgy = c.agyRun?.matchConfidence === "exact";
+    const isCachedStallWarning = c.state === "stalled" || c.state === "stalled_client_tool";
+    const summaryModMs = Date.parse(summary.modifiedAt || "");
+    const defaultChat =
+      summary.chats.find((ch) => ch.isDefault) ??
+      (summary.chats.length === 1 ? summary.chats[0] : undefined);
+    const defaultChatModMs = Date.parse(defaultChat?.modifiedAt || "");
+    const effectiveSummaryModMs =
+      Number.isFinite(summaryModMs) && Number.isFinite(defaultChatModMs)
+        ? Math.max(summaryModMs, defaultChatModMs)
+        : Number.isFinite(summaryModMs)
+          ? summaryModMs
+          : defaultChatModMs;
+    const hasNewerChatActivity =
+      Number.isFinite(effectiveSummaryModMs) &&
+      (effectiveSummaryModMs > cached.updatedAtMs ||
+        (cached.sourceModifiedAtMs !== null &&
+          effectiveSummaryModMs > cached.sourceModifiedAtMs &&
+          (!Number.isFinite(defaultChatModMs) || defaultChatModMs > cached.sourceModifiedAtMs) &&
+          nowMs - effectiveSummaryModMs < stallMs));
+
+    const cachedExactAmbiguousSameFolder = Boolean(
+      c.agyRun &&
+        c.agyRun.matchConfidence === "exact" &&
+        c.agyRun.matchReason === "background_work_dir" &&
+        (opts.sameFolderActiveSessionCount ?? 1) > 1,
+    );
+    const cachedExactClaimedElsewhere = Boolean(
+      c.agyRun &&
+        c.agyRun.matchConfidence === "exact" &&
+        c.agyRun.matchReason === "background_work_dir" &&
+        (excludedRunIds.has(c.agyRun.runId) || cachedExactAmbiguousSameFolder),
+    );
+    const cachedHasExactAgy = c.agyRun?.matchConfidence === "exact" && !cachedExactClaimedElsewhere;
     const cachedWeakInvalidated = Boolean(
-      c.agyRun && !cachedHasExactAgy && excludedRunIds.has(c.agyRun.runId),
+      c.agyRun && (!cachedHasExactAgy) && (excludedRunIds.has(c.agyRun.runId) || cachedExactAmbiguousSameFolder),
     );
     const validCachedAgy = cachedWeakInvalidated ? null : (c.agyRun ?? null);
     const resolvedAgy = cachedHasExactAgy ? c.agyRun : (matchedAgy ?? validCachedAgy);
 
-    if (cachedWeakInvalidated && c.state === "delegated_running") {
+    if (
+      isCachedStallWarning &&
+      (summary.statusKey === "idle" ||
+        summary.statusKey === "input" ||
+        (summary.statusKey === "running" && hasNewerChatActivity))
+    ) {
+      // Authoritative session progress (or exit from running) invalidates any cached stall warning;
+      // fall through to fresh evaluation so missing data never fabricates "running" and genuine
+      // subsequent stalls are still surfaced.
+      cachedHealthBySession.delete(summary.resource);
+    } else if (cachedWeakInvalidated && (c.state === "delegated_running" || cachedExactClaimedElsewhere)) {
       cachedHealthBySession.delete(summary.resource);
     } else if (c.state === "interrupted" && summary.statusKey !== "running" && summary.statusKey !== "input") {
-      return resolvedAgy ? { ...c, agyRun: resolvedAgy } : { ...c, agyRun: null };
+      const cachedChatRefMs = cached.chatModifiedAtMs ?? cached.sourceModifiedAtMs;
+      const cachedSessionRefMs = cached.sessionModifiedAtMs ?? cached.sourceModifiedAtMs;
+      const hasNewerInterruptedActivity = Number.isFinite(defaultChatModMs)
+        ? cachedChatRefMs !== null && defaultChatModMs > cachedChatRefMs
+        : cachedSessionRefMs !== null &&
+          Number.isFinite(summaryModMs) &&
+          summaryModMs > cachedSessionRefMs;
+      const escalatedToError =
+        summary.statusKey === "error" &&
+        cached.sourceStatusKey !== null &&
+        cached.sourceStatusKey !== "error";
+      if (hasNewerInterruptedActivity || escalatedToError) {
+        cachedHealthBySession.delete(summary.resource);
+      } else {
+        const acknowledged = isFailureAcknowledgedForSession(
+          summary.resource,
+          c.failureKey ?? null,
+          summary.modifiedAt,
+          {
+            chatModifiedAt: defaultChat?.modifiedAt ?? null,
+            defaultChatUri: summary.defaultChat ?? defaultChat?.resource ?? null,
+          },
+        );
+        return resolvedAgy
+          ? { ...c, acknowledged, agyRun: resolvedAgy }
+          : { ...c, acknowledged, agyRun: null };
+      }
     } else if (summary.statusKey === "idle" && cachedHasExactAgy && c.agyRun && c.state === "delegated_running") {
       // Reconcile cached detached exact run on an idle session: keep delegated_running ONLY while alive+running,
       // and evict immediately once finished/dead/stalled (idle sessions never trigger stall alerts).
@@ -1364,6 +1972,34 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
                 reasonCode: "agy_stalled",
                 stalledSeconds: freshRun.lastActivitySecondsAgo ?? null,
                 canRetry: true,
+                agyRun: freshRun,
+              };
+            }
+            if (freshHealth === "unknown") {
+              if (c.state === "delegated_running") {
+                cachedHealthBySession.delete(summary.resource);
+              }
+              if (c.state === "background_waiting") {
+                return { ...c, agyRun: freshRun };
+              }
+              const modMsUnknown = Date.parse(summary.modifiedAt || "");
+              if (Number.isFinite(modMsUnknown) && nowMs - modMsUnknown >= stallMs) {
+                const idleSecUnknown = Math.floor(Math.max(0, nowMs - modMsUnknown) / 1000);
+                return {
+                  state: "stalled",
+                  label: "可能卡住",
+                  detail: `已超过 ${formatMinutesLabel(idleSecUnknown)} 未更新（关联任务元数据暂不可用）`,
+                  reasonCode: "silent_stall",
+                  stalledSeconds: idleSecUnknown,
+                  canRetry: true,
+                  agyRun: freshRun,
+                };
+              }
+              return {
+                state: "healthy",
+                label: "",
+                detail: null,
+                reasonCode: "none",
                 agyRun: freshRun,
               };
             }
@@ -1447,11 +2083,28 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
   }
 
   if (summary.statusKey === "error") {
+    const defaultChat =
+      summary.chats.find((ch) => ch.isDefault) ??
+      (summary.chats.length === 1 ? summary.chats[0] : undefined);
+    const anchorModifiedAt = defaultChat?.modifiedAt ?? summary.modifiedAt;
+    const failureKey = computeSummaryErrorFailureKey(anchorModifiedAt);
+    const acknowledged = isFailureAcknowledgedForSession(
+      summary.resource,
+      failureKey,
+      summary.modifiedAt,
+      {
+        chatModifiedAt: defaultChat?.modifiedAt ?? null,
+        defaultChatUri: summary.defaultChat ?? defaultChat?.resource ?? null,
+      },
+    );
     return {
       state: "interrupted",
       label: "已中断（出错）",
       detail: "对话执行出错，点开查看详情并可重试。",
+      reasonCode: "session_error",
       canRetry: true,
+      failureKey,
+      acknowledged,
       agyRun: matchedIsExact ? matchedAgy : null,
     };
   }
@@ -1987,6 +2640,9 @@ export async function notifyHealthTransitionWithDiagnostic(
       return finish("suppressed_not_running");
     }
   } else if (health.state === "interrupted") {
+    if (health.acknowledged) {
+      return finish("suppressed_healthy");
+    }
     if (lastTurn?.state === "cancelled" && isRecentlyUserStopped(detail.resource, nowMs)) {
       return finish("suppressed_user_stopped");
     }

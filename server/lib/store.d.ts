@@ -19,5 +19,7 @@ export interface SdkTranscript {
 }
 
 export function lookupSessionChatsReadOnly(sessionUri: string, opts?: { dbPath?: string }): Promise<ChatDbRow[]>;
+export function lookupSessionIdentityAliasesSync(sessionUri: string | null | undefined, opts?: { dbPath?: string }): string[];
+export function clearSessionIdentityAliasCache(): void;
 export function readSdkTranscript(sdkSessionId: string | null, opts?: { stateDir?: string; maxTurns?: number }): SdkTranscript | null;
 export function summarizeToolArgs(args: unknown): string;

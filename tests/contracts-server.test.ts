@@ -21,16 +21,27 @@ import {
   getDelegatedLaunchers,
   getDelegatedRunsDir,
   getStateDir,
+  getUiStatePath,
   locatePushHelper,
   readConfig,
+  readUiState,
+  readUiStateWithStatus,
   sanitizeSessionUriParam as runtimeSanitizeSessionUriParam,
   sendPhonePush,
   setPhonePushTransport,
+  updateUiState,
   writeConfig,
   type PhonePushRequest,
 } from "#bridge/runtime";
 import { sanitizeSessionUriParam as sharedSanitizeSessionUriParam } from "../shared/formatters";
-import { classifyBackgroundWorkAgy } from "../server/agy-runs";
+import { clearSessionIdentityAliasCache, lookupSessionIdentityAliasesSync } from "#bridge/store";
+import {
+  classifyBackgroundWorkAgy,
+  clearAgyRunsCache,
+  expandAgyRunFamilyIds,
+  extractPendingExplicitBgRunId,
+  matchAgyRunForSession,
+} from "../server/agy-runs";
 import contributeServer from "../index.server";
 import {
   armPhoneWatchdog,
@@ -44,13 +55,18 @@ import {
   handleGetChatDraft,
   handleGetComposeDraft,
   handleGetComposeOptions,
+  handleGetSessionDetail,
+  handleGetUiState,
   handleListSessions,
   handleReleaseActiveClient,
   handleRemovePendingMessage,
   handleSaveChatDraft,
   handleSaveComposeDraft,
+  handleSaveUiState,
   handleSendFollowUp,
   mapSessionDetail,
+  mapSessionSummariesWithClaims,
+  reconcileListWeakAgyMatches,
   runOneShotWatchdogCheck,
 } from "../server/bridge-handlers";
 import {
@@ -75,6 +91,7 @@ import {
   scheduleTurnWatchdog,
   setHealthDiagnosticLogger,
   setPaseoPluginNotificationSender,
+  subscribeFailureAckChanges,
   turnProgressFingerprint,
   type HealthNotifyDiagnostic,
   type PaseoPluginNotificationInput,
@@ -86,7 +103,9 @@ import {
   handleSessionsWatch,
 } from "../server/subscriptions";
 import {
+  chatWatchSub,
   ChatWatchEventSchema,
+  sessionsWatchSub,
   SessionsWatchEventSchema,
   type ChatDraft,
   type ChatWatchEvent,
@@ -116,10 +135,12 @@ import {
   type DraftStoreDiagnostic,
 } from "../client/chat-draft-store";
 import {
+  deriveSubmissionIds,
   filterSessionSummaries,
   getTurnReplyText,
   hashPendingMessageText,
   isPolicyBlockedModelId,
+  isUncertainFollowUpSendError,
   partitionSessionChats,
 } from "../shared/formatters";
 
@@ -808,6 +829,7 @@ test("server handlers handle disconnected host, compose options filtering, creat
   }
 });
 
+
 test("subscriptions auto-reconnect with bounded backoff while mounted, refresh sliding-window turn numbers, stop at cap, and abort cleanly", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-reconn-"));
   const entriesDir = path.join(tmp, "entries");
@@ -1435,6 +1457,7 @@ test("server handlers support workspaceless chat creation, answering questions, 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("health monitor detects Turn #11 silent interrupt, client-tool stall, idle stall, and live Antigravity runs", () => {
   clearHealthMonitorState();
@@ -2143,6 +2166,7 @@ test("server RPCs support default model, steer/queue/edit/remove, active-client 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("hermetic test safety: real push transport is blocked without env overrides and Mock Chat initial mount never emits pushes", async () => {
   clearHealthMonitorState();
@@ -3533,6 +3557,7 @@ test("draft handlers preserve >10 recovered edits, enforce ordered clear tombsto
   }
 });
 
+
 test("in-flight push deduplication prevents concurrent duplicate sends on health and input channels, and sanitizePushStatus emits strictly allow-listed categories", async () => {
   clearHealthMonitorState();
   const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
@@ -4314,6 +4339,7 @@ test("cross-client tombstone blocks delayed resurrection, fresh client reads tom
   }
 });
 
+
 test("exact equivalence & whole-snapshot Keep Both preserve significant whitespace, edit kind/model/thinking, structured question answers, and compose metadata without concatenating active payloads", () => {
   const baseChat = {
     sessionUri: "ahp-session:/eq-chat",
@@ -4796,6 +4822,7 @@ test("mandatory server-generation CAS blocks same-client delayed save after clea
   }
 });
 
+
 test("empty and tombstoned clears advance persistent fencing generations across restart, reject delayed writes and duplicate clears, and allow fresh GET+save for chat and compose", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-empty-clear-"));
   const prevState = process.env.VSC_BRIDGE_STATE_DIR;
@@ -4942,6 +4969,7 @@ test("empty and tombstoned clears advance persistent fencing generations across 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("authoritative server preserves recovery snapshots across older/unaware client saves and clears, fences prior saves on clear, prevents ID collisions, and requires explicit discardRecoverySnapshotIds + CAS for deletion (chat & compose)", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-recovery-compat-"));
@@ -5228,6 +5256,7 @@ test("authoritative server preserves recovery snapshots across older/unaware cli
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("dual-subscriber handleChatWatch hands off bounded input retry cleanly when owning subscriber closes mid-flight", async () => {
   clearHealthMonitorState();
@@ -6343,6 +6372,7 @@ test("Issue 1 & 5 server regression: pure-JS SHA-256 matches node:crypto, source
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("Mobile round-2 Issue 3 server regression: input/health phone pushes attach privacy-safe terminal guide (title, status, shortId, plugin path, CLI hints) without leaking chat or question prose", async () => {
   clearHealthMonitorState();
@@ -10581,5 +10611,5359 @@ test("handleChatWatch debounces authoritative resync across sub-180ms bursts so 
     if (prevDisableStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
     else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Mobile UI Fix #1 server regression: applyAhpActionToDetail suppresses no-op notifications without mutating modifiedAt, and handleChatWatch deduplicates semantically identical snapshots", async () => {
+  const sessionUri = "ahp-session:/fix1-server-dedup";
+  const chatUri = "ahp-chat:/fix1-server-dedup-c1";
+  const baseModified = "2026-11-29T01:00:00.000Z";
+  const baseDetail: SessionDetail = {
+    resource: sessionUri,
+    defaultChat: chatUri,
+    chatUri,
+    title: "服务端去重测试",
+    provider: "copilotcli",
+    status: SessionStatus.InputNeeded,
+    statusKey: "input",
+    statusLabel: "input",
+    folder: "C:\\work\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: "claude-opus-4.5",
+    createdAt: "2026-11-29T00:55:00.000Z",
+    modifiedAt: baseModified,
+    chats: [
+      {
+        resource: chatUri,
+        title: "主对话",
+        status: SessionStatus.InputNeeded,
+        statusKey: "input",
+        statusLabel: "input",
+        modifiedAt: baseModified,
+        isDefault: true,
+      },
+    ],
+    inputNeeded: [
+      describeInputNeeded(
+        {
+          id: "in-dedup-1",
+          kind: "chatInput",
+          chat: chatUri,
+          requestId: "in-dedup-1",
+          label: "请回答",
+        },
+        chatUri,
+      ),
+    ],
+    pendingMessages: [],
+    turns: [
+      {
+        id: "turn-d1",
+        turnNumber: 1,
+        startedAt: "2026-11-29T00:58:00.000Z",
+        userText: "检查状态",
+        model: "claude-opus-4.5",
+        toolCalls: [],
+        assistantParts: [],
+        finalAssistantText: "等待用户确认。",
+        inputRequests: [],
+        errors: [],
+        state: "complete",
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+  };
+
+  // 1. Repeated identical SessionTitleChanged, SessionActivityChanged, ChatActivityChanged, SessionChatUpdated, SessionInputNeededSet must return outcome.changed=false and preserve exact reference & modifiedAt
+  const noopActions: Array<{ channel: string; action: { type: string; [key: string]: unknown } }> = [
+    { channel: sessionUri, action: { type: ActionType.SessionTitleChanged, title: "服务端去重测试" } },
+    { channel: sessionUri, action: { type: ActionType.SessionActivityChanged, activity: null } },
+    { channel: chatUri, action: { type: ActionType.ChatActivityChanged, activity: null } },
+    {
+      channel: sessionUri,
+      action: {
+        type: ActionType.SessionChatUpdated,
+        summary: {
+          resource: chatUri,
+          title: "主对话",
+          status: SessionStatus.InputNeeded,
+          modifiedAt: baseModified,
+        },
+      },
+    },
+    {
+      channel: sessionUri,
+      action: {
+        type: ActionType.SessionInputNeededSet,
+        request: {
+          id: "in-dedup-1",
+          kind: "chatInput",
+          chat: chatUri,
+          requestId: "in-dedup-1",
+          label: "请回答",
+        },
+      },
+    },
+  ];
+  for (const env of noopActions) {
+    const res = applyAhpActionToDetail(baseDetail, env);
+    assert.equal(res.outcome.changed, false, `no-op action ${String(env.action.type)} must return outcome.changed=false`);
+    assert.equal(res.detail, baseDetail, `no-op action ${String(env.action.type)} must preserve exact detail reference`);
+    assert.equal(res.detail.modifiedAt, baseModified, `no-op action ${String(env.action.type)} must not overwrite modifiedAt`);
+  }
+
+  // 2. Real status/chat change still sets outcome.changed=true and updates detail
+  const realChange = applyAhpActionToDetail(baseDetail, {
+    channel: sessionUri,
+    action: {
+      type: ActionType.SessionChatUpdated,
+      summary: {
+        resource: chatUri,
+        title: "主对话",
+        status: SessionStatus.InProgress,
+        modifiedAt: "2026-11-29T01:02:00.000Z",
+      },
+    },
+  });
+  assert.equal(realChange.outcome.changed, true);
+  assert.equal(realChange.detail.chats[0]?.statusKey, "running");
+
+  // 3. End-to-end handleChatWatch suppresses duplicate snapshots on repeated no-op AHP notifications over mock named-pipe server
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix1-dedup-"));
+  const entriesDir = path.join(tmp, "endpoints");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-fix1-dedup-${crypto.randomUUID()}`
+      : path.join(tmp, "ahp.sock");
+  const token = "mock-token-fix1";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "mock-fix1",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const clientRef: { current: MockClientApi | null } = { current: null };
+  const server = createMockAhpServer(token, (api) => {
+    clientRef.current = api;
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [{ resource: ROOT_CHANNEL, fromSeq: 1, state: { agents: [] } }] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "服务端去重测试",
+                  status: SessionStatus.InputNeeded,
+                  workingDirectories: [],
+                  modifiedAt: baseModified,
+                  chats: [{ resource: chatUri, title: "主对话", status: SessionStatus.InputNeeded, modifiedAt: baseModified }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        if (channel.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    title: "服务端去重测试",
+                    status: SessionStatus.InputNeeded,
+                    defaultChat: chatUri,
+                    chats: [{ resource: chatUri, title: "主对话", status: SessionStatus.InputNeeded, modifiedAt: baseModified }],
+                    inputNeeded: [{ id: "in-dedup-1", kind: "chatInput", chat: chatUri, requestId: "in-dedup-1", label: "请回答" }],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InputNeeded,
+                    turns: [
+                      {
+                        id: "turn-d1",
+                        startedAt: "2026-11-29T00:58:00.000Z",
+                        request: { message: { text: "检查状态" } },
+                        responseParts: [{ type: "markdown", content: "等待用户确认。" }],
+                        state: "complete",
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  const emitted: ChatWatchEvent[] = [];
+  const abortController = new AbortController();
+  try {
+    const watchPromise = handleChatWatch(
+      { sessionUri, chatUri, maxTurns: 10, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abortController.signal,
+        push: async (ev) => {
+          emitted.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(emitted.length, 1, "initial snapshot must emit once");
+
+    // Emit repeated no-op AHP actions while waiting for user input -> ZERO duplicate snapshots!
+    for (const env of noopActions) {
+      clientRef.current?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: env,
+        }),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(emitted.length, 1, "repeated no-op notifications must NOT emit duplicate snapshots");
+
+    // Emit a genuine status/title change -> emits snapshot #2 immediately
+    clientRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: sessionUri,
+          action: {
+            type: ActionType.SessionTitleChanged,
+            title: "服务端去重测试-已更新",
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(emitted.length, 2, "real title/state change must emit a new snapshot");
+    if (emitted[1]?.type === "snapshot") {
+      assert.equal(emitted[1].detail.title, "服务端去重测试-已更新");
+    }
+
+    abortController.abort();
+    await watchPromise;
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("Rework M2 & proactive server dedup regression: SessionActiveClientSet syncs activeClients, SessionActiveClientRemoved fails open on attached/stuck/running sessions, and SessionChatRemoved/healthFingerprint catch real transitions", async () => {
+  const sessionUri = "ahp-session:/rework-m2-clients";
+  const chatUri = "ahp-chat:/rework-m2-clients-c1";
+  const subChatUri = "ahp-chat:/rework-m2-clients-sub1";
+  const baseModified = "2026-11-29T02:00:00.000Z";
+
+  const makeDetail = (overrides: Partial<SessionDetail> = {}): SessionDetail => ({
+    resource: sessionUri,
+    defaultChat: chatUri,
+    chatUri,
+    title: "客户端同步回归测试",
+    provider: "copilotcli",
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    statusLabel: "running",
+    folder: "C:\\work\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: "claude-opus-4.5",
+    createdAt: "2026-11-29T01:55:00.000Z",
+    modifiedAt: baseModified,
+    chats: [
+      {
+        resource: chatUri,
+        title: "主对话",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        modifiedAt: baseModified,
+        isDefault: true,
+      },
+      {
+        resource: subChatUri,
+        title: "子阶段 1",
+        status: SessionStatus.Idle,
+        statusKey: "idle",
+        statusLabel: "idle",
+        modifiedAt: baseModified,
+        originKind: "tool",
+        parentChat: chatUri,
+      },
+    ],
+    activeClients: [],
+    inputNeeded: [],
+    pendingMessages: [],
+    turns: [
+      {
+        id: "t-m2-1",
+        turnNumber: 1,
+        startedAt: "2026-11-29T01:58:00.000Z",
+        userText: "排查客户端工具卡住",
+        model: "claude-opus-4.5",
+        toolCalls: [
+          {
+            id: "tc-client-1",
+            name: "tool_search",
+            displayName: "tool_search",
+            arg: "query",
+            status: "running",
+            contributorKind: "client",
+            contributorClientId: "desktop-c1",
+          },
+        ],
+        assistantParts: [],
+        finalAssistantText: "",
+        inputRequests: [],
+        errors: [],
+        state: "running",
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+    health: null,
+    ...overrides,
+  });
+
+  // 1. Exact acceptance scenario: initial activeClients=[] -> SessionActiveClientSet adds desktop-c1 -> SessionActiveClientRemoved removes desktop-c1 with needsResync=true
+  const d0 = makeDetail({ activeClients: [] });
+  const rSet1 = applyAhpActionToDetail(d0, {
+    channel: sessionUri,
+    action: {
+      type: ActionType.SessionActiveClientSet,
+      client: { clientId: "desktop-c1", tools: [{ name: "tool_search" }] },
+    },
+  });
+  assert.equal(rSet1.outcome.changed, true);
+  assert.equal(rSet1.outcome.immediate, true);
+  assert.deepEqual(rSet1.detail.activeClients, [{ clientId: "desktop-c1", toolsCount: 1 }]);
+
+  // Duplicate identical SessionActiveClientSet -> no-op (changed=false)
+  const rSetDup = applyAhpActionToDetail(rSet1.detail, {
+    channel: sessionUri,
+    action: {
+      type: ActionType.SessionActiveClientSet,
+      client: { clientId: "desktop-c1", tools: [{ name: "tool_search" }] },
+    },
+  });
+  assert.equal(rSetDup.outcome.changed, false);
+  assert.equal(rSetDup.detail, rSet1.detail);
+
+  // Tool count change -> updates activeClients
+  const rSetUpdated = applyAhpActionToDetail(rSet1.detail, {
+    channel: sessionUri,
+    action: {
+      type: ActionType.SessionActiveClientSet,
+      client: { clientId: "desktop-c1", tools: [{ name: "tool_search" }, { name: "read_file" }] },
+    },
+  });
+  assert.equal(rSetUpdated.outcome.changed, true);
+  assert.deepEqual(rSetUpdated.detail.activeClients, [{ clientId: "desktop-c1", toolsCount: 2 }]);
+
+  // Flat payload shape also supported
+  const rSetFlat = applyAhpActionToDetail(rSetUpdated.detail, {
+    channel: sessionUri,
+    action: {
+      type: ActionType.SessionActiveClientSet,
+      clientId: "desktop-c2",
+      toolsCount: 3,
+    },
+  });
+  assert.equal(rSetFlat.outcome.changed, true);
+  assert.equal(rSetFlat.detail.activeClients?.length, 2);
+
+  // Unrecognized / missing clientId payload -> FAIL OPEN with needsResync=true (never swallow)
+  const rSetUnknown = applyAhpActionToDetail(rSetFlat.detail, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionActiveClientSet },
+  });
+  assert.equal(rSetUnknown.outcome.changed, true);
+  assert.equal(rSetUnknown.outcome.needsResync, true);
+
+  // Removal of attached desktop-c1 -> updates activeClients AND sets needsResync=true
+  const rRemAttached = applyAhpActionToDetail(rSetFlat.detail, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionActiveClientRemoved, clientId: "desktop-c1" },
+  });
+  assert.equal(rRemAttached.outcome.changed, true);
+  assert.equal(rRemAttached.outcome.immediate, true);
+  assert.equal(rRemAttached.outcome.needsResync, true);
+  assert.deepEqual(rRemAttached.detail.activeClients, [{ clientId: "desktop-c2", toolsCount: 3 }]);
+
+  // 2. Fail-open fallback: even if activeClients=[] missed an attach, stuckClientId or running session NEVER swallows SessionActiveClientRemoved
+  const dStuckMissedAttach = makeDetail({
+    status: SessionStatus.Idle,
+    statusKey: "idle",
+    statusLabel: "idle",
+    activeClients: [],
+    turns: [],
+    health: {
+      state: "stalled_client_tool",
+      label: "可能卡住（客户端工具无响应）",
+      detail: "等待客户端 ghost-c1",
+      reasonCode: "client_tool_stall",
+      stuckClientId: "ghost-c1",
+      stuckToolName: "tool_search",
+    },
+  });
+  const rRemStuckFallback = applyAhpActionToDetail(dStuckMissedAttach, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionActiveClientRemoved, clientId: "ghost-c1" },
+  });
+  assert.equal(rRemStuckFallback.outcome.changed, true, "stuckClientId match must fail open");
+  assert.equal(rRemStuckFallback.outcome.needsResync, true);
+
+  const dRunningMissedAttach = makeDetail({ activeClients: [], health: null });
+  const rRemRunningFallback = applyAhpActionToDetail(dRunningMissedAttach, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionActiveClientRemoved, clientId: "untracked-c9" },
+  });
+  assert.equal(rRemRunningFallback.outcome.changed, true, "running session must never swallow activeClientRemoved");
+  assert.equal(rRemRunningFallback.outcome.needsResync, true);
+
+  // Idle session with known empty activeClients and no stuck client -> safe no-op
+  const dIdleUnrelated = makeDetail({
+    status: SessionStatus.Idle,
+    statusKey: "idle",
+    statusLabel: "idle",
+    activeClients: [],
+    turns: [],
+    health: null,
+  });
+  const rRemIdleNoop = applyAhpActionToDetail(dIdleUnrelated, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionActiveClientRemoved, clientId: "unrelated-c0" },
+  });
+  assert.equal(rRemIdleNoop.outcome.changed, false);
+  assert.equal(rRemIdleNoop.outcome.needsResync, false);
+
+  // 3. Proactive audit: SessionChatRemoved & unknown session/activeClient* actions fail open cleanly
+  const rChatRemoved = applyAhpActionToDetail(d0, {
+    channel: sessionUri,
+    action: { type: ActionType.SessionChatRemoved, chat: subChatUri },
+  });
+  assert.equal(rChatRemoved.outcome.changed, true);
+  assert.equal(rChatRemoved.outcome.needsResync, true);
+  assert.equal(rChatRemoved.detail.chats.some((c) => c.resource === subChatUri), false);
+
+  const rFutureActiveClientAction = applyAhpActionToDetail(dIdleUnrelated, {
+    channel: sessionUri,
+    action: { type: "session/activeClientToolsChanged" },
+  });
+  assert.equal(rFutureActiveClientAction.outcome.changed, true);
+  assert.equal(rFutureActiveClientAction.outcome.needsResync, true);
+
+  // 4. End-to-end handleChatWatch over mock named-pipe AHP server:
+  //    Initial snapshot activeClients=[], then SessionActiveClientSet attaches desktop-c1,
+  //    then SessionActiveClientRemoved triggers authoritative resync and pushes updated snapshot!
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-m2-clients-"));
+  const entriesDir = path.join(tmp, "endpoints");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-m2-clients-${crypto.randomUUID()}`
+      : path.join(tmp, "ahp.sock");
+  const token = "mock-token-m2";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "mock-m2",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let hostSessionSubCount = 0;
+  let hostActiveClients: Array<{ clientId: string; tools: unknown[] }> = [];
+  let hostTurnState = "running";
+  const clientRef: { current: MockClientApi | null } = { current: null };
+  const server = createMockAhpServer(token, (api) => {
+    clientRef.current = api;
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [{ resource: ROOT_CHANNEL, fromSeq: 1, state: { agents: [] } }] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "客户端同步回归测试",
+                  status: hostTurnState === "running" ? SessionStatus.InProgress : SessionStatus.Idle,
+                  workingDirectories: [],
+                  modifiedAt: baseModified,
+                  chats: [{ resource: chatUri, title: "主对话", status: SessionStatus.InProgress, modifiedAt: baseModified }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        if (channel.startsWith("ahp-session:")) {
+          hostSessionSubCount += 1;
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    title: "客户端同步回归测试",
+                    status: hostTurnState === "running" ? SessionStatus.InProgress : SessionStatus.Idle,
+                    defaultChat: chatUri,
+                    chats: [{ resource: chatUri, title: "主对话", status: SessionStatus.InProgress, modifiedAt: baseModified }],
+                    activeClients: hostActiveClients,
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    status: hostTurnState === "running" ? SessionStatus.InProgress : SessionStatus.Idle,
+                    turns: [
+                      {
+                        id: "t-m2-1",
+                        startedAt: "2026-11-29T01:58:00.000Z",
+                        request: { message: { text: "排查客户端工具卡住" } },
+                        responseParts: [{ type: "markdown", content: hostTurnState === "complete" ? "已恢复并完成。" : "" }],
+                        state: hostTurnState,
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  const emitted: ChatWatchEvent[] = [];
+  const abortController = new AbortController();
+  try {
+    const watchPromise = handleChatWatch(
+      { sessionUri, chatUri, maxTurns: 10, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abortController.signal,
+        push: async (ev) => {
+          emitted.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(emitted.length, 1);
+    assert.equal(hostSessionSubCount, 1);
+
+    // Desktop VS Code attaches after initial mount
+    hostActiveClients = [{ clientId: "desktop-late-1", tools: [{ name: "tool_search" }] }];
+    clientRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: sessionUri,
+          action: {
+            type: ActionType.SessionActiveClientSet,
+            client: { clientId: "desktop-late-1", tools: [{ name: "tool_search" }] },
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(emitted.length, 2, "SessionActiveClientSet must emit updated activeClients");
+    if (emitted[1]?.type === "snapshot") {
+      assert.deepEqual(emitted[1].detail.activeClients, [{ clientId: "desktop-late-1", toolsCount: 1 }]);
+    }
+
+    // Desktop/CLI releases the client -> MUST trigger authoritative resync and push cleared state!
+    hostActiveClients = [];
+    hostTurnState = "complete";
+    clientRef.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: sessionUri,
+          action: {
+            type: ActionType.SessionActiveClientRemoved,
+            clientId: "desktop-late-1",
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 340));
+    assert.ok(hostSessionSubCount >= 2, "SessionActiveClientRemoved must trigger authoritative resync on host");
+    const lastSnap = [...emitted].reverse().find((e) => e.type === "snapshot");
+    assert.ok(lastSnap && lastSnap.type === "snapshot");
+    assert.deepEqual(lastSnap.detail.activeClients, []);
+    assert.equal(lastSnap.detail.statusKey, "idle");
+
+    abortController.abort();
+    await watchPromise;
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+
+test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects rejectionReason with needsResync, preserves multiple steering IDs & IsArchived, matches kind on remove, avoids phantom turns, and handleSendFollowUp executes atomic replacePending", async () => {
+  // 1. applyAhpActionToDetail: rejectionReason must NOT mutate pendingMessages and must request needsResync
+  const baseDetail: SessionDetail = {
+    resource: "ahp-session:/batch2-srv",
+    defaultChat: "ahp-chat:/batch2-c1",
+    chatUri: "ahp-chat:/batch2-c1",
+    title: "Batch 2 Server Test",
+    provider: "copilotcli",
+    status: SessionStatus.InProgress | SessionStatus.IsArchived,
+    statusKey: "running",
+    statusLabel: "running",
+    folder: "/tmp/proj",
+    folderName: "proj",
+    workspaceless: false,
+    model: "claude-opus-4.5",
+    createdAt: "2026-11-29T04:00:00Z",
+    modifiedAt: "2026-11-29T04:00:00Z",
+    source: "ahp",
+    activity: null,
+    totalTurns: 1,
+    turnOffset: 0,
+    chats: [],
+    turns: [
+      {
+        id: "t1",
+        turnNumber: 1,
+        startedAt: "2026-11-29T04:00:00Z",
+        userText: "hello",
+        model: "claude-opus-4.5",
+        finalAssistantText: "done",
+        state: "complete",
+        toolCalls: [],
+        assistantParts: ["done"],
+        reasoningParts: [],
+        inputRequests: [],
+        errors: [],
+      },
+    ],
+    inputNeeded: [
+      { id: "in-1", kind: "chatInput", label: "Confirm?", requestId: "req-1", chatUri: "ahp-chat:/batch2-c1" },
+    ],
+    pendingMessages: [
+      { id: "q-1", kind: "queued", text: "item 1" },
+      { id: "s-1", kind: "steering", text: "steer 1" },
+    ],
+    backgroundWork: [],
+    activeClients: [],
+  };
+
+  const rejectedRes = applyAhpActionToDetail(baseDetail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageRemoved,
+      id: "q-1",
+      kind: "queued",
+    },
+    rejectionReason: "conflict",
+  });
+  assert.equal(rejectedRes.outcome.changed, false, "rejected action must never mutate local snapshot");
+  assert.equal(rejectedRes.outcome.needsResync, true, "rejected action must trigger authoritative resync");
+  assert.equal(rejectedRes.detail.pendingMessages?.length, 2);
+
+  // 2. ChatPendingMessageSet with second steering ID must NOT overwrite s-1 (keyed by stable id, not kind!)
+  const secondSteer = applyAhpActionToDetail(baseDetail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageSet,
+      id: "s-2",
+      kind: "steering",
+      message: { text: "steer 2" },
+    },
+  });
+  assert.equal(secondSteer.outcome.changed, true);
+  assert.deepEqual(
+    secondSteer.detail.pendingMessages?.map((pm) => `${pm.kind}:${pm.id}`),
+    ["steering:s-2", "queued:q-1", "steering:s-1"],
+  );
+
+  // 3. ChatPendingMessageSet omitting `kind` defaults to "queued", and identical repeat is a no-op (changed: false)
+  const omittedKind = applyAhpActionToDetail(secondSteer.detail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageSet,
+      id: "q-2",
+      message: { text: "queued 2" },
+    },
+  });
+  assert.equal(omittedKind.outcome.changed, true);
+  assert.equal(omittedKind.detail.pendingMessages?.find((pm) => pm.id === "q-2")?.kind, "queued");
+  const repeatNoop = applyAhpActionToDetail(omittedKind.detail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageSet,
+      id: "q-2",
+      kind: "queued",
+      message: { text: "queued 2" },
+    },
+  });
+  assert.equal(repeatNoop.outcome.changed, false, "identical ChatPendingMessageSet must be no-op");
+
+  // 4. ChatPendingMessageRemoved checks BOTH id and kind, and missing id returns changed: false
+  const wrongKindRemove = applyAhpActionToDetail(omittedKind.detail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageRemoved,
+      id: "q-1",
+      kind: "steering",
+    },
+  });
+  assert.equal(wrongKindRemove.outcome.changed, false, "mismatched kind must not remove queued item");
+  assert.equal(wrongKindRemove.detail.pendingMessages?.length, 4);
+
+  const validRemove = applyAhpActionToDetail(omittedKind.detail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatPendingMessageRemoved,
+      id: "q-1",
+      kind: "queued",
+    },
+  });
+  assert.equal(validRemove.outcome.changed, true);
+  assert.equal(validRemove.detail.pendingMessages?.length, 3);
+
+  // 5. ChatInputCompleted on completed turn must NOT create a phantom running turn and preserves IsArchived bit
+  const completedInput = applyAhpActionToDetail(baseDetail, {
+    channel: "ahp-chat:/batch2-c1",
+    action: {
+      type: ActionType.ChatInputCompleted,
+      requestId: "req-1",
+    },
+  });
+  assert.equal(completedInput.detail.turns.length, 1, "must not invent a phantom running turn");
+  assert.equal(completedInput.detail.turns[0].state, "complete");
+  assert.equal(completedInput.detail.inputNeeded.length, 0);
+  assert.ok((completedInput.detail.status & SessionStatus.IsArchived) !== 0, "IsArchived bit must be preserved");
+
+  // 6. End-to-end handleSendFollowUp with atomic replacePending over mock AHP server
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-b2-replace-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-b2-replace-${crypto.randomUUID()}`
+      : path.join(tmp, "b2-replace.sock");
+  const token = "b2-replace-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "b2-replace-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  let hostQueued: Array<{ id: string; text: string }> = [
+    { id: "q-orig-a", text: "old task A" },
+    { id: "q-orig-b", text: "old task B" },
+  ];
+  const dispatchedActions: Array<{ type: string; id?: string; kind?: string }> = [];
+
+  let clientId = "client-b2";
+  let serverSeq = 1;
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        clientId = String(msg.params?.clientId || "client-b2");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: "claude-opus-4.5", name: "Claude Opus 4.6", policyState: "enabled" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: "ahp-session:/b2-s1",
+                  defaultChat: "ahp-chat:/b2-c1",
+                  provider: "copilotcli",
+                  title: "Replace Test",
+                  status: SessionStatus.InProgress,
+                  modifiedAt: "2026-11-29T05:00:00Z",
+                  chats: [{ resource: "ahp-chat:/b2-c1", title: "Main", status: SessionStatus.InProgress }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Replace Test",
+                    status: SessionStatus.InProgress,
+                    defaultChat: "ahp-chat:/b2-c1",
+                    chats: [{ resource: "ahp-chat:/b2-c1", title: "Main", status: SessionStatus.InProgress }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Main",
+                    status: SessionStatus.InProgress,
+                    activeTurn: { id: "t-active", state: "running", userMessage: { text: "running" } },
+                    turns: [],
+                    queuedMessages: hostQueued.map((q) => ({ id: q.id, message: { text: q.text } })),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "dispatchAction") {
+        const action = (msg.params?.action ?? {}) as { type?: string; id?: string; kind?: string; message?: { text?: string } };
+        dispatchedActions.push({ type: String(action.type || ""), id: action.id, kind: action.kind });
+        if (action.type === ActionType.ChatPendingMessageSet && action.id) {
+          hostQueued.push({ id: action.id, text: action.message?.text || "" });
+        } else if (action.type === ActionType.ChatPendingMessageRemoved && action.id) {
+          hostQueued = hostQueued.filter((q) => q.id !== action.id);
+        }
+        serverSeq += 1;
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: msg.params?.channel,
+              seq: serverSeq,
+              origin: { clientId, clientSeq: msg.params?.clientSeq },
+              action: msg.params?.action,
+            },
+          }),
+        );
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    const hashA = crypto.createHash("sha256").update("old task A", "utf8").digest("hex");
+    const res1 = await handleSendFollowUp({
+      requestId: "b2-req-replace-1",
+      sessionUri: "ahp-session:/b2-s1",
+      chatUri: "ahp-chat:/b2-c1",
+      prompt: "updated task A",
+      model: "claude-opus-4.5",
+      mode: "queue",
+      replacePending: {
+        id: "q-orig-a",
+        kind: "queued",
+        expectedTextHash: hashA,
+      },
+    });
+    assert.equal(res1.mode, "queued");
+    assert.equal(res1.replacedPending?.status, "removed");
+    assert.equal(res1.replacedPending?.removed, true);
+    assert.equal(hostQueued.some((q) => q.id === "q-orig-a"), false, "original item must be removed atomically by server");
+    assert.equal(hostQueued.length, 2, "queue size stays 2 (q-orig-b + updated task A) instead of duplicating to 3");
+
+    // Duplicate retry with same requestId returns cached deduplicated result without re-dispatching
+    const actionsBeforeDup = dispatchedActions.length;
+    const res1Dup = await handleSendFollowUp({
+      requestId: "b2-req-replace-1",
+      sessionUri: "ahp-session:/b2-s1",
+      chatUri: "ahp-chat:/b2-c1",
+      prompt: "updated task A",
+      model: "claude-opus-4.5",
+      mode: "queue",
+      replacePending: {
+        id: "q-orig-a",
+        kind: "queued",
+        expectedTextHash: hashA,
+      },
+    });
+    assert.equal(res1Dup.deduplicated, true);
+    assert.equal(res1Dup.replacedPending?.status, "removed");
+    assert.equal(dispatchedActions.length, actionsBeforeDup);
+
+    // Submitting replacePending for an already-consumed item reports already_consumed safely
+    const resConsumed = await handleSendFollowUp({
+      requestId: "b2-req-replace-2",
+      sessionUri: "ahp-session:/b2-s1",
+      chatUri: "ahp-chat:/b2-c1",
+      prompt: "retry consumed",
+      model: "claude-opus-4.5",
+      mode: "queue",
+      replacePending: {
+        id: "q-orig-a",
+        kind: "queued",
+        expectedTextHash: hashA,
+      },
+    });
+    assert.equal(resConsumed.replacedPending?.status, "already_consumed");
+    assert.equal(resConsumed.replacedPending?.removed, false);
+
+    // Submitting replacePending with mismatched hash reports content_mismatch and keeps item untouched
+    const resMismatch = await handleSendFollowUp({
+      requestId: "b2-req-replace-3",
+      sessionUri: "ahp-session:/b2-s1",
+      chatUri: "ahp-chat:/b2-c1",
+      prompt: "retry mismatch",
+      model: "claude-opus-4.5",
+      mode: "queue",
+      replacePending: {
+        id: "q-orig-b",
+        kind: "queued",
+        expectedTextHash: "0".repeat(64),
+      },
+    });
+    assert.equal(resMismatch.replacedPending?.status, "content_mismatch");
+    assert.equal(resMismatch.replacedPending?.removed, false);
+    assert.equal(hostQueued.some((q) => q.id === "q-orig-b"), true, "mismatched item must remain untouched");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    clearServerDedupeState();
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});test("ui-state.json persistence & RPCs: reading positions, composer model/thinking preferences, LRU caps, prototype-key guard, corruption resilience, and compose options hydration", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-uistate-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-plugin-uistate-${crypto.randomUUID()}`
+      : path.join(tmp, "uistate.sock");
+  const token = "uistate-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "uistate-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [
+                          { id: "gpt-4.1", name: "GPT-4.1", policyState: "enabled", thinkingLevels: ["low", "high"], isDefault: true },
+                          { id: "claude-opus-4.5", name: "Claude Opus", policyState: "enabled", thinkingLevels: ["medium", "max"] },
+                          { id: "blocked-preview", name: "Blocked Preview", policyState: "enabled", thinkingLevels: [] },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { items: [] } }));
+      }
+    };
+  });
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  try {
+    // 1. Fresh state starts empty without errors
+    const init = readUiStateWithStatus();
+    assert.equal(init.ok, true);
+    assert.deepEqual(init.state.readingPositions, {});
+    assert.equal(init.state.lastComposerSelection, null);
+    assert.deepEqual(init.state.thinkingByModel, {});
+
+    // 2. Save reading position + explicit composer model/thinking via RPC
+    const saved1 = await handleSaveUiState({
+      readingPosition: {
+        key: "ahp-session:/chat-a",
+        position: {
+          mode: "offset",
+          offsetY: 640,
+          contentHeight: 2400,
+          layoutHeight: 600,
+          headerCollapsed: true,
+          maxTurns: 25,
+          outputSig: "sig-1",
+          updatedAt: "2026-11-29T12:00:00Z",
+        },
+      },
+      lastComposerSelection: {
+        model: "claude-opus-4.5",
+        thinking: "max",
+        updatedAt: "2026-11-29T12:00:01Z",
+      },
+    });
+    assert.equal(saved1.saved, true);
+
+    const gotA = await handleGetUiState({ sessionKey: "ahp-session:/chat-a" });
+    assert.equal(gotA.ok, true);
+    assert.equal(gotA.readingPosition?.mode, "offset");
+    assert.equal(gotA.readingPosition?.offsetY, 640);
+    assert.equal(gotA.readingPosition?.maxTurns, 25);
+    assert.equal(gotA.state.lastComposerSelection?.model, "claude-opus-4.5");
+    assert.equal(gotA.state.lastComposerSelection?.thinking, "max");
+    assert.equal(gotA.state.thinkingByModel["claude-opus-4.5"], "max");
+
+    // 3. Explicit thinking: null ("默认档") clears model's remembered thinking while keeping model
+    await handleSaveUiState({
+      lastComposerSelection: {
+        model: "claude-opus-4.5",
+        thinking: null,
+        updatedAt: "2026-11-29T12:00:02Z",
+      },
+    });
+    const afterClearThink = readUiState();
+    assert.equal(afterClearThink.lastComposerSelection?.model, "claude-opus-4.5");
+    assert.equal(afterClearThink.lastComposerSelection?.thinking, null);
+    assert.equal(afterClearThink.thinkingByModel["claude-opus-4.5"], null);
+
+    // 4. handleGetComposeOptions hydrates ui-state preferences WITHOUT mutating config.json
+    writeConfig({ blockedModels: ["blocked-preview"] });
+    const opts = await handleGetComposeOptions({});
+    assert.equal(opts.connected, true);
+    assert.equal(opts.defaultModelConfigured, false);
+    assert.equal(opts.lastComposerSelection?.model, "claude-opus-4.5");
+    assert.equal(opts.lastComposerSelection?.thinking, null);
+    assert.equal(opts.thinkingByModel?.["claude-opus-4.5"], null);
+    assert.deepEqual(opts.blockedModels, ["blocked-preview"]);
+    assert.equal(readConfig().defaultModel, undefined, "saving UI composer selection must NOT mutate config.json");
+
+    // 5. Prototype-pollution keys are silently ignored; LRU caps bound readingPositions (200) and thinkingByModel (32)
+    updateUiState({
+      readingPosition: {
+        key: "__proto__",
+        position: { mode: "offset", offsetY: 100, contentHeight: 1000, layoutHeight: 600, updatedAt: "2026-11-29T12:00:03Z" },
+      },
+      thinkingForModel: { model: "constructor", thinking: "high" },
+    });
+    const protoCheck = readUiState();
+    assert.equal(Object.prototype.hasOwnProperty.call(protoCheck.readingPositions, "__proto__"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(protoCheck.thinkingByModel, "constructor"), false);
+
+    for (let i = 0; i < 210; i += 1) {
+      updateUiState({
+        readingPosition: {
+          key: `ahp-session:/cap-${i}`,
+          position: {
+            mode: "offset",
+            offsetY: i * 10,
+            contentHeight: 3000,
+            layoutHeight: 600,
+            updatedAt: new Date(Date.UTC(2026, 10, 29, 12, 0, i)).toISOString(),
+          },
+        },
+      });
+    }
+    const cappedPos = readUiState();
+    assert.equal(Object.keys(cappedPos.readingPositions).length, 200);
+    assert.equal(cappedPos.readingPositions["ahp-session:/cap-209"]?.offsetY, 2090);
+    assert.equal(cappedPos.readingPositions["ahp-session:/cap-0"], undefined);
+
+    for (let i = 0; i < 40; i += 1) {
+      updateUiState({ thinkingForModel: { model: `model-${i}`, thinking: "high" } });
+    }
+    const cappedThink = readUiState();
+    assert.equal(Object.keys(cappedThink.thinkingByModel).length, 32);
+    assert.equal(cappedThink.thinkingByModel["model-39"], "high");
+
+    // 6. Corrupted ui-state.json fails closed without clobbering existing data, and recovers once repaired/removed
+    fs.writeFileSync(getUiStatePath(), "{corrupt json", "utf8");
+    const corrupt = await handleGetUiState({ sessionKey: "ahp-session:/cap-209" });
+    assert.equal(corrupt.ok, false);
+    assert.equal(corrupt.readingPosition, null);
+
+    const refused = await handleSaveUiState({
+      readingPosition: {
+        key: "ahp-session:/recovered",
+        position: { mode: "bottom", offsetY: 0, contentHeight: 1200, layoutHeight: 600, updatedAt: "2026-11-29T13:00:00Z" },
+      },
+    });
+    assert.equal(refused.saved, false, "must refuse to overwrite corrupted ui-state.json");
+    assert.equal(fs.readFileSync(getUiStatePath(), "utf8"), "{corrupt json");
+
+    fs.rmSync(getUiStatePath(), { force: true });
+    const recovered = await handleSaveUiState({
+      readingPosition: {
+        key: "ahp-session:/recovered",
+        position: { mode: "bottom", offsetY: 0, contentHeight: 1200, layoutHeight: 600, updatedAt: "2026-11-29T13:00:00Z" },
+      },
+    });
+    assert.equal(recovered.saved, true);
+    assert.equal(readUiStateWithStatus().ok, true);
+    assert.equal(readUiState().readingPositions["ahp-session:/recovered"]?.mode, "bottom");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    clearServerDedupeState();
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("False-stall regression: multi-stage --verify rollup, unmaterialized --run-id lock-wait guard, concurrent same-workspace chats, sdkSessionId mapping, turn superseding, and unknown metadata", async () => {
+  clearHealthMonitorState();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-false-stall-fix-"));
+  const runsDir = path.join(tmp, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmp;
+
+  try {
+    const tNow = Date.parse("2026-11-30T01:45:00.000Z");
+    const sharedDir = "C:\\work\\shared-plugin-repo";
+    const alivePids = new Set<number>([10017, 10024]);
+    const checkPid = (pid: number) => alivePids.has(pid);
+
+    const writeRunFixture = (
+      id: string,
+      meta: Record<string, unknown>,
+      opts?: { progress?: Array<Record<string, unknown>>; summary?: Record<string, unknown>; rawSummaryText?: string },
+    ) => {
+      const dir = path.join(runsDir, id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "run_meta.json"), JSON.stringify({ run_id: id, ...meta }), "utf8");
+      if (opts?.progress) {
+        fs.writeFileSync(
+          path.join(dir, "progress.jsonl"),
+          opts.progress.map((p) => JSON.stringify(p)).join("\n") + "\n",
+          "utf8",
+        );
+      }
+      if (opts?.rawSummaryText !== undefined) {
+        fs.writeFileSync(path.join(dir, "summary.json"), opts.rawSummaryText, "utf8");
+      } else if (opts?.summary) {
+        fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify(opts.summary), "utf8");
+      }
+    };
+
+    // 1. Exact reproduction of same-workspace peer `--verify` child stage (`-verify` ok/REJECT -> `-fix1` running)
+    //    + lock-waiting session with unmaterialized explicit `--run-id`:
+    //    Root `run-peer-17` started 65m ago; its own progress.jsonl stopped 33m ago when impl finished;
+    //    child `run-peer-17-verify` finished `ok` 16m ago; child `run-peer-17-fix1` is actively running!
+    //    (Uses legacy metadata WITHOUT parent_run_id on `-verify` to prove structural + explicit rollup both work.)
+    const peerRootId = "run-peer-17";
+    const peerVerifyId = "run-peer-17-verify";
+    const peerFix1Id = "run-peer-17-fix1";
+    const pendingLockRunId = "run-lock-wait-18";
+
+    writeRunFixture(
+      peerRootId,
+      {
+        pid: 10017,
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow - 65 * 60_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      },
+      {
+        progress: [
+          {
+            seq: 12,
+            ts: new Date(tNow - 33 * 60_000).toISOString(),
+            elapsed_s: 1920,
+            kind: "done",
+            line: "[agy 32:00] impl stage finished",
+            tool_steps: 14,
+          },
+        ],
+      },
+    );
+    writeRunFixture(
+      peerVerifyId,
+      {
+        pid: 99901,
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow - 33 * 60_000 + 2_000).toISOString(),
+        finished_at: new Date(tNow - 16 * 60_000).toISOString(),
+        status: "ok",
+      },
+      {
+        progress: [
+          {
+            seq: 5,
+            ts: new Date(tNow - 16 * 60_000).toISOString(),
+            elapsed_s: 1018,
+            kind: "says",
+            line: "VERDICT: REJECT (3 findings)",
+            tool_steps: 6,
+          },
+        ],
+        summary: {
+          status: "ok",
+          cwd: sharedDir,
+          origin_cwd: sharedDir,
+          started_at: new Date(tNow - 33 * 60_000 + 2_000).toISOString(),
+          finished_at: new Date(tNow - 16 * 60_000).toISOString(),
+          duration_s: 1018,
+          tool_steps: 6,
+        },
+      },
+    );
+    writeRunFixture(
+      peerFix1Id,
+      {
+        pid: 10024,
+        parent_run_id: peerRootId,
+        is_child_stage: true,
+        stage: "fix1",
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow - 16 * 60_000 + 3_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [
+          {
+            seq: 9,
+            ts: new Date(tNow - 8_000).toISOString(),
+            elapsed_s: 949,
+            kind: "heartbeat",
+            line: "[agy 15:49] heartbeat active=edit_file",
+            steps: 11,
+            tool_steps: 5,
+            active: "edit_file",
+            active_detail: "chat-detail.tsx",
+            since_last_event_s: 8,
+          },
+        ],
+      },
+    );
+
+    const scanned = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    assert.equal(
+      scanned.some((r) => r.runId === peerVerifyId || r.runId === peerFix1Id),
+      false,
+      "scanRecentAgyRuns must roll child stages into parent root run instead of exposing standalone -verify/-fix1 runs",
+    );
+    const rolledRoot = scanned.find((r) => r.runId === peerRootId);
+    assert.ok(rolledRoot, "parent root run must be present in scanRecentAgyRuns");
+    assert.equal(rolledRoot.alive, true);
+    assert.equal(rolledRoot.healthState, "running");
+    assert.equal(rolledRoot.activeStage, "fix1");
+    assert.equal(rolledRoot.activeChildRunId, peerFix1Id);
+    assert.equal(rolledRoot.toolSteps, 25, "cumulative toolSteps across impl + verify + fix1");
+    assert.match(rolledRoot.lastLine || "", /\[fix1\]/);
+
+    const progRoot = readAgyRunProgressById(peerRootId, { nowMs: tNow, runsDir, checkPid, maxEntries: 6 });
+    assert.ok(progRoot);
+    assert.equal(progRoot.alive, true);
+    assert.equal(progRoot.activeStage, "fix1");
+    assert.ok(progRoot.entries.some((e) => e.summary.includes("[verify]")));
+
+    // SESSION_01 (modified more recently -> index 0 in list!) waits on workspace lock with explicit `--run-id run-lock-wait-18`
+    const sess1Detail: SessionDetail = {
+      resource: "ahp-session:/aaaa1111-1111-4111-8111-111111111111",
+      chatUri: "copilot-chat:/aaaa1111-chat",
+      defaultChat: "copilot-chat:/aaaa1111-chat",
+      title: "Session 01 Lock Waiting",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: sharedDir,
+      folderName: "shared-plugin-repo",
+      workspaceless: false,
+      model: "claude-opus-4.6",
+      createdAt: new Date(tNow - 70 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 64 * 60_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:wait-lock",
+          kind: "shell",
+          label: "Queue delegated run after lock",
+          command: `while (Test-Path lock) { Start-Sleep 5 }; python agy-runner.py run --run-id ${pendingLockRunId} --cwd "${sharedDir}"`,
+          startedAt: new Date(tNow - 64 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-s1",
+          turnNumber: 7,
+          startedAt: new Date(tNow - 64 * 60_000).toISOString(),
+          userText: "Queue fix",
+          model: "claude-opus-4.6",
+          toolCalls: [],
+          assistantParts: ["Waiting on workspace lock."],
+          finalAssistantText: "Waiting on workspace lock.",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 7,
+      turnOffset: 6,
+      source: "ahp",
+      activity: null,
+    };
+
+    const sess2Detail: SessionDetail = {
+      ...sess1Detail,
+      resource: "ahp-session:/bbbb2222-2222-4222-8222-222222222222",
+      chatUri: "copilot-chat:/bbbb2222-chat",
+      defaultChat: "copilot-chat:/bbbb2222-chat",
+      title: "Session 02 Verify Owner",
+      modifiedAt: new Date(tNow - 65 * 60_000).toISOString(),
+      backgroundWork: [
+        {
+          id: "shell:peer-verify",
+          kind: "shell",
+          label: "Run with verify",
+          command: `python agy-runner.py run --run-id ${peerRootId} --verify --cwd "${sharedDir}"`,
+          startedAt: new Date(tNow - 65 * 60_000).toISOString(),
+        },
+      ],
+    };
+
+    // Evaluate SESSION_01 FIRST (cold cache, before SESSION_02 is evaluated!)
+    const hSess1 = evaluateDetailHealth(sess1Detail, {
+      nowMs: tNow,
+      agyRuns: scanned,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(hSess1.state, "background_waiting", "lock-waiting explicit --run-id session must NEVER be marked stalled");
+    assert.equal(hSess1.reasonCode, "background_work_waiting");
+    assert.equal(hSess1.agyRun, null, "unmaterialized explicit --run-id must NOT fall through to peer run");
+    assert.match(hSess1.detail || "", new RegExp(pendingLockRunId));
+
+    const hSess2 = evaluateDetailHealth(sess2Detail, {
+      nowMs: tNow,
+      agyRuns: scanned,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(hSess2.state, "delegated_running");
+    assert.equal(hSess2.agyRun?.runId, peerRootId);
+    assert.equal(hSess2.agyRun?.activeStage, "fix1");
+    assert.match(hSess2.detail || "", /阶段 fix1/);
+
+    // Verify list-level SessionSummary output shapes through mapSessionSummariesWithClaims + reconcileListWeakAgyMatches
+    const listMapped = reconcileListWeakAgyMatches(
+      mapSessionSummariesWithClaims(
+        [
+          {
+            index: 1,
+            resource: sess1Detail.resource,
+            defaultChat: sess1Detail.defaultChat!,
+            title: sess1Detail.title,
+            provider: "copilotcli",
+            status: SessionStatus.InProgress,
+            statusLabel: "running",
+            active: true,
+            folder: sharedDir,
+            folderName: "shared-plugin-repo",
+            workspaceless: false,
+            workingDirectories: [sharedDir],
+            chatCount: 1,
+            chats: [],
+            model: "claude-opus-4.6",
+            external: false,
+            createdAt: sess1Detail.createdAt ?? undefined,
+            modifiedAt: sess1Detail.modifiedAt ?? undefined,
+          },
+          {
+            index: 2,
+            resource: sess2Detail.resource,
+            defaultChat: sess2Detail.defaultChat!,
+            title: sess2Detail.title,
+            provider: "copilotcli",
+            status: SessionStatus.InProgress,
+            statusLabel: "running",
+            active: true,
+            folder: sharedDir,
+            folderName: "shared-plugin-repo",
+            workspaceless: false,
+            workingDirectories: [sharedDir],
+            chatCount: 1,
+            chats: [],
+            model: "claude-opus-4.6",
+            external: false,
+            createdAt: sess2Detail.createdAt ?? undefined,
+            modifiedAt: sess2Detail.modifiedAt ?? undefined,
+          },
+        ],
+        scanned,
+        tNow,
+      ),
+      scanned,
+      tNow,
+    );
+    assert.equal(listMapped[0].health?.state, "background_waiting");
+    assert.equal(listMapped[0].health?.agyRun, null);
+    assert.equal(listMapped[1].health?.state, "delegated_running");
+    assert.equal(listMapped[1].health?.agyRun?.runId, peerRootId);
+
+    // 2. Inter-stage handoff gap (`fix1` finishes ok, 5s before `verify2` spawns) -> root stays running, NEVER flickers to ended/stalled!
+    alivePids.delete(10024);
+    writeRunFixture(
+      peerFix1Id,
+      {
+        pid: 10024,
+        parent_run_id: peerRootId,
+        is_child_stage: true,
+        stage: "fix1",
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow - 16 * 60_000 + 3_000).toISOString(),
+        finished_at: new Date(tNow - 2_000).toISOString(),
+        status: "ok",
+      },
+      {
+        summary: {
+          status: "ok",
+          parent_run_id: peerRootId,
+          is_child_stage: true,
+          stage: "fix1",
+          cwd: sharedDir,
+          started_at: new Date(tNow - 16 * 60_000 + 3_000).toISOString(),
+          finished_at: new Date(tNow - 2_000).toISOString(),
+          duration_s: 955,
+        },
+      },
+    );
+    const handoffStatus = readAgyRunStatusById(peerRootId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(handoffStatus?.alive, true, "root wrapper pidAlive during stage handoff keeps root alive");
+    assert.equal(handoffStatus?.healthState, "running");
+
+    // Once root writes its own summary.json AND pendingLockRunId materializes, SESSION_01 promotes to delegated_running
+    // while SESSION_02 transitions to grace -> agy_finished_chat_stalled after stallMs!
+    alivePids.delete(10017);
+    alivePids.add(10018);
+    writeRunFixture(
+      peerRootId,
+      {
+        pid: 10017,
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow - 65 * 60_000).toISOString(),
+        finished_at: new Date(tNow).toISOString(),
+        status: "ok",
+      },
+      {
+        summary: {
+          status: "ok",
+          cwd: sharedDir,
+          origin_cwd: sharedDir,
+          started_at: new Date(tNow - 65 * 60_000).toISOString(),
+          finished_at: new Date(tNow).toISOString(),
+          duration_s: 3900,
+        },
+      },
+    );
+    writeRunFixture(
+      pendingLockRunId,
+      {
+        pid: 10018,
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow + 5_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      },
+      {
+        progress: [
+          {
+            seq: 1,
+            ts: new Date(tNow + 10_000).toISOString(),
+            elapsed_s: 5,
+            kind: "heartbeat",
+            line: "hb",
+            since_last_event_s: 2,
+          },
+        ],
+      },
+    );
+    const tAfterLock = tNow + 6 * 60_000;
+    writeRunFixture(
+      pendingLockRunId,
+      {
+        pid: 10018,
+        cwd: sharedDir,
+        origin_cwd: sharedDir,
+        started_at: new Date(tNow + 5_000).toISOString(),
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      },
+      {
+        progress: [
+          {
+            seq: 12,
+            ts: new Date(tAfterLock - 5_000).toISOString(),
+            elapsed_s: 350,
+            kind: "heartbeat",
+            line: "hb active",
+            active: "run_command",
+            since_last_event_s: 4,
+          },
+        ],
+      },
+    );
+    const scannedAfter = scanRecentAgyRuns(tAfterLock, 12, { runsDir, checkPid });
+    const hSess1Live = evaluateDetailHealth(sess1Detail, {
+      nowMs: tAfterLock,
+      agyRuns: scannedAfter,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(hSess1Live.state, "delegated_running");
+    assert.equal(hSess1Live.agyRun?.runId, pendingLockRunId);
+
+    const hSess2Stalled = evaluateDetailHealth(sess2Detail, {
+      nowMs: tAfterLock,
+      agyRuns: scannedAfter,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(hSess2Stalled.state, "stalled", "genuinely finished root run whose parent chat stalls >= 5m MUST still alert");
+    assert.equal(hSess2Stalled.reasonCode, "agy_finished_chat_stalled");
+    assert.equal(hSess2Stalled.agyRun?.runId, peerRootId);
+
+    // 3. Two concurrent un-ID'd same-workspace chats: directory-only matches downgrade to weak, preventing false cross-chat stall
+    clearHealthMonitorState();
+    const finishedAutoRunId = "20261130-010000-abcdef";
+    writeRunFixture(
+      finishedAutoRunId,
+      {
+        pid: 99955,
+        cwd: "C:\\work\\concurrent-dir",
+        origin_cwd: "C:\\work\\concurrent-dir",
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "ok",
+      },
+      {
+        summary: {
+          status: "ok",
+          cwd: "C:\\work\\concurrent-dir",
+          origin_cwd: "C:\\work\\concurrent-dir",
+          started_at: new Date(tNow - 20 * 60_000).toISOString(),
+          finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+          duration_s: 600,
+        },
+      },
+    );
+    const concurrentRuns = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    const unIdPeerDetail: SessionDetail = {
+      ...sess1Detail,
+      resource: "ahp-session:/00000000-0000-0000-0000-000000000033",
+      folder: "C:\\work\\concurrent-dir",
+      folderName: "concurrent-dir",
+      backgroundWork: [
+        {
+          id: "shell:unid-a",
+          kind: "shell",
+          label: "Run auto task",
+          command: `python agy-runner.py run --brief-file task.md --cwd "C:\\work\\concurrent-dir"`,
+          startedAt: new Date(tNow - 21 * 60_000).toISOString(),
+        },
+      ],
+    };
+    const hAmbiguous = evaluateDetailHealth(unIdPeerDetail, {
+      nowMs: tNow,
+      agyRuns: concurrentRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(
+      hAmbiguous.state,
+      "background_waiting",
+      "ambiguous same-folder concurrent chats without --run-id must stay background_waiting rather than false-stalling on peer's finished run",
+    );
+    assert.equal(hAmbiguous.agyRun?.matchConfidence, "weak");
+    assert.equal(hAmbiguous.agyRun?.matchReason, "ambiguous_same_folder");
+
+    // 4. `ahp-session:/<ahpUuid>` <-> `agent-host.db` `sdkSessionId` mapping + foreign SDK UUID rejection
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = path.join(tmp, "agent-host.db");
+    const ahpUuid = "00000000-0000-0000-0000-000000000044";
+    const sdkUuid = "00000000-0000-0000-0000-000000000055";
+    const foreignSdkUuid = "00000000-0000-0000-0000-000000000066";
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(
+        "CREATE TABLE chats_v2 (chat_uri TEXT PRIMARY KEY, owner_session_uri TEXT, chat_order INTEGER, parent_chat TEXT, provider_data TEXT, tombstoned INTEGER DEFAULT 0);",
+      );
+      db.prepare(
+        "INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, parent_chat, provider_data, tombstoned) VALUES (?, ?, 0, NULL, ?, 0)",
+      ).run(
+        `copilot-chat:/${ahpUuid}`,
+        `copilotcli:/${ahpUuid}`,
+        JSON.stringify({ sdkSessionId: sdkUuid }),
+      );
+    } finally {
+      db.close();
+    }
+
+    alivePids.add(10055);
+    const sdkScratchRunId = "run-sdk-session-state-55";
+    writeRunFixture(
+      sdkScratchRunId,
+      {
+        pid: 10055,
+        cwd: path.join(runsDir, sdkScratchRunId, "scratch"),
+        origin_cwd: `D:\\mock-profile\\.copilot\\session-state\\${sdkUuid}`,
+        started_at: new Date(tNow - 5 * 60_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [{ seq: 2, ts: new Date(tNow - 5_000).toISOString(), elapsed_s: 295, kind: "heartbeat", line: "hb", since_last_event_s: 3 }],
+      },
+    );
+    const sdkRuns = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid });
+    const hSdkMapped = evaluateSummaryHealth(
+      {
+        resource: `ahp-session:/${ahpUuid}`,
+        defaultChat: `copilot-chat:/${ahpUuid}`,
+        title: "Workspaceless SDK Mapped",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "gpt-4.1",
+        external: false,
+        createdAt: new Date(tNow - 10 * 60_000).toISOString(),
+        modifiedAt: new Date(tNow - 5 * 60_000).toISOString(),
+      },
+      { nowMs: tNow, agyRuns: sdkRuns, agyRunsDir: runsDir, agentHostDbPath: dbPath },
+    );
+    assert.equal(hSdkMapped?.state, "delegated_running", "ahp-session URI must resolve sdkSessionId via read-only agent-host.db");
+    assert.equal(hSdkMapped?.agyRun?.runId, sdkScratchRunId);
+    assert.equal(hSdkMapped?.agyRun?.matchConfidence, "exact");
+
+    const hForeignRejected = evaluateSummaryHealth(
+      {
+        resource: `ahp-session:/${foreignSdkUuid}`,
+        defaultChat: `copilot-chat:/${foreignSdkUuid}`,
+        title: "Foreign Session",
+        provider: "copilotcli",
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        statusLabel: "running",
+        active: true,
+        folder: "(workspaceless)",
+        folderName: null,
+        workspaceless: true,
+        workingDirectories: [],
+        chatCount: 1,
+        chats: [],
+        model: "gpt-4.1",
+        external: false,
+        createdAt: new Date(tNow - 10 * 60_000).toISOString(),
+        modifiedAt: new Date(tNow - 2 * 60_000).toISOString(),
+      },
+      { nowMs: tNow, agyRuns: sdkRuns, agyRunsDir: runsDir, agentHostDbPath: dbPath },
+    );
+    assert.equal(hForeignRejected, null, "foreign session must never match another session's sdkSessionId origin_cwd");
+
+    // 5. Same-turn superseding: earlier finished `run-step-old` in `turn.agyRunIds` is superseded when a newer toolCall
+    //    launched `--run-id run-step-unmaterialized` (not yet on disk) -> never false-stalls on `run-step-old`!
+    clearHealthMonitorState();
+    const oldTurnRunId = "run-turn-old-done";
+    writeRunFixture(
+      oldTurnRunId,
+      {
+        pid: 99977,
+        cwd: "C:\\work\\turn-order",
+        origin_cwd: "C:\\work\\turn-order",
+        started_at: new Date(tNow - 25 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 12 * 60_000).toISOString(),
+        status: "ok",
+      },
+      {
+        summary: {
+          status: "ok",
+          cwd: "C:\\work\\turn-order",
+          origin_cwd: "C:\\work\\turn-order",
+          started_at: new Date(tNow - 25 * 60_000).toISOString(),
+          finished_at: new Date(tNow - 12 * 60_000).toISOString(),
+          duration_s: 780,
+        },
+      },
+    );
+    const turnOrderDetail: SessionDetail = {
+      ...sess1Detail,
+      resource: "ahp-session:/00000000-0000-0000-0000-000000000077",
+      folder: "C:\\work\\turn-order",
+      folderName: "turn-order",
+      modifiedAt: new Date(tNow - 60_000).toISOString(),
+      backgroundWork: undefined,
+      turns: [
+        {
+          id: "t-sup",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 26 * 60_000).toISOString(),
+          userText: "Run step 1 then step 2",
+          model: "claude-opus-4.6",
+          agyRunIds: [oldTurnRunId],
+          toolCalls: [
+            {
+              id: "tc-1",
+              name: "powershell",
+              displayName: "PowerShell",
+              arg: `python agy-runner.py run --run-id ${oldTurnRunId} --cwd C:\\work\\turn-order`,
+              status: "completed",
+            },
+            {
+              id: "tc-2",
+              name: "powershell",
+              displayName: "PowerShell",
+              arg: "python agy-runner.py run --run-id run-turn-new-pending --cwd C:\\work\\turn-order",
+              status: "running",
+              contributorKind: "server",
+            },
+          ],
+          assistantParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+    };
+    const hSuperseded = evaluateDetailHealth(turnOrderDetail, {
+      nowMs: tNow,
+      agyRuns: scanRecentAgyRuns(tNow, 12, { runsDir, checkPid }),
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+    });
+    assert.equal(hSuperseded.state, "tool_running");
+    assert.notEqual(hSuperseded.reasonCode, "agy_finished_chat_stalled");
+
+    // 6. Corrupted `summary.json` (<= 2 MiB alongside progress.jsonl) surfaces `healthState: "unknown"`
+    //    instead of false `"dead"` or false `"ended (ok)"`, while still allowing silent_stall when truly hung without bgWork!
+    clearHealthMonitorState();
+    const corruptId = "run-corrupt-summary-88";
+    writeRunFixture(
+      corruptId,
+      {
+        pid: 99988,
+        cwd: "C:\\work\\corrupt-ws",
+        origin_cwd: "C:\\work\\corrupt-ws",
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        status: "running",
+      },
+      {
+        progress: [
+          {
+            seq: 3,
+            ts: new Date(tNow - 10 * 60_000).toISOString(),
+            elapsed_s: 600,
+            kind: "says",
+            line: "working",
+          },
+        ],
+        rawSummaryText: "{corrupt truncated json",
+      },
+    );
+    const corruptStatus = readAgyRunStatusById(corruptId, { nowMs: tNow, runsDir, checkPid });
+    assert.ok(corruptStatus);
+    assert.equal(corruptStatus.alive, false);
+    assert.equal(corruptStatus.healthState, "unknown");
+    assert.equal(corruptStatus.status, "unknown");
+
+    const corruptWithBg: SessionDetail = {
+      ...sess1Detail,
+      resource: "ahp-session:/00000000-0000-0000-0000-000000000088",
+      folder: "C:\\work\\corrupt-ws",
+      folderName: "corrupt-ws",
+      modifiedAt: new Date(tNow - 10 * 60_000).toISOString(),
+      backgroundWork: [
+        {
+          id: "shell:corrupt",
+          kind: "shell",
+          label: "Run corrupt",
+          command: `python agy-runner.py run --run-id ${corruptId} --cwd C:\\work\\corrupt-ws`,
+          startedAt: new Date(tNow - 20 * 60_000).toISOString(),
+        },
+      ],
+    };
+    const hCorruptBg = evaluateDetailHealth(corruptWithBg, {
+      nowMs: tNow,
+      agyRuns: [corruptStatus],
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+    });
+    assert.equal(hCorruptBg.state, "background_waiting", "unknown metadata with attached bgWork must be explicitly unknown/waiting, not ended(ok) stalled");
+    assert.match(hCorruptBg.detail || "", /状态未知/);
+
+    clearHealthMonitorState();
+    const corruptHungNoBg: SessionDetail = {
+      ...corruptWithBg,
+      resource: "ahp-session:/00000000-0000-0000-0000-000000000099",
+      backgroundWork: undefined,
+      turns: [
+        {
+          id: "t-hung",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 20 * 60_000).toISOString(),
+          userText: "Run",
+          model: "claude-opus-4.6",
+          agyRunIds: [corruptId],
+          toolCalls: [
+            {
+              id: "tc-done",
+              name: "powershell",
+              displayName: "PowerShell",
+              arg: `python agy-runner.py run --run-id ${corruptId}`,
+              status: "completed",
+            },
+          ],
+          assistantParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "running",
+        },
+      ],
+    };
+    const hCorruptHung = evaluateDetailHealth(corruptHungNoBg, {
+      nowMs: tNow,
+      agyRuns: [corruptStatus],
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+    });
+    assert.equal(hCorruptHung.state, "stalled", "unknown metadata must NOT globally suppress silent_stall when chat is genuinely hung without bgWork");
+    assert.equal(hCorruptHung.reasonCode, "silent_stall");
+    assert.equal(hCorruptHung.agyRun?.healthState, "unknown");
+  } finally {
+    clearHealthMonitorState();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Acceptance Fix-Round-1 server regressions: CJS undefined import.meta.url sqlite lookup, detail/watch/watchdog concurrent same-workspace peer count, multi-stage unknown metadata rollup, and skipped-branch explicit --run-id stall preservation", async () => {
+  clearHealthMonitorState();
+  clearSessionIdentityAliasCache();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix1-srv-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  const runsDir = path.join(tmp, "runs");
+  const sharedRepoDir = path.join(tmp, "shared-repo");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(sharedRepoDir, { recursive: true });
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.AGY_RUN_STATE_DIR = tmp;
+
+  const { createRequire } = await import("node:module");
+  const { DatabaseSync } = await import("node:sqlite");
+  let server: http.Server | null = null;
+  let restorePush = () => {};
+
+  try {
+    // 1. Finding #1: CJS bundle evaluation where `import.meta.url` compiles to `undefined`
+    //    (matching Paseo 0.18.1 esbuild `format: "cjs"` + `bundle-evaluator.js`) MUST resolve sdkSessionId!
+    const dbPath = path.join(tmp, "cjs-agent-host.db");
+    const cjsAhpId = "00000000-0000-0000-0000-0000000000a1";
+    const cjsSdkId = "00000000-0000-0000-0000-0000000000a2";
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(
+        "CREATE TABLE chats_v2 (chat_uri TEXT PRIMARY KEY, owner_session_uri TEXT, chat_order INTEGER, parent_chat TEXT, provider_data TEXT, tombstoned INTEGER DEFAULT 0);",
+      );
+      db.prepare(
+        "INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, parent_chat, provider_data, tombstoned) VALUES (?, ?, 0, NULL, ?, 0)",
+      ).run(
+        `copilot-chat:/${cjsAhpId}`,
+        `copilotcli:/${cjsAhpId}`,
+        JSON.stringify({ sdkSessionId: cjsSdkId }),
+      );
+    } finally {
+      db.close();
+    }
+
+    const aliasesDirect = lookupSessionIdentityAliasesSync(`ahp-session:/${cjsAhpId}`, { dbPath });
+    assert.ok(aliasesDirect.includes(cjsSdkId), "lookupSessionIdentityAliasesSync resolves sdkSessionId");
+
+    // Also evaluate `server/lib/store.mjs` with `import.meta.url` replaced by `undefined` inside a CJS function wrapper
+    const storeUrl = new URL("../../server/lib/store.mjs", import.meta.url);
+    // Resolve real source store.mjs (not compiled outDir)
+    const repoStorePath = fs.existsSync(storeUrl)
+      ? storeUrl
+      : path.resolve(process.cwd(), "server", "lib", "store.mjs");
+    const rawStoreCode = fs.readFileSync(repoStorePath, "utf8");
+    const cjsSimulatedCode = rawStoreCode
+      .replace(/import\s+([^\n;]+?)\s+from\s+['"]([^'"]+)['"];?/g, (_m, spec: string, modName: string) => {
+        const trimmed = spec.trim();
+        if (trimmed.startsWith("{")) {
+          return `const ${trimmed.replace(/\s+as\s+/g, ": ")} = require(${JSON.stringify(modName)});`;
+        }
+        return `const ${trimmed} = require(${JSON.stringify(modName)});`;
+      })
+      .replace(/export\s+async\s+function\s+([A-Za-z0-9_]+)/g, "exports.$1 = async function $1")
+      .replace(/export\s+function\s+([A-Za-z0-9_]+)/g, "exports.$1 = function $1")
+      .replace(/\bimport\.meta\.url\b/g, "undefined")
+      .replace(/\bimport\.meta\b/g, "({})");
+    const nodeReq = createRequire(path.resolve(process.cwd(), "server", "lib", "store.mjs"));
+    const cjsExports: Record<string, unknown> = {};
+    const cjsFn = new Function("require", "exports", cjsSimulatedCode);
+    cjsFn((id: string) => {
+      if (id === "./protocol.mjs") {
+        return { defaultUserDataDir: () => tmp };
+      }
+      if (id === "./runtime.mjs") {
+        return { locatePython: () => null, runSilent: async () => ({ stdout: "[]" }) };
+      }
+      return nodeReq(id);
+    }, cjsExports);
+    const cjsLookup = cjsExports.lookupSessionIdentityAliasesSync as (
+      uri: string,
+      opts?: { dbPath?: string },
+    ) => string[];
+    const cjsAliases = cjsLookup(`ahp-session:/${cjsAhpId}`, { dbPath });
+    assert.deepEqual(
+      cjsAliases,
+      [cjsAhpId, cjsSdkId],
+      "store.mjs must resolve sdkSessionId via process.getBuiltinModule('node:sqlite') even when esbuild CJS compiles import.meta.url to undefined",
+    );
+
+    // 2. Finding #2 (Probe 1): Two concurrent running chats in the same workspace where Chat A's auto-ID run finished ok 10m ago
+    //    and Chat B waits in a shell without `--run-id`:
+    //    `handleListSessions`, `handleGetSessionDetail`, `handleChatWatch`, and `runOneShotWatchdogCheck` MUST ALL keep Chat B
+    //    in neutral `background_waiting` (`matchConfidence: "weak"`) and NEVER poison `cachedHealthBySession` with `stalled`!
+    const tNow = Date.now();
+    const autoFinishedId = "20261130-060000-aabbcc";
+    const autoDir = path.join(runsDir, autoFinishedId);
+    fs.mkdirSync(autoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(autoDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: autoFinishedId,
+        pid: 999801,
+        cwd: sharedRepoDir,
+        origin_cwd: sharedRepoDir,
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "ok",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(autoDir, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: sharedRepoDir,
+        origin_cwd: sharedRepoDir,
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        duration_s: 600,
+      }),
+      "utf8",
+    );
+
+    const pushedAlerts: PhonePushRequest[] = [];
+    restorePush = setPhonePushTransport(async (req) => {
+      pushedAlerts.push(req);
+      return { ok: true, status: "sent", delivery: "delivered" };
+    });
+
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-fix1-peer-${crypto.randomUUID()}`
+        : path.join(tmp, "ahp-fix1.sock");
+    const token = "mock-fix1-token";
+    fs.writeFileSync(
+      path.join(entriesDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "mock-fix1-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: token,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+      "utf8",
+    );
+
+    const folderUri = `file:///${sharedRepoDir.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_m, d: string) => d.toLowerCase() + "%3A")}`;
+    const sessAUri = "ahp-session:/00000000-0000-0000-0000-0000000000a3";
+    const chatAUri = "ahp-chat:/00000000-0000-0000-0000-0000000000a4";
+    const sessBUri = "ahp-session:/00000000-0000-0000-0000-0000000000a5";
+    const chatBUri = "ahp-chat:/00000000-0000-0000-0000-0000000000a6";
+
+    server = createMockAhpServer(token, (api) => {
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: "1.2.0",
+                serverSeq: 1,
+                snapshots: [{ resource: ROOT_CHANNEL, fromSeq: 1, state: { agents: [] } }],
+              },
+            }),
+          );
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: sessAUri,
+                    defaultChat: chatAUri,
+                    provider: "copilotcli",
+                    title: "Concurrent Peer A",
+                    status: SessionStatus.InProgress,
+                    workingDirectories: [folderUri],
+                    createdAt: new Date(tNow - 30 * 60_000).toISOString(),
+                    modifiedAt: new Date(tNow - 21 * 60_000).toISOString(),
+                    chats: [{ resource: chatAUri, title: "Peer A", status: SessionStatus.InProgress }],
+                  },
+                  {
+                    resource: sessBUri,
+                    defaultChat: chatBUri,
+                    provider: "copilotcli",
+                    title: "Concurrent Peer B",
+                    status: SessionStatus.InProgress,
+                    workingDirectories: [folderUri],
+                    createdAt: new Date(tNow - 29 * 60_000).toISOString(),
+                    modifiedAt: new Date(tNow - 21 * 60_000).toISOString(),
+                    chats: [{ resource: chatBUri, title: "Peer B", status: SessionStatus.InProgress }],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const channel = String(msg.params?.channel || "");
+          if (channel === sessAUri || channel === sessBUri) {
+            const cUri = channel === sessAUri ? chatAUri : chatBUri;
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    serverSeq: 1,
+                    state: {
+                      title: channel === sessAUri ? "Concurrent Peer A" : "Concurrent Peer B",
+                      status: SessionStatus.InProgress,
+                      defaultChat: cUri,
+                      chats: [{ resource: cUri, title: "Main", status: SessionStatus.InProgress }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    serverSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      modifiedAt: new Date(tNow - 21 * 60_000).toISOString(),
+                      backgroundWork: [
+                        {
+                          id: `shell:${channel}`,
+                          kind: "shell",
+                          label: "Run task",
+                          command: `python agy-runner.py run --brief-file task.md --cwd "${sharedRepoDir}"`,
+                          startedAt: new Date(tNow - 21 * 60_000).toISOString(),
+                        },
+                      ],
+                      turns: [
+                        {
+                          id: "t-1",
+                          startedAt: new Date(tNow - 21 * 60_000).toISOString(),
+                          message: { text: "Run delegated task" },
+                          responseParts: [{ kind: "markdown", content: "Started in background." }],
+                          state: "complete",
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        } else if (msg.method === "unsubscribe") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => server!.listen(pipePath, resolve));
+
+    // 2a. Direct detail RPC (`handleGetSessionDetail`) on Peer B MUST NOT upgrade ambiguous run to exact or stall
+    const detailRpcRes = await handleGetSessionDetail({ sessionUri: sessBUri });
+    assert.equal(detailRpcRes.detail.health?.state, "background_waiting");
+    assert.equal(detailRpcRes.detail.health?.agyRun?.matchConfidence, "weak");
+    assert.equal(detailRpcRes.detail.health?.agyRun?.matchReason, "ambiguous_same_folder");
+
+    // 2b. Watchdog check (`runOneShotWatchdogCheck`) on Peer B MUST NOT alert or push false stall
+    const wdOutcome = await runOneShotWatchdogCheck(sessBUri, chatBUri, undefined, { nowMs: tNow });
+    assert.equal(wdOutcome.health.state, "background_waiting");
+    assert.equal(wdOutcome.pushed, false);
+    assert.equal(pushedAlerts.length, 0);
+
+    // 2c. Live detail subscription (`handleChatWatch`) + healthTickTimer on Peer B MUST stay background_waiting
+    const watchEvents: ChatWatchEvent[] = [];
+    const watchAbort = new AbortController();
+    const watchPromise = handleChatWatch(
+      { sessionUri: sessBUri, maxTurns: 5, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: watchAbort.signal,
+        push: async (ev) => {
+          watchEvents.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+      { healthTickMs: 35, now: () => tNow },
+    );
+    try {
+      await new Promise((r) => setTimeout(r, 110));
+      assert.ok(watchEvents.length >= 1);
+      for (const ev of watchEvents) {
+        if (ev.type === "snapshot") {
+          assert.equal(ev.detail.health?.state, "background_waiting");
+          assert.equal(ev.detail.health?.agyRun?.matchConfidence, "weak");
+        }
+      }
+      assert.equal(pushedAlerts.length, 0);
+    } finally {
+      watchAbort.abort();
+      await watchPromise;
+    }
+
+    // 2d. Subsequent `handleListSessions` MUST NOT be poisoned into `stalled`!
+    const listAfterOpen = await handleListSessions({});
+    const peerBInList = listAfterOpen.sessions.find((s) => s.resource === sessBUri);
+    assert.ok(peerBInList);
+    assert.equal(peerBInList.health?.state, "background_waiting");
+    assert.notEqual(peerBInList.health?.reasonCode, "agy_finished_chat_stalled");
+
+    // 3. Finding #3a (Probe 2): Multi-stage root run with finished `-verify` child and corrupted/truncated root `summary.json`
+    //    MUST preserve `healthState: "unknown"` and `errorMessage` through `rollupRootWithChildStages`, never overwriting to `dead`!
+    const multiCorruptRoot = "run-multi-corrupt-root";
+    const multiCorruptVerify = "run-multi-corrupt-root-verify";
+    fs.mkdirSync(path.join(runsDir, multiCorruptRoot), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, multiCorruptRoot, "run_meta.json"),
+      JSON.stringify({
+        run_id: multiCorruptRoot,
+        pid: 999802,
+        cwd: "C:\\work\\corrupt-multi",
+        origin_cwd: "C:\\work\\corrupt-multi",
+        started_at: new Date(tNow - 30 * 60_000).toISOString(),
+        status: "running",
+        child_run_ids: [multiCorruptVerify],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(runsDir, multiCorruptRoot, "summary.json"), "{truncated", "utf8");
+
+    fs.mkdirSync(path.join(runsDir, multiCorruptVerify), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, multiCorruptVerify, "run_meta.json"),
+      JSON.stringify({
+        run_id: multiCorruptVerify,
+        parent_run_id: multiCorruptRoot,
+        is_child_stage: true,
+        stage: "verify",
+        pid: 999803,
+        cwd: "C:\\work\\corrupt-multi",
+        origin_cwd: "C:\\work\\corrupt-multi",
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "ok",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(runsDir, multiCorruptVerify, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        parent_run_id: multiCorruptRoot,
+        is_child_stage: true,
+        stage: "verify",
+        cwd: "C:\\work\\corrupt-multi",
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        duration_s: 480,
+      }),
+      "utf8",
+    );
+
+    const rolledCorrupt = readAgyRunStatusById(multiCorruptRoot, {
+      nowMs: tNow,
+      runsDir,
+      checkPid: () => false,
+    });
+    assert.ok(rolledCorrupt);
+    assert.equal(rolledCorrupt.alive, false);
+    assert.equal(rolledCorrupt.status, "unknown", "corrupted root summary.json must stay unknown, NOT dead");
+    assert.equal(rolledCorrupt.healthState, "unknown");
+    assert.match(rolledCorrupt.errorMessage || "", /summary\.json/);
+
+    // 4. Finding #3b (Probe 3): Skipped conditional branch (`if ($false) { --run-id run-optional-step1 }; --run-id run-main-step2`)
+    //    where `run-main-step2` materialized and finished `ok` 10m ago MUST NOT suppress genuine `agy_finished_chat_stalled`!
+    const mainDoneId = "run-main-step2";
+    fs.mkdirSync(path.join(runsDir, mainDoneId), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, mainDoneId, "run_meta.json"),
+      JSON.stringify({
+        run_id: mainDoneId,
+        pid: 999804,
+        cwd: "C:\\work\\cond-proj",
+        origin_cwd: "C:\\work\\cond-proj",
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        status: "ok",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(runsDir, mainDoneId, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        cwd: "C:\\work\\cond-proj",
+        origin_cwd: "C:\\work\\cond-proj",
+        started_at: new Date(tNow - 20 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 10 * 60_000).toISOString(),
+        duration_s: 600,
+      }),
+      "utf8",
+    );
+
+    const condCmd =
+      "if ($false) { python agy-runner.py run --run-id run-optional-step1 --cwd C:\\work\\cond-proj }; python agy-runner.py run --run-id run-main-step2 --cwd C:\\work\\cond-proj";
+    const condRuns = scanRecentAgyRuns(tNow, 12, { runsDir, checkPid: () => false });
+    assert.equal(
+      extractPendingExplicitBgRunId({
+        backgroundWork: [{ id: "shell:cond", kind: "shell", label: "Cond", command: condCmd, startedAt: new Date(tNow - 21 * 60_000).toISOString() }],
+        runs: condRuns,
+        runsDir,
+        nowMs: tNow,
+      }),
+      null,
+      "earlier skipped --run-id before materialized final --run-id must NOT be treated as pending",
+    );
+
+    const condDetail: SessionDetail = {
+      ...sampleDetail(),
+      resource: "ahp-session:/00000000-0000-0000-0000-0000000000a7",
+      chatUri: "ahp-chat:/00000000-0000-0000-0000-0000000000a8",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: "C:\\work\\cond-proj",
+      folderName: "cond-proj",
+      modifiedAt: new Date(tNow - 21 * 60_000).toISOString(),
+      backgroundWork: [
+        {
+          id: "shell:cond",
+          kind: "shell",
+          label: "Cond",
+          command: condCmd,
+          startedAt: new Date(tNow - 21 * 60_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-cond",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 21 * 60_000).toISOString(),
+          userText: "Run conditional",
+          model: "claude-opus-4.6",
+          toolCalls: [],
+          assistantParts: ["Started."],
+          finalAssistantText: "Started.",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+    };
+    const hCond = evaluateDetailHealth(condDetail, {
+      nowMs: tNow,
+      agyRuns: condRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hCond.state, "stalled", "genuine stall on run-main-step2 must still alert");
+    assert.equal(hCond.reasonCode, "agy_finished_chat_stalled");
+    assert.equal(hCond.agyRun?.runId, mainDoneId);
+
+    // 5. Finding #3c: `summary.verification.rounds` (`verify_run_id` / `fix_run_id`) + `child_run_ids` rollup discovery
+    const customRootId = "run-verif-schema-root";
+    const customVerifyChildId = "custom-stage-v1";
+    const customFixChildId = "custom-stage-f1";
+    fs.mkdirSync(path.join(runsDir, customVerifyChildId), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, customVerifyChildId, "summary.json"),
+      JSON.stringify({ status: "ok", parent_run_id: customRootId, is_child_stage: true, stage: "verify", tool_steps: 4 }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(runsDir, customFixChildId), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, customFixChildId, "summary.json"),
+      JSON.stringify({ status: "ok", parent_run_id: customRootId, is_child_stage: true, stage: "fix1", tool_steps: 7 }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(runsDir, customRootId), { recursive: true });
+    fs.writeFileSync(
+      path.join(runsDir, customRootId, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        tool_steps: 10,
+        verification: {
+          enabled: true,
+          verdict: "ACCEPT",
+          rounds: [{ round: 1, verify_run_id: customVerifyChildId, fix_run_id: customFixChildId, verdict: "REJECT" }],
+        },
+      }),
+      "utf8",
+    );
+    const verifRolled = readAgyRunStatusById(customRootId, { nowMs: tNow, runsDir, checkPid: () => false });
+    assert.equal(verifRolled?.toolSteps, 21, "collectValidRunIdsFromUnknown reads verify_run_id and fix_run_id from summary.verification.rounds");
+  } finally {
+    restorePush();
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    clearHealthMonitorState();
+    clearSessionIdentityAliasCache();
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Acceptance Fix-Round-2 server regressions: authoritative root/child association (standalone -fix/-verify, absent metadata, hex collision & truncated children, out-of-order stages, two chats) and stale health-cache invalidation", async () => {
+  clearHealthMonitorState();
+  clearSessionIdentityAliasCache();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix2-srv-"));
+  const runsDir = path.join(tmp, "runs");
+  const repoDir = path.join(tmp, "demo-workspace");
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  const prevAgy = process.env.AGY_RUN_STATE_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmp;
+
+  try {
+    const tNow = Date.parse("2026-11-30T03:00:00.000Z");
+    const alivePids = new Set<number>([21001, 21002, 21003, 21004, 21005, 21006, 21007, 21008]);
+    const checkPid = (pid: number) => alivePids.has(pid);
+
+    const writeRun = (
+      id: string,
+      opts: {
+        meta?: Record<string, unknown> | null;
+        summary?: Record<string, unknown> | null;
+        progress?: Array<Record<string, unknown>>;
+      },
+    ) => {
+      const dir = path.join(runsDir, id);
+      fs.mkdirSync(dir, { recursive: true });
+      if (opts.meta) {
+        fs.writeFileSync(path.join(dir, "run_meta.json"), JSON.stringify({ run_id: id, ...opts.meta }), "utf8");
+      }
+      if (opts.summary) {
+        fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify(opts.summary), "utf8");
+      }
+      if (opts.progress) {
+        fs.writeFileSync(
+          path.join(dir, "progress.jsonl"),
+          opts.progress.map((p) => JSON.stringify(p)).join("\n") + "\n",
+          "utf8",
+        );
+      }
+    };
+
+    const liveHb = (elapsed = 60, toolSteps = 4) => [
+      {
+        seq: 3,
+        ts: new Date(tNow - 10_000).toISOString(),
+        elapsed_s: elapsed,
+        kind: "heartbeat",
+        line: `[agy 01:00] heartbeat active=edit_file`,
+        steps: 5,
+        tool_steps: toolSteps,
+        active: "edit_file",
+        active_detail: "server.ts",
+        since_last_event_s: 10,
+      },
+    ];
+
+    // ── 1. Finding #1a: Explicit standalone `is_child_stage: false` named `<earlier>-fix` / `<earlier>-verify` ──
+    const earlierId = "feature-alpha";
+    const standaloneFixId = "feature-alpha-fix";
+    const standaloneVerifyId = "feature-alpha-verify";
+    writeRun(earlierId, {
+      meta: {
+        pid: 99001,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [],
+        active_child_run_id: null,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 20 * 60_000).toISOString(),
+        status: "ok",
+      },
+      summary: {
+        run_id: earlierId,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [],
+        status: "ok",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 40 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 20 * 60_000).toISOString(),
+        duration_s: 1200,
+        tool_steps: 10,
+      },
+    });
+    writeRun(standaloneFixId, {
+      meta: {
+        pid: 21001,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [],
+        active_child_run_id: null,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 4 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(240, 6),
+    });
+    writeRun(standaloneVerifyId, {
+      meta: {
+        pid: 21002,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [],
+        active_child_run_id: null,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 2 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(120, 3),
+    });
+
+    const fixStatus = readAgyRunStatusById(standaloneFixId, { nowMs: tNow, runsDir, checkPid });
+    assert.ok(fixStatus, "standalone feature-alpha-fix must be readable");
+    assert.equal(fixStatus.isChildStage, undefined, "explicit is_child_stage:false must never be classified as child");
+    assert.equal(fixStatus.parentRunId, undefined, "standalone feature-alpha-fix must not inherit parentRunId");
+    assert.equal(fixStatus.alive, true);
+
+    const earlierStatus = readAgyRunStatusById(earlierId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(earlierStatus?.alive, false, "finished earlier run must NOT absorb standalone -fix/-verify siblings");
+    assert.equal(earlierStatus?.toolSteps, 10, "standalone siblings must not add into finished earlier run's toolSteps");
+
+    const scannedStandalone = scanRecentAgyRuns(tNow, 20, { runsDir, checkPid });
+    assert.ok(
+      scannedStandalone.some((r) => r.runId === standaloneFixId && r.alive),
+      "scanRecentAgyRuns must expose alive standalone feature-alpha-fix",
+    );
+    assert.ok(
+      scannedStandalone.some((r) => r.runId === standaloneVerifyId && r.alive),
+      "scanRecentAgyRuns must expose alive standalone feature-alpha-verify",
+    );
+
+    // End-to-end detail -> cached list summary evaluation for standalone `feature-alpha-fix`:
+    // MUST stay `delegated_running` and NEVER flip to `agy_finished_chat_stalled` on `feature-alpha`!
+    const sessFixUri = "ahp-session:/00000000-0000-0000-0000-0000000000e1";
+    const chatFixUri = "ahp-chat:/00000000-0000-0000-0000-0000000000e2";
+    const sessFixDetail: SessionDetail = {
+      resource: sessFixUri,
+      chatUri: chatFixUri,
+      defaultChat: chatFixUri,
+      title: "Standalone Fix Chat",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      folder: repoDir,
+      folderName: "demo-workspace",
+      workspaceless: false,
+      model: "claude-opus-4.6",
+      createdAt: new Date(tNow - 10 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 4 * 60_000).toISOString(),
+      chats: [{ resource: chatFixUri, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: new Date(tNow - 4 * 60_000).toISOString() }],
+      inputNeeded: [],
+      pendingMessages: [],
+      backgroundWork: [
+        {
+          id: "shell:standalone-fix",
+          kind: "shell",
+          label: "Run standalone fix",
+          command: `python agy-runner.py run --run-id ${standaloneFixId} --cwd "${repoDir}"`,
+          startedAt: new Date(tNow - 4 * 60_000 - 5_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          id: "t-fix-1",
+          turnNumber: 1,
+          startedAt: new Date(tNow - 4 * 60_000 - 8_000).toISOString(),
+          userText: "Run standalone fix",
+          model: "claude-opus-4.6",
+          toolCalls: [],
+          assistantParts: [],
+          finalAssistantText: "Started.",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+    const hDetFix = evaluateDetailHealth(sessFixDetail, {
+      nowMs: tNow,
+      agyRuns: scannedStandalone,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+    });
+    assert.equal(hDetFix.state, "delegated_running");
+    assert.equal(hDetFix.agyRun?.runId, standaloneFixId);
+
+    const sessFixSummary: SessionSummary = {
+      resource: sessFixUri,
+      defaultChat: chatFixUri,
+      title: "Standalone Fix Chat",
+      provider: "copilotcli",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      active: true,
+      folder: repoDir,
+      folderName: "demo-workspace",
+      workspaceless: false,
+      workingDirectories: [repoDir],
+      chatCount: 1,
+      chats: sessFixDetail.chats,
+      model: "claude-opus-4.6",
+      external: false,
+      createdAt: sessFixDetail.createdAt,
+      modifiedAt: sessFixDetail.modifiedAt,
+    };
+    const hListFix = evaluateSummaryHealth(sessFixSummary, {
+      nowMs: tNow + 15_000,
+      agyRuns: scannedStandalone,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+    });
+    assert.equal(hListFix?.state, "delegated_running", "list summary must keep standalone feature-alpha-fix delegated_running");
+    assert.equal(hListFix?.agyRun?.runId, standaloneFixId, "list summary must NOT substitute finished earlier feature-alpha");
+
+    // ── 2. Finding #1b: Two chats in one workspace sharing prefix (`feature-alpha` vs `feature-alpha-fix`) ──
+    const sessOldUri = "ahp-session:/00000000-0000-0000-0000-0000000000e3";
+    const chatOldUri = "ahp-chat:/00000000-0000-0000-0000-0000000000e4";
+    const sessOldDetail: SessionDetail = {
+      ...sessFixDetail,
+      resource: sessOldUri,
+      chatUri: chatOldUri,
+      defaultChat: chatOldUri,
+      title: "Older Finished Chat",
+      createdAt: new Date(tNow - 45 * 60_000).toISOString(),
+      modifiedAt: new Date(tNow - 39 * 60_000).toISOString(),
+      chats: [{ resource: chatOldUri, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: new Date(tNow - 39 * 60_000).toISOString() }],
+      backgroundWork: [
+        {
+          id: "shell:old-alpha",
+          kind: "shell",
+          label: "Run feature-alpha",
+          command: `python agy-runner.py run --run-id ${earlierId} --cwd "${repoDir}"`,
+          startedAt: new Date(tNow - 40 * 60_000 - 5_000).toISOString(),
+        },
+      ],
+      turns: [
+        {
+          ...sessFixDetail.turns[0],
+          id: "t-old-1",
+          startedAt: new Date(tNow - 40 * 60_000 - 8_000).toISOString(),
+        },
+      ],
+    };
+    const hDetOld = evaluateDetailHealth(sessOldDetail, {
+      nowMs: tNow,
+      agyRuns: scannedStandalone,
+      agyRunsDir: runsDir,
+      agyCheckPid: checkPid,
+      sameFolderActiveSessionCount: 2,
+    });
+    assert.equal(hDetOld.state, "stalled", "genuine stall on older finished feature-alpha MUST still alert");
+    assert.equal(hDetOld.reasonCode, "agy_finished_chat_stalled");
+    assert.equal(hDetOld.agyRun?.runId, earlierId);
+
+    // Verify expandAgyRunFamilyIds does NOT merge independent prefix-sharing runs
+    const familyOld = expandAgyRunFamilyIds(earlierStatus!, scannedStandalone, runsDir);
+    assert.deepEqual(familyOld, [earlierId], "finished earlier run family must NOT include standalone -fix/-verify runs");
+    const familyFix = expandAgyRunFamilyIds(fixStatus, scannedStandalone, runsDir);
+    assert.deepEqual(familyFix, [standaloneFixId], "standalone -fix run family must NOT claim earlier prefix run");
+
+    // ── 3. Finding #1c: Absent/legacy metadata handling (finished older run + modern parent with empty child_run_ids) ──
+    const legacyDoneId = "legacy-beta";
+    const legacyLaterFixId = "legacy-beta-fix";
+    writeRun(legacyDoneId, {
+      meta: {
+        pid: 99002,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 30 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 15 * 60_000).toISOString(),
+        status: "ok",
+      },
+      summary: {
+        status: "ok",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 30 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 15 * 60_000).toISOString(),
+        duration_s: 900,
+      },
+    });
+    writeRun(legacyLaterFixId, {
+      // Intentionally omits `is_child_stage` and `parent_run_id`
+      meta: {
+        pid: 21003,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 3 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(180, 2),
+    });
+    const legacyFixSt = readAgyRunStatusById(legacyLaterFixId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(legacyFixSt?.isChildStage, undefined, "absent-metadata active run after finished prefix run must stay standalone");
+    assert.equal(legacyFixSt?.parentRunId, undefined);
+
+    // Modern running parent with empty `child_run_ids: []` must NOT adopt an absent-metadata sibling
+    const modernParentId = "modern-gamma";
+    const unlinkedSiblingId = "modern-gamma-fix";
+    writeRun(modernParentId, {
+      meta: {
+        pid: 21004,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [],
+        active_child_run_id: null,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 8 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(480, 5),
+    });
+    writeRun(unlinkedSiblingId, {
+      meta: {
+        pid: 21005,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 2 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(120, 2),
+    });
+    const unlinkedSt = readAgyRunStatusById(unlinkedSiblingId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(unlinkedSt?.isChildStage, undefined, "modern parent with empty child_run_ids must NOT swallow unreferenced -fix sibling");
+
+    // ── 4. Finding #1d: Real collision-suffixed child stages (`-verify-a1b2`, `-fix1-9f0c`), truncated long IDs, and out-of-order stages ──
+    const collRootId = "coll-stage-root";
+    const collVerifyId = "coll-stage-root-verify-a1b2";
+    const collFixId = "coll-stage-root-fix1-9f0c";
+    writeRun(collRootId, {
+      meta: {
+        pid: 21006,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [collVerifyId, collFixId],
+        active_child_run_id: collFixId,
+        active_stage: "fix1",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 25 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: [
+        { seq: 1, ts: new Date(tNow - 15 * 60_000).toISOString(), elapsed_s: 600, kind: "done", line: "impl done", tool_steps: 8 },
+      ],
+    });
+    writeRun(collVerifyId, {
+      meta: {
+        pid: 99003,
+        is_child_stage: true,
+        parent_run_id: collRootId,
+        stage: "verify",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 14 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 6 * 60_000).toISOString(),
+        status: "ok",
+      },
+      summary: { status: "ok", is_child_stage: true, parent_run_id: collRootId, stage: "verify", tool_steps: 4 },
+    });
+    // Out-of-order startup: collFixId has ONLY progress.jsonl (run_meta.json not written yet!), while parent registered it in child_run_ids
+    writeRun(collFixId, {
+      meta: null,
+      progress: liveHb(90, 3),
+    });
+
+    const collScan = scanRecentAgyRuns(tNow, 30, { runsDir, checkPid });
+    assert.equal(collScan.some((r) => r.runId === collVerifyId || r.runId === collFixId), false, "real collision-suffixed children must roll into root");
+    const collRolled = collScan.find((r) => r.runId === collRootId);
+    assert.ok(collRolled);
+    assert.equal(collRolled.alive, true);
+    assert.equal(collRolled.healthState, "running");
+    assert.equal(collRolled.activeStage, "fix1");
+    assert.equal(collRolled.activeChildRunId, collFixId);
+    assert.equal(collRolled.toolSteps, 15, "cumulative toolSteps across root(8)+verify(4)+fix1(3)");
+
+    // Out-of-order completion: parent marked terminal early (`status: "ok"`) while explicitly linked child stage is STILL ALIVE
+    const oooRootId = "ooo-terminal-root";
+    const oooChildId = "ooo-terminal-root-verify-f00d";
+    writeRun(oooRootId, {
+      meta: {
+        pid: 99004,
+        is_child_stage: false,
+        parent_run_id: null,
+        child_run_ids: [oooChildId],
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 8 * 60_000).toISOString(),
+        status: "ok",
+      },
+      summary: {
+        status: "ok",
+        child_run_ids: [oooChildId],
+        started_at: new Date(tNow - 18 * 60_000).toISOString(),
+        finished_at: new Date(tNow - 8 * 60_000).toISOString(),
+        tool_steps: 6,
+      },
+    });
+    writeRun(oooChildId, {
+      meta: {
+        pid: 21007,
+        is_child_stage: true,
+        parent_run_id: oooRootId,
+        stage: "verify",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 7 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(100, 2),
+    });
+    const oooRolled = readAgyRunStatusById(oooRootId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(oooRolled?.alive, true, "explicitly linked live child must keep root alive even if root wrote terminal metadata out of order");
+    assert.equal(oooRolled?.healthState, "running");
+    assert.equal(oooRolled?.activeStage, "verify");
+    assert.equal(oooRolled?.activeChildRunId, oooChildId);
+
+    // Truncated long parent ID (>67 chars) + hex collision child with missing parent child_run_ids (corrupt/legacy parent)
+    const longRootId = "long-feature-name-20261130-030000-0123456789abcdef0123456789abcdef0123";
+    const truncChildId = `${longRootId.slice(0, 62)}-verify-b4c5`;
+    writeRun(longRootId, {
+      meta: {
+        pid: 21008,
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 12 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: [{ seq: 1, ts: new Date(tNow - 10 * 60_000).toISOString(), elapsed_s: 120, kind: "done", line: "impl done", tool_steps: 5 }],
+    });
+    writeRun(truncChildId, {
+      meta: {
+        pid: 21008,
+        is_child_stage: true,
+        parent_run_id: longRootId,
+        stage: "verify",
+        cwd: repoDir,
+        origin_cwd: repoDir,
+        started_at: new Date(tNow - 9 * 60_000).toISOString(),
+        status: "running",
+      },
+      progress: liveHb(60, 4),
+    });
+    const longRolled = readAgyRunStatusById(longRootId, { nowMs: tNow, runsDir, checkPid });
+    assert.equal(longRolled?.alive, true);
+    assert.equal(longRolled?.activeChildRunId, truncChildId, "truncated prefix child with explicit parent_run_id must be discovered and rolled up");
+    assert.equal(longRolled?.toolSteps, 9);
+
+    // ── 5. Finding #4: Stale health-cache invalidation on newer `summary.modifiedAt` (fallback, reconnect, >6 sessions) ──
+    clearHealthMonitorState();
+    const staleSessUri = "ahp-session:/00000000-0000-0000-0000-0000000000e5";
+    const staleChatUri = "ahp-chat:/00000000-0000-0000-0000-0000000000e6";
+    const tStallEval = tNow;
+    const staleDetail: SessionDetail = {
+      ...sessOldDetail,
+      resource: staleSessUri,
+      chatUri: staleChatUri,
+      defaultChat: staleChatUri,
+      title: "Recovering Session",
+      modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString(),
+      chats: [{ resource: staleChatUri, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString() }],
+    };
+    const finishedOnlyRuns = [earlierStatus!];
+    const hStalledCached = evaluateDetailHealth(staleDetail, {
+      nowMs: tStallEval,
+      agyRuns: finishedOnlyRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hStalledCached.state, "stalled");
+    assert.equal(hStalledCached.reasonCode, "agy_finished_chat_stalled");
+
+    const baseRecoverSummary: SessionSummary = {
+      ...sessFixSummary,
+      resource: staleSessUri,
+      defaultChat: staleChatUri,
+      title: "Recovering Session",
+      createdAt: staleDetail.createdAt,
+      modifiedAt: staleDetail.modifiedAt,
+      chats: staleDetail.chats,
+    };
+
+    // 5a. Missing `modifiedAt` MUST NOT turn into a false running/healthy claim
+    const hMissingMod = evaluateSummaryHealth(
+      { ...baseRecoverSummary, modifiedAt: null, chats: [{ ...staleDetail.chats[0], modifiedAt: null }] },
+      { nowMs: tStallEval + 20_000, agyRuns: finishedOnlyRuns, agyRunsDir: runsDir, agyCheckPid: () => false },
+    );
+    assert.equal(hMissingMod?.state, "stalled", "missing modifiedAt must NOT falsely clear cached stall warning");
+
+    // 5b. Unchanged `modifiedAt` preserves genuine stall warning
+    const hUnchanged = evaluateSummaryHealth(baseRecoverSummary, {
+      nowMs: tStallEval + 20_000,
+      agyRuns: finishedOnlyRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hUnchanged?.state, "stalled");
+    assert.equal(hUnchanged?.reasonCode, "agy_finished_chat_stalled");
+
+    // 5c. Newer `summary.modifiedAt > cached.updatedAtMs` immediately invalidates stale `stalled` cache
+    const resumedIso = new Date(tStallEval + 25_000).toISOString();
+    const resumedSummary: SessionSummary = {
+      ...baseRecoverSummary,
+      modifiedAt: resumedIso,
+      chats: [{ ...staleDetail.chats[0], modifiedAt: resumedIso }],
+    };
+    const hRecovered = evaluateSummaryHealth(resumedSummary, {
+      nowMs: tStallEval + 30_000,
+      agyRuns: finishedOnlyRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: () => false,
+    });
+    assert.notEqual(hRecovered?.state, "stalled", "newer summary.modifiedAt must invalidate stale cached stalled badge");
+    assert.notEqual(hRecovered?.state, "delegated_running", "recovery without exact live agy run must NOT fabricate delegated_running");
+
+    // 5d. Subsequent genuine silence AFTER recovery MUST still trigger a new `silent_stall`
+    const hSubsequentStall = evaluateSummaryHealth(resumedSummary, {
+      nowMs: tStallEval + 25_000 + 6 * 60_000,
+      agyRuns: finishedOnlyRuns,
+      agyRunsDir: runsDir,
+      agyCheckPid: () => false,
+    });
+    assert.equal(hSubsequentStall?.state, "stalled", "subsequent genuine silence after recovery must still surface stalled");
+    assert.equal(hSubsequentStall?.reasonCode, "silent_stall");
+
+    // 5e. Reconnect stale-snapshot catch-up (`sourceModifiedAtMs < summary.modifiedAt < updatedAtMs` and `< stallMs` old)
+    const reconSessUri = "ahp-session:/00000000-0000-0000-0000-0000000000e7";
+    const reconChatUri = "ahp-chat:/00000000-0000-0000-0000-0000000000e8";
+    evaluateDetailHealth(
+      {
+        ...staleDetail,
+        resource: reconSessUri,
+        chatUri: reconChatUri,
+        defaultChat: reconChatUri,
+        backgroundWork: undefined,
+        modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString(),
+        chats: [{ resource: reconChatUri, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString() }],
+        turns: [{ ...staleDetail.turns[0], state: "running" }],
+      },
+      { nowMs: tStallEval, agyRuns: [], agyRunsDir: runsDir, agyCheckPid: () => false },
+    );
+    const catchupIso = new Date(tStallEval - 20_000).toISOString();
+    const hReconnect = evaluateSummaryHealth(
+      {
+        ...baseRecoverSummary,
+        resource: reconSessUri,
+        defaultChat: reconChatUri,
+        modifiedAt: catchupIso,
+        chats: [{ resource: reconChatUri, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: catchupIso }],
+      },
+      { nowMs: tStallEval + 5_000, agyRuns: [], agyRunsDir: runsDir, agyCheckPid: () => false },
+    );
+    assert.notEqual(hReconnect?.state, "stalled", "reconnect snapshot newer than cached sourceModifiedAtMs must clear stale stall");
+
+    // 5f. Many-session (`>6`) fallback list path via `mapSessionSummariesWithClaims`:
+    // session #8 recovers on newer modifiedAt while unrelated session #7 stays genuinely stalled.
+    clearHealthMonitorState();
+    const rawMany = Array.from({ length: 8 }, (_, idx) => {
+      const hex = (0x90 + idx).toString(16).padStart(2, "0");
+      const sUri = `ahp-session:/00000000-0000-0000-0000-0000000000${hex}`;
+      const cUri = `ahp-chat:/00000000-0000-0000-0000-0000000001${hex}`;
+      const mod = idx === 7
+        ? new Date(tStallEval + 25_000).toISOString()
+        : new Date(tStallEval - 10 * 60_000).toISOString();
+      return {
+        index: idx + 1,
+        resource: sUri,
+        defaultChat: cUri,
+        provider: "copilotcli",
+        title: `Many Session ${idx + 1}`,
+        status: SessionStatus.InProgress,
+        statusLabel: "running",
+        active: true,
+        folder: path.join(tmp, `ws-${idx}`),
+        folderName: `ws-${idx}`,
+        workspaceless: false,
+        workingDirectories: [path.join(tmp, `ws-${idx}`)],
+        chatCount: 1,
+        chats: [{ resource: cUri, title: "Main", status: SessionStatus.InProgress, modifiedAt: mod }],
+        model: "claude-opus-4.6",
+        external: false,
+        createdAt: new Date(tStallEval - 20 * 60_000).toISOString(),
+        modifiedAt: mod,
+      };
+    });
+    // Pre-cache stalled verdicts for sessions #7 and #8 at `tStallEval`
+    for (const idx of [6, 7]) {
+      const s = rawMany[idx];
+      evaluateDetailHealth(
+        {
+          ...staleDetail,
+          resource: s.resource,
+          chatUri: s.defaultChat,
+          defaultChat: s.defaultChat,
+          folder: s.folder,
+          folderName: s.folderName,
+          backgroundWork: undefined,
+          modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString(),
+          chats: [{ resource: s.defaultChat, title: "Main", status: SessionStatus.InProgress, statusKey: "running", statusLabel: "running", isDefault: true, modifiedAt: new Date(tStallEval - 10 * 60_000).toISOString() }],
+          turns: [{ ...staleDetail.turns[0], state: "running" }],
+        },
+        { nowMs: tStallEval, agyRuns: [], agyRunsDir: runsDir, agyCheckPid: () => false },
+      );
+    }
+    const mappedMany = mapSessionSummariesWithClaims(rawMany, [], tStallEval + 30_000);
+    assert.equal(mappedMany[6].health?.state, "stalled", "session #7 with unchanged stale timestamp must remain stalled");
+    assert.notEqual(mappedMany[7].health?.state, "stalled", "session #8 beyond 6-probe cap must clear stale stalled badge when modifiedAt advances");
+  } finally {
+    clearHealthMonitorState();
+    clearSessionIdentityAliasCache();
+    if (prevAgy === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgy;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ConvIdLifecycle: delayed init, >64KB tail eviction, fragmented trailing JSONL, child verify isolation, failed resume non-poisoning, crash before init, and multi-chat same-workspace provenance", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-convid-lifecycle-"));
+  const runsDir = path.join(tmp, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const workspaceDir = path.join(tmp, "repo");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const t0 = Date.parse("2026-11-30T01:45:36.000Z");
+  const rootConvId = "00000000-0000-4000-8000-000000000021";
+  const childVerifyConvId = "00000000-0000-4000-8000-000000000022";
+  const peerConvId = "00000000-0000-4000-8000-000000000029";
+  const badResumeConvId = "00000000-0000-4000-8000-0000000000de";
+
+  try {
+    clearAgyRunsCache();
+    clearHealthMonitorState();
+
+    // 1. Delayed init + progress events before init -> `conversationState === "initializing"`, `conversationId === null`
+    const runId = "20261130-094606-a1b2c3";
+    const runDir = path.join(runsDir, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: runId,
+        pid: 41001,
+        cwd: workspaceDir,
+        origin_cwd: path.join(tmp, ".copilot", "session-state", "00000000-0000-4000-8000-0000000000c1"),
+        started_at: new Date(t0 + 30_000).toISOString(),
+        started_epoch: (t0 + 30_000) / 1000,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+      "utf8",
+    );
+    const preInitLines = [
+      JSON.stringify({
+        seq: 1,
+        ts: new Date(t0 + 30_100).toISOString(),
+        elapsed_s: 0.1,
+        kind: "start",
+        line: `[agy 00:00] start run_id=${runId}`,
+      }),
+      JSON.stringify({
+        seq: 2,
+        ts: new Date(t0 + 33_000).toISOString(),
+        elapsed_s: 3.0,
+        kind: "cmd_start",
+        line: "[agy 00:03] cmd start: workspace baseline check",
+      }),
+    ];
+    fs.writeFileSync(path.join(runDir, "progress.jsonl"), preInitLines.join("\n") + "\n", "utf8");
+
+    const preInitStatus = readAgyRunStatusById(runId, {
+      runsDir,
+      nowMs: t0 + 37_000,
+      checkPid: (p) => p === 41001,
+    }) as Record<string, unknown> | null;
+    const preInitProg = readAgyRunProgressById(runId, {
+      runsDir,
+      nowMs: t0 + 37_000,
+      checkPid: (p) => p === 41001,
+    }) as Record<string, unknown> | null;
+    assert.ok(preInitStatus && preInitProg);
+    assert.equal(preInitStatus.alive, true);
+    assert.equal(preInitStatus.healthState, "running");
+    assert.equal(preInitStatus.conversationId ?? null, null);
+    assert.equal(preInitStatus.conversationState, "initializing");
+    assert.equal(preInitProg.conversationId ?? null, null);
+    assert.equal(preInitProg.conversationState, "initializing");
+
+    // 2. `init` arrives at +40s, followed by >72KB of progress records AND an unterminated fragmented trailing line!
+    //    Even when `run_meta.json` lacks `conversation_id` (legacy live run), head+tail reader preserves `rootConvId`
+    //    and ignores the half-flushed trailing JSON fragment while alive!
+    const initLine = JSON.stringify({
+      seq: 3,
+      ts: new Date(t0 + 40_000).toISOString(),
+      elapsed_s: 10.0,
+      kind: "init",
+      conversation_id: rootConvId,
+      model: "gemini-2.5-pro-high",
+      line: `[agy 00:10] init conv=${rootConvId} model=gemini-2.5-pro-high`,
+    });
+    const bulkLines: string[] = [...preInitLines, initLine];
+    for (let i = 4; i <= 360; i += 1) {
+      bulkLines.push(
+        JSON.stringify({
+          seq: i,
+          ts: new Date(t0 + 40_000 + i * 100).toISOString(),
+          elapsed_s: 10 + i * 0.1,
+          kind: i % 10 === 0 ? "heartbeat" : "tool",
+          steps: i,
+          tool_steps: i - 3,
+          active: "read_file",
+          line: `[agy 00:${String(10 + Math.floor(i / 10)).padStart(2, "0")}] tool step ${i} ${"x".repeat(170)}`,
+        }),
+      );
+    }
+    // Mirrored child `[verify]` init line without conversation_id must NEVER clear or overwrite rootConvId
+    bulkLines.push(
+      JSON.stringify({
+        seq: 361,
+        ts: new Date(t0 + 80_000).toISOString(),
+        elapsed_s: 50.0,
+        kind: "init",
+        stage: "verify",
+        line: `[agy 00:50] [verify] init conv=${childVerifyConvId} model=gemini-2.5-flash`,
+      }),
+    );
+    const unterminatedFragment = `{"seq":362,"ts":"${new Date(t0 + 81_000).toISOString()}","kind":"init","conversation_id":"00000000-0000-4000-8000-fragment`;
+    const bigProgressContent = bulkLines.join("\n") + "\n" + unterminatedFragment;
+    assert.ok(Buffer.byteLength(bigProgressContent, "utf8") > 72_000, "fixture must exceed 64KB detail tail");
+    fs.writeFileSync(path.join(runDir, "progress.jsonl"), bigProgressContent, "utf8");
+
+    // Attach an active `--verify` child stage with its own distinct `childVerifyConvId`
+    const verifyRunId = `${runId}-verify`;
+    const verifyDir = path.join(runsDir, verifyRunId);
+    fs.mkdirSync(verifyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: runId,
+        pid: 41001,
+        active_child_run_id: verifyRunId,
+        active_stage: "verify",
+        child_run_ids: [verifyRunId],
+        cwd: workspaceDir,
+        origin_cwd: path.join(tmp, ".copilot", "session-state", "00000000-0000-4000-8000-0000000000c1"),
+        started_at: new Date(t0 + 30_000).toISOString(),
+        started_epoch: (t0 + 30_000) / 1000,
+        status: "running",
+        requested_model: "gemini-2.5-pro",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(verifyDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: verifyRunId,
+        parent_run_id: runId,
+        is_child_stage: true,
+        stage: "verify",
+        pid: 41002,
+        cwd: workspaceDir,
+        origin_cwd: path.join(tmp, ".copilot", "session-state", "00000000-0000-4000-8000-0000000000c1"),
+        started_at: new Date(t0 + 79_000).toISOString(),
+        started_epoch: (t0 + 79_000) / 1000,
+        status: "running",
+        conversation_id: childVerifyConvId,
+        conversation_state: "ready",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(verifyDir, "progress.jsonl"),
+      JSON.stringify({
+        seq: 1,
+        ts: new Date(t0 + 80_000).toISOString(),
+        elapsed_s: 1.0,
+        kind: "init",
+        conversation_id: childVerifyConvId,
+        model: "gemini-2.5-flash",
+        line: `[agy 00:01] init conv=${childVerifyConvId}`,
+      }) + "\n",
+      "utf8",
+    );
+
+    const liveBigStatus = readAgyRunStatusById(runId, {
+      runsDir,
+      nowMs: t0 + 82_000,
+      checkPid: (p) => p === 41001 || p === 41002,
+    }) as Record<string, unknown> | null;
+    const liveBigProg = readAgyRunProgressById(runId, {
+      runsDir,
+      nowMs: t0 + 82_000,
+      checkPid: (p) => p === 41001 || p === 41002,
+    }) as Record<string, unknown> | null;
+    assert.ok(liveBigStatus && liveBigProg);
+    assert.equal(liveBigStatus.conversationId, rootConvId, ">64KB live log + child verify rollup must preserve root conversationId");
+    assert.equal(liveBigStatus.conversationState, "ready");
+    assert.equal(liveBigStatus.activeStage, "verify");
+    assert.equal(liveBigProg.conversationId, rootConvId);
+    assert.equal(liveBigProg.conversationState, "ready");
+
+    // 3. Failed `--resume` run with real `agy` CLI error shape `conversation "<UUID>" not found` vs crash-before-init run
+    const badResumeRunId = "20261130-095000-badres";
+    const badResumeDir = path.join(runsDir, badResumeRunId);
+    fs.mkdirSync(badResumeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(badResumeDir, "summary.json"),
+      JSON.stringify({
+        run_id: badResumeRunId,
+        status: "error",
+        detail: `conversation "${badResumeConvId}" not found`,
+        conversation_id: badResumeConvId,
+        client_selected_model: null,
+        cwd: workspaceDir,
+        origin_cwd: path.join(tmp, ".copilot", "session-state", "00000000-0000-4000-8000-0000000000c1"),
+      }),
+      "utf8",
+    );
+    const badStatus = readAgyRunStatusById(badResumeRunId, {
+      runsDir,
+      nowMs: t0 + 90_000,
+      checkPid: () => false,
+    }) as Record<string, unknown> | null;
+    assert.ok(badStatus);
+    assert.equal(badStatus.healthState, "failed");
+    assert.equal(badStatus.conversationId ?? null, null, "failed uninitialized resume must NEVER expose echoed bad conversationId");
+    assert.equal(badStatus.conversationState, "not_found");
+
+    // 3b. Exact 32KB & 64KB head/tail seam boundaries where `stat.size - tailBytes` lands inside Line 2 (`init`)!
+    const seamConvId = "00000000-0000-4000-8000-0000000000e1";
+    for (const [seamIdx, targetTailBytes] of [32_768, 65_536].entries()) {
+      const seamRunId = `20261130-09501${seamIdx}-seam0${seamIdx}`;
+      const seamDir = path.join(runsDir, seamRunId);
+      fs.mkdirSync(seamDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(seamDir, "run_meta.json"),
+        JSON.stringify({
+          run_id: seamRunId,
+          pid: 43000 + seamIdx,
+          cwd: workspaceDir,
+          started_at: new Date(t0 + 45_000).toISOString(),
+          started_epoch: (t0 + 45_000) / 1000,
+          status: "running",
+        }),
+        "utf8",
+      );
+      const line1 =
+        JSON.stringify({
+          seq: 1,
+          ts: new Date(t0 + 45_100).toISOString(),
+          elapsed_s: 0.1,
+          kind: "start",
+          line: `[agy 00:00] start run_id=${seamRunId}`,
+        }) + "\n";
+      const line2 =
+        JSON.stringify({
+          seq: 2,
+          ts: new Date(t0 + 46_000).toISOString(),
+          elapsed_s: 1.0,
+          kind: "init",
+          conversation_id: seamConvId,
+          model: "gemini-2.5-pro-high",
+          line: `[agy 00:01] init conv=${seamConvId} model=gemini-2.5-pro-high`,
+        }) + "\n";
+      const line1Bytes = Buffer.byteLength(line1, "utf8");
+      const line2Bytes = Buffer.byteLength(line2, "utf8");
+      const desiredStartOffset = line1Bytes + Math.floor(line2Bytes / 2);
+      const desiredTotalBytes = targetTailBytes + desiredStartOffset;
+      let rest = "";
+      let seqN = 3;
+      while (line1Bytes + line2Bytes + Buffer.byteLength(rest, "utf8") < desiredTotalBytes - 220) {
+        rest +=
+          JSON.stringify({
+            seq: seqN,
+            ts: new Date(t0 + 46_000 + seqN * 10).toISOString(),
+            elapsed_s: 1 + seqN * 0.01,
+            kind: "tool",
+            tool_steps: seqN - 2,
+            line: `[agy 00:02] step ${seqN} ${"z".repeat(120)}`,
+          }) + "\n";
+        seqN += 1;
+      }
+      const curLen = line1Bytes + line2Bytes + Buffer.byteLength(rest, "utf8");
+      const padNeeded = Math.max(0, desiredTotalBytes - curLen - 95);
+      rest +=
+        JSON.stringify({
+          seq: seqN,
+          ts: new Date(t0 + 50_000).toISOString(),
+          elapsed_s: 5.0,
+          kind: "heartbeat",
+          steps: seqN,
+          tool_steps: seqN - 2,
+          line: `[agy 00:05] hb ${"p".repeat(padNeeded)}`,
+        }) + "\n";
+      const seamContent = line1 + line2 + rest;
+      const actualStartOffset = Buffer.byteLength(seamContent, "utf8") - targetTailBytes;
+      assert.ok(
+        actualStartOffset > line1Bytes && actualStartOffset < line1Bytes + line2Bytes - 2,
+        `seam startOffset (${actualStartOffset}) must fall strictly inside line 2 [${line1Bytes}, ${line1Bytes + line2Bytes})`,
+      );
+      fs.writeFileSync(path.join(seamDir, "progress.jsonl"), seamContent, "utf8");
+
+      const seamStatus = readAgyRunStatusById(seamRunId, {
+        runsDir,
+        nowMs: t0 + 51_000,
+        checkPid: (p) => p === 43000 + seamIdx,
+      }) as Record<string, unknown> | null;
+      const seamProg = readAgyRunProgressById(seamRunId, {
+        runsDir,
+        nowMs: t0 + 51_000,
+        checkPid: (p) => p === 43000 + seamIdx,
+      }) as Record<string, unknown> | null;
+      assert.equal(seamStatus?.conversationId, seamConvId, `seam at ${targetTailBytes} must preserve root init in status`);
+      assert.equal(seamStatus?.conversationState, "ready");
+      assert.equal(seamProg?.conversationId, seamConvId, `seam at ${targetTailBytes} must preserve root init in progress`);
+      assert.equal(seamProg?.conversationState, "ready");
+    }
+
+    // 3c. Retry precedence: Attempt 1 `init(staleAtt1)` in head, Attempt 2 `init(authAtt2)` in middle gap (>36KB from start AND >65KB from end)
+    //     Authoritative `summary.json` / `run_meta.json` MUST win over stale head `init`; and terminal `missing` must NOT resurrect `staleAtt1`!
+    const staleAtt1 = "00000000-0000-4000-8000-0000000000e2";
+    const authAtt2 = "00000000-0000-4000-8000-0000000000e3";
+    const retryRunId = "20261130-095030-retry2";
+    const retryDir = path.join(runsDir, retryRunId);
+    fs.mkdirSync(retryDir, { recursive: true });
+    const retryLines: string[] = [
+      JSON.stringify({ seq: 1, ts: new Date(t0 + 60_000).toISOString(), kind: "start", line: "[agy 00:00] start" }),
+      JSON.stringify({ seq: 2, ts: new Date(t0 + 61_000).toISOString(), kind: "init", attempt: 1, conversation_id: staleAtt1, line: `[agy 00:01] init conv=${staleAtt1}` }),
+    ];
+    let rSeq = 3;
+    while (Buffer.byteLength(retryLines.join("\n"), "utf8") < 40_000) {
+      retryLines.push(JSON.stringify({ seq: rSeq, ts: new Date(t0 + 61_100).toISOString(), kind: "says", attempt: 1, line: `[agy 00:01] pre ${"m".repeat(180)}` }));
+      rSeq += 1;
+    }
+    retryLines.push(JSON.stringify({ seq: rSeq++, ts: new Date(t0 + 62_000).toISOString(), kind: "warning", code: "MODEL_DOWNGRADE", line: "[agy 00:02] warning MODEL_DOWNGRADE" }));
+    retryLines.push(JSON.stringify({ seq: rSeq++, ts: new Date(t0 + 63_000).toISOString(), kind: "init", attempt: 2, conversation_id: authAtt2, line: `[agy 00:03] init conv=${authAtt2}` }));
+    const beforeTailLen = Buffer.byteLength(retryLines.join("\n"), "utf8");
+    while (Buffer.byteLength(retryLines.join("\n"), "utf8") - beforeTailLen < 70_000) {
+      retryLines.push(JSON.stringify({ seq: rSeq, ts: new Date(t0 + 64_000).toISOString(), kind: "tool", attempt: 2, tool_steps: rSeq, line: `[agy 00:04] work ${"w".repeat(180)}` }));
+      rSeq += 1;
+    }
+    fs.writeFileSync(path.join(retryDir, "progress.jsonl"), retryLines.join("\n") + "\n", "utf8");
+    fs.writeFileSync(
+      path.join(retryDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: retryRunId,
+        pid: 44001,
+        cwd: workspaceDir,
+        started_at: new Date(t0 + 60_000).toISOString(),
+        started_epoch: (t0 + 60_000) / 1000,
+        status: "ok_with_warning",
+        attempt: 2,
+        conversation_id: authAtt2,
+        conversation_state: "ready",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(retryDir, "summary.json"),
+      JSON.stringify({
+        run_id: retryRunId,
+        status: "ok_with_warning",
+        conversation_id: authAtt2,
+        conversation_state: "ready",
+        client_selected_model: "gemini-2.5-pro",
+        cwd: workspaceDir,
+      }),
+      "utf8",
+    );
+    const retryDoneStatus = readAgyRunStatusById(retryRunId, {
+      runsDir,
+      nowMs: t0 + 95_000,
+      checkPid: () => false,
+    }) as Record<string, unknown> | null;
+    assert.equal(retryDoneStatus?.conversationId, authAtt2, "authoritative summary.conversation_id must win over stale head init");
+    assert.equal(retryDoneStatus?.conversationState, "ready");
+
+    // When attempt 2 failed before `init` (`conversation_state: "missing"`, `conversation_id: null`), stale head `init` must NOT resurrect!
+    const retryFailId = "20261130-095040-retryf";
+    const retryFailDir = path.join(runsDir, retryFailId);
+    fs.mkdirSync(retryFailDir, { recursive: true });
+    fs.writeFileSync(path.join(retryFailDir, "progress.jsonl"), retryLines.slice(0, 6).join("\n") + "\n", "utf8");
+    fs.writeFileSync(
+      path.join(retryFailDir, "summary.json"),
+      JSON.stringify({
+        run_id: retryFailId,
+        status: "error",
+        detail: "attempt 2 failed before init",
+        conversation_id: null,
+        conversation_state: "missing",
+        cwd: workspaceDir,
+      }),
+      "utf8",
+    );
+    const retryFailStatus = readAgyRunStatusById(retryFailId, {
+      runsDir,
+      nowMs: t0 + 96_000,
+      checkPid: () => false,
+    }) as Record<string, unknown> | null;
+    assert.equal(retryFailStatus?.conversationId ?? null, null);
+    assert.equal(retryFailStatus?.conversationState, "missing");
+
+    const crashedRunId = "20261130-095100-crash1";
+    const crashedDir = path.join(runsDir, crashedRunId);
+    fs.mkdirSync(crashedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(crashedDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: crashedRunId,
+        pid: 49999,
+        cwd: workspaceDir,
+        started_at: new Date(t0 + 50_000).toISOString(),
+        started_epoch: (t0 + 50_000) / 1000,
+        status: "running",
+      }),
+      "utf8",
+    );
+    const crashedStatus = readAgyRunStatusById(crashedRunId, {
+      runsDir,
+      nowMs: t0 + 300_000,
+      checkPid: () => false,
+    }) as Record<string, unknown> | null;
+    assert.ok(crashedStatus);
+    assert.equal(crashedStatus.healthState, "dead");
+    assert.equal(crashedStatus.conversationId ?? null, null);
+    assert.equal(crashedStatus.conversationState, "missing");
+
+    // 4. Simultaneous runs in the SAME workspace from two separate chats -> strict per-chat provenance
+    const peerRunId = "20261130-094700-peer99";
+    const peerDir = path.join(runsDir, peerRunId);
+    fs.mkdirSync(peerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(peerDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: peerRunId,
+        pid: 42001,
+        cwd: workspaceDir,
+        origin_cwd: path.join(tmp, ".copilot", "session-state", "00000000-0000-4000-8000-0000000000c2"),
+        started_at: new Date(t0 + 35_000).toISOString(),
+        started_epoch: (t0 + 35_000) / 1000,
+        status: "running",
+        conversation_id: peerConvId,
+        conversation_state: "ready",
+      }),
+      "utf8",
+    );
+    const scanned = scanRecentAgyRuns(t0 + 82_000, 12, {
+      runsDir,
+      checkPid: (p) => p === 41001 || p === 41002 || p === 42001,
+    });
+    const matchChat1 = matchAgyRunForSession(
+      {
+        sessionUri: "ahp-session:/00000000-0000-4000-8000-0000000000c1",
+        folder: workspaceDir,
+        statusKey: "running",
+      },
+      scanned,
+      t0 + 82_000,
+      { runsDir, sameFolderActiveSessionCount: 2 },
+    ) as Record<string, unknown> | null;
+    const matchChat2 = matchAgyRunForSession(
+      {
+        sessionUri: "ahp-session:/00000000-0000-4000-8000-0000000000c2",
+        folder: workspaceDir,
+        statusKey: "running",
+      },
+      scanned,
+      t0 + 82_000,
+      { runsDir, sameFolderActiveSessionCount: 2 },
+    ) as Record<string, unknown> | null;
+    assert.equal(matchChat1?.runId, runId);
+    assert.equal(matchChat1?.conversationId, rootConvId);
+    assert.equal(matchChat2?.runId, peerRunId);
+    assert.equal(matchChat2?.conversationId, peerConvId);
+  } finally {
+    clearAgyRunsCache();
+    clearHealthMonitorState();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain wire failure without duplicate send, read-only sendReceipt lookup, and optional sessions.watch nonce", async () => {
+  // 1. Optional `nonce` in watch subscriptions must never fail Zod parsing
+  assert.doesNotThrow(() => sessionsWatchSub.input.parse({}));
+  assert.doesNotThrow(() => sessionsWatchSub.input.parse({ nonce: undefined }));
+  assert.doesNotThrow(() => chatWatchSub.input.parse({ sessionUri: "ahp-session:/1", maxTurns: 10 }));
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-convid-send-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-convid-send-${crypto.randomUUID()}`
+      : path.join(tmp, "convid-send.sock");
+  const authToken = "convid-send-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "convid-send-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: authToken,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  process.env.VSC_DISABLE_STALL_PUSH = "1";
+  clearServerDedupeState();
+  clearHealthMonitorState();
+
+  const sessionUri = "ahp-session:/00000000-0000-4000-8000-000000000031";
+  const chatUri = "ahp-chat:/00000000-0000-4000-8000-000000000032";
+  const secondaryChatUri = "ahp-chat:/00000000-0000-4000-8000-000000000033";
+  let hostRunning = false;
+  const acceptedTurns: Array<{ id: string; startedAt: string; text: string }> = [];
+  const acceptedPending: Array<{ id: string; kind: string; text: string }> = [];
+  let dispatchCount = 0;
+  let lastClientId = "";
+  let nextDispatchBehavior: "accept_and_drop_socket" | "drop_without_recording" | "normal_ack" =
+    "accept_and_drop_socket";
+
+  const server = createMockAhpServer(authToken, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        lastClientId = String(msg.params?.clientId || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: DEFAULT_MODEL_ID, name: "Claude", maxInputTokens: 200000 }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "Synthetic Send Test",
+                  status: hostRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                  modifiedAt: "2026-11-30T02:00:00Z",
+                  chats: [
+                    { resource: chatUri, title: "Main", status: hostRunning ? SessionStatus.InProgress : SessionStatus.Idle },
+                    { resource: secondaryChatUri, title: "Stage", status: SessionStatus.Idle },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-session:")) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Synthetic Send Test",
+                    status: hostRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                    defaultChat: chatUri,
+                    chats: [
+                      { resource: chatUri, title: "Main", status: hostRunning ? SessionStatus.InProgress : SessionStatus.Idle },
+                      { resource: secondaryChatUri, title: "Stage", status: SessionStatus.Idle },
+                    ],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else if (ch === secondaryChatUri) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.Idle,
+                    turns: [],
+                    steeringMessage: null,
+                    queuedMessages: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          const active = hostRunning && acceptedTurns.length > 0 ? acceptedTurns[acceptedTurns.length - 1] : null;
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: hostRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                    turns: acceptedTurns.map((t) => ({
+                      id: t.id,
+                      startedAt: t.startedAt,
+                      message: { text: t.text },
+                      responseParts: [],
+                      state: hostRunning && active?.id === t.id ? "running" : "complete",
+                    })),
+                    activeTurn: active
+                      ? {
+                          id: active.id,
+                          startedAt: active.startedAt,
+                          message: { text: active.text },
+                          responseParts: [],
+                        }
+                      : undefined,
+                    steeringMessage: (() => {
+                      const st = acceptedPending.find((p) => p.kind === "steering");
+                      return st ? { id: st.id, kind: "steering", message: { text: st.text } } : null;
+                    })(),
+                    queuedMessages: acceptedPending
+                      .filter((p) => p.kind === "queued")
+                      .map((p) => ({ id: p.id, kind: "queued", message: { text: p.text } })),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "dispatchAction") {
+        dispatchCount += 1;
+        const action = (msg.params?.action ?? {}) as Record<string, unknown>;
+        if (nextDispatchBehavior === "accept_and_drop_socket") {
+          if (action.type === ActionType.ChatTurnStarted) {
+            hostRunning = true;
+            acceptedTurns.push({
+              id: String(action.turnId),
+              startedAt: String(action.startedAt || "2026-11-30T02:00:01Z"),
+              text: String((action.message as Record<string, unknown>)?.text || ""),
+            });
+          } else if (action.type === "chat/pendingMessageSet") {
+            acceptedPending.push({
+              id: String(action.id),
+              kind: String(action.kind || "queued"),
+              text: String(((action.message as Record<string, unknown>)?.text ?? action.text) || ""),
+            });
+          }
+          api.close();
+          return;
+        }
+        if (nextDispatchBehavior === "drop_without_recording") {
+          api.close();
+          return;
+        }
+        if (action.type === "chat/pendingMessageRemoved") {
+          const rmId = String(action.id || "");
+          const idx = acceptedPending.findIndex((p) => p.id === rmId);
+          if (idx >= 0) acceptedPending.splice(idx, 1);
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: msg.params?.channel,
+              origin: { clientId: lastClientId, clientSeq: msg.params?.clientSeq },
+              action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    // Case A: AHP accepts `ChatTurnStarted`, then pipe drops BEFORE action echo -> server reconciles via read-only check with 1 dispatch!
+    nextDispatchBehavior = "accept_and_drop_socket";
+    const sentTurn = await handleSendFollowUp(
+      {
+        requestId: "req-turn-ack-lost-1",
+        sessionUri,
+        chatUri,
+        prompt: "follow-up across socket drop",
+        mode: "send",
+      },
+      { entriesDir },
+    );
+    assert.equal(dispatchCount, 1, "must NOT auto-resend duplicate dispatchAction");
+    assert.equal(sentTurn.turnId, acceptedTurns[0].id, "reconciled turnId must match deterministic dispatched turnId");
+
+    // Read-only `checkSendRequestId` on `handleGetSessionDetail` confirms server receipt if phone missed RPC response
+    const detailAfterAccepted = (await handleGetSessionDetail(
+      {
+        sessionUri,
+        chatUri,
+        turns: 5,
+        checkSendRequestId: "req-turn-ack-lost-1",
+      } as Parameters<typeof handleGetSessionDetail>[0],
+      { entriesDir },
+    )) as Record<string, unknown>;
+    assert.deepEqual(
+      (detailAfterAccepted.sendReceipt as Record<string, unknown>)?.status,
+      "accepted",
+    );
+
+    // Case B: Running turn + `queue` (`chat/pendingMessageSet`) accepted by AHP before pipe drop -> reconciles cleanly!
+    nextDispatchBehavior = "accept_and_drop_socket";
+    const sentQueued = await handleSendFollowUp(
+      {
+        requestId: "req-queue-ack-lost-2",
+        sessionUri,
+        chatUri,
+        prompt: "queued follow-up across socket drop",
+        mode: "queue",
+      },
+      { entriesDir },
+    );
+    assert.equal(dispatchCount, 2, "must dispatch exactly once for queue");
+    assert.equal(sentQueued.pendingId, acceptedPending[0].id);
+
+    // Case C: Wire drops after `dispatchAction` write and item is NOT observable (e.g. steering already consumed or dropped) ->
+    // MUST throw `SEND_ACCEPTANCE_UNCERTAIN` without auto-retrying, and record `uncertain` receipt!
+    nextDispatchBehavior = "drop_without_recording";
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          {
+            requestId: "req-steer-uncertain-3",
+            sessionUri,
+            chatUri,
+            prompt: "uncertain steer",
+            mode: "steer",
+          },
+          { entriesDir },
+        ),
+      (err: unknown) => err instanceof BridgeError && err.code === "SEND_ACCEPTANCE_UNCERTAIN",
+    );
+    assert.equal(dispatchCount, 3, "uncertain wire failure must NEVER auto-retry dispatch");
+    const detailAfterUncertain = (await handleGetSessionDetail(
+      {
+        sessionUri,
+        chatUri,
+        turns: 5,
+        checkSendRequestId: "req-steer-uncertain-3",
+      } as Parameters<typeof handleGetSessionDetail>[0],
+      { entriesDir },
+    )) as Record<string, unknown>;
+    assert.equal(
+      (detailAfterUncertain.sendReceipt as Record<string, unknown>)?.status,
+      "uncertain",
+    );
+
+    // Multi-chat `chatUri` isolation: querying `secondaryChatUri` on the same session MUST NOT match `chatUri`'s receipt!
+    const detailOtherChat = (await handleGetSessionDetail(
+      {
+        sessionUri,
+        chatUri: secondaryChatUri,
+        turns: 5,
+        checkSendRequestId: "req-turn-ack-lost-1",
+      } as Parameters<typeof handleGetSessionDetail>[0],
+      { entriesDir },
+    )) as Record<string, unknown>;
+    assert.equal(
+      (detailOtherChat.sendReceipt as Record<string, unknown>)?.status,
+      "not_found",
+      "sendReceipt must verify chatUri on multi-chat sessions",
+    );
+
+    // Case D: `replacePending` across `SEND_ACCEPTANCE_UNCERTAIN` -> when host later records the new item,
+    // deduplicated `handleSendFollowUp` executes `replacePending`, removes original queued item, and records `replacedPending` in `sendReceipt`!
+    const origQueuedText = "original queued prompt before edit";
+    acceptedPending.push({ id: "q-orig-srv-1", kind: "queued", text: origQueuedText });
+    nextDispatchBehavior = "drop_without_recording";
+    let capturedPendingId = "";
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          {
+            requestId: "req-replace-uncertain-4",
+            sessionUri,
+            chatUri,
+            prompt: "edited queued prompt",
+            mode: "queue",
+            replacePending: {
+              id: "q-orig-srv-1",
+              kind: "queued",
+              expectedTextHash: crypto.createHash("sha256").update(origQueuedText, "utf8").digest("hex"),
+            },
+          },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        if (err instanceof BridgeError && err.code === "SEND_ACCEPTANCE_UNCERTAIN") {
+          const det = (err.details ?? {}) as Record<string, unknown>;
+          capturedPendingId = String(det.pendingId || "");
+          return true;
+        }
+        return false;
+      },
+    );
+    assert.ok(capturedPendingId.length > 0);
+    // Host finishes recording `capturedPendingId`; now deduplicated retry reconciles WITHOUT re-dispatching the message AND removes `q-orig-srv-1`!
+    acceptedPending.push({ id: capturedPendingId, kind: "queued", text: "edited queued prompt" });
+    nextDispatchBehavior = "normal_ack";
+    const reconciledReplace = await handleSendFollowUp(
+      {
+        requestId: "req-replace-uncertain-4",
+        sessionUri,
+        chatUri,
+        prompt: "edited queued prompt",
+        mode: "queue",
+      },
+      { entriesDir },
+    );
+    assert.equal(reconciledReplace.deduplicated, true);
+    assert.equal(reconciledReplace.reconciled, true);
+    assert.equal(reconciledReplace.replacedPending?.removed, true);
+    assert.equal(reconciledReplace.replacedPending?.status, "removed");
+    assert.equal(
+      acceptedPending.some((p) => p.id === "q-orig-srv-1"),
+      false,
+      "original queued item must be removed once uncertain edit send reconciles",
+    );
+    const detailWithReplacedReceipt = (await handleGetSessionDetail(
+      {
+        sessionUri,
+        chatUri,
+        turns: 5,
+        checkSendRequestId: "req-replace-uncertain-4",
+      } as Parameters<typeof handleGetSessionDetail>[0],
+      { entriesDir },
+    )) as Record<string, unknown>;
+    assert.equal(
+      ((detailWithReplacedReceipt.sendReceipt as Record<string, unknown>)?.replacedPending as Record<string, unknown>)?.status,
+      "removed",
+    );
+  } finally {
+    cancelTurnWatchdog(sessionUri);
+    clearServerDedupeState();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ConvIdVerify2ServerScopedSendAndPhase: scoped sendDedupe/sendReceipt rejects cross-chat, cross-session, mode, and prompt collisions, and classifies pre-dispatch vs post-dispatch error provenance authoritatively", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-convid-v2-srv-"));
+  const entriesDir = path.join(tmp, "entries");
+  const emptyEntriesDir = path.join(tmp, "empty-entries");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(emptyEntriesDir, { recursive: true });
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-convid-v2-srv-${crypto.randomUUID()}`
+      : path.join(tmp, "convid-v2-srv.sock");
+  const authToken = "convid-v2-srv-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "convid-v2-srv-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: authToken,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  process.env.VSC_DISABLE_STALL_PUSH = "1";
+  clearServerDedupeState();
+  clearHealthMonitorState();
+
+  const session1 = "ahp-session:/00000000-0000-4000-8000-0000000000c1";
+  const session2 = "ahp-session:/00000000-0000-4000-8000-0000000000c2";
+  const chatA = "ahp-chat:/00000000-0000-4000-8000-0000000000c3";
+  const chatB = "ahp-chat:/00000000-0000-4000-8000-0000000000c4";
+  const chatS2 = "ahp-chat:/00000000-0000-4000-8000-0000000000c5";
+
+  const turnsByChat: Record<string, Array<{ id: string; startedAt: string; text: string }>> = {
+    [chatA]: [],
+    [chatB]: [],
+    [chatS2]: [],
+  };
+  const dispatchesByChat: Record<string, number> = { [chatA]: 0, [chatB]: 0, [chatS2]: 0 };
+  let totalDispatches = 0;
+  let lastClientId = "";
+  let nextPhaseFault:
+    | "none"
+    | "close_on_list"
+    | "close_on_subscribe_chat"
+    | "drop_after_dispatch_no_record"
+    | "reject_action_with_socket_word" = "none";
+
+  const server = createMockAhpServer(authToken, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        lastClientId = String(msg.params?.clientId || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: DEFAULT_MODEL_ID, name: "Standard Model", maxInputTokens: 200000 }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        if (nextPhaseFault === "close_on_list") {
+          nextPhaseFault = "none";
+          api.close();
+          return;
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: session1,
+                  defaultChat: chatA,
+                  provider: "copilotcli",
+                  title: "Peer Session One",
+                  status: SessionStatus.Idle,
+                  modifiedAt: "2026-11-30T03:00:00Z",
+                  chats: [
+                    { resource: chatA, title: "Peer A", status: SessionStatus.Idle },
+                    { resource: chatB, title: "Peer B", status: SessionStatus.Idle },
+                  ],
+                },
+                {
+                  resource: session2,
+                  defaultChat: chatS2,
+                  provider: "copilotcli",
+                  title: "Session Two",
+                  status: SessionStatus.Idle,
+                  modifiedAt: "2026-11-30T03:00:00Z",
+                  chats: [{ resource: chatS2, title: "Main Two", status: SessionStatus.Idle }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch.startsWith("ahp-chat:") && nextPhaseFault === "close_on_subscribe_chat") {
+          nextPhaseFault = "none";
+          api.close();
+          return;
+        }
+        if (ch === session1) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: session1,
+                  fromSeq: 1,
+                  state: {
+                    title: "Peer Session One",
+                    status: SessionStatus.Idle,
+                    defaultChat: chatA,
+                    chats: [
+                      { resource: chatA, title: "Peer A", status: SessionStatus.Idle },
+                      { resource: chatB, title: "Peer B", status: SessionStatus.Idle },
+                    ],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else if (ch === session2) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: session2,
+                  fromSeq: 1,
+                  state: {
+                    title: "Session Two",
+                    status: SessionStatus.Idle,
+                    defaultChat: chatS2,
+                    chats: [{ resource: chatS2, title: "Main Two", status: SessionStatus.Idle }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          const list = turnsByChat[ch] ?? [];
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.Idle,
+                    turns: list.map((t) => ({
+                      id: t.id,
+                      startedAt: t.startedAt,
+                      message: { text: t.text },
+                      responseParts: [],
+                      state: "complete",
+                    })),
+                    steeringMessage: null,
+                    queuedMessages: [],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "dispatchAction") {
+        const ch = String(msg.params?.channel || "");
+        const action = (msg.params?.action ?? {}) as Record<string, unknown>;
+        totalDispatches += 1;
+        dispatchesByChat[ch] = (dispatchesByChat[ch] ?? 0) + 1;
+        if (nextPhaseFault === "drop_after_dispatch_no_record") {
+          nextPhaseFault = "none";
+          api.close();
+          return;
+        }
+        if (nextPhaseFault === "reject_action_with_socket_word") {
+          nextPhaseFault = "none";
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "action",
+              params: {
+                channel: ch,
+                origin: { clientId: lastClientId, clientSeq: msg.params?.clientSeq },
+                action,
+                rejectionReason: "socket policy rejected",
+              },
+            }),
+          );
+          return;
+        }
+        if (action.type === ActionType.ChatTurnStarted) {
+          turnsByChat[ch] = turnsByChat[ch] ?? [];
+          turnsByChat[ch].push({
+            id: String(action.turnId),
+            startedAt: String(action.startedAt || "2026-11-30T03:00:01Z"),
+            text: String((action.message as Record<string, unknown>)?.text || ""),
+          });
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: ch,
+              origin: { clientId: lastClientId, clientSeq: msg.params?.clientSeq },
+              action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    // 1. Repair #1: Peer A uncertain send -> Peer A recorded -> reusing Peer A's requestId on Peer B / Session 2 / edited prompt / different mode MUST fail closed (REQUEST_ID_CONFLICT), NEVER return Peer A's receipt or mutate Peer A's entry!
+    const reqA = "v2-req-peer-a-1";
+    const derivedA = deriveSubmissionIds(reqA);
+    nextPhaseFault = "drop_after_dispatch_no_record";
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: reqA, sessionUri: session1, chatUri: chatA, prompt: "Prompt for Peer A", mode: "send" },
+          { entriesDir },
+        ),
+      (err: unknown) => err instanceof BridgeError && err.code === "SEND_ACCEPTANCE_UNCERTAIN",
+    );
+    assert.equal(dispatchesByChat[chatA], 1);
+    // Host now finishes recording Peer A's turn
+    turnsByChat[chatA].push({ id: derivedA.turnId, startedAt: "2026-11-30T03:00:02Z", text: "Prompt for Peer A" });
+
+    // Cross-chat collision on Peer B with SAME requestId -> MUST throw REQUEST_ID_CONFLICT (definite pre-dispatch, NOT Peer A's receipt!)
+    for (const badReq of [
+      { label: "peer chat B", input: { requestId: reqA, sessionUri: session1, chatUri: chatB, prompt: "Prompt for Peer B", mode: "send" as const } },
+      { label: "peer chat B same prompt", input: { requestId: reqA, sessionUri: session1, chatUri: chatB, prompt: "Prompt for Peer A", mode: "send" as const } },
+      { label: "other session", input: { requestId: reqA, sessionUri: session2, chatUri: chatS2, prompt: "Prompt for Peer A", mode: "send" as const } },
+      { label: "same chat edited prompt", input: { requestId: reqA, sessionUri: session1, chatUri: chatA, prompt: "Edited Prompt A", mode: "send" as const } },
+      { label: "same chat different mode", input: { requestId: reqA, sessionUri: session1, chatUri: chatA, prompt: "Prompt for Peer A", mode: "queue" as const } },
+    ]) {
+      let caughtErr: unknown = null;
+      await assert.rejects(
+        () => handleSendFollowUp(badReq.input, { entriesDir }),
+        (err: unknown) => {
+          caughtErr = err;
+          return err instanceof BridgeError && err.code === "REQUEST_ID_CONFLICT";
+        },
+        `${badReq.label} reusing reqA must fail closed with REQUEST_ID_CONFLICT`,
+      );
+      assert.equal(isUncertainFollowUpSendError(caughtErr), false, `${badReq.label} collision must be definite pre-dispatch`);
+      assert.equal(
+        isUncertainFollowUpSendError(new Error((caughtErr as Error).message)),
+        false,
+        `${badReq.label} wire-serialized collision must stay definite pre-dispatch`,
+      );
+    }
+    assert.equal(dispatchesByChat[chatB], 0, "collision must dispatch 0 turns to Peer B");
+    assert.equal(dispatchesByChat[chatS2], 0, "collision must dispatch 0 turns to Session 2");
+
+    // Read-only receipt check on Peer B must NOT expose Peer A's receipt
+    const receiptOnB = await handleGetSessionDetail(
+      { sessionUri: session1, chatUri: chatB, turns: 5, checkSendRequestId: reqA },
+      { entriesDir },
+    );
+    assert.equal(receiptOnB.sendReceipt?.status, "not_found");
+
+    // Legitimate retry on Peer A with reqA + original prompt STILL reconciles Peer A cleanly!
+    const reconA = await handleSendFollowUp(
+      { requestId: reqA, sessionUri: session1, chatUri: chatA, prompt: "Prompt for Peer A", mode: "send" },
+      { entriesDir },
+    );
+    assert.equal(reconA.deduplicated, true);
+    assert.equal(reconA.reconciled, true);
+    assert.equal(reconA.chatUri, chatA);
+    assert.equal(reconA.turnId, derivedA.turnId);
+
+    // Even AFTER Peer A's dedupe entry holds cached `value`, colliding on Peer B STILL rejects with REQUEST_ID_CONFLICT!
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: reqA, sessionUri: session1, chatUri: chatB, prompt: "Prompt for Peer B", mode: "send" },
+          { entriesDir },
+        ),
+      (err: unknown) => err instanceof BridgeError && err.code === "REQUEST_ID_CONFLICT",
+      "cached accepted entry for Peer A must NEVER be returned to Peer B",
+    );
+
+    // Scoped receipt on Peer A carries target provenance; Peer B returns not_found
+    const receiptOnA = await handleGetSessionDetail(
+      { sessionUri: session1, chatUri: chatA, turns: 5, checkSendRequestId: reqA },
+      { entriesDir },
+    );
+    assert.equal(receiptOnA.sendReceipt?.status, "accepted");
+    assert.equal((receiptOnA.sendReceipt as Record<string, unknown>)?.chatUri, chatA);
+    assert.equal((receiptOnA.sendReceipt as Record<string, unknown>)?.sessionUri, session1);
+    assert.equal((receiptOnA.sendReceipt as Record<string, unknown>)?.requestId, reqA);
+
+    // Peer B with its own distinct requestId succeeds cleanly and dispatches 1 real turn to Peer B
+    const sentB = await handleSendFollowUp(
+      { requestId: "v2-req-peer-b-1", sessionUri: session1, chatUri: chatB, prompt: "Prompt for Peer B", mode: "send" },
+      { entriesDir },
+    );
+    assert.equal(sentB.deduplicated, false);
+    assert.equal(sentB.chatUri, chatB);
+    assert.equal(dispatchesByChat[chatB], 1);
+
+    // Non-default Peer B requestId must NOT match default chat (`chatUri: null`)
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-peer-b-1", sessionUri: session1, chatUri: null, prompt: "Prompt for Peer B", mode: "send" },
+          { entriesDir },
+        ),
+      (err: unknown) => err instanceof BridgeError && err.code === "REQUEST_ID_CONFLICT",
+      "Peer B requestId must reject collision with default chat (chatUri: null)",
+    );
+
+    // 2. Repair #2: Real pre-dispatch transport & validation failures vs post-dispatch uncertain failure
+    const dispatchesBeforePre = totalDispatches;
+
+    // 2a. Pre-dispatch CONNECTION_CLOSED during `listSessions` -> definite failure (NOT uncertain), sendDedupe cleared!
+    nextPhaseFault = "close_on_list";
+    let preListErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-pre-list", sessionUri: session1, chatUri: chatA, prompt: "Pre-dispatch list close" },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        preListErr = err;
+        return err instanceof BridgeError && err.code === "CONNECTION_CLOSED";
+      },
+    );
+    assert.equal(totalDispatches, dispatchesBeforePre, "pre-dispatch listSessions close dispatched 0 actions");
+    assert.equal(isUncertainFollowUpSendError(preListErr), false, "pre-dispatch CONNECTION_CLOSED during listSessions must NOT be uncertain");
+    assert.equal(isUncertainFollowUpSendError(new Error((preListErr as Error).message)), false, "wire-serialized pre-dispatch CONNECTION_CLOSED must NOT be uncertain");
+
+    // 2b. Pre-dispatch CONNECTION_CLOSED during `subscribe(chat)` -> definite failure (NOT uncertain)
+    nextPhaseFault = "close_on_subscribe_chat";
+    let preSubErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-pre-sub", sessionUri: session1, chatUri: chatA, prompt: "Pre-dispatch subscribe close" },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        preSubErr = err;
+        return err instanceof BridgeError && err.code === "CONNECTION_CLOSED";
+      },
+    );
+    assert.equal(totalDispatches, dispatchesBeforePre);
+    assert.equal(isUncertainFollowUpSendError(preSubErr), false, "pre-dispatch CONNECTION_CLOSED during subscribe must NOT be uncertain");
+    assert.equal(isUncertainFollowUpSendError(new Error((preSubErr as Error).message)), false);
+
+    // 2c. Pre-dispatch model unavailable with misleading "socket" & "timeout" words in model ID -> definite failure!
+    let modelErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          {
+            requestId: "v2-req-bad-model",
+            sessionUri: session1,
+            chatUri: chatA,
+            prompt: "Bad model test",
+            model: "my-socket-timeout-lost-model",
+          },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        modelErr = err;
+        return err instanceof BridgeError && err.code === "MODEL_UNAVAILABLE";
+      },
+    );
+    assert.equal(isUncertainFollowUpSendError(modelErr), false);
+    assert.equal(isUncertainFollowUpSendError(new Error((modelErr as Error).message)), false);
+
+    // 2d. Pre-dispatch NO_RUNNING_HOST -> definite failure!
+    let noHostErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-no-host", sessionUri: session1, chatUri: chatA, prompt: "No host test" },
+          { entriesDir: emptyEntriesDir },
+        ),
+      (err: unknown) => {
+        noHostErr = err;
+        return err instanceof BridgeError && err.code === "NO_RUNNING_HOST";
+      },
+    );
+    assert.equal(isUncertainFollowUpSendError(noHostErr), false);
+    assert.equal(isUncertainFollowUpSendError(new Error((noHostErr as Error).message)), false);
+
+    // 2e. Host ACTION_REJECTED whose rejectionReason contains "socket" -> definite failure!
+    nextPhaseFault = "reject_action_with_socket_word";
+    let rejErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-rejected", sessionUri: session1, chatUri: chatA, prompt: "Rejected test" },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        rejErr = err;
+        return err instanceof BridgeError && err.code === "ACTION_REJECTED";
+      },
+    );
+    assert.equal(isUncertainFollowUpSendError(rejErr), false);
+    assert.equal(isUncertainFollowUpSendError(new Error((rejErr as Error).message)), false);
+
+    // 2f. Post-dispatch socket drop -> SEND_ACCEPTANCE_UNCERTAIN (MUST be uncertain!)
+    nextPhaseFault = "drop_after_dispatch_no_record";
+    let postDropErr: unknown = null;
+    await assert.rejects(
+      () =>
+        handleSendFollowUp(
+          { requestId: "v2-req-post-drop", sessionUri: session1, chatUri: chatA, prompt: "Post-dispatch drop" },
+          { entriesDir },
+        ),
+      (err: unknown) => {
+        postDropErr = err;
+        return err instanceof BridgeError && err.code === "SEND_ACCEPTANCE_UNCERTAIN";
+      },
+    );
+    assert.equal(isUncertainFollowUpSendError(postDropErr), true);
+    assert.equal(isUncertainFollowUpSendError(new Error((postDropErr as Error).message)), true);
+
+    // 2g. Direct provenance matrix for `isUncertainFollowUpSendError`
+    const definiteCases: Array<[string, unknown]> = [
+      ["CONNECT_TIMEOUT", new BridgeError("Timed out connecting to VS Code agent host endpoint", { code: "CONNECT_TIMEOUT" })],
+      ["RPC_TIMEOUT initialize", new BridgeError('AHP request "initialize" timed out after 15000ms', { code: "RPC_TIMEOUT", details: { method: "initialize" } })],
+      ["RPC_TIMEOUT listSessions", new BridgeError('AHP request "listSessions" timed out after 30000ms', { code: "RPC_TIMEOUT" })],
+      ["RPC_TIMEOUT subscribe", new BridgeError('AHP request "subscribe" timed out after 30000ms', { code: "RPC_TIMEOUT" })],
+      ["CONNECTION_CLOSED pre_dispatch", new BridgeError("Connection to VS Code agent host closed", { code: "CONNECTION_CLOSED", details: { dispatched: false, sendPhase: "pre_dispatch" } })],
+      ["MODEL_FORBIDDEN socket", new BridgeError('Refused model "socket-pro": matches blocked rule', { code: "MODEL_FORBIDDEN" })],
+      ["MODEL_REQUIRED", new BridgeError("No model specified", { code: "MODEL_REQUIRED" })],
+      ["THINKING_UNSUPPORTED", new BridgeError('Thinking level "high" is not offered', { code: "THINKING_UNSUPPORTED" })],
+      ["REF_AMBIGUOUS lost", new BridgeError('Ambiguous ref "lost socket"', { code: "REF_AMBIGUOUS" })],
+      ["AMBIGUOUS_REF", new BridgeError("Ambiguous ref timeout", { code: "AMBIGUOUS_REF" })],
+      ["bare word socket/lost", new Error('Validation failed: draft mentions "socket" and "lost"')],
+    ];
+    for (const [label, err] of definiteCases) {
+      assert.equal(isUncertainFollowUpSendError(err), false, `expected definite (false) for ${label}`);
+    }
+
+    const uncertainCases: Array<[string, unknown]> = [
+      ["SEND_ACCEPTANCE_UNCERTAIN", new BridgeError("uncertain [SEND_ACCEPTANCE_UNCERTAIN]", { code: "SEND_ACCEPTANCE_UNCERTAIN" })],
+      ["ACTION_TIMEOUT", new BridgeError("Timed out waiting for action acknowledgement (chat/turnStarted)", { code: "ACTION_TIMEOUT", details: { dispatched: true } })],
+      ["CONNECTION_CLOSED post_dispatch", new BridgeError("Connection to VS Code agent host closed", { code: "CONNECTION_CLOSED", details: { dispatched: true, sendPhase: "post_dispatch" } })],
+      ["Paseo client RPC timeout", new Error("RPC request vsc.chat.send timed out after 15000ms")],
+      ["Paseo client WS closed", new Error("WebSocket closed")],
+      ["fetch failed", new Error("fetch failed")],
+    ];
+    for (const [label, err] of uncertainCases) {
+      assert.equal(isUncertainFollowUpSendError(err), true, `expected uncertain (true) for ${label}`);
+    }
+  } finally {
+    cancelTurnWatchdog(session1);
+    cancelTurnWatchdog(session2);
+    clearServerDedupeState();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ConvIdVerify2ProgressTailOrderingAndParity: out-of-order root seq, duplicate events, 32KB/64KB seams with reused attempt seqs, retry crash non-resurrection, child isolation, and initializing activeActivity parity without masking stalls/failures", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-convid-v2-tail-"));
+  const runsDir = path.join(tmp, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  const nowMs = Date.parse("2026-11-30T03:30:00Z");
+  const isoAt = (offsetSec: number) => new Date(nowMs + offsetSec * 1000).toISOString();
+
+  try {
+    clearAgyRunsCache();
+
+    // 1. Out-of-order root seq (`seq=1 start` -> `seq=3 cmd_start` -> `seq=2 init`) + duplicate init event
+    const ooRunId = "v2-oo-root-init";
+    const ooConvId = "00000000-0000-4000-8000-0000000000d1";
+    const ooDir = path.join(runsDir, ooRunId);
+    fs.mkdirSync(ooDir);
+    fs.writeFileSync(
+      path.join(ooDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: ooRunId,
+        pid: process.pid,
+        started_at: isoAt(-30),
+        conversation_state: "initializing",
+        conversation_id: null,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(ooDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: isoAt(-29), elapsed_s: 1, kind: "start", line: "[agy 00:01] start" }),
+        JSON.stringify({ seq: 3, ts: isoAt(-25), elapsed_s: 5, kind: "cmd_start", line: "[agy 00:05] cmd_start" }),
+        JSON.stringify({ seq: 2, ts: isoAt(-26), elapsed_s: 4, kind: "init", conversation_id: ooConvId, model: "claude-opus-4.6", line: `[agy 00:04] init conv=${ooConvId}` }),
+        JSON.stringify({ seq: 2, ts: isoAt(-26), elapsed_s: 4, kind: "init", conversation_id: ooConvId, model: "claude-opus-4.6", line: `[agy 00:04] init conv=${ooConvId}` }),
+      ].join("\n") + "\n",
+    );
+    const ooStatus = readAgyRunStatusById(ooRunId, { runsDir, nowMs, checkPid: () => true });
+    assert.equal(ooStatus?.conversationId, ooConvId, "out-of-order seq=2 init after seq=3 must NOT be dropped");
+    assert.equal(ooStatus?.conversationState, "ready");
+    assert.equal(ooStatus?.model, "claude-opus-4.6");
+
+    // 2. Overlapping 32KB & 64KB seams where Attempt 1 and Attempt 2 BOTH reuse seq=1,2,3,
+    //    `MODEL_DOWNGRADE` sits near the seam, Attempt 2 emits `seq=3` before `seq=2 init`,
+    //    child `stage: "verify"` & foreign `run_id` are interleaved, and trailing line is fragmented!
+    for (const seamKb of [32, 64]) {
+      const seamRunId = `v2-seam-${seamKb}k-retry`;
+      const att1Conv = "00000000-0000-4000-8000-0000000000d2";
+      const att2Conv = seamKb === 32 ? "00000000-0000-4000-8000-0000000000d3" : "00000000-0000-4000-8000-0000000000d4";
+      const childConv = "00000000-0000-4000-8000-0000000000d5";
+      const foreignConv = "00000000-0000-4000-8000-0000000000d6";
+      const seamDir = path.join(runsDir, seamRunId);
+      fs.mkdirSync(seamDir);
+      fs.writeFileSync(
+        path.join(seamDir, "run_meta.json"),
+        JSON.stringify({
+          run_id: seamRunId,
+          pid: process.pid,
+          attempt: 2,
+          started_at: isoAt(-120),
+          conversation_state: "initializing",
+          conversation_id: null,
+        }),
+      );
+      const lines: string[] = [
+        JSON.stringify({ seq: 1, ts: isoAt(-119), elapsed_s: 1, attempt: 1, kind: "start", line: "[agy 00:01] att1 start" }),
+        JSON.stringify({ seq: 2, ts: isoAt(-118), elapsed_s: 2, attempt: 1, kind: "init", conversation_id: att1Conv, model: "model-v1", line: `[agy 00:02] init conv=${att1Conv}` }),
+      ];
+      let byteLen = Buffer.byteLength(lines.join("\n") + "\n", "utf8");
+      const targetBeforeWarn = seamKb === 32 ? 29_500 : 34_000;
+      let padSeq = 10;
+      while (byteLen < targetBeforeWarn) {
+        const rec = JSON.stringify({
+          seq: padSeq++,
+          ts: isoAt(-100),
+          elapsed_s: 20,
+          attempt: 1,
+          kind: "tool",
+          line: `[agy 00:20] tool pad ${"x".repeat(420)}`,
+        });
+        lines.push(rec);
+        byteLen += Buffer.byteLength(rec, "utf8") + 1;
+      }
+      // Put retry boundary right near the overlap seam, then Attempt 2 reuses seq=1,3,2 (out-of-order!)
+      lines.push(
+        JSON.stringify({ seq: padSeq++, ts: isoAt(-60), elapsed_s: 60, attempt: 1, kind: "warning", code: "MODEL_DOWNGRADE", line: "[agy 01:00] warning MODEL_DOWNGRADE" }),
+        JSON.stringify({ seq: 1, ts: isoAt(-55), elapsed_s: 65, attempt: 2, kind: "start", line: "[agy 01:05] att2 start" }),
+        JSON.stringify({ seq: 3, ts: isoAt(-52), elapsed_s: 68, attempt: 2, kind: "cmd_start", line: "[agy 01:08] att2 cmd_start" }),
+        JSON.stringify({ seq: 2, ts: isoAt(-53), elapsed_s: 67, attempt: 2, kind: "init", conversation_id: att2Conv, model: "model-v2", line: `[agy 01:07] init conv=${att2Conv}` }),
+        // Interleaved child stage and foreign run_id must be ignored
+        JSON.stringify({ seq: 4, ts: isoAt(-50), elapsed_s: 70, stage: "verify", kind: "init", conversation_id: childConv, model: "child-model", line: `[agy 01:10] [verify] init` }),
+        JSON.stringify({ seq: 5, ts: isoAt(-49), elapsed_s: 71, run_id: "unrelated-other-run", kind: "init", conversation_id: foreignConv, model: "foreign-model", line: `[agy 01:11] foreign` }),
+      );
+      // Add trailing padding so total size crosses seamKb (32KB for summary / 64KB for detail)
+      const targetTotal = seamKb * 1024 + 4_200;
+      byteLen = Buffer.byteLength(lines.join("\n") + "\n", "utf8");
+      while (byteLen < targetTotal) {
+        const rec = JSON.stringify({
+          seq: padSeq++,
+          ts: isoAt(-20),
+          elapsed_s: 100,
+          attempt: 2,
+          kind: "heartbeat",
+          steps: 3,
+          tool_steps: 2,
+          active: "thinking",
+          line: `[agy 01:40] heartbeat ${"y".repeat(380)}`,
+        });
+        lines.push(rec);
+        byteLen += Buffer.byteLength(rec, "utf8") + 1;
+      }
+      // Unterminated trailing fragment while active writer flushes
+      const rawContent = lines.join("\n") + '\n{"seq":999,"kind":"init","conversation_id":"00000000-0000-4000-8000-0000000000ff"';
+      fs.writeFileSync(path.join(seamDir, "progress.jsonl"), rawContent);
+
+      const st = readAgyRunStatusById(seamRunId, { runsDir, nowMs, checkPid: () => true });
+      const prog = readAgyRunProgressById(seamRunId, { runsDir, nowMs, checkPid: () => true });
+      assert.equal(st?.conversationId, att2Conv, `${seamKb}KB seam status must resolve Attempt 2 convId`);
+      assert.equal(st?.conversationState, "ready");
+      assert.equal(st?.model, "model-v2");
+      assert.equal(prog?.conversationId, att2Conv, `${seamKb}KB seam progress must resolve Attempt 2 convId`);
+      assert.equal(prog?.conversationState, "ready");
+    }
+
+    // 3. Attempt 2 retry crash BEFORE init + late/reordered Attempt 1 `init` event -> MUST NOT resurrect Attempt 1's conversation ID!
+    const crashRetryId = "v2-retry-no-resurrect";
+    const oldAtt1Conv = "00000000-0000-4000-8000-0000000000d7";
+    const crashDir = path.join(runsDir, crashRetryId);
+    fs.mkdirSync(crashDir);
+    fs.writeFileSync(
+      path.join(crashDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: crashRetryId,
+        pid: process.pid,
+        attempt: 1, // intentionally stale meta still pointing at attempt 1!
+        started_at: isoAt(-200),
+        conversation_state: "ready",
+        conversation_id: oldAtt1Conv,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(crashDir, "progress.jsonl"),
+      [
+        JSON.stringify({ seq: 1, ts: isoAt(-199), elapsed_s: 1, attempt: 1, kind: "start", line: "[agy 00:01] att1 start" }),
+        JSON.stringify({ seq: 2, ts: isoAt(-198), elapsed_s: 2, attempt: 1, kind: "init", conversation_id: oldAtt1Conv, model: "model-v1", line: `[agy 00:02] init conv=${oldAtt1Conv}` }),
+        JSON.stringify({ seq: 5, ts: isoAt(-150), elapsed_s: 50, attempt: 1, kind: "warning", code: "PROXY_FALLBACK", line: "[agy 00:50] warning PROXY_FALLBACK" }),
+        JSON.stringify({ seq: 6, ts: isoAt(-145), elapsed_s: 55, attempt: 2, kind: "start", line: "[agy 00:55] att2 start" }),
+        // Late/reordered event from Attempt 1 arriving after Attempt 2 started!
+        JSON.stringify({ seq: 3, ts: isoAt(-197), elapsed_s: 3, attempt: 1, kind: "init", conversation_id: oldAtt1Conv, model: "model-v1", line: "[agy 00:03] late att1 init" }),
+      ].join("\n") + "\n",
+    );
+    const aliveRetry = readAgyRunStatusById(crashRetryId, { runsDir, nowMs, checkPid: () => true });
+    assert.equal(aliveRetry?.conversationId, null, "alive retry before att2 init must NEVER resurrect att1 convId");
+    assert.equal(aliveRetry?.conversationState, "initializing");
+    const deadRetry = readAgyRunStatusById(crashRetryId, { runsDir, nowMs, checkPid: () => false });
+    assert.equal(deadRetry?.conversationId, null, "dead retry before att2 init must NEVER resurrect att1 convId");
+    assert.equal(deadRetry?.conversationState, "missing");
+    assert.equal(deadRetry?.healthState, "dead");
+
+    // 4. Repair #4 parity: Alive healthy initializing run shows `"正在初始化委派会话…"`,
+    //    while stalled initializing run (>30m silent) and dead/failed runs do NOT mask stall/failure!
+    const initHealthyId = "v2-init-healthy";
+    const initHealthyDir = path.join(runsDir, initHealthyId);
+    fs.mkdirSync(initHealthyDir);
+    fs.writeFileSync(
+      path.join(initHealthyDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: initHealthyId,
+        pid: process.pid,
+        started_at: isoAt(-20),
+        conversation_state: "initializing",
+        conversation_id: null,
+      }),
+    );
+    const healthyInitSt = readAgyRunStatusById(initHealthyId, { runsDir, nowMs, checkPid: () => true });
+    assert.equal(healthyInitSt?.conversationState, "initializing");
+    assert.equal(healthyInitSt?.healthState, "running");
+    assert.equal(healthyInitSt?.activeActivity, "正在初始化委派会话…");
+
+    const initStalledId = "v2-init-stalled";
+    const initStalledDir = path.join(runsDir, initStalledId);
+    fs.mkdirSync(initStalledDir);
+    fs.writeFileSync(
+      path.join(initStalledDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: initStalledId,
+        pid: process.pid,
+        started_at: isoAt(-35 * 60),
+        conversation_state: "initializing",
+        conversation_id: null,
+      }),
+    );
+    const stalledInitSt = readAgyRunStatusById(initStalledId, { runsDir, nowMs, checkPid: () => true });
+    assert.equal(stalledInitSt?.healthState, "stalled", "35-min silent initializing run MUST remain stalled");
+    assert.ok(stalledInitSt?.stallReason, "stalled initializing run must report explicit stallReason");
+    assert.equal(stalledInitSt?.activeActivity, null, "stalled initializing run must NOT show cheerful initializing activeActivity");
+
+    const initDeadSt = readAgyRunStatusById(initHealthyId, { runsDir, nowMs, checkPid: () => false });
+    assert.equal(initDeadSt?.healthState, "dead");
+    assert.equal(initDeadSt?.activeActivity, null);
+  } finally {
+    clearAgyRunsCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("failed-chat acknowledgement: deterministic failureKey persists across restart, re-alerts on new failure, isolates other chats, and never suppresses active failures", async () => {
+  clearHealthMonitorState();
+  const prevStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevDisable = process.env.VSC_DISABLE_STALL_PUSH;
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-ack-fail-pub-"));
+  process.env.VSC_BRIDGE_STATE_DIR = tmpState;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+
+  const pushed: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport((req) => {
+    pushed.push(req);
+    return { ok: true, status: "fake-sent", message: "ok" };
+  });
+
+  try {
+    const t0 = Date.parse("2026-11-30T08:00:00Z");
+    const sessionA = "ahp-session:/ack-test-a";
+    const sessionB = "ahp-session:/ack-test-b";
+
+    const makeEndedFailedDetail = (
+      resource: string,
+      turnId: string,
+      modifiedAt: string,
+      errMsg: string,
+    ): SessionDetail => ({
+      resource,
+      chatUri: `${resource}-c1`,
+      defaultChat: `${resource}-c1`,
+      title: "Synthetic Failed Chat",
+      provider: "copilotcli",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      folder: "C:\\work\\ack",
+      folderName: "ack",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt,
+      createdAt: new Date(t0 - 120_000).toISOString(),
+      chats: [],
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: turnId,
+          turnNumber: 2,
+          startedAt: new Date(t0 - 30_000).toISOString(),
+          userText: "run check",
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [],
+          assistantParts: [],
+          reasoningParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [errMsg],
+          state: "error",
+        },
+      ],
+      totalTurns: 2,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    });
+
+    const summaryA1: SessionSummary = {
+      resource: sessionA,
+      defaultChat: `${sessionA}-c1`,
+      title: "Synthetic Failed Chat A",
+      provider: "copilotcli",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      active: false,
+      folder: "C:\\work\\ack",
+      folderName: "ack",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: DEFAULT_MODEL_ID,
+      external: false,
+      createdAt: new Date(t0 - 120_000).toISOString(),
+      modifiedAt: new Date(t0).toISOString(),
+    };
+    const summaryB1: SessionSummary = {
+      ...summaryA1,
+      resource: sessionB,
+      defaultChat: `${sessionB}-c1`,
+      title: "Synthetic Failed Chat B",
+      status: SessionStatus.Error,
+      statusKey: "error",
+      statusLabel: "error",
+    };
+
+    const detailA1 = makeEndedFailedDetail(sessionA, "t-fail-1", new Date(t0).toISOString(), "network timeout");
+    const hA1 = evaluateDetailHealth(detailA1, { nowMs: t0 + 10_000, agyRuns: [] });
+    assert.equal(hA1.state, "interrupted");
+    assert.equal(hA1.reasonCode, "turn_error");
+    assert.ok(hA1.failureKey && hA1.failureKey.startsWith("turn:t-fail-1|turn_error|"), "must emit deterministic failureKey");
+    assert.equal(hA1.acknowledged, false);
+
+    const hsA1 = evaluateSummaryHealth(summaryA1, { nowMs: t0 + 11_000, agyRuns: [] });
+    assert.equal(hsA1?.state, "interrupted");
+    assert.equal(hsA1?.failureKey, hA1.failureKey);
+    assert.equal(hsA1?.acknowledged, false);
+
+    const saveRes = await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri: sessionA,
+        record: {
+          failureKey: hA1.failureKey!,
+          summaryModifiedAt: summaryA1.modifiedAt,
+          acknowledgedAt: new Date(t0 + 12_000).toISOString(),
+        },
+      },
+    });
+    assert.equal(saveRes.saved, true);
+    const uiAfterAck = await handleGetUiState({});
+    assert.equal(uiAfterAck.state.acknowledgedFailures?.[sessionA]?.failureKey, hA1.failureKey);
+
+    const hsA1AfterAck = evaluateSummaryHealth(summaryA1, { nowMs: t0 + 13_000, agyRuns: [] });
+    assert.equal(hsA1AfterAck?.state, "interrupted");
+    assert.equal(hsA1AfterAck?.acknowledged, true);
+
+    const pushSuppressed = await maybeNotifyHealthTransition(detailA1, hsA1AfterAck!, {
+      source: "watchdog",
+      nowMs: t0 + 13_000,
+    });
+    assert.equal(pushSuppressed, false);
+    assert.equal(pushed.length, 0);
+
+    clearHealthMonitorState();
+    const hA1AfterRestart = evaluateDetailHealth(detailA1, { nowMs: t0 + 20_000, agyRuns: [] });
+    assert.equal(hA1AfterRestart.state, "interrupted");
+    assert.equal(hA1AfterRestart.acknowledged, true);
+
+    const hsB1 = evaluateSummaryHealth(summaryB1, { nowMs: t0 + 20_000, agyRuns: [] });
+    assert.equal(hsB1?.state, "interrupted");
+    assert.equal(hsB1?.reasonCode, "session_error");
+    assert.ok(hsB1?.failureKey && hsB1.failureKey.startsWith("summary:") && hsB1.failureKey.endsWith("|session_error"));
+    assert.equal(hsB1?.acknowledged, false);
+
+    const tNew = t0 + 60_000;
+    const summaryA2: SessionSummary = { ...summaryA1, modifiedAt: new Date(tNew).toISOString() };
+    const hsA2BeforeDetail = evaluateSummaryHealth(summaryA2, { nowMs: tNew + 1_000, agyRuns: [] });
+    assert.equal(hsA2BeforeDetail, null);
+
+    const detailA2 = makeEndedFailedDetail(sessionA, "t-fail-2", new Date(tNew).toISOString(), "second failure");
+    const hA2 = evaluateDetailHealth(detailA2, { nowMs: tNew + 2_000, agyRuns: [] });
+    assert.equal(hA2.state, "interrupted");
+    assert.notEqual(hA2.failureKey, hA1.failureKey);
+    assert.equal(hA2.acknowledged, false);
+    const pushedNew = await maybeNotifyHealthTransition(detailA2, hA2, { source: "watchdog", nowMs: tNew + 2_000 });
+    assert.equal(pushedNew, true);
+    assert.equal(pushed.length, 1);
+
+    const activeStalledDetail: SessionDetail = {
+      ...detailA1,
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      turns: [
+        {
+          ...detailA1.turns[0],
+          id: "t-active-stall",
+          state: "running",
+          errors: [],
+          startedAt: new Date(tNew).toISOString(),
+        },
+      ],
+    };
+    const hActiveStall = evaluateDetailHealth(activeStalledDetail, { nowMs: tNew + 6 * 60_000, agyRuns: [] });
+    assert.equal(hActiveStall.state, "stalled");
+    assert.equal(Boolean(hActiveStall.acknowledged), false);
+
+    await handleSaveUiState({ acknowledgedFailure: { sessionUri: sessionA, record: null } });
+    const hA1Undone = evaluateDetailHealth(detailA1, { nowMs: tNew + 7 * 60_000, agyRuns: [] });
+    assert.equal(hA1Undone.acknowledged, false);
+  } finally {
+    restorePush();
+    clearHealthMonitorState();
+    if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
+    if (prevDisable === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevDisable;
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test("scanRecentAgyRuns incremental directory cache preserves fresh active runs, detects new runs, and evicts deleted dirs", () => {
+  clearAgyRunsCache();
+  const prevAgyState = process.env.AGY_RUN_STATE_DIR;
+  const prevDelRuns = process.env.VSC_DELEGATED_RUNS_DIR;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-inc-pub-"));
+  const runsDir = path.join(tmp, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+  delete process.env.VSC_DELEGATED_RUNS_DIR;
+  process.env.AGY_RUN_STATE_DIR = tmp;
+  try {
+    const nowMs = Date.parse("2026-11-30T10:00:00Z");
+    const ancientMs = nowMs - 3 * 3600_000;
+    const ancientDir = path.join(runsDir, "inc-ancient-done");
+    fs.mkdirSync(ancientDir);
+    fs.writeFileSync(
+      path.join(ancientDir, "summary.json"),
+      JSON.stringify({ run_id: "inc-ancient-done", status: "ok", exit_code: 0, finished_at: new Date(ancientMs).toISOString() }),
+    );
+    fs.utimesSync(path.join(ancientDir, "summary.json"), new Date(ancientMs), new Date(ancientMs));
+    fs.utimesSync(ancientDir, new Date(ancientMs), new Date(ancientMs));
+
+    const recentMs = nowMs - 10 * 60_000;
+    const oldDir = path.join(runsDir, "inc-old-done");
+    fs.mkdirSync(oldDir);
+    fs.writeFileSync(
+      path.join(oldDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: "inc-old-done",
+        pid: 999999,
+        started_at: new Date(recentMs - 60_000).toISOString(),
+        finished_at: new Date(recentMs).toISOString(),
+        status: "ok",
+        exit_code: 0,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(oldDir, "summary.json"),
+      JSON.stringify({ run_id: "inc-old-done", status: "ok", exit_code: 0, finished_at: new Date(recentMs).toISOString() }),
+    );
+    fs.utimesSync(path.join(oldDir, "run_meta.json"), new Date(recentMs), new Date(recentMs));
+    fs.utimesSync(path.join(oldDir, "summary.json"), new Date(recentMs), new Date(recentMs));
+    fs.utimesSync(oldDir, new Date(recentMs), new Date(recentMs));
+
+    const liveDir = path.join(runsDir, "inc-active-run");
+    fs.mkdirSync(liveDir);
+    fs.writeFileSync(
+      path.join(liveDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: "inc-active-run",
+        pid: process.pid,
+        started_at: new Date(nowMs - 30_000).toISOString(),
+      }),
+    );
+    fs.writeFileSync(
+      path.join(liveDir, "progress.jsonl"),
+      JSON.stringify({ seq: 1, ts: new Date(nowMs - 20_000).toISOString(), kind: "heartbeat", steps: 1, line: "[agy] step 1" }) + "\n",
+    );
+
+    const scan1 = scanRecentAgyRuns(nowMs, 12);
+    assert.equal(scan1.length, 2);
+    assert.equal(scan1.find((r) => r.runId === "inc-active-run")?.steps, 1);
+
+    fs.appendFileSync(
+      path.join(liveDir, "progress.jsonl"),
+      JSON.stringify({ seq: 2, ts: new Date(nowMs + 4_000).toISOString(), kind: "heartbeat", steps: 2, line: "[agy] step 2" }) + "\n",
+    );
+    const newDir = path.join(runsDir, "inc-brand-new");
+    fs.mkdirSync(newDir);
+    fs.writeFileSync(
+      path.join(newDir, "run_meta.json"),
+      JSON.stringify({ run_id: "inc-brand-new", pid: process.pid, started_at: new Date(nowMs + 4_000).toISOString() }),
+    );
+
+    const scan2 = scanRecentAgyRuns(nowMs + 5_000, 12);
+    assert.equal(scan2.length, 3);
+    assert.equal(scan2.find((r) => r.runId === "inc-active-run")?.steps, 2);
+    assert.ok(scan2.some((r) => r.runId === "inc-old-done"));
+
+    fs.rmSync(oldDir, { recursive: true, force: true });
+    const scan3 = scanRecentAgyRuns(nowMs + 10_000, 12);
+    assert.equal(scan3.length, 2);
+    assert.equal(scan3.some((r) => r.runId === "inc-old-done"), false);
+  } finally {
+    clearAgyRunsCache();
+    if (prevAgyState === undefined) delete process.env.AGY_RUN_STATE_DIR;
+    else process.env.AGY_RUN_STATE_DIR = prevAgyState;
+    if (prevDelRuns === undefined) delete process.env.VSC_DELEGATED_RUNS_DIR;
+    else process.env.VSC_DELEGATED_RUNS_DIR = prevDelRuns;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Failure acknowledgement reconciles list summary/detail turn keys, survives session IsRead timestamps, isolates peer/stage chats, emits live sync, and fails closed on corrupted ui-state.json", async () => {
+  const prevStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-ack-reconcile-"));
+  process.env.VSC_BRIDGE_STATE_DIR = tmpState;
+  clearHealthMonitorState();
+
+  const tChat = "2026-11-30T08:00:00Z";
+  const tSess = "2026-11-30T08:05:00Z";
+  const tSessRead2 = "2026-11-30T08:09:00Z";
+  const tNewFail = "2026-11-30T08:15:00Z";
+  const nowMs = Date.parse("2026-11-30T08:10:00Z");
+  const sessionUri = "ahp-session:/ack-reconcile-1";
+  const chatMain = "ahp-chat:/ack-reconcile-1-main";
+  const chatPeerB = "ahp-chat:/ack-reconcile-1-peerb";
+  const chatStageC = "ahp-chat:/ack-reconcile-1-stagec";
+
+  const makeSummary = (opts?: {
+    modifiedAt?: string;
+    chatModifiedAt?: string;
+    withChats?: boolean;
+  }): SessionSummary => {
+    const sessMod = opts?.modifiedAt ?? tSess;
+    const chatMod = opts?.chatModifiedAt ?? tChat;
+    const withChats = opts?.withChats ?? true;
+    return {
+      resource: sessionUri,
+      defaultChat: chatMain,
+      title: "Reconcile Failed Chat",
+      provider: "copilotcli",
+      status: SessionStatus.Error,
+      statusKey: "error",
+      statusLabel: "error",
+      active: false,
+      folder: "C:\\work\\ack",
+      folderName: "ack",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: withChats ? 3 : 1,
+      chats: withChats
+        ? [
+            {
+              resource: chatMain,
+              title: "Main",
+              status: SessionStatus.Error,
+              statusKey: "error",
+              statusLabel: "error",
+              modifiedAt: chatMod,
+              isDefault: true,
+            },
+            {
+              resource: chatPeerB,
+              title: "Peer B",
+              status: SessionStatus.Error,
+              statusKey: "error",
+              statusLabel: "error",
+              modifiedAt: chatMod,
+              isDefault: false,
+            },
+            {
+              resource: chatStageC,
+              title: "Stage C",
+              status: SessionStatus.Idle,
+              statusKey: "idle",
+              statusLabel: "idle",
+              modifiedAt: chatMod,
+              isDefault: false,
+              originKind: "tool",
+              interactivity: "read-only",
+            },
+          ]
+        : [],
+      model: DEFAULT_MODEL_ID,
+      external: false,
+      createdAt: "2026-11-30T07:50:00Z",
+      modifiedAt: sessMod,
+    };
+  };
+
+  const makeDetail = (opts?: {
+    chatUri?: string;
+    turnId?: string;
+    turnState?: string;
+    errMsg?: string;
+    chatModifiedAt?: string;
+    sessionModifiedAt?: string | null;
+  }): SessionDetail => {
+    const chatUri = opts?.chatUri ?? chatMain;
+    const turnState = opts?.turnState ?? "error";
+    const chatMod = opts?.chatModifiedAt ?? tChat;
+    const sessMod = opts?.sessionModifiedAt === undefined ? tSess : opts.sessionModifiedAt;
+    return {
+      resource: sessionUri,
+      defaultChat: chatMain,
+      chatUri,
+      title: "Reconcile Failed Chat",
+      provider: "copilotcli",
+      status: SessionStatus.Error,
+      statusKey: "error",
+      statusLabel: "error",
+      folder: "C:\\work\\ack",
+      folderName: "ack",
+      workspaceless: false,
+      model: DEFAULT_MODEL_ID,
+      modifiedAt: chatMod,
+      sessionModifiedAt: sessMod,
+      createdAt: "2026-11-30T07:50:00Z",
+      chats: makeSummary({ chatModifiedAt: chatMod, modifiedAt: sessMod ?? chatMod }).chats,
+      inputNeeded: [],
+      pendingMessages: [],
+      activeClients: [],
+      turns: [
+        {
+          id: opts?.turnId ?? "t-err-1",
+          turnNumber: 1,
+          startedAt: "2026-11-30T07:59:00Z",
+          userText: "run test",
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [],
+          assistantParts: turnState === "complete" ? ["stage ok"] : [],
+          reasoningParts: [],
+          finalAssistantText: turnState === "complete" ? "stage ok" : "",
+          inputRequests: [],
+          errors: turnState === "error" ? [opts?.errMsg ?? "boom"] : [],
+          state: turnState,
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+  };
+
+  const ackEvents: Array<{ sessionUri: string; chatUri: string | null; hasRecord: boolean }> = [];
+  const offAck = subscribeFailureAckChanges((ev) => {
+    ackEvents.push({ sessionUri: ev.sessionUri, chatUri: ev.chatUri, hasRecord: ev.record !== null });
+  });
+
+  try {
+    // 1. Finding #1: List-first ack with `summary:...` reconciles cleanly when opening ChatDetail (`turn:...`) and returning to ChatList
+    const summary1 = makeSummary();
+    const listBefore = evaluateSummaryHealth(summary1, { nowMs, agyRuns: [] });
+    assert.equal(listBefore?.state, "interrupted");
+    assert.ok(listBefore?.failureKey?.startsWith("summary:"));
+    assert.equal(listBefore?.acknowledged, false);
+
+    const listAckSave = await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri,
+        record: {
+          failureKey: listBefore!.failureKey!,
+          summaryModifiedAt: summary1.modifiedAt,
+          chatModifiedAt: tChat,
+          acknowledgedAt: new Date(nowMs).toISOString(),
+        },
+      },
+    });
+    assert.equal(listAckSave.saved, true);
+    assert.equal(ackEvents.length, 1);
+    assert.deepEqual(ackEvents[0], { sessionUri, chatUri: null, hasRecord: true });
+
+    const listAfterListAck = evaluateSummaryHealth(summary1, { nowMs: nowMs + 1000, agyRuns: [] });
+    assert.equal(listAfterListAck?.acknowledged, true);
+
+    const detailMain = makeDetail();
+    const detailAfterListAck = evaluateDetailHealth(detailMain, { nowMs: nowMs + 2000, agyRuns: [] });
+    assert.equal(detailAfterListAck.state, "interrupted");
+    assert.ok(detailAfterListAck.failureKey?.startsWith("turn:t-err-1|turn_error|"));
+    assert.equal(
+      detailAfterListAck.acknowledged,
+      true,
+      "opening ChatDetail after list-level summary ack must stay acknowledged",
+    );
+
+    const listAfterDetailOpened = evaluateSummaryHealth(summary1, { nowMs: nowMs + 3000, agyRuns: [] });
+    assert.equal(
+      listAfterDetailOpened?.acknowledged,
+      true,
+      "cached turn:... health must keep ChatList acknowledged after list-level summary ack",
+    );
+
+    // Clear ack and test Finding #2: Detail-first ack when session.modifiedAt > chatState.modifiedAt (e.g. IsRead)
+    await handleSaveUiState({ acknowledgedFailure: { sessionUri, record: null } });
+    clearHealthMonitorState();
+
+    const detailMain2 = makeDetail();
+    const hDet2 = evaluateDetailHealth(detailMain2, { nowMs: nowMs + 4000, agyRuns: [] });
+    assert.equal(hDet2.acknowledged, false);
+    const detAckSave = await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri,
+        record: {
+          failureKey: hDet2.failureKey!,
+          summaryModifiedAt: detailMain2.sessionModifiedAt,
+          chatModifiedAt: detailMain2.modifiedAt,
+          acknowledgedAt: new Date(nowMs + 4500).toISOString(),
+        },
+      },
+    });
+    assert.equal(detAckSave.saved, true);
+
+    const listImmAfterDetAck = evaluateSummaryHealth(summary1, { nowMs: nowMs + 5000, agyRuns: [] });
+    assert.equal(listImmAfterDetAck?.failureKey, hDet2.failureKey);
+    assert.equal(listImmAfterDetAck?.acknowledged, true);
+
+    const summaryAfterIsRead = makeSummary({ modifiedAt: tSessRead2, chatModifiedAt: tChat });
+    assert.equal(evaluateSummaryHealth(summaryAfterIsRead, { nowMs: nowMs + 6000, agyRuns: [] })?.acknowledged, true);
+
+    clearHealthMonitorState();
+    assert.equal(evaluateSummaryHealth(summary1, { nowMs: nowMs + 7000, agyRuns: [] })?.acknowledged, true);
+    assert.equal(evaluateSummaryHealth(summaryAfterIsRead, { nowMs: nowMs + 7500, agyRuns: [] })?.acknowledged, true);
+    assert.equal(
+      evaluateSummaryHealth(makeSummary({ withChats: false, modifiedAt: tSess }), {
+        nowMs: nowMs + 7600,
+        agyRuns: [],
+      })?.acknowledged,
+      true,
+    );
+
+    // 3. Finding #4a: Multi-chat / stage-chat acknowledgement and cache isolation
+    const mainAgain = evaluateDetailHealth(detailMain2, { nowMs: nowMs + 8000, agyRuns: [] });
+    assert.equal(mainAgain.acknowledged, true);
+
+    const detailPeerB = makeDetail({ chatUri: chatPeerB, turnId: "t-peer-b1", errMsg: "peer b err" });
+    const hPeerB = evaluateDetailHealth(detailPeerB, { nowMs: nowMs + 8500, agyRuns: [] });
+    assert.equal(hPeerB.state, "interrupted");
+    assert.equal(hPeerB.acknowledged, false, "main chat ack must NOT hide peer chat B failure");
+
+    const peerBAckSave = await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri,
+        chatUri: chatPeerB,
+        record: {
+          failureKey: hPeerB.failureKey!,
+          summaryModifiedAt: null,
+          chatModifiedAt: detailPeerB.modifiedAt,
+          acknowledgedAt: new Date(nowMs + 8600).toISOString(),
+        },
+      },
+    });
+    assert.equal(peerBAckSave.saved, true);
+    assert.equal(evaluateDetailHealth(detailPeerB, { nowMs: nowMs + 8700, agyRuns: [] }).acknowledged, true);
+    assert.equal(
+      evaluateDetailHealth(detailMain2, { nowMs: nowMs + 8800, agyRuns: [] }).acknowledged,
+      true,
+      "acknowledging peer chat B must NOT revoke main chat A acknowledgement",
+    );
+
+    const detailStageC = makeDetail({ chatUri: chatStageC, turnId: "t-stage-c1", turnState: "complete" });
+    const hStageC = evaluateDetailHealth(detailStageC, { nowMs: nowMs + 9000, agyRuns: [] });
+    assert.equal(hStageC.state, "healthy");
+    const listAfterStageView = evaluateSummaryHealth(summary1, { nowMs: nowMs + 9100, agyRuns: [] });
+    assert.equal(listAfterStageView?.state, "interrupted");
+    assert.equal(listAfterStageView?.failureKey, hDet2.failureKey, "stage chat view must not clobber main health cache");
+    assert.equal(listAfterStageView?.acknowledged, true);
+
+    // New distinct failure on main chat at later timestamp MUST reappear unacknowledged
+    const summaryNewFail = makeSummary({ modifiedAt: tNewFail, chatModifiedAt: tNewFail });
+    const listNewFail = evaluateSummaryHealth(summaryNewFail, {
+      nowMs: Date.parse(tNewFail) + 1000,
+      agyRuns: [],
+    });
+    assert.equal(listNewFail?.acknowledged, false, "new failure timestamp must clear cached health and resurface alert");
+    const detailNewFail = makeDetail({
+      turnId: "t-err-2",
+      errMsg: "new boom",
+      chatModifiedAt: tNewFail,
+      sessionModifiedAt: tNewFail,
+    });
+    assert.equal(
+      evaluateDetailHealth(detailNewFail, { nowMs: Date.parse(tNewFail) + 2000, agyRuns: [] }).acknowledged,
+      false,
+    );
+
+    // 4. Finding #3: Corrupted / non-object ui-state.json MUST fail closed without overwriting existing bytes
+    const uiPath = getUiStatePath();
+    const corruptRaw = '{"version":1,"readingPositions":{"keep":';
+    fs.writeFileSync(uiPath, corruptRaw, "utf8");
+    const eventsBeforeCorrupt = ackEvents.length;
+
+    assert.throws(
+      () =>
+        updateUiState({
+          readingPosition: {
+            key: sessionUri,
+            position: {
+              mode: "offset",
+              offsetY: 200,
+              contentHeight: 1000,
+              layoutHeight: 500,
+              updatedAt: new Date(nowMs).toISOString(),
+            },
+          },
+        }),
+      (err: unknown) => err instanceof BridgeError && err.code === "UI_STATE_STORAGE_ERROR",
+    );
+    assert.equal(fs.readFileSync(uiPath, "utf8"), corruptRaw, "corrupted ui-state.json bytes must stay untouched");
+
+    const corruptRpcRes = await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri,
+        record: { failureKey: "turn:x|turn_error|1", acknowledgedAt: new Date(nowMs).toISOString() },
+      },
+    });
+    assert.equal(corruptRpcRes.saved, false);
+    assert.ok(corruptRpcRes.error && corruptRpcRes.error.length > 0);
+    assert.equal(ackEvents.length, eventsBeforeCorrupt, "failed save must not emit ack sync event");
+    assert.equal(fs.readFileSync(uiPath, "utf8"), corruptRaw, "handleSaveUiState must not clobber corrupted JSON");
+
+    const nonObjRaw = '["not-an-object"]';
+    fs.writeFileSync(uiPath, nonObjRaw, "utf8");
+    const nonObjRes = await handleSaveUiState({
+      thinkingForModel: { model: DEFAULT_MODEL_ID, thinking: "high" },
+    });
+    assert.equal(nonObjRes.saved, false);
+    assert.equal(fs.readFileSync(uiPath, "utf8"), nonObjRaw, "non-object ui-state.json must not be overwritten");
+  } finally {
+    offAck();
+    clearHealthMonitorState();
+    if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
+    fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });

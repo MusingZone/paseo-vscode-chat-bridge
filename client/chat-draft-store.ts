@@ -8,6 +8,7 @@ import type {
   PreservedQueueEdit,
   QuestionDraftState,
 } from "../shared/contracts";
+import { DEFAULT_BOUNDED_MAP_MAX, setBoundedMapEntry } from "../shared/formatters";
 
 export interface ServerAckVersion {
   revision: number | null;
@@ -70,11 +71,272 @@ function reportDraftStoreDiagnostic(diag: DraftStoreDiagnostic): void {
   }
 }
 
+const MAX_SESSION_STORE_ENTRIES = DEFAULT_BOUNDED_MAP_MAX;
+
 const memoryChatDrafts = new Map<string, ChatDraft>();
 const draftRevisionBySession = new Map<string, number>();
 const serverAckVersionBySession = new Map<string, ServerAckVersion>();
 const memoryDraftWarningsBySession = new Map<string, ChatDraftSaveWarning>();
 const warningListenersBySession = new Map<string, Set<(w: ChatDraftSaveWarning | null) => void>>();
+
+// Monotonic edit-generation tracking so slow in-flight send/create completions NEVER
+// wipe a newer draft edited in the same mount, after unmount+re-enter, or after reopen.
+let nextDraftEditEpoch = 0;
+const chatPromptDraftEpochBySession = new Map<string, number>();
+const chatPreservedEditEpochsBySession = new Map<string, Map<string, number>>();
+let nextDraftClearSeq = 0;
+const chatDraftClearSeqBySession = new Map<string, number>();
+const chatInputDraftClearSeqBySession = new Map<string, Map<string, number>>();
+export interface ChatDraftExternalClearEvent {
+  kind: "prompt" | "preserved_edit" | "input_draft" | "source_pending";
+  clearedEpoch?: number;
+  sentRawPrompt?: string;
+  preservedEditId?: string;
+  inputRequestId?: string;
+  removedPendingId?: string;
+}
+const chatDraftExternalClearListenersBySession = new Map<
+  string,
+  Set<(info: ChatDraftExternalClearEvent) => void>
+>();
+
+export interface DraftUnchangedSinceSubmitInput {
+  sentPrompt: string;
+  sentEditEpoch: number;
+  currentEditEpoch: number;
+  /** Current prompt text in module memory mirror (null/undefined/"" means empty/cleared). */
+  memoryPrompt: string | null | undefined;
+  /** Current prompt text in mounted UI (only checked when `checkLiveUi` is true). */
+  livePrompt?: string | null | undefined;
+  /** True iff the callback belongs to the same still-open/same-session UI instance editing this prompt. */
+  checkLiveUi: boolean;
+}
+
+/**
+ * Narrow pure predicate determining whether a draft submitted earlier is still
+ * unchanged so its completion may safely clear active draft storage / close the composer.
+ *
+ * ONLY compares:
+ *   1. The user-input-only edit epoch (`currentEditEpoch === sentEditEpoch`), and
+ *   2. User-editable `prompt` text (`memoryPrompt` empty or === `sentPrompt`,
+ *      and `livePrompt === sentPrompt` when validating the active mounted UI).
+ *
+ * Programmatic/non-typing field changes (default folder/model auto-fill, draft hydration,
+ * preserved conflict snapshots, manual-folder mode toggles, thinking defaults)
+ * NEVER cause a false mismatch.
+ */
+export function isDraftUnchangedSinceSubmit(input: DraftUnchangedSinceSubmitInput): boolean {
+  if (input.currentEditEpoch !== input.sentEditEpoch) return false;
+  const memPrompt = input.memoryPrompt ?? "";
+  if (memPrompt.length > 0 && memPrompt !== input.sentPrompt) return false;
+  if (input.checkLiveUi) {
+    const livePrompt = input.livePrompt ?? "";
+    if (livePrompt !== input.sentPrompt) return false;
+  }
+  return true;
+}
+
+/**
+ * Batch A conservative monotonic guard for incoming draft GET responses:
+ * - High-2: Never blindly drop an authoritative GET when we have not yet acknowledged
+ *   a concrete server revision (`existingAck === null` or `existingAck.revision === null`).
+ * - High-1: Once revision N is acknowledged, any GET with `serverRevision <= N` cannot
+ *   carry newer server state and is silently ignored (prevents self-conflict and "stale"
+ *   overwrite loops during the 350ms debounce or after a slow mount GET trails a local save).
+ */
+export function shouldDropStaleDraftGet(params: {
+  hasPendingOrInFlightSave: boolean;
+  fetchStartClearSeq: number;
+  currentClearSeq: number;
+  existingAck: ServerAckVersion | null;
+  serverRevision: number | null;
+}): boolean {
+  const {
+    hasPendingOrInFlightSave,
+    fetchStartClearSeq,
+    currentClearSeq,
+    existingAck,
+    serverRevision,
+  } = params;
+  if (existingAck === null || existingAck.revision === null) {
+    return false;
+  }
+  if (serverRevision !== null) {
+    return serverRevision <= existingAck.revision;
+  }
+  const clearedSinceFetch = currentClearSeq > fetchStartClearSeq;
+  return hasPendingOrInFlightSave || clearedSinceFetch;
+}
+
+function isSessionEntryEvictable(uri: string): boolean {
+  const st = serializedWritesBySession.get(uri);
+  if (st && (st.inFlight || st.pending)) return false;
+  if (debouncedChatSavesBySession.has(uri)) return false;
+  const listeners = warningListenersBySession.get(uri);
+  if (listeners && listeners.size > 0) return false;
+  const clearListeners = chatDraftExternalClearListenersBySession.get(uri);
+  if (clearListeners && clearListeners.size > 0) return false;
+  // Never silently evict unsaved memory-only drafts (save error, conflict, or stale warning)
+  // or sessions holding unpersisted recovery-snapshot discards.
+  if (memoryDraftWarningsBySession.has(uri)) return false;
+  const retainedDiscards = retainedChatDiscardIdsBySession.get(uri);
+  if (retainedDiscards && retainedDiscards.size > 0) return false;
+  return true;
+}
+
+/**
+ * Atomically removes an evicted clean session URI from all sibling session maps so
+ * `serverAckVersionBySession`, `draftRevisionBySession`, and `memoryChatDrafts`
+ * never drift out of sync.
+ */
+function evictCoordinatedSessionUri(uri: string): void {
+  memoryChatDrafts.delete(uri);
+  draftRevisionBySession.delete(uri);
+  serverAckVersionBySession.delete(uri);
+  memoryDraftWarningsBySession.delete(uri);
+  retainedChatDiscardIdsBySession.delete(uri);
+  chatPromptDraftEpochBySession.delete(uri);
+  chatPreservedEditEpochsBySession.delete(uri);
+  chatDraftClearSeqBySession.delete(uri);
+  chatInputDraftClearSeqBySession.delete(uri);
+  const st = serializedWritesBySession.get(uri);
+  if (st && !st.inFlight && !st.pending) {
+    serializedWritesBySession.delete(uri);
+  }
+}
+
+export function getChatDraftClearSeq(sessionUri: string): number {
+  return chatDraftClearSeqBySession.get(sessionUri) ?? 0;
+}
+
+export function recordChatDraftClearSeq(sessionUri: string): number {
+  nextDraftClearSeq += 1;
+  setBoundedMapEntry(
+    chatDraftClearSeqBySession,
+    sessionUri,
+    nextDraftClearSeq,
+    MAX_SESSION_STORE_ENTRIES,
+    isSessionEntryEvictable,
+    evictCoordinatedSessionUri,
+  );
+  return nextDraftClearSeq;
+}
+
+export function getChatInputDraftClearSeqs(sessionUri: string): Record<string, number> {
+  const perSession = chatInputDraftClearSeqBySession.get(sessionUri);
+  if (!perSession || perSession.size === 0) return {};
+  const out: Record<string, number> = {};
+  for (const [reqId, seq] of perSession) {
+    out[reqId] = seq;
+  }
+  return out;
+}
+
+export function recordChatInputDraftClearSeq(sessionUri: string, reqId: string): number {
+  nextDraftClearSeq += 1;
+  let perSession = chatInputDraftClearSeqBySession.get(sessionUri);
+  if (!perSession) {
+    perSession = new Map<string, number>();
+    setBoundedMapEntry(
+      chatInputDraftClearSeqBySession,
+      sessionUri,
+      perSession,
+      MAX_SESSION_STORE_ENTRIES,
+      isSessionEntryEvictable,
+      evictCoordinatedSessionUri,
+    );
+  }
+  perSession.set(reqId, nextDraftClearSeq);
+  return nextDraftClearSeq;
+}
+
+export function getChatPromptDraftEpoch(sessionUri: string): number {
+  return chatPromptDraftEpochBySession.get(sessionUri) ?? 0;
+}
+
+export function bumpChatPromptDraftEpoch(sessionUri: string): number {
+  nextDraftEditEpoch += 1;
+  setBoundedMapEntry(
+    chatPromptDraftEpochBySession,
+    sessionUri,
+    nextDraftEditEpoch,
+    MAX_SESSION_STORE_ENTRIES,
+    isSessionEntryEvictable,
+    evictCoordinatedSessionUri,
+  );
+  return nextDraftEditEpoch;
+}
+
+export function getChatPreservedEditEpoch(sessionUri: string, editId: string): number {
+  return chatPreservedEditEpochsBySession.get(sessionUri)?.get(editId) ?? 0;
+}
+
+export function bumpChatPreservedEditEpoch(sessionUri: string, editId: string): number {
+  nextDraftEditEpoch += 1;
+  let perSession = chatPreservedEditEpochsBySession.get(sessionUri);
+  if (!perSession) {
+    perSession = new Map<string, number>();
+    setBoundedMapEntry(
+      chatPreservedEditEpochsBySession,
+      sessionUri,
+      perSession,
+      MAX_SESSION_STORE_ENTRIES,
+      isSessionEntryEvictable,
+      evictCoordinatedSessionUri,
+    );
+  }
+  perSession.set(editId, nextDraftEditEpoch);
+  return nextDraftEditEpoch;
+}
+
+export function subscribeChatDraftExternalClear(
+  sessionUri: string,
+  listener: (info: ChatDraftExternalClearEvent) => void,
+): () => void {
+  let set = chatDraftExternalClearListenersBySession.get(sessionUri);
+  if (!set) {
+    set = new Set();
+    chatDraftExternalClearListenersBySession.set(sessionUri, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) chatDraftExternalClearListenersBySession.delete(sessionUri);
+  };
+}
+
+export function notifyChatDraftExternalClear(
+  sessionUri: string,
+  info: ChatDraftExternalClearEvent,
+): void {
+  const listeners = chatDraftExternalClearListenersBySession.get(sessionUri);
+  if (!listeners) return;
+  for (const fn of [...listeners]) {
+    try {
+      fn(info);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+export function getChatDraftStoreStatsForTests(): {
+  drafts: number;
+  revisions: number;
+  acks: number;
+  warnings: number;
+  writes: number;
+  retainedDiscards: number;
+} {
+  return {
+    drafts: memoryChatDrafts.size,
+    revisions: draftRevisionBySession.size,
+    acks: serverAckVersionBySession.size,
+    warnings: memoryDraftWarningsBySession.size,
+    writes: serializedWritesBySession.size,
+    retainedDiscards: retainedChatDiscardIdsBySession.size,
+  };
+}
 
 interface SerializedChatWriteState {
   inFlight: boolean;
@@ -96,12 +358,24 @@ interface SerializedChatWriteState {
   } | null;
 }
 const serializedWritesBySession = new Map<string, SerializedChatWriteState>();
+interface DebouncedChatSaveEntry {
+  timer: ReturnType<typeof setTimeout>;
+  saveRpc: NonNullable<SerializedChatWriteState["pending"]>["saveRpc"];
+}
+const debouncedChatSavesBySession = new Map<string, DebouncedChatSaveEntry>();
+const retainedChatDiscardIdsBySession = new Map<string, Set<string>>();
+let chatStoreEpoch = 0;
 
-// Global compose-draft ACK, warning & serialized write queue
+// Global compose-draft ACK, warning, edit-epoch & serialized write queue
 let composeServerAck: ServerAckVersion | null = null;
 let composeLocalSeq = 0;
+let composeStoreEpoch = 0;
+let composeDraftEditEpoch = 0;
+let composeDraftClearSeq = 0;
 let memoryComposeSaveWarning: ComposeDraftSaveWarning | null = null;
 const composeWarningListeners = new Set<(w: ComposeDraftSaveWarning | null) => void>();
+const composeDraftExternalClearListeners = new Set<(info: { clearedEpoch: number }) => void>();
+const retainedComposeDiscardIds = new Set<string>();
 const composeWriteState: {
   inFlight: boolean;
   pending: {
@@ -119,6 +393,11 @@ const composeWriteState: {
     }) => Promise<DraftSaveRpcOutcome<ComposeDraft>>;
   } | null;
 } = { inFlight: false, pending: null };
+let debouncedComposeSave: {
+  timer: ReturnType<typeof setTimeout>;
+  readLatestDraft: () => ComposeDraft | null;
+  saveRpc: NonNullable<typeof composeWriteState.pending>["saveRpc"];
+} | null = null;
 
 let lastMonotonicDraftMs = 0;
 let snapshotIdCounter = 0;
@@ -185,7 +464,14 @@ export function nextChatDraftMeta(sessionUri: string): {
   const ack = serverAckVersionBySession.get(sessionUri);
   const baseRev = Math.max(draftRevisionBySession.get(sessionUri) ?? 0, ack?.revision ?? 0);
   const nextRev = baseRev + 1;
-  draftRevisionBySession.set(sessionUri, nextRev);
+  setBoundedMapEntry(
+    draftRevisionBySession,
+    sessionUri,
+    nextRev,
+    MAX_SESSION_STORE_ENTRIES,
+    isSessionEntryEvictable,
+    evictCoordinatedSessionUri,
+  );
   return {
     updatedAt: new Date(lastMonotonicDraftMs).toISOString(),
     revision: nextRev,
@@ -214,11 +500,25 @@ export function recordServerAckDraftVersion(
   if (!isNewerServerAck(existing, incoming)) {
     return false;
   }
-  serverAckVersionBySession.set(sessionUri, incoming);
+  setBoundedMapEntry(
+    serverAckVersionBySession,
+    sessionUri,
+    incoming,
+    MAX_SESSION_STORE_ENTRIES,
+    isSessionEntryEvictable,
+    evictCoordinatedSessionUri,
+  );
   if (incoming.revision !== null) {
     const curRev = draftRevisionBySession.get(sessionUri) ?? 0;
     if (incoming.revision > curRev) {
-      draftRevisionBySession.set(sessionUri, incoming.revision);
+      setBoundedMapEntry(
+        draftRevisionBySession,
+        sessionUri,
+        incoming.revision,
+        MAX_SESSION_STORE_ENTRIES,
+        isSessionEntryEvictable,
+        evictCoordinatedSessionUri,
+      );
     }
   }
   if (incoming.updatedAt) {
@@ -235,11 +535,13 @@ export function getServerAckDraftVersion(sessionUri: string): ServerAckVersion |
 }
 
 export function hasPendingOrInFlightChatDraftSave(sessionUri: string): boolean {
+  if (debouncedChatSavesBySession.has(sessionUri)) return true;
   const st = serializedWritesBySession.get(sessionUri);
   return Boolean(st && (st.inFlight || st.pending));
 }
 
 export function hasPendingOrInFlightComposeDraftSave(): boolean {
+  if (debouncedComposeSave !== null) return true;
   return Boolean(composeWriteState.inFlight || composeWriteState.pending);
 }
 
@@ -249,13 +551,26 @@ export function getMemoryDraftSaveWarning(sessionUri: string): ChatDraftSaveWarn
 
 export function setMemoryDraftSaveWarning(sessionUri: string, warning: ChatDraftSaveWarning | null): void {
   if (warning) {
-    memoryDraftWarningsBySession.set(sessionUri, warning);
+    setBoundedMapEntry(
+      memoryDraftWarningsBySession,
+      sessionUri,
+      warning,
+      MAX_SESSION_STORE_ENTRIES,
+      isSessionEntryEvictable,
+      evictCoordinatedSessionUri,
+    );
   } else {
     memoryDraftWarningsBySession.delete(sessionUri);
   }
   const listeners = warningListenersBySession.get(sessionUri);
   if (listeners) {
-    for (const fn of listeners) fn(warning);
+    for (const fn of [...listeners]) {
+      try {
+        fn(warning);
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive updates.
+      }
+    }
   }
 }
 
@@ -275,9 +590,65 @@ export function subscribeMemoryDraftSaveWarning(
   };
 }
 
+export function cancelDebouncedChatDraftSave(sessionUri: string): void {
+  const existing = debouncedChatSavesBySession.get(sessionUri);
+  if (existing) {
+    clearTimeout(existing.timer);
+    debouncedChatSavesBySession.delete(sessionUri);
+  }
+}
+
+/**
+ * Module-level per-session debounced writer (High-2 / B2):
+ * - Any instance calling `enqueueSerializedChatDraftSave` (e.g. `persistChatDraftNow`
+ *   from an unmounted instance clearing an answered input draft) immediately cancels
+ *   any pending debounced timer for the same `sessionUri` across ALL mounts.
+ * - When the timer fires, it reads the LATEST `getMemoryChatDraft(sessionUri)` rather
+ *   than writing a stale captured closure snapshot.
+ */
+export function scheduleDebouncedChatDraftSave(params: {
+  sessionUri: string;
+  draft: ChatDraft | null;
+  saveRpc: NonNullable<SerializedChatWriteState["pending"]>["saveRpc"];
+  delayMs?: number;
+}): void {
+  const { sessionUri, draft, saveRpc, delayMs = 350 } = params;
+  cancelDebouncedChatDraftSave(sessionUri);
+  const clean = draft && isChatDraftNonEmpty(draft) ? draft : null;
+  setMemoryChatDraft(sessionUri, clean);
+  const epochAtSchedule = chatStoreEpoch;
+  const timer = setTimeout(() => {
+    const cur = debouncedChatSavesBySession.get(sessionUri);
+    if (!cur || cur.timer !== timer) return;
+    debouncedChatSavesBySession.delete(sessionUri);
+    if (epochAtSchedule !== chatStoreEpoch) return;
+    const latest = getMemoryChatDraft(sessionUri);
+    enqueueSerializedChatDraftSave({
+      sessionUri,
+      draft: latest && isChatDraftNonEmpty(latest) ? latest : null,
+      saveRpc: cur.saveRpc,
+    });
+  }, delayMs);
+  debouncedChatSavesBySession.set(sessionUri, { timer, saveRpc });
+}
+
+export function flushDebouncedChatDraftSave(sessionUri: string): void {
+  const cur = debouncedChatSavesBySession.get(sessionUri);
+  if (!cur) return;
+  clearTimeout(cur.timer);
+  debouncedChatSavesBySession.delete(sessionUri);
+  const latest = getMemoryChatDraft(sessionUri);
+  enqueueSerializedChatDraftSave({
+    sessionUri,
+    draft: latest && isChatDraftNonEmpty(latest) ? latest : null,
+    saveRpc: cur.saveRpc,
+  });
+}
+
 /**
  * Serialized, coalescing per-session chat draft writer.
  * Ensures at most ONE save RPC is in flight per session (preventing self-conflicts),
+ * cancels any pending cross-mount debounce timer for the same session,
  * advances server ACK ONLY on `{ saved: true }`, and persists failure/conflict warnings
  * in module memory so they survive component unmount and remain visible upon reopen.
  */
@@ -286,24 +657,40 @@ export function enqueueSerializedChatDraftSave(params: {
   draft: ChatDraft | null;
   explicitExpected?: { revision?: number | null; updatedAt?: string | null };
   discardRecoverySnapshotIds?: string[];
+  skipSessionClearSeq?: boolean;
   saveRpc: SerializedChatWriteState["pending"] extends { saveRpc: infer F } | null ? F : never;
   onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void;
 }): void {
-  const { sessionUri, draft, explicitExpected, discardRecoverySnapshotIds, saveRpc, onSettled } = params;
+  const { sessionUri, draft, explicitExpected, discardRecoverySnapshotIds, skipSessionClearSeq, saveRpc, onSettled } = params;
+  cancelDebouncedChatDraftSave(sessionUri);
+  if ((!draft || !isChatDraftNonEmpty(draft)) && !skipSessionClearSeq) {
+    recordChatDraftClearSeq(sessionUri);
+  }
   let state = serializedWritesBySession.get(sessionUri);
   if (!state) {
     state = { inFlight: false, pending: null };
-    serializedWritesBySession.set(sessionUri, state);
+    setBoundedMapEntry(
+      serializedWritesBySession,
+      sessionUri,
+      state,
+      MAX_SESSION_STORE_ENTRIES,
+      (k, v) => !v.inFlight && !v.pending && isSessionEntryEvictable(k),
+      evictCoordinatedSessionUri,
+    );
   }
   const prevCallbacks = state.pending?.onSettledCallbacks ?? [];
   const nextCallbacks = onSettled ? [...prevCallbacks, onSettled] : prevCallbacks;
+  const retained = retainedChatDiscardIdsBySession.get(sessionUri);
   const mergedDiscard = new Set<string>([
+    ...(retained ?? []),
     ...(state.pending?.discardRecoverySnapshotIds ?? []),
     ...(discardRecoverySnapshotIds ?? []),
   ]);
+  const mergedExplicitExpected =
+    explicitExpected !== undefined ? explicitExpected : state.pending?.explicitExpected;
   state.pending = {
     draft,
-    explicitExpected,
+    explicitExpected: mergedExplicitExpected,
     ...(mergedDiscard.size > 0 ? { discardRecoverySnapshotIds: [...mergedDiscard] } : {}),
     saveRpc,
     onSettledCallbacks: nextCallbacks,
@@ -332,6 +719,7 @@ export function enqueueSerializedChatDraftSave(params: {
   const drain = () => {
     const curState = serializedWritesBySession.get(sessionUri);
     if (!curState || curState.inFlight || !curState.pending) return;
+    const epochAtStart = chatStoreEpoch;
     const job = curState.pending;
     curState.pending = null;
     curState.inFlight = true;
@@ -361,10 +749,39 @@ export function enqueueSerializedChatDraftSave(params: {
         }
       : null;
 
+    const retainDiscardIds = (ids?: string[]) => {
+      if (!ids || ids.length === 0) return;
+      let set = retainedChatDiscardIdsBySession.get(sessionUri);
+      if (!set) {
+        set = new Set();
+        setBoundedMapEntry(
+          retainedChatDiscardIdsBySession,
+          sessionUri,
+          set,
+          MAX_SESSION_STORE_ENTRIES,
+          isSessionEntryEvictable,
+          evictCoordinatedSessionUri,
+        );
+      }
+      for (const id of ids) set.add(id);
+    };
+
+    const cleanupIdleWriteState = () => {
+      if (!curState.inFlight && !curState.pending && serializedWritesBySession.get(sessionUri) === curState) {
+        serializedWritesBySession.delete(sessionUri);
+      }
+    };
+
     const handleFailure = (err: unknown) => {
+      if (epochAtStart !== chatStoreEpoch) return;
       curState.inFlight = false;
-      const droppedCallbacks = curState.pending?.onSettledCallbacks ?? [];
-      curState.pending = null;
+      retainDiscardIds(job.discardRecoverySnapshotIds);
+      const hasQueuedResolution = curState.pending?.explicitExpected !== undefined;
+      const droppedCallbacks = hasQueuedResolution ? [] : (curState.pending?.onSettledCallbacks ?? []);
+      if (!hasQueuedResolution) {
+        retainDiscardIds(curState.pending?.discardRecoverySnapshotIds);
+        curState.pending = null;
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       setMemoryDraftSaveWarning(sessionUri, {
         kind: "error",
@@ -375,21 +792,35 @@ export function enqueueSerializedChatDraftSave(params: {
         reason: "storage_error",
         error: errMsg,
       });
+      if (hasQueuedResolution && curState.pending) {
+        drain();
+      } else {
+        cleanupIdleWriteState();
+      }
     };
 
     const handleSuccess = (res: DraftSaveRpcOutcome<ChatDraft>) => {
+      if (epochAtStart !== chatStoreEpoch) return;
       curState.inFlight = false;
       if (res?.saved) {
+        if (job.discardRecoverySnapshotIds && job.discardRecoverySnapshotIds.length > 0) {
+          const retainedSet = retainedChatDiscardIdsBySession.get(sessionUri);
+          if (retainedSet) {
+            for (const id of job.discardRecoverySnapshotIds) retainedSet.delete(id);
+            if (retainedSet.size === 0) retainedChatDiscardIdsBySession.delete(sessionUri);
+          }
+        }
         const ackedRev = typeof res.currentRevision === "number" ? res.currentRevision : null;
         const ackedTs = res.currentUpdatedAt ?? meta.updatedAt;
         const advanced =
           ackedRev !== null
             ? recordServerAckDraftVersion(sessionUri, { revision: ackedRev, updatedAt: ackedTs })
             : recordServerAckDraftVersion(sessionUri, { revision: ack?.revision ?? null, updatedAt: ackedTs });
-        // Clear warning ONLY if no newer conflict/error superseded it and the ACK wasn't stale
+        // Clear warning if no newer conflict superseded it (always clear transient error banners on save)
         const currentWarn = memoryDraftWarningsBySession.get(sessionUri);
         if (
           !currentWarn ||
+          currentWarn.kind === "error" ||
           advanced ||
           (currentWarn.serverRevision !== undefined &&
             ackedRev !== null &&
@@ -400,14 +831,22 @@ export function enqueueSerializedChatDraftSave(params: {
         notifyCallbacks(job.onSettledCallbacks, res);
         if (curState.pending) {
           drain();
+        } else {
+          cleanupIdleWriteState();
         }
         return;
       }
 
-      // Server rejected (conflict / stale / storage_error): stop auto-draining pending writes,
-      // keep unsent text in memory, and persist a visible warning (survives unmount/reopen).
-      const droppedCallbacks = curState.pending?.onSettledCallbacks ?? [];
-      curState.pending = null;
+      // Server rejected (conflict / stale / storage_error): preserve any queued explicit
+      // user conflict resolution (`explicitExpected`) and retained discard IDs; stop
+      // auto-draining ordinary background writes and persist a visible warning.
+      retainDiscardIds(job.discardRecoverySnapshotIds);
+      const hasQueuedResolution = curState.pending?.explicitExpected !== undefined;
+      const droppedCallbacks = hasQueuedResolution ? [] : (curState.pending?.onSettledCallbacks ?? []);
+      if (!hasQueuedResolution) {
+        retainDiscardIds(curState.pending?.discardRecoverySnapshotIds);
+        curState.pending = null;
+      }
       const reason = res?.reason;
       const kind: "error" | "stale" | "conflict" =
         reason === "conflict" ? "conflict" : reason === "stale" ? "stale" : "error";
@@ -426,6 +865,11 @@ export function enqueueSerializedChatDraftSave(params: {
       });
       const failedOutcome: DraftSaveRpcOutcome<ChatDraft> = res ?? { saved: false, reason: "storage_error" };
       notifyCallbacks([...job.onSettledCallbacks, ...droppedCallbacks], failedOutcome);
+      if (hasQueuedResolution && curState.pending) {
+        drain();
+      } else {
+        cleanupIdleWriteState();
+      }
     };
 
     let rpcPromise: Promise<DraftSaveRpcOutcome<ChatDraft>>;
@@ -565,7 +1009,7 @@ function chatSnapshotPayloadEqual(a: ChatSnapshotPayloadLike, b: ChatSnapshotPay
   );
 }
 
-function composeSnapshotPayloadEqual(
+export function areComposeActiveFieldsEqual(
   a: Pick<PreservedComposeDraft, "title" | "prompt" | "cwd" | "workspaceless" | "model" | "thinking">,
   b: Pick<PreservedComposeDraft, "title" | "prompt" | "cwd" | "workspaceless" | "model" | "thinking">,
 ): boolean {
@@ -578,6 +1022,8 @@ function composeSnapshotPayloadEqual(
     (a.thinking ?? null) === (b.thinking ?? null)
   );
 }
+
+const composeSnapshotPayloadEqual = areComposeActiveFieldsEqual;
 
 export function cloneInputDrafts(
   inputDrafts: Record<string, Record<string, QuestionDraftState>> | undefined,
@@ -858,7 +1304,13 @@ export function getMemoryComposeSaveWarning(): ComposeDraftSaveWarning | null {
 
 export function setMemoryComposeSaveWarning(warning: ComposeDraftSaveWarning | null): void {
   memoryComposeSaveWarning = warning;
-  for (const fn of composeWarningListeners) fn(warning);
+  for (const fn of [...composeWarningListeners]) {
+    try {
+      fn(warning);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
 }
 
 export function subscribeMemoryComposeSaveWarning(
@@ -870,19 +1322,82 @@ export function subscribeMemoryComposeSaveWarning(
   };
 }
 
+export function cancelDebouncedComposeDraftSave(): void {
+  if (debouncedComposeSave) {
+    clearTimeout(debouncedComposeSave.timer);
+    debouncedComposeSave = null;
+  }
+}
+
+export function scheduleDebouncedComposeDraftSave(params: {
+  readLatestDraft: () => ComposeDraft | null;
+  saveRpc: NonNullable<typeof composeWriteState.pending>["saveRpc"];
+  delayMs?: number;
+}): void {
+  cancelDebouncedComposeDraftSave();
+  const epochAtSchedule = composeStoreEpoch;
+  const timer = setTimeout(() => {
+    const cur = debouncedComposeSave;
+    if (!cur || cur.timer !== timer) return;
+    debouncedComposeSave = null;
+    if (epochAtSchedule !== composeStoreEpoch) return;
+    const latest = cur.readLatestDraft();
+    enqueueSerializedComposeDraftSave({
+      draft: latest && isComposeDraftNonEmpty(latest) ? latest : null,
+      saveRpc: cur.saveRpc,
+    });
+  }, params.delayMs ?? 350);
+  debouncedComposeSave = {
+    timer,
+    readLatestDraft: params.readLatestDraft,
+    saveRpc: params.saveRpc,
+  };
+}
+
+export function flushDebouncedComposeDraftSave(): void {
+  const cur = debouncedComposeSave;
+  if (!cur) return;
+  clearTimeout(cur.timer);
+  debouncedComposeSave = null;
+  const latest = cur.readLatestDraft();
+  enqueueSerializedComposeDraftSave({
+    draft: latest && isComposeDraftNonEmpty(latest) ? latest : null,
+    saveRpc: cur.saveRpc,
+  });
+}
+
+export function getComposeDraftClearSeq(): number {
+  return composeDraftClearSeq;
+}
+
+export function recordComposeDraftClearSeq(): number {
+  nextDraftClearSeq += 1;
+  composeDraftClearSeq = nextDraftClearSeq;
+  return composeDraftClearSeq;
+}
+
 export function enqueueSerializedComposeDraftSave(params: {
   draft: ComposeDraft | null;
   explicitExpected?: { revision?: number | null; updatedAt?: string | null };
   discardRecoverySnapshotIds?: string[];
   saveRpc: NonNullable<typeof composeWriteState.pending>["saveRpc"];
 }): void {
+  cancelDebouncedComposeDraftSave();
+  if (!params.draft || !isComposeDraftActiveNonEmpty(params.draft)) {
+    recordComposeDraftClearSeq();
+  }
   const mergedDiscard = new Set<string>([
+    ...retainedComposeDiscardIds,
     ...(composeWriteState.pending?.discardRecoverySnapshotIds ?? []),
     ...(params.discardRecoverySnapshotIds ?? []),
   ]);
+  const mergedExplicitExpected =
+    params.explicitExpected !== undefined
+      ? params.explicitExpected
+      : composeWriteState.pending?.explicitExpected;
   composeWriteState.pending = {
     draft: params.draft,
-    explicitExpected: params.explicitExpected,
+    explicitExpected: mergedExplicitExpected,
     ...(mergedDiscard.size > 0 ? { discardRecoverySnapshotIds: [...mergedDiscard] } : {}),
     saveRpc: params.saveRpc,
   };
@@ -890,6 +1405,7 @@ export function enqueueSerializedComposeDraftSave(params: {
 
   const drain = () => {
     if (composeWriteState.inFlight || !composeWriteState.pending) return;
+    const epochAtStart = composeStoreEpoch;
     const job = composeWriteState.pending;
     composeWriteState.pending = null;
     composeWriteState.inFlight = true;
@@ -920,19 +1436,37 @@ export function enqueueSerializedComposeDraftSave(params: {
         }
       : null;
 
+    const retainDiscardIds = (ids?: string[]) => {
+      if (!ids) return;
+      for (const id of ids) retainedComposeDiscardIds.add(id);
+    };
+
     const handleFailure = (err: unknown) => {
+      if (epochAtStart !== composeStoreEpoch) return;
       composeWriteState.inFlight = false;
-      composeWriteState.pending = null;
+      retainDiscardIds(job.discardRecoverySnapshotIds);
+      const hasQueuedResolution = composeWriteState.pending?.explicitExpected !== undefined;
+      if (!hasQueuedResolution) {
+        retainDiscardIds(composeWriteState.pending?.discardRecoverySnapshotIds);
+        composeWriteState.pending = null;
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       setMemoryComposeSaveWarning({
         kind: "error",
         message: `新建草稿保存到磁盘失败（${errMsg}），内容仍保留在内存中，请点击重试保存。`,
       });
+      if (hasQueuedResolution && composeWriteState.pending) {
+        drain();
+      }
     };
 
     const handleSuccess = (res: DraftSaveRpcOutcome<ComposeDraft>) => {
+      if (epochAtStart !== composeStoreEpoch) return;
       composeWriteState.inFlight = false;
       if (res?.saved) {
+        if (job.discardRecoverySnapshotIds) {
+          for (const id of job.discardRecoverySnapshotIds) retainedComposeDiscardIds.delete(id);
+        }
         const ackedRev = typeof res.currentRevision === "number" ? res.currentRevision : null;
         const ackedTs = res.currentUpdatedAt ?? updatedAt;
         const advanced = recordComposeServerAckVersion({
@@ -941,6 +1475,7 @@ export function enqueueSerializedComposeDraftSave(params: {
         });
         if (
           !memoryComposeSaveWarning ||
+          memoryComposeSaveWarning.kind === "error" ||
           advanced ||
           (memoryComposeSaveWarning.serverRevision !== undefined &&
             ackedRev !== null &&
@@ -953,7 +1488,12 @@ export function enqueueSerializedComposeDraftSave(params: {
         }
         return;
       }
-      composeWriteState.pending = null;
+      retainDiscardIds(job.discardRecoverySnapshotIds);
+      const hasQueuedResolution = composeWriteState.pending?.explicitExpected !== undefined;
+      if (!hasQueuedResolution) {
+        retainDiscardIds(composeWriteState.pending?.discardRecoverySnapshotIds);
+        composeWriteState.pending = null;
+      }
       const reason = res?.reason;
       const kind: "error" | "stale" | "conflict" =
         reason === "conflict" ? "conflict" : reason === "stale" ? "stale" : "error";
@@ -967,6 +1507,9 @@ export function enqueueSerializedComposeDraftSave(params: {
         serverRevision: res?.currentRevision ?? null,
         serverUpdatedAt: res?.currentUpdatedAt ?? null,
       });
+      if (hasQueuedResolution && composeWriteState.pending) {
+        drain();
+      }
     };
 
     let rpcPromise: Promise<DraftSaveRpcOutcome<ComposeDraft>>;
@@ -995,13 +1538,54 @@ export function enqueueSerializedComposeDraftSave(params: {
   drain();
 }
 
+export function getComposeDraftEditEpoch(): number {
+  return composeDraftEditEpoch;
+}
+
+export function bumpComposeDraftEditEpoch(): number {
+  nextDraftEditEpoch += 1;
+  composeDraftEditEpoch = nextDraftEditEpoch;
+  return composeDraftEditEpoch;
+}
+
+export function subscribeComposeDraftExternalClear(
+  listener: (info: { clearedEpoch: number }) => void,
+): () => void {
+  composeDraftExternalClearListeners.add(listener);
+  return () => {
+    composeDraftExternalClearListeners.delete(listener);
+  };
+}
+
+export function notifyComposeDraftExternalClear(info: { clearedEpoch: number }): void {
+  for (const fn of [...composeDraftExternalClearListeners]) {
+    try {
+      fn(info);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
 export function clearComposeDraftStore(): void {
+  cancelDebouncedComposeDraftSave();
+  composeStoreEpoch += 1;
+  nextDraftEditEpoch += 1;
+  composeDraftEditEpoch = nextDraftEditEpoch;
+  composeDraftClearSeq = 0;
   composeServerAck = null;
   composeLocalSeq = 0;
   memoryComposeSaveWarning = null;
   composeWriteState.inFlight = false;
   composeWriteState.pending = null;
-  for (const fn of composeWarningListeners) fn(null);
+  retainedComposeDiscardIds.clear();
+  for (const fn of [...composeWarningListeners]) {
+    try {
+      fn(null);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function areChatDraftContentsEquivalent(a: ChatDraft, b: ChatDraft): boolean {
@@ -1089,14 +1673,28 @@ export function setMemoryChatDraft(sessionUri: string, draft: ChatDraft | null):
     if (typeof draft.revision === "number") {
       const curRev = draftRevisionBySession.get(sessionUri) ?? 0;
       if (draft.revision > curRev) {
-        draftRevisionBySession.set(sessionUri, draft.revision);
+        setBoundedMapEntry(
+          draftRevisionBySession,
+          sessionUri,
+          draft.revision,
+          MAX_SESSION_STORE_ENTRIES,
+          isSessionEntryEvictable,
+          evictCoordinatedSessionUri,
+        );
       }
     }
     const ts = Date.parse(draft.updatedAt || "");
     if (Number.isFinite(ts) && ts > lastMonotonicDraftMs) {
       lastMonotonicDraftMs = ts;
     }
-    memoryChatDrafts.set(sessionUri, draft);
+    setBoundedMapEntry(
+      memoryChatDrafts,
+      sessionUri,
+      draft,
+      MAX_SESSION_STORE_ENTRIES,
+      isSessionEntryEvictable,
+      evictCoordinatedSessionUri,
+    );
   }
 }
 
@@ -1105,10 +1703,20 @@ export function clearMemoryChatDraft(sessionUri: string): void {
 }
 
 export function clearAllMemoryChatDrafts(): void {
+  for (const entry of debouncedChatSavesBySession.values()) {
+    clearTimeout(entry.timer);
+  }
+  debouncedChatSavesBySession.clear();
+  chatStoreEpoch += 1;
   memoryChatDrafts.clear();
   draftRevisionBySession.clear();
   serverAckVersionBySession.clear();
   memoryDraftWarningsBySession.clear();
   serializedWritesBySession.clear();
+  retainedChatDiscardIdsBySession.clear();
+  chatPromptDraftEpochBySession.clear();
+  chatPreservedEditEpochsBySession.clear();
+  chatDraftClearSeqBySession.clear();
+  chatInputDraftClearSeqBySession.clear();
   lastMonotonicDraftMs = 0;
 }

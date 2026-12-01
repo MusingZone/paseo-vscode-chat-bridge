@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.1.0';
+export const CLIENT_VERSION = '0.2.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'claude-sonnet-4.5';
@@ -431,7 +431,7 @@ export class PipeWebSocket {
         if (!settled) {
           settled = true;
           sock.destroy();
-          reject(new BridgeError('Timed out connecting to VS Code agent host endpoint', { code: 'CONNECT_TIMEOUT' }));
+          reject(new BridgeError('Timed out connecting to VS Code agent host endpoint', { code: 'CONNECT_TIMEOUT', details: { phase: 'connect' } }));
         }
       }, timeoutMs);
       timer.unref?.();
@@ -448,11 +448,11 @@ export class PipeWebSocket {
         const msg = err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED'
           ? NO_RUNNING_HOST_MESSAGE
           : `Failed to connect to VS Code agent host (${err?.code || err?.message || 'socket error'})`;
-        fail(new BridgeError(msg, { code: err?.code || 'CONNECT_ERROR' }));
+        fail(new BridgeError(msg, { code: err?.code || 'CONNECT_ERROR', details: { phase: 'connect' } }));
       };
 
       const onCloseEarly = () => {
-        fail(new BridgeError('Connection closed before WebSocket handshake completed', { code: 'HANDSHAKE_CLOSED' }));
+        fail(new BridgeError('Connection closed before WebSocket handshake completed', { code: 'HANDSHAKE_CLOSED', details: { phase: 'connect' } }));
       };
 
       sock.once('error', onError);
@@ -707,7 +707,12 @@ export class AhpClient {
     ws.onClose = () => {
       for (const [, entry] of this.pending) {
         clearTimeout(entry.timer);
-        entry.reject(new BridgeError('Connection to VS Code agent host closed', { code: 'CONNECTION_CLOSED' }));
+        entry.reject(
+          new BridgeError('Connection to VS Code agent host closed', {
+            code: 'CONNECTION_CLOSED',
+            details: { method: entry.method },
+          })
+        );
       }
       this.pending.clear();
       for (const fn of this.closeListeners) {
@@ -759,16 +764,26 @@ export class AhpClient {
 
   request(method, params, { timeoutMs = 30000 } = {}) {
     if (this.closed) {
-      return Promise.reject(new BridgeError('Connection to VS Code agent host closed', { code: 'CONNECTION_CLOSED' }));
+      return Promise.reject(
+        new BridgeError('Connection to VS Code agent host closed', {
+          code: 'CONNECTION_CLOSED',
+          details: { method, dispatched: false },
+        })
+      );
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new BridgeError(`AHP request "${method}" timed out after ${timeoutMs}ms`, { code: 'RPC_TIMEOUT' }));
+        reject(
+          new BridgeError(`AHP request "${method}" timed out after ${timeoutMs}ms`, {
+            code: 'RPC_TIMEOUT',
+            details: { method, timeoutMs },
+          })
+        );
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, method });
       this.ws.sendText(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   }
@@ -790,7 +805,12 @@ export class AhpClient {
    */
   dispatchActionAndWait(channel, action, { timeoutMs = 10000 } = {}) {
     if (this.closed) {
-      return Promise.reject(new BridgeError('Connection to VS Code agent host closed', { code: 'CONNECTION_CLOSED' }));
+      return Promise.reject(
+        new BridgeError('Connection to VS Code agent host closed', {
+          code: 'CONNECTION_CLOSED',
+          details: { dispatched: false, actionType: action?.type },
+        })
+      );
     }
     return new Promise((resolve, reject) => {
       const clientSeq = this.clientSeq++;
@@ -801,13 +821,23 @@ export class AhpClient {
       };
       const timer = setTimeout(() => {
         cleanup();
-        reject(new BridgeError(`Timed out waiting for action acknowledgement (${action.type})`, { code: 'ACTION_TIMEOUT' }));
+        reject(
+          new BridgeError(`Timed out waiting for action acknowledgement (${action.type})`, {
+            code: 'ACTION_TIMEOUT',
+            details: { dispatched: true, actionType: action?.type },
+          })
+        );
       }, timeoutMs);
       timer.unref?.();
 
       const offClose = this.onClose(() => {
         cleanup();
-        reject(new BridgeError('Connection to VS Code agent host closed', { code: 'CONNECTION_CLOSED' }));
+        reject(
+          new BridgeError('Connection to VS Code agent host closed', {
+            code: 'CONNECTION_CLOSED',
+            details: { dispatched: true, actionType: action?.type },
+          })
+        );
       });
 
       const off = this.onNotification((msg) => {
@@ -816,7 +846,12 @@ export class AhpClient {
         if (env?.channel === channel && env?.origin?.clientId === this.clientId && env?.origin?.clientSeq === clientSeq) {
           cleanup();
           if (env.rejectionReason) {
-            reject(new BridgeError(`Action rejected by VS Code host: ${env.rejectionReason}`, { code: 'ACTION_REJECTED' }));
+            reject(
+              new BridgeError(`Action rejected by VS Code host: ${env.rejectionReason}`, {
+                code: 'ACTION_REJECTED',
+                details: { dispatched: true, rejected: true, actionType: action?.type },
+              })
+            );
           } else {
             resolve(env);
           }

@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AppState, BackHandler, Pressable, Text, View } from "react-native";
 import { getComposeDraftRpc, listSessionsRpc, type SessionSummary } from "../shared/contracts";
 import {
@@ -16,18 +16,27 @@ import {
   type SessionFilterMode,
 } from "../shared/formatters";
 import { ChatDetail } from "./chat-detail";
-import { ChatList } from "./chat-list";
+import {
+  isComposeDraftNonEmpty,
+  recordComposeServerAckVersion,
+} from "./chat-draft-store";
+import { ChatList, resetChatListCacheForTests } from "./chat-list";
+import { clearComposerPreferenceMemoryForTests } from "./composer-model-policy";
+import { clearReadingPositionMemoryForTests } from "./reading-position";
+import type { BackPressHandler } from "./dismiss-layer";
 import {
   hasMemoryComposeDraft,
   NewChatComposer,
   syncMemoryComposeDraft,
   type CreatedChatInfo,
 } from "./new-chat-modal";
+import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET } from "./styles";
 
 export interface VscodeChatsShellProps {
   theme: PluginTheme;
   compact: boolean;
+  bottomInset?: number | null;
   workspaceDirectory?: string | null;
   initialSessionUri?: string | null;
   /** Distinct navigation token (e.g. notificationId from `params.notif`) so repeated push taps
@@ -38,6 +47,17 @@ export interface VscodeChatsShellProps {
    *  persisted detail/composer state instead of restoring an unrelated old session. */
   forceListNavigation?: boolean;
   openComposeOnMount?: boolean;
+}
+
+function readHostBottomInset(layout: unknown): number | null {
+  if (!layout || typeof layout !== "object") return null;
+  const rec = layout as {
+    safeAreaInsets?: { bottom?: unknown };
+    insets?: { bottom?: unknown };
+    bottomInset?: unknown;
+  };
+  const raw = rec.safeAreaInsets?.bottom ?? rec.insets?.bottom ?? rec.bottomInset;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
 }
 
 export interface PluginNotificationOpenEventLike {
@@ -105,6 +125,9 @@ let persistedNavState: PersistedShellNavState = {
 
 export function resetShellNavigationStateForTests(): void {
   fallbackNotificationNavSeq = 0;
+  clearComposerPreferenceMemoryForTests();
+  clearReadingPositionMemoryForTests();
+  resetChatListCacheForTests();
   persistedNavState = {
     selectedSessionUri: null,
     selectedTitle: undefined,
@@ -139,6 +162,7 @@ function buildNeedsInputPromptKey(session: SessionSummary): string {
 export function VscodeChatsShell({
   theme,
   compact,
+  bottomInset = null,
   workspaceDirectory,
   initialSessionUri,
   initialNavigationKey = null,
@@ -159,12 +183,6 @@ export function VscodeChatsShell({
 
   const [selectedSessionUri, setSelectedSessionUri] = useState<string | null>(() => {
     if (shouldForceList) {
-      persistedNavState = {
-        ...persistedNavState,
-        selectedSessionUri: null,
-        selectedTitle: undefined,
-        newChatOpen: false,
-      };
       return null;
     }
     return safeInitialSessionUri || persistedNavState.selectedSessionUri;
@@ -196,22 +214,24 @@ export function VscodeChatsShell({
   const [foregroundInputPrompt, setForegroundInputPrompt] = useState<SessionSummary | null>(null);
   const [detailInputActive, setDetailInputActive] = useState(false);
   const dismissedInputKeysRef = useRef<Set<string>>(new Set());
-  const mountedRef = useRef(true);
-  const selectedSessionUriRef = useRef(selectedSessionUri);
-  selectedSessionUriRef.current = selectedSessionUri;
-  const newChatOpenRef = useRef(newChatOpen);
-  newChatOpenRef.current = newChatOpen;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+  const childBackHandlerRef = useRef<BackPressHandler | null>(null);
+  const registerChildBackHandler = useCallback((fn: BackPressHandler | null) => {
+    childBackHandlerRef.current = fn;
   }, []);
+  const requestGuard = useLatestRequestGuard(
+    `${selectedSessionUri ?? ""}\0${newChatOpen ? "1" : "0"}`,
+  );
+  const selectedSessionUriRef = useRef(selectedSessionUri);
+  const newChatOpenRef = useRef(newChatOpen);
 
   const fetchSessions = useRpc(listSessionsRpc);
   const fetchSessionsRef = useRef(fetchSessions);
-  fetchSessionsRef.current = fetchSessions;
+
+  useLayoutEffect(() => {
+    selectedSessionUriRef.current = selectedSessionUri;
+    newChatOpenRef.current = newChatOpen;
+    fetchSessionsRef.current = fetchSessions;
+  }, [selectedSessionUri, newChatOpen, fetchSessions]);
 
   // On mount (when returning to a previously opened chat) and on AppState foreground
   // resume, check whether another VS Code session currently needs user input so the
@@ -222,10 +242,12 @@ export function VscodeChatsShell({
   const checkForegroundNeedsInput = useCallback(async () => {
     const activeUri = selectedSessionUriRef.current;
     if (!activeUri || newChatOpenRef.current) return;
+    const token = requestGuard.begin("foregroundNeedsInput", { activeUri });
     const res = await fetchSessionsRef.current({ active: true }).catch(() => null);
-    if (!mountedRef.current || !res || !res.connected || !Array.isArray(res.sessions)) return;
+    if (!requestGuard.isLatest(token)) return;
+    if (!res || !res.connected || !Array.isArray(res.sessions)) return;
     const currentUri = selectedSessionUriRef.current;
-    if (!currentUri || newChatOpenRef.current) return;
+    if (!currentUri || currentUri !== token.snapshot.activeUri || newChatOpenRef.current) return;
 
     // Prune dismissed keys for sessions that are no longer waiting for input
     // across the active session list so old keys do not accumulate or stick.
@@ -248,7 +270,7 @@ export function VscodeChatsShell({
     const nextPrompt =
       candidates.find((s) => !dismissedInputKeysRef.current.has(buildNeedsInputPromptKey(s))) ?? null;
     setForegroundInputPrompt(nextPrompt);
-  }, []);
+  }, [requestGuard]);
 
   useEffect(() => {
     if (selectedSessionUri && !newChatOpen) {
@@ -263,6 +285,7 @@ export function VscodeChatsShell({
     if (typeof AppState?.addEventListener !== "function") return;
     let prev = AppState.currentState ?? "active";
     const sub = AppState.addEventListener("change", (next) => {
+      if (!requestGuard.isMounted()) return;
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed) {
@@ -274,7 +297,7 @@ export function VscodeChatsShell({
     return () => {
       sub?.remove?.();
     };
-  }, [checkForegroundNeedsInput]);
+  }, [checkForegroundNeedsInput, requestGuard]);
 
   // Sync in-plugin navigation mirror on every state change
   useEffect(() => {
@@ -288,10 +311,15 @@ export function VscodeChatsShell({
     };
   }, [selectedSessionUri, selectedTitle, newChatOpen, listQuery, listFilter, onlyWorkspaceFolder]);
 
-  // Intercept Android hardware back / system back gesture for in-plugin navigation
+  // Intercept Android hardware back / system back gesture for in-plugin navigation.
+  // Give the active child screen (NewChatComposer / ChatDetail) first priority so open
+  // popovers, pickers, drawers, or confirm banners dismiss before popping the route.
   useEffect(() => {
     if (typeof BackHandler?.addEventListener !== "function") return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (childBackHandlerRef.current?.()) {
+        return true;
+      }
       if (newChatOpen) {
         setNewChatOpen(false);
         return true;
@@ -315,10 +343,25 @@ export function VscodeChatsShell({
     staleTime: 10_000,
   });
 
+  // Hydrate initial compose draft presence at most once on cold mount when memory is empty.
+  // Once NewChatComposer opens (or initial query settles), never re-seed from stale React
+  // Query cache when closing the composer after submit or discard.
+  const initialDraftHydratedRef = useRef(false);
   useEffect(() => {
-    if (newChatOpen) return;
+    if (newChatOpen) {
+      initialDraftHydratedRef.current = true;
+      return;
+    }
+    if (initialDraftHydratedRef.current || initialDraftQuery.data === undefined) return;
+    initialDraftHydratedRef.current = true;
     const diskDraft = initialDraftQuery.data?.draft ?? null;
-    if (diskDraft && (diskDraft.title.trim() || diskDraft.prompt.trim())) {
+    if (diskDraft) {
+      recordComposeServerAckVersion({
+        revision: diskDraft.revision ?? null,
+        updatedAt: diskDraft.updatedAt ?? null,
+      });
+    }
+    if (!hasMemoryComposeDraft() && isComposeDraftNonEmpty(diskDraft)) {
       syncMemoryComposeDraft(diskDraft);
       setHasComposeDraft(true);
     }
@@ -510,7 +553,11 @@ export function VscodeChatsShell({
       foregroundInputPrompt.resource !== selectedSessionUri &&
       !newChatOpen &&
       !detailInputActive ? (
-        <View style={styles.fgInputBanner} testID="vsc-shell-needs-input-prompt">
+        <View
+          style={styles.fgInputBanner}
+          testID="vsc-shell-needs-input-prompt"
+          accessibilityRole="alert"
+        >
           <View style={styles.fgInputHeader}>
             <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
             <Text style={styles.fgInputTitle} numberOfLines={2}>
@@ -520,6 +567,7 @@ export function VscodeChatsShell({
           <View style={styles.fgInputActions}>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel={`立即切换处理 ${foregroundInputPrompt.title}`}
               testID="vsc-shell-switch-needs-input"
               style={styles.fgInputSwitchBtn}
               onPress={() => {
@@ -554,20 +602,24 @@ export function VscodeChatsShell({
           onOpenChange={setNewChatOpen}
           theme={theme}
           compact={compact}
+          bottomInset={bottomInset}
           preferredFolder={workspaceDirectory}
           onCreated={handleCreated}
           onDraftPresenceChange={setHasComposeDraft}
+          onRegisterBackHandler={registerChildBackHandler}
         />
       ) : compact ? (
         selectedSessionUri ? (
           <ChatDetail
             theme={theme}
             compact
+            bottomInset={bottomInset}
             sessionUri={selectedSessionUri}
             initialTitle={selectedTitle}
             onBack={() => setSelectedSessionUri(null)}
             onListRefreshNeeded={handleDetailListSync}
             onInputInteractionActiveChange={setDetailInputActive}
+            onRegisterBackHandler={registerChildBackHandler}
           />
         ) : (
           <ChatList
@@ -614,10 +666,12 @@ export function VscodeChatsShell({
               <ChatDetail
                 theme={theme}
                 compact={false}
+                bottomInset={bottomInset}
                 sessionUri={selectedSessionUri}
                 initialTitle={selectedTitle}
                 onListRefreshNeeded={handleDetailListSync}
                 onInputInteractionActiveChange={setDetailInputActive}
+                onRegisterBackHandler={registerChildBackHandler}
               />
             ) : (
               <View style={styles.emptyDetail} testID="vsc-detail-placeholder">
@@ -664,6 +718,7 @@ export function VscodeChatsScreen({ theme, layout, params }: PluginScreenProps) 
     <VscodeChatsShell
       theme={theme}
       compact={layout.compact}
+      bottomInset={readHostBottomInset(layout)}
       initialSessionUri={validSession}
       initialNavigationKey={navigationKey}
       forceListNavigation={explicitListNavigation}
@@ -678,6 +733,7 @@ export function VscodeChatsPanel({ theme, layout, workspaceId }: PluginWorkspace
     <VscodeChatsShell
       theme={theme}
       compact={layout.compact}
+      bottomInset={readHostBottomInset(layout)}
       workspaceDirectory={workspaceDir}
     />
   );

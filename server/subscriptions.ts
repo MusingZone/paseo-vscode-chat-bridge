@@ -44,6 +44,7 @@ import type {
   Turn,
 } from "../shared/contracts";
 import {
+  computePeerSessionHealthContext,
   computeSessionUsage,
   describeInputNeeded,
   isHostUnavailableError,
@@ -56,6 +57,7 @@ import {
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
+  countSameFolderActiveSessions,
   DEFAULT_CLIENT_TOOL_STALL_MS,
   DEFAULT_MAX_PUSH_ATTEMPTS,
   DEFAULT_PUSH_RETRY_COOLDOWN_MS,
@@ -63,9 +65,11 @@ import {
   evaluateDetailHealth,
   getCachedSessionHealthAgeMs,
   getExcludedAgyRunIdsFromClaims,
+  getObservedSameFolderActiveCount,
   notifyHealthTransitionWithDiagnostic,
   notifyInputNeededWithDiagnostic,
   scanRecentAgyRuns,
+  subscribeFailureAckChanges,
   type HealthNotifyDiagnostic,
   type HealthNotifySource,
 } from "./health-monitor";
@@ -108,13 +112,30 @@ function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null;
 }
 
-function asAhpActionEnvelope(params: unknown): AhpActionEnvelope | null {
+export interface LiveAhpActionEnvelope extends AhpActionEnvelope {
+  serverSeq?: number;
+  rejectionReason?: string;
+}
+
+function asAhpActionEnvelope(params: unknown): LiveAhpActionEnvelope | null {
   if (!isRecord(params)) return null;
   const action = params.action;
   if (!isRecord(action) || typeof action.type !== "string") return null;
+  const serverSeq =
+    typeof params.serverSeq === "number" && Number.isFinite(params.serverSeq)
+      ? params.serverSeq
+      : typeof params.seq === "number" && Number.isFinite(params.seq)
+        ? params.seq
+        : undefined;
+  const rejectionReason =
+    typeof params.rejectionReason === "string" && params.rejectionReason.trim()
+      ? params.rejectionReason.trim()
+      : undefined;
   return {
     channel: typeof params.channel === "string" ? params.channel : undefined,
-    seq: typeof params.seq === "number" ? params.seq : undefined,
+    seq: serverSeq,
+    serverSeq,
+    ...(rejectionReason ? { rejectionReason } : {}),
     action: { ...action, type: action.type },
   };
 }
@@ -192,38 +213,158 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.resource,
         s.title,
         s.status,
+        s.active ? "1" : "0",
+        s.folder,
+        s.workspaceless ? "1" : "0",
         s.modifiedAt ?? "",
         s.model ?? "",
         s.chatCount,
         s.health?.state ?? "",
         s.health?.label ?? "",
+        s.health?.failureKey ?? "",
+        s.health?.acknowledged ? "1" : "0",
         s.health?.agyRun?.runId ?? "",
         s.health?.agyRun?.alive ? "1" : "0",
         s.health?.agyRun?.status ?? "",
         s.health?.agyRun?.healthState ?? "",
+        s.health?.agyRun?.activeStage ?? "",
+        s.health?.agyRun?.steps ?? "",
+        s.health?.agyRun?.toolSteps ?? "",
       ].join("~"),
     )
     .join("|");
 }
 
+function normalizeNonAlertHealthDetail(detail: string | null | undefined): string {
+  if (!detail) return "";
+  // Strip only volatile elapsed-duration numbers (e.g. "已运行 45 秒" / "已持续运行 2 分钟")
+  // so routine heartbeat ticks don't spam snapshots while genuine tool/task/detail
+  // transitions always emit immediately.
+  return detail.replace(/已(?:持续)?运行\s*\d+\s*(?:秒|分钟?)/g, "已运行");
+}
+
 function healthFingerprint(detail: SessionDetail): string {
   const h = detail.health;
   if (!h) return "";
+  const isAlert =
+    h.state === "stalled" ||
+    h.state === "stalled_client_tool" ||
+    h.state === "interrupted";
   return [
     h.state,
     h.label,
-    h.detail ?? "",
+    isAlert ? (h.detail ?? "") : normalizeNonAlertHealthDetail(h.detail),
     h.reasonCode ?? "",
+    h.stuckToolName ?? "",
+    h.stuckClientId ?? "",
+    h.canRetry ? "1" : "0",
+    h.retryPrompt ?? "",
+    h.failureKey ?? "",
+    h.acknowledged ? "1" : "0",
     h.agyRun?.runId ?? "",
     h.agyRun?.alive ? "1" : "0",
     h.agyRun?.status ?? "",
     h.agyRun?.healthState ?? "",
-    h.agyRun?.updatedAt ?? "",
+    h.agyRun?.model ?? "",
+    h.agyRun?.matchConfidence ?? "",
+    h.agyRun?.activeStage ?? "",
+    h.agyRun?.activeChildRunId ?? "",
     h.agyRun?.steps ?? "",
     h.agyRun?.toolSteps ?? "",
-    h.agyRun?.warnings?.length ?? 0,
+    h.agyRun?.activeActivity ?? "",
+    h.agyRun?.changesSummary ?? "",
+    h.agyRun?.finishedReason ?? "",
+    (h.agyRun?.warnings ?? []).join("\u0001"),
+    h.agyRun?.errorMessage ?? "",
+    h.agyRun?.stallReason ?? "",
     h.agyRun?.lastLine ?? "",
   ].join("|");
+}
+
+const completedTurnFpCache = new WeakMap<Turn, string>();
+
+function turnFingerprint(t: Turn): string {
+  if (t.state !== "running") {
+    const cached = completedTurnFpCache.get(t);
+    if (cached !== undefined) return cached;
+  }
+  const fp = [
+    t.id,
+    t.turnNumber,
+    t.startedAt ?? "",
+    t.state,
+    t.model ?? "",
+    t.userText,
+    t.finalAssistantText,
+    t.assistantParts.join("\u0001"),
+    (t.reasoningParts ?? []).join("\u0001"),
+    (t.agyRunIds ?? []).join(","),
+    t.toolCalls
+      .map(
+        (tc) =>
+          `${tc.id}:${tc.name}:${tc.displayName}:${tc.status}:${tc.arg}:${tc.contributorKind ?? ""}:${tc.contributorClientId ?? ""}:${tc.errorMessage ?? ""}`,
+      )
+      .join("\u0002"),
+    t.inputRequests.join("\u0002"),
+    t.errors.join("\u0002"),
+    t.usage ? JSON.stringify(t.usage) : "",
+  ].join("\u0003");
+  if (t.state !== "running") {
+    completedTurnFpCache.set(t, fp);
+  }
+  return fp;
+}
+
+function detailSnapshotFingerprint(
+  detail: SessionDetail,
+  fallback: boolean,
+  versionWarning: string | null,
+): string {
+  const turnsFp = detail.turns.map(turnFingerprint).join("\u0004");
+  const chatsFp = detail.chats
+    .map(
+      (c) =>
+        `${c.resource}:${c.title}:${c.status}:${c.statusKey}:${c.modifiedAt ?? ""}:${c.isDefault ? "1" : "0"}:${c.interactivity ?? ""}:${c.originKind ?? ""}:${c.parentChat ?? ""}:${c.toolCallId ?? ""}`,
+    )
+    .join("\u0002");
+  const pendingFp = (detail.pendingMessages ?? [])
+    .map((p) => `${p.id}:${p.kind}:${p.model ?? ""}:${p.thinking ?? ""}:${p.text}`)
+    .join("\u0002");
+  const bgFp = (detail.backgroundWork ?? [])
+    .map(
+      (b) =>
+        `${b.id}:${b.kind}:${b.label ?? ""}:${b.command ?? ""}:${b.startedAt ?? ""}:${b.shellId ?? ""}:${b.attachment ?? ""}`,
+    )
+    .join("\u0002");
+  const clientsFp = (detail.activeClients ?? [])
+    .map((c) => `${c.clientId}:${c.toolsCount}`)
+    .join(",");
+  return [
+    detail.resource,
+    detail.defaultChat ?? "",
+    detail.chatUri ?? "",
+    detail.title,
+    detail.provider,
+    detail.status,
+    detail.statusKey,
+    detail.model ?? "",
+    detail.folder,
+    detail.workspaceless ? "1" : "0",
+    detail.totalTurns,
+    detail.turnOffset,
+    detail.source,
+    detail.activity ?? "",
+    fallback ? "1" : "0",
+    versionWarning ?? "",
+    chatsFp,
+    JSON.stringify(detail.inputNeeded),
+    pendingFp,
+    bgFp,
+    clientsFp,
+    detail.sessionUsage ? JSON.stringify(detail.sessionUsage) : "",
+    healthFingerprint(detail),
+    turnsFp,
+  ].join("\u0005");
 }
 
 // ─── Pure live AHP action reducer for SessionDetail (structural sharing!) ────
@@ -234,10 +375,10 @@ export interface ReducerOutcome {
   needsResync: boolean;
 }
 
-function cloneTurn(t: Turn): Turn {
+function cloneTurn(t: Turn, cloneToolCalls = true): Turn {
   return {
     ...t,
-    toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+    toolCalls: cloneToolCalls ? t.toolCalls.map((tc) => ({ ...tc })) : t.toolCalls,
     assistantParts: [...t.assistantParts],
     reasoningParts: t.reasoningParts ? [...t.reasoningParts] : undefined,
     agyRunIds: t.agyRunIds ? [...t.agyRunIds] : undefined,
@@ -292,24 +433,29 @@ function appendTurnAgyRunIds(turn: Turn, raw: unknown, explicitLaunchOnly = fals
  * mutated turn so earlier completed turns preserve exact object references
  * (preventing unnecessary React.memo / Markdown re-renders while streaming).
  */
-function cloneMutableRunningTurn(detail: SessionDetail, turnId: string | undefined): Turn {
+function cloneMutableRunningTurn(
+  detail: SessionDetail,
+  turnId: string | undefined,
+  opts?: { cloneToolCalls?: boolean },
+): Turn {
+  const cloneToolCalls = opts?.cloneToolCalls ?? true;
   const turns = detail.turns.slice();
-  const lastIdx = turns.length - 1;
-  const last = lastIdx >= 0 ? turns[lastIdx] : undefined;
-  if (last && (last.state === "running" || (turnId && last.id === turnId))) {
-    const cloned = cloneTurn(last);
-    turns[lastIdx] = cloned;
-    detail.turns = turns;
-    return cloned;
-  }
   if (turnId) {
     const foundIdx = turns.findIndex((t) => t.id === turnId);
     if (foundIdx >= 0) {
-      const cloned = cloneTurn(turns[foundIdx]);
+      const cloned = cloneTurn(turns[foundIdx], cloneToolCalls);
       turns[foundIdx] = cloned;
       detail.turns = turns;
       return cloned;
     }
+  }
+  const lastIdx = turns.length - 1;
+  const last = lastIdx >= 0 ? turns[lastIdx] : undefined;
+  if (last && last.state === "running") {
+    const cloned = cloneTurn(last, cloneToolCalls);
+    turns[lastIdx] = cloned;
+    detail.turns = turns;
+    return cloned;
   }
   const nextTurnNumber = Math.max(detail.totalTurns, detail.turnOffset + turns.length) + 1;
   detail.totalTurns = nextTurnNumber;
@@ -331,6 +477,16 @@ function cloneMutableRunningTurn(detail: SessionDetail, turnId: string | undefin
   turns.push(created);
   detail.turns = turns;
   return created;
+}
+
+function clearLastTurnInputRequests(detail: SessionDetail): void {
+  if (detail.turns.length === 0) return;
+  const lastIdx = detail.turns.length - 1;
+  const last = detail.turns[lastIdx];
+  if (!last || last.inputRequests.length === 0) return;
+  const turns = detail.turns.slice();
+  turns[lastIdx] = { ...last, inputRequests: [] };
+  detail.turns = turns;
 }
 
 function setDetailStatus(detail: SessionDetail, bits: number): void {
@@ -428,7 +584,7 @@ function findOrCreateToolCall(turn: Turn, toolCallId: string, fallbackName: stri
  */
 export function applyAhpActionToDetail(
   current: SessionDetail,
-  envelope: AhpActionEnvelope,
+  envelope: LiveAhpActionEnvelope,
 ): { detail: SessionDetail; outcome: ReducerOutcome } {
   const action = envelope.action;
   if (!action || typeof action.type !== "string") {
@@ -440,6 +596,13 @@ export function applyAhpActionToDetail(
   const isChatChannel = Boolean(current.chatUri && channel === current.chatUri);
   if (!isSessionChannel && !isChatChannel) {
     return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+  }
+
+  // VS Code broadcasts rejected client actions with `rejectionReason` as normal
+  // `action` notifications. Never apply a rejected action to local state; request
+  // an authoritative resync instead so counts/queues never drift from the host.
+  if (envelope.rejectionReason) {
+    return { detail: current, outcome: { changed: false, immediate: false, needsResync: true } };
   }
 
   const next: SessionDetail = {
@@ -456,7 +619,7 @@ export function applyAhpActionToDetail(
     switch (action.type) {
       case ActionType.SessionTitleChanged: {
         const title = typeof action.title === "string" ? action.title.trim() : "";
-        if (title) {
+        if (title && title !== current.title) {
           next.title = title;
           next.modifiedAt = nowIso;
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
@@ -464,13 +627,131 @@ export function applyAhpActionToDetail(
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
       }
       case ActionType.SessionActivityChanged: {
-        next.activity = typeof action.activity === "string" && action.activity.trim() ? action.activity.trim() : null;
+        const nextActivity =
+          typeof action.activity === "string" && action.activity.trim() ? action.activity.trim() : null;
+        if (nextActivity === current.activity) {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        next.activity = nextActivity;
         return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
       }
+      case ActionType.SessionActiveClientSet: {
+        // Support nested `{ client: { clientId, tools|toolsCount } }`, flat
+        // `{ clientId, tools|toolsCount }`, full `{ activeClients: [...] }`, and
+        // fail open with `needsResync: true` if the payload shape cannot be parsed
+        // with certainty so server state never drifts from AHP.
+        const clientRec = isRecord(action.client) ? action.client : null;
+        const cid =
+          typeof clientRec?.clientId === "string" && clientRec.clientId.trim()
+            ? clientRec.clientId.trim()
+            : typeof action.clientId === "string" && action.clientId.trim()
+              ? action.clientId.trim()
+              : "";
+        if (!cid && Array.isArray(action.activeClients)) {
+          const mappedClients = action.activeClients
+            .map((entry) => {
+              const rec = isRecord(entry) ? entry : null;
+              const id = typeof rec?.clientId === "string" ? rec.clientId.trim() : "";
+              const count = Array.isArray(rec?.tools)
+                ? rec.tools.length
+                : typeof rec?.toolsCount === "number" && Number.isFinite(rec.toolsCount)
+                  ? rec.toolsCount
+                  : 0;
+              return id ? { clientId: id, toolsCount: count } : null;
+            })
+            .filter((entry): entry is { clientId: string; toolsCount: number } => Boolean(entry));
+          const prevClients = current.activeClients ?? [];
+          const sameList =
+            prevClients.length === mappedClients.length &&
+            prevClients.every(
+              (p, idx) =>
+                p.clientId === mappedClients[idx].clientId &&
+                p.toolsCount === mappedClients[idx].toolsCount,
+            );
+          if (sameList) {
+            return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+          }
+          next.activeClients = mappedClients;
+          return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
+        }
+        if (!cid) {
+          return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+        }
+        const rawTools = Array.isArray(clientRec?.tools)
+          ? clientRec.tools
+          : Array.isArray(action.tools)
+            ? action.tools
+            : null;
+        const rawToolsCount =
+          typeof clientRec?.toolsCount === "number" && Number.isFinite(clientRec.toolsCount)
+            ? clientRec.toolsCount
+            : typeof action.toolsCount === "number" && Number.isFinite(action.toolsCount)
+              ? action.toolsCount
+              : rawTools
+                ? rawTools.length
+                : null;
+        const prevClients = Array.isArray(current.activeClients) ? current.activeClients : [];
+        const existingIdx = prevClients.findIndex((c) => c.clientId === cid);
+        const nextToolsCount =
+          rawToolsCount !== null
+            ? rawToolsCount
+            : existingIdx >= 0
+              ? prevClients[existingIdx].toolsCount
+              : 0;
+        if (
+          existingIdx >= 0 &&
+          prevClients[existingIdx].toolsCount === nextToolsCount &&
+          rawToolsCount !== null
+        ) {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        const updatedClients = [...prevClients];
+        const nextEntry = { clientId: cid, toolsCount: nextToolsCount };
+        if (existingIdx >= 0) {
+          updatedClients[existingIdx] = nextEntry;
+        } else {
+          updatedClients.push(nextEntry);
+        }
+        next.activeClients = updatedClients;
+        return {
+          detail: next,
+          outcome: { changed: true, immediate: true, needsResync: rawToolsCount === null },
+        };
+      }
       case ActionType.SessionActiveClientRemoved: {
-        const cid = typeof action.clientId === "string" ? action.clientId : "";
-        if (cid && Array.isArray(current.activeClients)) {
+        const cid =
+          typeof action.clientId === "string" && action.clientId.trim()
+            ? action.clientId.trim()
+            : isRecord(action.client) &&
+                typeof action.client.clientId === "string" &&
+                action.client.clientId.trim()
+              ? action.client.clientId.trim()
+              : "";
+        if (!cid || !Array.isArray(current.activeClients)) {
+          // Cannot verify local client membership -> fail open to authoritative resync.
+          return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+        }
+        const existed = current.activeClients.some((c) => c.clientId === cid);
+        if (existed) {
           next.activeClients = current.activeClients.filter((c) => c.clientId !== cid);
+          return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+        }
+        const matchesStuckClient = current.health?.stuckClientId === cid;
+        const matchesActiveClientTool = current.turns.some(
+          (t) =>
+            t.state === "running" &&
+            t.toolCalls.some(
+              (tc) =>
+                tc.contributorClientId === cid &&
+                (tc.status === "running" ||
+                  tc.status === "streaming" ||
+                  tc.status === "in-progress" ||
+                  tc.status === "executing"),
+            ),
+        );
+        if (matchesStuckClient || matchesActiveClientTool || current.statusKey === "running") {
+          // Even if an earlier attach raced with subscription setup, NEVER swallow a
+          // client removal while running or holding a stuck/active client tool.
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
         }
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
@@ -479,9 +760,18 @@ export function applyAhpActionToDetail(
         const req = asInputNeededRecord(action.request);
         if (req && req.kind !== "toolClientExecution") {
           const item = describeInputNeeded(req, next.chatUri);
-          next.inputNeeded = [...current.inputNeeded];
-          upsertInputNeeded(next.inputNeeded, item);
-          setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InputNeeded);
+          const nextInputNeeded = [...current.inputNeeded];
+          upsertInputNeeded(nextInputNeeded, item);
+          const nextStatusBits = preservedStatusFlags(next.status) | SessionStatus.InputNeeded;
+          if (
+            nextStatusBits === current.status &&
+            nextInputNeeded.length === current.inputNeeded.length &&
+            JSON.stringify(nextInputNeeded) === JSON.stringify(current.inputNeeded)
+          ) {
+            return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+          }
+          next.inputNeeded = nextInputNeeded;
+          setDetailStatus(next, nextStatusBits);
           next.modifiedAt = nowIso;
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
         }
@@ -493,10 +783,7 @@ export function applyAhpActionToDetail(
           ? current.inputNeeded.filter((x) => x.id !== removedId)
           : [];
         if (next.inputNeeded.length === 0) {
-          if (next.turns.length > 0) {
-            const last = cloneMutableRunningTurn(next, undefined);
-            last.inputRequests = [];
-          }
+          clearLastTurnInputRequests(next);
           if (next.statusKey === "input") {
             setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress);
           }
@@ -509,8 +796,24 @@ export function applyAhpActionToDetail(
         const sum = asChatSummary(action.summary);
         if (sum) {
           const mapped = mapChatSummary(sum, next.defaultChat ?? null);
+          const idx = current.chats.findIndex((c) => c.resource === mapped.resource);
+          if (idx >= 0) {
+            const prevChat = current.chats[idx];
+            if (
+              prevChat.title === mapped.title &&
+              prevChat.status === mapped.status &&
+              prevChat.statusKey === mapped.statusKey &&
+              prevChat.modifiedAt === mapped.modifiedAt &&
+              Boolean(prevChat.isDefault) === Boolean(mapped.isDefault) &&
+              (prevChat.interactivity ?? null) === (mapped.interactivity ?? null) &&
+              (prevChat.originKind ?? null) === (mapped.originKind ?? null) &&
+              (prevChat.parentChat ?? null) === (mapped.parentChat ?? null) &&
+              (prevChat.toolCallId ?? null) === (mapped.toolCallId ?? null)
+            ) {
+              return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+            }
+          }
           next.chats = [...current.chats];
-          const idx = next.chats.findIndex((c) => c.resource === mapped.resource);
           if (idx >= 0) next.chats[idx] = mapped;
           else next.chats.push(mapped);
           next.modifiedAt = nowIso;
@@ -518,8 +821,33 @@ export function applyAhpActionToDetail(
         }
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
       }
+      case ActionType.SessionChatRemoved: {
+        const removedUri =
+          typeof action.chat === "string"
+            ? action.chat
+            : typeof action.resource === "string"
+              ? action.resource
+              : typeof action.chatUri === "string"
+                ? action.chatUri
+                : "";
+        if (!removedUri) {
+          return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+        }
+        if (!current.chats.some((c) => c.resource === removedUri)) {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        next.chats = current.chats.filter((c) => c.resource !== removedUri);
+        next.modifiedAt = nowIso;
+        return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+      }
+      case ActionType.SessionReady: {
+        return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
+      }
       default:
-        if (action.type.startsWith("session/backgroundWork")) {
+        if (
+          action.type.startsWith("session/backgroundWork") ||
+          action.type.startsWith("session/activeClient")
+        ) {
           next.modifiedAt = nowIso;
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
         }
@@ -531,8 +859,13 @@ export function applyAhpActionToDetail(
   const turnId = typeof action.turnId === "string" ? action.turnId : undefined;
   switch (action.type) {
     case ActionType.ChatPendingMessageSet: {
-      const id = typeof action.id === "string" ? action.id : "";
-      const kind = action.kind === "steering" || action.kind === "queued" ? action.kind : null;
+      const id = typeof action.id === "string" ? action.id.trim() : "";
+      const kind: "steering" | "queued" | null =
+        action.kind === "steering"
+          ? "steering"
+          : action.kind === "queued" || action.kind === undefined
+            ? "queued"
+            : null;
       const msg = isRecord(action.message) ? action.message : null;
       if (!id || !kind || !msg) {
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
@@ -546,15 +879,32 @@ export function applyAhpActionToDetail(
         model: typeof modelObj?.id === "string" ? modelObj.id : null,
         thinking: typeof cfgObj?.thinkingLevel === "string" ? cfgObj.thinkingLevel : null,
       };
-      const list = (current.pendingMessages || []).filter((x) => x.id !== id || x.kind === kind);
-      if (kind === "steering") {
-        const idx = list.findIndex((x) => x.kind === "steering");
-        if (idx >= 0) list[idx] = item;
-        else list.unshift(item);
+      // Deduplicate existing entries strictly by stable `id` (never by text),
+      // matching VS Code AHP 1.2's ID-keyed upsert across both steering & queued items.
+      const list: PendingMessage[] = [];
+      const seenIds = new Set<string>();
+      for (const existing of current.pendingMessages || []) {
+        if (!existing.id || seenIds.has(existing.id)) continue;
+        seenIds.add(existing.id);
+        list.push(existing);
+      }
+      const existingIdx = list.findIndex((x) => x.id === id);
+      if (existingIdx >= 0) {
+        const prevItem = list[existingIdx];
+        if (
+          prevItem.kind === item.kind &&
+          prevItem.text === item.text &&
+          (prevItem.model ?? null) === (item.model ?? null) &&
+          (prevItem.thinking ?? null) === (item.thinking ?? null) &&
+          list.length === (current.pendingMessages || []).length
+        ) {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        list[existingIdx] = item;
+      } else if (kind === "steering") {
+        list.unshift(item);
       } else {
-        const idx = list.findIndex((x) => x.id === id);
-        if (idx >= 0) list[idx] = item;
-        else list.push(item);
+        list.push(item);
       }
       next.pendingMessages = list;
       next.modifiedAt = nowIso;
@@ -562,13 +912,21 @@ export function applyAhpActionToDetail(
     }
 
     case ActionType.ChatPendingMessageRemoved: {
-      const id = typeof action.id === "string" ? action.id : "";
+      const id = typeof action.id === "string" ? action.id.trim() : "";
       const kind = action.kind === "steering" || action.kind === "queued" ? action.kind : null;
-      const list = (current.pendingMessages || []).filter((x) => {
-        if (id && x.id === id) return false;
-        if (!id && kind && x.kind === kind) return false;
+      const prevList = current.pendingMessages || [];
+      const list = prevList.filter((x) => {
+        if (id) {
+          // Match VS Code AHP 1.2 reducer: remove only when id matches AND kind matches (if supplied).
+          if (x.id === id && (!kind || x.kind === kind)) return false;
+          return true;
+        }
+        if (kind && x.kind === kind) return false;
         return true;
       });
+      if (list.length === prevList.length) {
+        return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
       next.pendingMessages = list;
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
@@ -628,7 +986,7 @@ export function applyAhpActionToDetail(
         ];
       }
       next.activity = "正在思考…";
-      setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.InProgress);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress);
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
     }
@@ -638,7 +996,7 @@ export function applyAhpActionToDetail(
       if (!content) {
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
       }
-      const turn = cloneMutableRunningTurn(next, turnId);
+      const turn = cloneMutableRunningTurn(next, turnId, { cloneToolCalls: false });
       if (turn.assistantParts.length === 0) {
         turn.assistantParts.push(content);
       } else {
@@ -646,7 +1004,7 @@ export function applyAhpActionToDetail(
       }
       recomputeAssistantFinal(turn);
       if (next.statusKey !== "running" && next.statusKey !== "input") {
-        setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.InProgress);
+        setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress);
       }
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: false, needsResync: false } };
@@ -659,7 +1017,7 @@ export function applyAhpActionToDetail(
       if (!content) {
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
       }
-      const turn = cloneMutableRunningTurn(next, turnId);
+      const turn = cloneMutableRunningTurn(next, turnId, { cloneToolCalls: false });
       const rp = turn.reasoningParts || [];
       if (rp.length === 0) {
         rp.push(content);
@@ -710,13 +1068,23 @@ export function applyAhpActionToDetail(
     }
 
     case ActionType.ChatToolCallDelta: {
-      const turn = cloneMutableRunningTurn(next, turnId);
       const id = typeof action.toolCallId === "string" ? action.toolCallId : "";
-      if (id) {
-        const tc = turn.toolCalls.find((x) => x.id === id);
-        if (tc) {
-          tc.status = "streaming";
-        }
+      if (!id) {
+        return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
+      const targetTurn =
+        (turnId ? current.turns.find((t) => t.id === turnId) : undefined) ??
+        (current.turns.length > 0 && current.turns[current.turns.length - 1].state === "running"
+          ? current.turns[current.turns.length - 1]
+          : undefined);
+      const existingTc = targetTurn?.toolCalls.find((x) => x.id === id);
+      if (!existingTc || existingTc.status === "streaming") {
+        return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
+      const turn = cloneMutableRunningTurn(next, turnId);
+      const tc = turn.toolCalls.find((x) => x.id === id);
+      if (tc) {
+        tc.status = "streaming";
       }
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: false, needsResync: false } };
@@ -905,7 +1273,7 @@ export function applyAhpActionToDetail(
         );
         next.inputNeeded = [...current.inputNeeded];
         upsertInputNeeded(next.inputNeeded, item);
-        setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.InputNeeded);
+        setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InputNeeded);
         next.activity = item.label;
       } else if (tc) {
         tc.status = result?.success === false ? "error" : "completed";
@@ -973,7 +1341,7 @@ export function applyAhpActionToDetail(
       if (!turn.inputRequests.includes(item.label)) turn.inputRequests.push(item.label);
       next.inputNeeded = [...current.inputNeeded];
       upsertInputNeeded(next.inputNeeded, item);
-      setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.InputNeeded);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InputNeeded);
       next.activity = item.label;
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
@@ -985,11 +1353,8 @@ export function applyAhpActionToDetail(
         ? current.inputNeeded.filter((x) => !(x.kind === "chatInput" && x.requestId === reqId))
         : current.inputNeeded.filter((x) => x.kind !== "chatInput");
       if (next.inputNeeded.length === 0) {
-        if (next.turns.length > 0) {
-          const last = cloneMutableRunningTurn(next, undefined);
-          last.inputRequests = [];
-        }
-        setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.InProgress);
+        clearLastTurnInputRequests(next);
+        setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress);
         next.activity = null;
       }
       next.modifiedAt = nowIso;
@@ -997,7 +1362,12 @@ export function applyAhpActionToDetail(
     }
 
     case ActionType.ChatActivityChanged: {
-      next.activity = typeof action.activity === "string" && action.activity.trim() ? action.activity.trim() : null;
+      const nextActivity =
+        typeof action.activity === "string" && action.activity.trim() ? action.activity.trim() : null;
+      if (nextActivity === current.activity) {
+        return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
+      next.activity = nextActivity;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
     }
 
@@ -1007,8 +1377,11 @@ export function applyAhpActionToDetail(
       recomputeAssistantFinal(turn);
       next.inputNeeded = [];
       next.activity = null;
-      setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.Idle);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Idle);
       next.modifiedAt = nowIso;
+      if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
+        next.sessionModifiedAt = nowIso;
+      }
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
     }
 
@@ -1018,8 +1391,11 @@ export function applyAhpActionToDetail(
       recomputeAssistantFinal(turn);
       next.inputNeeded = [];
       next.activity = null;
-      setDetailStatus(next, (next.status & SessionStatus.IsRead) | SessionStatus.Idle);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Idle);
       next.modifiedAt = nowIso;
+      if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
+        next.sessionModifiedAt = nowIso;
+      }
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
     }
 
@@ -1034,6 +1410,9 @@ export function applyAhpActionToDetail(
       next.activity = null;
       setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Error);
       next.modifiedAt = nowIso;
+      if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
+        next.sessionModifiedAt = nowIso;
+      }
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
     }
 
@@ -1103,125 +1482,138 @@ async function enrichRunningSessionsHealthOnClient(
   if (candidates.length === 0) return reconcileListWeakAgyMatches(sessions, agyRuns, nowMs);
   const enriched = [...sessions];
 
-  for (const { idx, session, chatUri } of candidates) {
-    if (client.closed) break;
-    try {
-      const chatSub = await client.subscribe(chatUri, { view: { turns: 1 } });
+  const probedSnapshots = await Promise.all(
+    candidates.map(async (cand) => {
+      if (client.closed) return { cand, chatState: null };
       try {
-        const chatState = chatSub?.snapshot?.state as
-          | {
-              modifiedAt?: string;
-              turns?: Array<Record<string, unknown>>;
-              activeTurn?: Record<string, unknown>;
-              backgroundWork?: unknown[];
-            }
-          | undefined;
-        if (!chatState) continue;
-        const backgroundWork = extractBackgroundWork(chatState as Record<string, unknown>);
-        const turns: Turn[] = [];
-        const rawTurns = Array.isArray(chatState.turns) ? chatState.turns : [];
-        if (chatState.activeTurn) {
-          const norm = normalizeAhpTurn(chatState.activeTurn, { active: true });
-          turns.push({
-            id: norm.id,
-            turnNumber: 1,
-            startedAt: norm.startedAt ?? null,
-            userText: norm.userText || "",
-            model: norm.model ?? null,
-            usage: norm.usage ?? null,
-            toolCalls: (norm.toolCalls || []).map((tc) => ({
-              id: tc.id || "",
-              name: tc.name || "tool",
-              displayName: tc.displayName || tc.name || "tool",
-              arg: tc.arg || "",
-              status: tc.status || "completed",
-              contributorKind: tc.contributorKind ?? null,
-              contributorClientId: tc.contributorClientId ?? null,
-              errorMessage: tc.errorMessage ?? null,
-            })),
-            assistantParts: norm.assistantParts || [],
-            reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
-            agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
-            finalAssistantText: norm.finalAssistantText || "",
-            inputRequests: norm.inputRequests || [],
-            errors: norm.errors || [],
-            state: norm.state || "running",
-          });
-        } else if (rawTurns.length > 0) {
-          const norm = normalizeAhpTurn(rawTurns[rawTurns.length - 1], { active: false });
-          turns.push({
-            id: norm.id,
-            turnNumber: 1,
-            startedAt: norm.startedAt ?? null,
-            userText: norm.userText || "",
-            model: norm.model ?? null,
-            usage: norm.usage ?? null,
-            toolCalls: (norm.toolCalls || []).map((tc) => ({
-              id: tc.id || "",
-              name: tc.name || "tool",
-              displayName: tc.displayName || tc.name || "tool",
-              arg: tc.arg || "",
-              status: tc.status || "completed",
-              contributorKind: tc.contributorKind ?? null,
-              contributorClientId: tc.contributorClientId ?? null,
-              errorMessage: tc.errorMessage ?? null,
-            })),
-            assistantParts: norm.assistantParts || [],
-            reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
-            agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
-            finalAssistantText: norm.finalAssistantText || "",
-            inputRequests: norm.inputRequests || [],
-            errors: norm.errors || [],
-            state: norm.state || "complete",
-          });
-        }
-        const probeDetail: SessionDetail = {
-          resource: session.resource,
-          defaultChat: session.defaultChat,
-          chatUri,
-          title: session.title,
-          provider: session.provider,
-          status: session.status,
-          statusKey: session.statusKey,
-          statusLabel: session.statusLabel,
-          folder: session.folder,
-          folderName: session.folderName,
-          workspaceless: session.workspaceless,
-          model: session.model,
-          modifiedAt: chatState.modifiedAt ?? session.modifiedAt,
-          createdAt: session.createdAt,
-          chats: session.chats,
-          inputNeeded: [],
-          backgroundWork: backgroundWork.length > 0 ? backgroundWork : undefined,
-          turns,
-          totalTurns: turns.length,
-          turnOffset: 0,
-          source: "ahp",
-          activity: null,
-        };
-        const claims = collectListExactAgyClaims(enriched, agyRuns, nowMs);
-        const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, session.resource);
-        const h = evaluateDetailHealth(probeDetail, {
-          nowMs,
-          agyRuns,
-          excludedAgyRunIds,
-          allowDirectDiskLookup: true,
-          ...(typeof opts?.stallThresholdMs === "number" ? { stallThresholdMs: opts.stallThresholdMs } : {}),
-          ...(typeof opts?.clientToolStallMs === "number" ? { clientToolStallMs: opts.clientToolStallMs } : {}),
-        });
-        enriched[idx] = {
-          ...session,
-          health: h.state === "healthy" && !h.agyRun ? null : h,
-        };
-      } finally {
+        const chatSub = await client.subscribe(cand.chatUri, { view: { turns: 1 } });
         try {
-          client.unsubscribe(chatUri);
-        } catch {
-          // ignore unsubscribe failure on transient probe
+          const chatState = chatSub?.snapshot?.state as
+            | {
+                modifiedAt?: string;
+                turns?: Array<Record<string, unknown>>;
+                activeTurn?: Record<string, unknown>;
+                backgroundWork?: unknown[];
+              }
+            | undefined;
+          return { cand, chatState: chatState ?? null };
+        } finally {
+          try {
+            client.unsubscribe(cand.chatUri);
+          } catch {
+            // ignore unsubscribe failure on transient probe
+          }
         }
+      } catch {
+        return { cand, chatState: null };
       }
+    }),
+  );
+
+  for (const { cand: { idx, session, chatUri }, chatState } of probedSnapshots) {
+    if (!chatState) continue;
+    try {
+      const backgroundWork = extractBackgroundWork(chatState as Record<string, unknown>);
+      const turns: Turn[] = [];
+      const rawTurns = Array.isArray(chatState.turns) ? chatState.turns : [];
+      if (chatState.activeTurn) {
+        const norm = normalizeAhpTurn(chatState.activeTurn, { active: true });
+        turns.push({
+          id: norm.id,
+          turnNumber: 1,
+          startedAt: norm.startedAt ?? null,
+          userText: norm.userText || "",
+          model: norm.model ?? null,
+          usage: norm.usage ?? null,
+          toolCalls: (norm.toolCalls || []).map((tc) => ({
+            id: tc.id || "",
+            name: tc.name || "tool",
+            displayName: tc.displayName || tc.name || "tool",
+            arg: tc.arg || "",
+            status: tc.status || "completed",
+            contributorKind: tc.contributorKind ?? null,
+            contributorClientId: tc.contributorClientId ?? null,
+            errorMessage: tc.errorMessage ?? null,
+          })),
+          assistantParts: norm.assistantParts || [],
+          reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
+          agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
+          finalAssistantText: norm.finalAssistantText || "",
+          inputRequests: norm.inputRequests || [],
+          errors: norm.errors || [],
+          state: norm.state || "running",
+        });
+      } else if (rawTurns.length > 0) {
+        const norm = normalizeAhpTurn(rawTurns[rawTurns.length - 1], { active: false });
+        turns.push({
+          id: norm.id,
+          turnNumber: 1,
+          startedAt: norm.startedAt ?? null,
+          userText: norm.userText || "",
+          model: norm.model ?? null,
+          usage: norm.usage ?? null,
+          toolCalls: (norm.toolCalls || []).map((tc) => ({
+            id: tc.id || "",
+            name: tc.name || "tool",
+            displayName: tc.displayName || tc.name || "tool",
+            arg: tc.arg || "",
+            status: tc.status || "completed",
+            contributorKind: tc.contributorKind ?? null,
+            contributorClientId: tc.contributorClientId ?? null,
+            errorMessage: tc.errorMessage ?? null,
+          })),
+          assistantParts: norm.assistantParts || [],
+          reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
+          agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
+          finalAssistantText: norm.finalAssistantText || "",
+          inputRequests: norm.inputRequests || [],
+          errors: norm.errors || [],
+          state: norm.state || "complete",
+        });
+      }
+      const probeDetail: SessionDetail = {
+        resource: session.resource,
+        defaultChat: session.defaultChat,
+        chatUri,
+        title: session.title,
+        provider: session.provider,
+        status: session.status,
+        statusKey: session.statusKey,
+        statusLabel: session.statusLabel,
+        folder: session.folder,
+        folderName: session.folderName,
+        workspaceless: session.workspaceless,
+        model: session.model,
+        modifiedAt: chatState.modifiedAt ?? session.modifiedAt,
+        sessionModifiedAt: session.modifiedAt,
+        createdAt: session.createdAt,
+        chats: session.chats,
+        inputNeeded: [],
+        backgroundWork: backgroundWork.length > 0 ? backgroundWork : undefined,
+        turns,
+        totalTurns: turns.length,
+        turnOffset: 0,
+        source: "ahp",
+        activity: null,
+      };
+      const claims = collectListExactAgyClaims(enriched, agyRuns, nowMs);
+      const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, session.resource);
+      const sameFolderActiveSessionCount = countSameFolderActiveSessions(enriched, session);
+      const h = evaluateDetailHealth(probeDetail, {
+        nowMs,
+        agyRuns,
+        excludedAgyRunIds,
+        sameFolderActiveSessionCount,
+        allowDirectDiskLookup: true,
+        ...(typeof opts?.stallThresholdMs === "number" ? { stallThresholdMs: opts.stallThresholdMs } : {}),
+        ...(typeof opts?.clientToolStallMs === "number" ? { clientToolStallMs: opts.clientToolStallMs } : {}),
+      });
+      enriched[idx] = {
+        ...session,
+        health: h.state === "healthy" && !h.agyRun ? null : h,
+      };
     } catch {
-      // Best-effort probe: keep summary-level health if subscribing to a single chat fails
+      // Best-effort probe: keep summary-level health if evaluation fails
     }
   }
   return reconcileListWeakAgyMatches(enriched, agyRuns, nowMs);
@@ -1401,6 +1793,7 @@ export async function handleSessionsWatch(
           const finish = (reason: string | null) => {
             if (settled) return;
             settled = true;
+            offAck();
             offNotif();
             offClose();
             signal.removeEventListener("abort", onAbort);
@@ -1419,6 +1812,14 @@ export async function handleSessionsWatch(
               });
             }, LIST_DEBOUNCE_MS);
           };
+          const offAck = subscribeFailureAckChanges(() => {
+            if (attemptClosed || signal.aborted) return;
+            void pushFreshList(false).catch((err) => {
+              if (!attemptClosed && !signal.aborted) {
+                finish(safeErrorMessage(err));
+              }
+            });
+          });
           const offNotif = client.onNotification((msg) => {
             if (msg.method.startsWith("root/") || msg.method === "action") {
               scheduleRefresh();
@@ -1485,7 +1886,15 @@ async function buildDetailSnapshotOnClient(
   sessionUri: string,
   requestedChatUri: string | null | undefined,
   maxTurns: number,
-): Promise<{ detail: SessionDetail; subscribedChatUri: string | null }> {
+  evalHealthOpts?: { nowMs?: number; stallThresholdMs?: number; clientToolStallMs?: number },
+): Promise<{
+  detail: SessionDetail;
+  subscribedChatUri: string | null;
+  chatSnapshotServerSeq: number | null;
+  sessionSnapshotServerSeq: number | null;
+  sameFolderActiveSessionCount: number;
+  excludedAgyRunIds: Set<string>;
+}> {
   const sessions = await client.listSessions();
   const summary = sessions.find((s) => s.resource === sessionUri);
   if (!summary) {
@@ -1493,6 +1902,11 @@ async function buildDetailSnapshotOnClient(
   }
 
   const sessSub = await client.subscribe(summary.resource);
+  const sessSubSnap = sessSub?.snapshot as { serverSeq?: unknown; state?: unknown } | undefined;
+  const sessionSnapshotServerSeq =
+    typeof sessSubSnap?.serverSeq === "number" && Number.isFinite(sessSubSnap.serverSeq)
+      ? sessSubSnap.serverSeq
+      : null;
   const sessState = (sessSub?.snapshot?.state || {}) as {
     title?: string;
     status?: number;
@@ -1508,7 +1922,7 @@ async function buildDetailSnapshotOnClient(
   const defaultChat = sessState.defaultChat || summary.defaultChat || chats[0]?.resource || null;
   const targetChat =
     (requestedChatUri && chats.some((c) => c.resource === requestedChatUri) ? requestedChatUri : null) ||
-    requestedChatUri ||
+    (chats.length === 0 ? requestedChatUri : null) ||
     defaultChat;
 
   const activeClients = Array.isArray(sessState.activeClients)
@@ -1533,6 +1947,7 @@ async function buildDetailSnapshotOnClient(
     workspaceless: Boolean(summary._meta?.workspaceless),
     model: summary._meta?.["vscode.promptCache"]?.modelId || null,
     modifiedAt: summary.modifiedAt,
+    sessionModifiedAt: summary.modifiedAt ?? null,
     createdAt: summary.createdAt,
     chats,
     activeClients,
@@ -1546,8 +1961,14 @@ async function buildDetailSnapshotOnClient(
     source: "ahp",
   });
 
+  let chatSnapshotServerSeq: number | null = null;
   if (targetChat) {
     const chatSub = await client.subscribe(targetChat, { view: { turns: maxTurns } });
+    const chatSubSnap = chatSub?.snapshot as { serverSeq?: unknown; state?: unknown } | undefined;
+    chatSnapshotServerSeq =
+      typeof chatSubSnap?.serverSeq === "number" && Number.isFinite(chatSubSnap.serverSeq)
+        ? chatSubSnap.serverSeq
+        : null;
     const chatState = chatSub?.snapshot?.state as {
       modifiedAt?: string;
       turns?: Array<Record<string, unknown>>;
@@ -1694,8 +2115,36 @@ async function buildDetailSnapshotOnClient(
     }
   }
 
-  detail = { ...detail, health: evaluateDetailHealth(detail) };
-  return { detail, subscribedChatUri: targetChat };
+  const snapNowMs = evalHealthOpts?.nowMs ?? Date.now();
+  const peerCtx = computePeerSessionHealthContext(
+    sessions.map((s, i) => serializeSessionSummary(s, i)),
+    {
+      resource: detail.resource,
+      folder: detail.folder,
+      workspaceless: detail.workspaceless,
+    },
+    snapNowMs,
+    evalHealthOpts,
+  );
+  detail = {
+    ...detail,
+    health: evaluateDetailHealth(detail, {
+      ...evalHealthOpts,
+      nowMs: snapNowMs,
+      agyRuns: peerCtx.agyRuns,
+      allowDirectDiskLookup: true,
+      excludedAgyRunIds: peerCtx.excludedAgyRunIds,
+      sameFolderActiveSessionCount: peerCtx.sameFolderActiveSessionCount,
+    }),
+  };
+  return {
+    detail,
+    subscribedChatUri: targetChat,
+    chatSnapshotServerSeq,
+    sessionSnapshotServerSeq,
+    sameFolderActiveSessionCount: peerCtx.sameFolderActiveSessionCount,
+    excludedAgyRunIds: peerCtx.excludedAgyRunIds,
+  };
 }
 
 export async function handleChatWatch(
@@ -1716,6 +2165,7 @@ export async function handleChatWatch(
 
   let consecutiveFailures = 0;
   let hasEmittedInitialSnapshot = false;
+  let activeInputNotifySig = "";
   const nowFn = options?.now ?? (() => Date.now());
   const setWatchTimer = options?.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearWatchTimer = options?.clearTimer ?? ((h: ReturnType<typeof setTimeout>) => clearTimeout(h));
@@ -1791,12 +2241,30 @@ export async function handleChatWatch(
           endpointOptions,
         });
         if (!signal.aborted) {
+          const fbNowMs = nowFn();
+          const fbPeerCtx = computePeerSessionHealthContext(
+            res.sessions,
+            {
+              resource: res.detail.resource,
+              folder: res.detail.folder,
+              workspaceless: res.detail.workspaceless,
+            },
+            fbNowMs,
+            healthEvalOpts,
+          );
           await push({
             type: "snapshot",
-            detail: mapSessionDetail(res.detail),
+            detail: mapSessionDetail(res.detail, null, {
+              ...healthEvalOpts,
+              nowMs: fbNowMs,
+              agyRuns: fbPeerCtx.agyRuns,
+              allowDirectDiskLookup: true,
+              excludedAgyRunIds: fbPeerCtx.excludedAgyRunIds,
+              sameFolderActiveSessionCount: fbPeerCtx.sameFolderActiveSessionCount,
+            }),
             fallback: true,
             versionWarning: res.versionWarning,
-            updatedAt: new Date().toISOString(),
+            updatedAt: new Date(fbNowMs).toISOString(),
           });
         }
         await waitForAbort(signal);
@@ -1813,7 +2281,7 @@ export async function handleChatWatch(
       let attemptClosed = false;
       let closedEarly = false;
       let liveMutationSeq = 0;
-      let activeInputNotifySig = "";
+      let resyncRetriesInBurst = 0;
 
       const clearInputRetryTimer = () => {
         if (inputRetryTimer !== null) {
@@ -1848,9 +2316,9 @@ export async function handleChatWatch(
       activeCleanup = closeAttempt;
 
       let disconnectReason: string | null = null;
-      const bufferedEnvelopes: AhpActionEnvelope[] = [];
+      const bufferedEnvelopes: LiveAhpActionEnvelope[] = [];
       let liveReady = false;
-      let handleLiveEnvelope: ((env: AhpActionEnvelope) => void) | null = null;
+      let handleLiveEnvelope: ((env: LiveAhpActionEnvelope) => void) | null = null;
 
       const offEarlyClose = client.onClose(() => {
         closedEarly = true;
@@ -1867,7 +2335,13 @@ export async function handleChatWatch(
       });
 
       try {
-        const initial = await buildDetailSnapshotOnClient(client, input.sessionUri, input.chatUri, input.maxTurns);
+        const initial = await buildDetailSnapshotOnClient(
+          client,
+          input.sessionUri,
+          input.chatUri,
+          input.maxTurns,
+          { ...healthEvalOpts, nowMs: nowFn() },
+        );
         if (signal.aborted) {
           closeAttempt();
           return;
@@ -1876,27 +2350,68 @@ export async function handleChatWatch(
         consecutiveFailures = 0;
         let liveDetail = initial.detail;
         subscribedChatUri = initial.subscribedChatUri;
+        let liveSameFolderActiveCount = initial.sameFolderActiveSessionCount;
+        let liveExcludedAgyRunIds = initial.excludedAgyRunIds;
+        let livePeerContextAtMs = nowFn();
 
-        // Replay any action notifications that arrived while building the initial snapshot
+        const resolveEffectiveSameFolderCount = (atMs: number): number => {
+          const observed = getObservedSameFolderActiveCount(
+            liveDetail.folder,
+            liveDetail.workspaceless,
+            livePeerContextAtMs,
+            atMs,
+          );
+          return observed ?? liveSameFolderActiveCount;
+        };
+
+        // Replay any action notifications that arrived while building the initial snapshot,
+        // skipping envelopes already incorporated in the snapshot's serverSeq so text deltas
+        // cannot be duplicated on connect.
+        let bufferedNeedsResync = false;
         for (const env of bufferedEnvelopes.splice(0, bufferedEnvelopes.length)) {
+          if (typeof env.serverSeq === "number") {
+            if (
+              env.channel === liveDetail.chatUri &&
+              initial.chatSnapshotServerSeq !== null &&
+              env.serverSeq <= initial.chatSnapshotServerSeq
+            ) {
+              continue;
+            }
+            if (
+              env.channel === liveDetail.resource &&
+              initial.sessionSnapshotServerSeq !== null &&
+              env.serverSeq <= initial.sessionSnapshotServerSeq
+            ) {
+              continue;
+            }
+          }
           const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
           if (outcome.changed) {
             liveDetail = nextDetail;
           }
+          if (outcome.needsResync) {
+            bufferedNeedsResync = true;
+          }
         }
+
+        let lastPushedSnapshotFp: string | null = null;
 
         const refreshHealthTickBinding = () => {
           const needsTick =
-            liveDetail.statusKey === "running" ||
-            liveDetail.health?.state === "delegated_running" ||
-            liveDetail.health?.state === "background_waiting";
+            liveDetail.statusKey !== "input" &&
+            (liveDetail.statusKey === "running" ||
+              liveDetail.health?.state === "delegated_running" ||
+              liveDetail.health?.state === "background_waiting");
           if (needsTick && !healthTickTimer && !attemptClosed && !signal.aborted) {
             healthTickTimer = setInterval(() => {
               if (attemptClosed || signal.aborted) return;
+              const tickNowMs = nowFn();
               const prevFp = healthFingerprint(liveDetail);
               const nextHealth = evaluateDetailHealth(liveDetail, {
                 ...healthEvalOpts,
-                nowMs: nowFn(),
+                nowMs: tickNowMs,
+                excludedAgyRunIds: liveExcludedAgyRunIds,
+                sameFolderActiveSessionCount: resolveEffectiveSameFolderCount(tickNowMs),
               });
               const candidate = { ...liveDetail, health: nextHealth };
               if (healthFingerprint(candidate) !== prevFp) {
@@ -1990,13 +2505,16 @@ export async function handleChatWatch(
           });
         };
 
-        const emitSnapshot = (reevalHealth = true) => {
+        const emitSnapshot = (reevalHealth = true, force = false, suppressNotify = false) => {
           if (attemptClosed || signal.aborted) return;
           const notifySource: HealthNotifySource = hasEmittedInitialSnapshot ? "live_transition" : "live_initial";
           if (reevalHealth) {
+            const evalNowMs = nowFn();
             const nextHealth = evaluateDetailHealth(liveDetail, {
               ...healthEvalOpts,
-              nowMs: nowFn(),
+              nowMs: evalNowMs,
+              excludedAgyRunIds: liveExcludedAgyRunIds,
+              sameFolderActiveSessionCount: resolveEffectiveSameFolderCount(evalNowMs),
             });
             liveDetail = { ...liveDetail, health: nextHealth };
             // Cancel watchdog when the chat is no longer running (unless still waiting on attached background work)
@@ -2006,9 +2524,10 @@ export async function handleChatWatch(
               cancelTurnWatchdog(liveDetail.resource);
             }
             if (
-              nextHealth.state === "stalled" ||
-              nextHealth.state === "stalled_client_tool" ||
-              nextHealth.state === "interrupted"
+              !suppressNotify &&
+              (nextHealth.state === "stalled" ||
+                nextHealth.state === "stalled_client_tool" ||
+                nextHealth.state === "interrupted")
             ) {
               void notifyHealthTransitionWithDiagnostic(liveDetail, nextHealth, {
                 source: notifySource,
@@ -2035,6 +2554,11 @@ export async function handleChatWatch(
           }
           hasEmittedInitialSnapshot = true;
           refreshHealthTickBinding();
+          const snapFp = detailSnapshotFingerprint(liveDetail, false, null);
+          if (!force && lastPushedSnapshotFp !== null && snapFp === lastPushedSnapshotFp) {
+            return;
+          }
+          lastPushedSnapshotFp = snapFp;
           void push({
             type: "snapshot",
             detail: liveDetail,
@@ -2054,8 +2578,11 @@ export async function handleChatWatch(
           }, DELTA_THROTTLE_MS);
         };
 
-        const scheduleAuthoritativeResync = () => {
+        const scheduleAuthoritativeResync = (fromRetry = false) => {
           if (attemptClosed || signal.aborted || !resyncNeeded) return;
+          if (!fromRetry) {
+            resyncRetriesInBurst = 0;
+          }
           if (resyncTimer) {
             clearTimeout(resyncTimer);
             resyncTimer = null;
@@ -2066,15 +2593,26 @@ export async function handleChatWatch(
             const startedSeq = liveMutationSeq;
             resyncNeeded = false;
             const prevChatUri = subscribedChatUri;
-            void buildDetailSnapshotOnClient(client, input.sessionUri, liveDetail.chatUri, input.maxTurns)
+            void buildDetailSnapshotOnClient(
+              client,
+              input.sessionUri,
+              liveDetail.chatUri,
+              input.maxTurns,
+              { ...healthEvalOpts, nowMs: nowFn() },
+            )
               .then((fresh) => {
                 if (attemptClosed || signal.aborted) return;
                 if (liveMutationSeq !== startedSeq) {
-                  if (resyncNeeded) {
-                    scheduleAuthoritativeResync();
+                  // A live mutation raced with the resync fetch; retry once settled
+                  // (bounded per burst) instead of silently dropping reconciliation.
+                  if (resyncNeeded || resyncRetriesInBurst < 3) {
+                    resyncNeeded = true;
+                    resyncRetriesInBurst += 1;
+                    scheduleAuthoritativeResync(true);
                   }
                   return;
                 }
+                resyncRetriesInBurst = 0;
                 const keepActivity =
                   fresh.detail.statusKey === "running" || fresh.detail.statusKey === "input"
                     ? (fresh.detail.activity ?? liveDetail.activity)
@@ -2084,18 +2622,27 @@ export async function handleChatWatch(
                 }
                 liveDetail = { ...fresh.detail, activity: keepActivity };
                 subscribedChatUri = fresh.subscribedChatUri;
-                emitSnapshot(false);
+                liveSameFolderActiveCount = fresh.sameFolderActiveSessionCount;
+                liveExcludedAgyRunIds = fresh.excludedAgyRunIds;
+                livePeerContextAtMs = nowFn();
+                emitSnapshot(true);
               })
               .catch(() => {
                 // Keep existing live state if resync races with close
               });
-          }, 180);
+          }, fromRetry ? 240 : 180);
           resyncTimer.unref?.();
         };
 
-        handleLiveEnvelope = (env: AhpActionEnvelope) => {
+        handleLiveEnvelope = (env: LiveAhpActionEnvelope) => {
           const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
-          if (!outcome.changed) return;
+          if (!outcome.changed) {
+            if (outcome.needsResync) {
+              resyncNeeded = true;
+              scheduleAuthoritativeResync();
+            }
+            return;
+          }
           liveMutationSeq += 1;
           liveDetail = nextDetail;
           if (outcome.immediate) {
@@ -2116,7 +2663,11 @@ export async function handleChatWatch(
         };
         liveReady = true;
 
-        emitSnapshot(true);
+        emitSnapshot(true, true);
+        if (bufferedNeedsResync) {
+          resyncNeeded = true;
+          scheduleAuthoritativeResync();
+        }
 
         disconnectReason = await new Promise<string | null>((resolve) => {
           if (attemptClosed || signal.aborted) {
@@ -2131,11 +2682,17 @@ export async function handleChatWatch(
           const finish = (reason: string | null) => {
             if (settled) return;
             settled = true;
+            offAck();
             offClose();
             signal.removeEventListener("abort", onAbort);
             resolve(reason);
           };
           const onAbort = () => finish(null);
+          const offAck = subscribeFailureAckChanges((ev) => {
+            if (attemptClosed || signal.aborted) return;
+            if (ev.sessionUri !== liveDetail.resource) return;
+            emitSnapshot(true, false, true);
+          });
           const offClose = client.onClose(() => {
             finish(signal.aborted ? null : "与 VS Code Agent Host 的连接已断开");
           });

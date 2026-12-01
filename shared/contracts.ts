@@ -30,12 +30,23 @@ export const AgyRunHealthStateSchema = z.enum([
 ]);
 export type AgyRunHealthState = z.infer<typeof AgyRunHealthStateSchema>;
 
+export const AgyConversationStateSchema = z.enum([
+  "initializing",
+  "ready",
+  "not_found",
+  "missing",
+  "not_applicable",
+]);
+export type AgyConversationState = z.infer<typeof AgyConversationStateSchema>;
+
 export const AgyRunStatusSchema = z.object({
   runId: z.string(),
   alive: z.boolean(),
   status: z.string(),
   model: z.string().nullable(),
   requestedModel: z.string().nullable().optional(),
+  conversationId: z.string().nullable().optional(),
+  conversationState: AgyConversationStateSchema.optional(),
   cwd: z.string().nullable(),
   originCwd: z.string().nullable().optional(),
   startedAt: z.string().nullable(),
@@ -55,6 +66,11 @@ export const AgyRunStatusSchema = z.object({
   stallReason: z.string().nullable().optional(),
   matchConfidence: z.enum(["exact", "weak"]).optional(),
   matchReason: z.string().nullable().optional(),
+  parentRunId: z.string().nullable().optional(),
+  isChildStage: z.boolean().optional(),
+  stage: z.string().nullable().optional(),
+  activeStage: z.string().nullable().optional(),
+  activeChildRunId: z.string().nullable().optional(),
 });
 export type AgyRunStatus = z.infer<typeof AgyRunStatusSchema>;
 
@@ -74,6 +90,8 @@ export const AgyRunProgressSchema = z.object({
   healthState: AgyRunHealthStateSchema,
   model: z.string().nullable(),
   requestedModel: z.string().nullable().optional(),
+  conversationId: z.string().nullable().optional(),
+  conversationState: AgyConversationStateSchema.optional(),
   startedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
   lastActivityAt: z.string().nullable(),
@@ -87,6 +105,11 @@ export const AgyRunProgressSchema = z.object({
   warnings: z.array(z.string()),
   errorMessage: z.string().nullable(),
   stallReason: z.string().nullable().optional(),
+  parentRunId: z.string().nullable().optional(),
+  isChildStage: z.boolean().optional(),
+  stage: z.string().nullable().optional(),
+  activeStage: z.string().nullable().optional(),
+  activeChildRunId: z.string().nullable().optional(),
   entries: z.array(AgyProgressEntrySchema),
 });
 export type AgyRunProgress = z.infer<typeof AgyRunProgressSchema>;
@@ -124,6 +147,8 @@ export const SessionHealthSchema = z.object({
   stuckClientId: z.string().nullable().optional(),
   canRetry: z.boolean().optional(),
   retryPrompt: z.string().nullable().optional(),
+  failureKey: z.string().nullable().optional(),
+  acknowledged: z.boolean().optional(),
   agyRun: AgyRunStatusSchema.nullable().optional(),
 });
 export type SessionHealth = z.infer<typeof SessionHealthSchema>;
@@ -314,6 +339,7 @@ export const SessionDetailSchema = z.object({
   workspaceless: z.boolean(),
   model: z.string().nullable(),
   modifiedAt: z.string().nullable(),
+  sessionModifiedAt: z.string().nullable().optional(),
   createdAt: z.string().nullable(),
   chats: z.array(ChatSummarySchema),
   activeClients: z.array(ActiveClientSchema).optional(),
@@ -469,18 +495,40 @@ export const listSessionsRpc = defineRpc({
   }),
 });
 
+export const SendReceiptSchema = z.object({
+  status: z.enum(["accepted", "in_flight", "uncertain", "not_found"]),
+  requestId: z.string().optional(),
+  sessionUri: z.string().optional(),
+  chatUri: z.string().nullable().optional(),
+  mode: z.enum(["turn", "steering", "queued"]).optional(),
+  turnId: z.string().optional(),
+  pendingId: z.string().nullable().optional(),
+  replacedPending: z
+    .object({
+      id: z.string(),
+      kind: z.enum(["steering", "queued"]),
+      removed: z.boolean(),
+      status: z.enum(["removed", "already_consumed", "content_mismatch", "remove_failed"]).optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+export type SendReceipt = z.infer<typeof SendReceiptSchema>;
+
 export const getSessionDetailRpc = defineRpc({
   name: "vsc.session.detail",
   input: z.object({
     sessionUri: z.string().min(1),
     chatUri: z.string().nullable().optional(),
     turns: z.number().int().min(1).max(50).optional(),
+    checkSendRequestId: z.string().min(1).max(160).optional(),
   }),
   output: z.object({
     detail: SessionDetailSchema,
     fallback: z.boolean(),
     versionWarning: z.string().nullable(),
     updatedAt: z.string(),
+    sendReceipt: SendReceiptSchema.optional(),
   }),
 });
 
@@ -497,6 +545,42 @@ export const getAgyRunProgressRpc = defineRpc({
   }),
 });
 
+export const ReadingPositionSchema = z.object({
+  mode: z.enum(["bottom", "offset"]),
+  offsetY: z.number().nonnegative(),
+  contentHeight: z.number().nonnegative(),
+  layoutHeight: z.number().nonnegative(),
+  headerCollapsed: z.boolean().optional(),
+  maxTurns: z.number().int().positive().max(50).optional(),
+  outputSig: z.string().max(256).optional(),
+  updatedAt: z.string(),
+});
+export type ReadingPosition = z.infer<typeof ReadingPositionSchema>;
+
+export const ComposerSelectionPreferenceSchema = z.object({
+  model: z.string().min(1).max(256),
+  thinking: z.string().max(64).nullable(),
+  updatedAt: z.string(),
+});
+export type ComposerSelectionPreference = z.infer<typeof ComposerSelectionPreferenceSchema>;
+
+export const AcknowledgedFailureSchema = z.object({
+  failureKey: z.string().min(1).max(256),
+  summaryModifiedAt: z.string().nullable().optional(),
+  chatModifiedAt: z.string().nullable().optional(),
+  acknowledgedAt: z.string(),
+});
+export type AcknowledgedFailure = z.infer<typeof AcknowledgedFailureSchema>;
+
+export const UiStateSchema = z.object({
+  version: z.literal(1),
+  lastComposerSelection: ComposerSelectionPreferenceSchema.nullable(),
+  thinkingByModel: z.record(z.string(), z.string().nullable()),
+  readingPositions: z.record(z.string(), ReadingPositionSchema),
+  acknowledgedFailures: z.record(z.string(), AcknowledgedFailureSchema).optional(),
+});
+export type UiState = z.infer<typeof UiStateSchema>;
+
 export const getComposeOptionsRpc = defineRpc({
   name: "vsc.compose.options",
   input: z.object({
@@ -507,8 +591,11 @@ export const getComposeOptionsRpc = defineRpc({
     hostError: z.string().nullable(),
     provider: z.string(),
     defaultModel: z.string().nullable(),
+    defaultModelConfigured: z.boolean().optional(),
     defaultThinking: z.string().nullable(),
     blockedModels: z.array(z.string()).optional(),
+    lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
+    thinkingByModel: z.record(z.string(), z.string().nullable()).optional(),
     models: z.array(ModelOptionSchema),
     folders: z.array(FolderOptionSchema),
   }),
@@ -550,6 +637,15 @@ export const sendFollowUpRpc = defineRpc({
     model: z.string().optional(),
     thinking: z.string().nullable().optional(),
     mode: z.enum(["send", "steer", "queue"]).optional(),
+    clientTurnId: z.string().min(1).max(80).optional(),
+    clientPendingId: z.string().min(1).max(80).optional(),
+    replacePending: z
+      .object({
+        id: z.string().min(1),
+        kind: z.enum(["steering", "queued"]),
+        expectedTextHash: z.string().min(1),
+      })
+      .optional(),
   }),
   output: z.object({
     resource: z.string(),
@@ -561,6 +657,16 @@ export const sendFollowUpRpc = defineRpc({
     model: z.string(),
     thinking: z.string().nullable(),
     deduplicated: z.boolean(),
+    reconciled: z.boolean().optional(),
+    replacedPending: z
+      .object({
+        id: z.string(),
+        kind: z.enum(["steering", "queued"]),
+        removed: z.boolean(),
+        status: z.enum(["removed", "already_consumed", "content_mismatch", "remove_failed"]),
+        message: z.string().optional(),
+      })
+      .optional(),
   }),
 });
 
@@ -750,6 +856,49 @@ export const saveChatDraftRpc = defineRpc({
   }),
 });
 
+export const getUiStateRpc = defineRpc({
+  name: "vsc.ui-state.get",
+  input: z.object({
+    sessionKey: z.string().min(1).max(512).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    state: UiStateSchema,
+    readingPosition: ReadingPositionSchema.nullable().optional(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const saveUiStateRpc = defineRpc({
+  name: "vsc.ui-state.save",
+  input: z.object({
+    lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
+    thinkingForModel: z
+      .object({
+        model: z.string().min(1).max(256),
+        thinking: z.string().max(64).nullable(),
+      })
+      .optional(),
+    readingPosition: z
+      .object({
+        key: z.string().min(1).max(512),
+        position: ReadingPositionSchema.nullable(),
+      })
+      .optional(),
+    acknowledgedFailure: z
+      .object({
+        sessionUri: z.string().min(1).max(512),
+        chatUri: z.string().min(1).max(512).nullable().optional(),
+        record: AcknowledgedFailureSchema.nullable(),
+      })
+      .optional(),
+  }),
+  output: z.object({
+    saved: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
 // ─── Live AHP Subscriptions (only open while mounted) ───────────────────────
 
 export const SessionsWatchEventSchema = z.discriminatedUnion("type", [
@@ -778,7 +927,7 @@ export type SessionsWatchEvent = z.infer<typeof SessionsWatchEventSchema>;
 export const sessionsWatchSub = defineSubscription({
   name: "vsc.sessions.watch",
   input: z.object({
-    nonce: z.number().int().nonnegative(),
+    nonce: z.number().int().nonnegative().optional(),
   }),
   event: SessionsWatchEventSchema,
 });
@@ -809,7 +958,7 @@ export const chatWatchSub = defineSubscription({
     sessionUri: z.string().min(1),
     chatUri: z.string().nullable().optional(),
     maxTurns: z.number().int().min(1).max(50),
-    nonce: z.number().int().nonnegative(),
+    nonce: z.number().int().nonnegative().optional(),
   }),
   event: ChatWatchEventSchema,
 });

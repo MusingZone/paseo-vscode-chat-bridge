@@ -20,7 +20,14 @@ npm ci
 npm test
 ```
 
-See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the local Paseo reload workflow and hermetic test setup.
+If your checkout lives inside a cloud-synced folder (such as OneDrive, Dropbox, or iCloud), keep `node_modules` and compiled test artifacts in an OS-local cache directory instead of the synced workspace:
+
+```bash
+npm run setup:local
+npm test
+```
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for machine-local cache paths (`PASEO_VSC_LOCAL_DIR`), migration/rollback commands, multi-PC setup, the local Paseo reload workflow, and hermetic test setup.
 
 ## Architecture & coding rules
 
@@ -31,7 +38,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the local Paseo reload workfl
 2. **CJK IME safety:** Every `TextInput` in `client/` must go through `ImeSafeTextInput` (uncontrolled `defaultValue` + `resetRevision`, no controlled `value` prop) so iOS/Android Pinyin composition is never disrupted.
 3. **Security & privacy invariants:** Follow all storage, credential, Markdown sanitization, and status-only push rules in [SECURITY.md](SECURITY.md).
 4. **Tests & privacy scan required:**
-   - Run `npm test` (`typecheck` + `test:plugin` + `test:cli` + `privacy-scan`) before opening a PR.
+   - Run `npm test` (`typecheck` + `test:plugin` + `test:cli` + `test:toolchain` + `privacy-scan`) before opening a PR.
    - Do not commit hardcoded user-profile paths, cloud-sync workspace paths, machine hostnames, non-synthetic UUIDs, real chat transcripts, or generated `tests/.compiled/` files.
    - Files use LF line endings (except `.cmd` / `.bat` / `.ps1`, enforced by `.gitattributes`).
 

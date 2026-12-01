@@ -18,13 +18,42 @@ npm ci
 npm test
 ```
 
-`npm test` runs four checks in sequence:
+### Cloud-synced checkouts & multi-PC local cache
+
+Both the CLI (`cli/vsc.mjs`) and Paseo plugin installation (`paseo plugin install`) have **zero runtime npm dependencies**. `node_modules` and compiled test output are only used for local `typecheck`, `test:plugin`, and `screenshots`.
+
+If the repository resides inside a cloud-synced directory (such as OneDrive, Dropbox, or iCloud), avoid syncing ~14k `node_modules` files and compiled test JS by keeping them in an OS-local cache directory:
+
+- **Default local cache directory** (override with `PASEO_VSC_LOCAL_DIR`):
+  - Windows: `%LOCALAPPDATA%\paseo-vscode-chat-bridge-dev`
+  - macOS: `~/Library/Caches/paseo-vscode-chat-bridge-dev`
+  - Linux: `${XDG_CACHE_HOME:-~/.cache}/paseo-vscode-chat-bridge-dev`
+- **Fresh setup or after `package-lock.json` updates** (must be run independently on each machine that runs `npm test`):
+  ```bash
+  npm run setup:local
+  ```
+- **Migrate an existing checkout** (moves `./node_modules` and `./tests/.compiled` into the OS-local cache without creating cloud-synced junctions/symlinks):
+  ```bash
+  node tools/dev-toolchain.mjs migrate
+  ```
+- **Inspect active toolchain paths or roll back to in-repo directories**:
+  ```bash
+  node tools/dev-toolchain.mjs paths
+  node tools/dev-toolchain.mjs rollback
+  ```
+
+Standard checkouts with in-repo `./node_modules` (such as `npm ci` in CI) continue to work automatically without setting any environment variable.
+
+> **VS Code IntelliSense (`tsserver`):** `.vscode/settings.json` points VS Code at the portable workspace TypeScript SDK shim (`tools/tsdk/lib/tsserver.js`). On first open in a trusted workspace, click **Allow** when VS Code prompts *"Would you like to use the workspace TypeScript version?"* (or run **TypeScript: Select TypeScript Version → Use Workspace Version**; VS Code saves that choice machine-locally and never syncs it). Once enabled, VS Code resolves `@types/*`, `react`, `react-native`, `@getpaseo/plugin`, and `zod` directly from the OS-local cache with zero workspace junctions/symlinks, passes through transparently in standard `npm ci` checkouts, and falls back to VS Code's bundled TypeScript on fresh clones before setup. *(Note: experimental `tsgo` / `js/ts.experimental.useTsgo` does not execute JS `tsserver.js` shims; keep standard `tsserver` enabled when using local-cache mode, or use `npm ci` in a non-synced clone.)* `setup:local` runs `npm ci --ignore-scripts` by default; pass `-- --run-scripts` only if a package install script is explicitly required.
+
+`npm test` runs five checks in sequence:
 
 | Script | Command | What it verifies |
 | --- | --- | --- |
-| `npm run typecheck` | `tsc --noEmit` | Strict TypeScript types across `index.client.tsx`, `index.server.ts`, `client/`, `server/`, `shared/`, and `tests/`. |
-| `npm run test:plugin` | `tsc -p tsconfig.test.json && node --import ./tests/mock-env.mjs --test ...` | Linear Markdown sanitizer (`markdown.test.ts`), RPC handlers / live subscriptions / CAS draft store / health matrix (`contracts-server.test.ts`), and React Native UI flows (`components.test.tsx`). |
+| `npm run typecheck` | `node tools/dev-toolchain.mjs typecheck` | Strict TypeScript types across `index.client.tsx`, `index.server.ts`, `client/`, `server/`, `shared/`, and `tests/`. |
+| `npm run test:plugin` | `node tools/dev-toolchain.mjs test-plugin` | Linear Markdown sanitizer (`markdown.test.ts`), RPC handlers / live subscriptions / CAS draft store / health matrix (`contracts-server.test.ts`), and React Native UI flows (`components.test.tsx`). Supports Node test options (such as `-- --test-name-pattern=linear` or `-- --test-name-pattern linear`) without dropping the default compiled suites, as well as explicit suite paths. |
 | `npm run test:cli` | `node --test cli/test/bridge.test.mjs` | AHP WebSocket framing, protocol version guard, URI conversion, CJK terminal formatting, read-only SQLite/JSONL store, CLI commands, `blockedModels`, and push routing. |
+| `npm run test:toolchain` | `node --test tests/dev-toolchain.test.mjs` | Isolated regression tests for `test-plugin` flag/value/suite forwarding (ensuring live `cli/test/contract.mjs` is never accidentally discovered) and the workspace `tsdk` `tsserver` shim. |
 | `npm run privacy-scan` | `node tools/privacy-scan.mjs` | Checks repository files (plus optional local git-ignored `.privacy-denylist`) for user paths, cloud-sync paths, private IPs, unapproved emails, non-synthetic test UUIDs, push tokens, or secrets. |
 
 ## Hermetic test isolation

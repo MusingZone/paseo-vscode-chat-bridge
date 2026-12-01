@@ -17,16 +17,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { resolveDevPaths } from "./dev-toolchain.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const COMPILED_DIR = resolveDevPaths().compiledDir;
 const COMPILED_SHELL = pathToFileURL(
-  path.join(REPO_ROOT, "tests", ".compiled", "client", "workspace-shell.js"),
+  path.join(COMPILED_DIR, "client", "workspace-shell.js"),
 ).href;
 const COMPILED_NEW_CHAT = pathToFileURL(
-  path.join(REPO_ROOT, "tests", ".compiled", "client", "new-chat-modal.js"),
+  path.join(COMPILED_DIR, "client", "new-chat-modal.js"),
 ).href;
 const COMPILED_DRAFT_STORE = pathToFileURL(
-  path.join(REPO_ROOT, "tests", ".compiled", "client", "chat-draft-store.js"),
+  path.join(COMPILED_DIR, "client", "chat-draft-store.js"),
 ).href;
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -60,6 +62,7 @@ const LUCIDE_SVGS = {
   ChevronDown: '<path d="m6 9 6 6 6-6"/>',
   ChevronLeft: '<path d="m15 18-6-6 6-6"/>',
   ChevronRight: '<path d="m9 18 6-6-6-6"/>',
+  ChevronUp: '<path d="m18 15-6-6-6 6"/>',
   CircleAlert:
     '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
   Clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
@@ -337,7 +340,8 @@ function nodeToHtml(node, ctx = { scrollOffsetApplied: false, scrollOffsetY: 0 }
       ctx.scrollOffsetApplied = true;
       offsetCss = `;margin-top:-${ctx.scrollOffsetY}px`;
     }
-    return `<div style="${outerCss};overflow:hidden"><div style="display:flex;flex-direction:${dir};box-sizing:border-box;${contentCss}${offsetCss}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div></div>`;
+    const horizontalCss = isHorizontal ? ";width:max-content;flex-shrink:0" : "";
+    return `<div style="${outerCss};overflow:hidden"><div style="display:flex;flex-direction:${dir};box-sizing:border-box;${contentCss}${horizontalCss}${offsetCss}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div></div>`;
   }
 
   const css = rnStyleToCss(props.style, false);
@@ -985,6 +989,14 @@ function makeRpc(overrides = {}) {
       case "vsc.draft.save":
       case "vsc.chat-draft.save":
         return { ok: true, conflict: false, revision: 1, updatedAt: NOW_ISO };
+      case "vsc.ui-state.get":
+        return {
+          ok: true,
+          state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} },
+          readingPosition: null,
+        };
+      case "vsc.ui-state.save":
+        return { saved: true };
       default:
         return {};
     }

@@ -2,17 +2,19 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Animated,
   AppState,
   Keyboard,
   KeyboardAvoidingView,
-  LayoutAnimation,
   Platform,
   Pressable,
   ScrollView,
   Text,
+  useWindowDimensions,
   View,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type ScrollView as NativeScrollView,
@@ -22,79 +24,528 @@ import {
   getAgyRunProgressRpc,
   getChatDraftRpc,
   getComposeOptionsRpc,
+  getSessionDetailRpc,
+  getUiStateRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
   saveChatDraftRpc,
+  saveUiStateRpc,
   sendFollowUpRpc,
   stopChatRpc,
+  type AgyRunProgress,
   type ChatDraft,
   type ChatSummary,
   type ChatWatchEvent,
+  type InputNeededItem,
   type ModelOption,
   type PendingMessage,
   type PendingMessageOrigin,
   type PreservedChatDraftSnapshot,
   type PreservedQueueEdit,
   type QuestionDraftState,
+  type ReadingPosition,
+  type SendReceipt,
   type SessionDetail,
+  type SessionHealth,
+  type SessionUsage,
+  type ToolCall,
   type Turn,
+  type TurnUsage,
 } from "../shared/contracts";
 import {
+  DEFAULT_BOUNDED_MAP_MAX,
+  countGraphemes,
+  deriveSubmissionIds,
   formatClockHm,
   formatDurationZh,
   formatRelativeTimeZh,
   formatSessionUsageLine,
   formatTurnUsageLine,
-  getTurnReasoningText,
-  getTurnReplyText,
+  getTurnDisplayParts,
+  hasMoreGraphemesThan,
   hashPendingMessageText,
   isPolicyBlockedModelId,
+  isUncertainFollowUpSendError,
   partitionSessionChats,
+  setBoundedMapEntry,
   shortIdFromUri,
+  sliceGraphemes,
   statusDisplayLabel,
   toolStatusDisplay,
+  truncateGraphemes,
 } from "../shared/formatters";
 import {
   areChatDraftContentsEquivalent,
+  bumpChatPreservedEditEpoch,
+  bumpChatPromptDraftEpoch,
+  cancelDebouncedChatDraftSave,
   cloneInputDrafts,
   createChatDraftSnapshot,
   enqueueSerializedChatDraftSave,
+  flushDebouncedChatDraftSave,
+  getChatDraftClearSeq,
+  getChatInputDraftClearSeqs,
+  getChatPreservedEditEpoch,
+  getChatPromptDraftEpoch,
   getMemoryChatDraft,
   getMemoryDraftSaveWarning,
   getServerAckDraftVersion,
   hasPendingOrInFlightChatDraftSave,
   isChatDraftNonEmpty,
+  isDraftUnchangedSinceSubmit,
   mergeConflictingChatDraftsLosslessly,
   nextUniqueSnapshotId,
+  notifyChatDraftExternalClear,
+  recordChatDraftClearSeq,
+  recordChatInputDraftClearSeq,
   recordServerAckDraftVersion,
+  scheduleDebouncedChatDraftSave,
   setMemoryChatDraft,
   setMemoryDraftSaveWarning,
+  shouldDropStaleDraftGet,
+  subscribeChatDraftExternalClear,
   subscribeMemoryDraftSaveWarning,
   type ChatDraftSaveWarning,
   type DraftSaveRpcOutcome,
 } from "./chat-draft-store";
 import { AgyTaskPanel } from "./agy-task-panel";
+import {
+  doesClientFailureKeyMatch,
+  emitClientListSync,
+  subscribeClientListSync,
+  syncCachedListSnapshotFromPrimaryDetail,
+  type ClientLocalAckOverride,
+} from "./chat-list-sync";
+import {
+  hydrateComposerPreferenceFromServer,
+  peekMemoryComposerPreference,
+  recordExplicitComposerModelSelection,
+  recordExplicitThinkingSelection,
+  resolveFollowUpModelAndThinking,
+} from "./composer-model-policy";
+import { DismissBackdrop, useExclusiveOverlay, type BackPressHandler } from "./dismiss-layer";
+import {
+  computeFollowUpPickerChromeHeight,
+  computeOverlaySheetBottomOffset,
+  computeOverlaySheetMetrics,
+  computeTopDrawerMaxHeight,
+  resolveOverlayCompactChrome,
+} from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
 import { InputRequestPanel } from "./input-request-panel";
-import { useMeasuredKeyboardOffset } from "./keyboard-layout";
+import { resolveBottomSafeAreaPadding, useMeasuredKeyboardOffset } from "./keyboard-layout";
 import { MarkdownView, type MarkdownDisplayMode } from "./markdown-view";
+import {
+  EMPTY_PENDING_QUEUE_STATE,
+  OPTIMISTIC_PENDING_TTL_MS,
+  OPTIMISTIC_POST_CONFIRM_GRACE_MS,
+  OPTIMISTIC_POST_CONFIRM_TTL_MS,
+  OPTIMISTIC_SLOW_SYNC_MS,
+  computeNextPendingQueueWakeupMs,
+  formatPendingQueueSummary,
+  pruneOptimisticPendingAdding,
+  pruneOptimisticPendingRemoving,
+  reconcilePendingQueue,
+  reducePendingQueueState,
+  type OptimisticPendingAdd,
+  type OptimisticPendingRemove,
+  type OptimisticPruneContext,
+  type PendingItemDisplayState,
+  type PendingQueueMachineEvent,
+  type PendingQueueMachineState,
+  type PendingQueueSummaryDisplay,
+  type ReconciledPendingItem,
+  type ReconciledPendingQueue,
+} from "./pending-queue-machine";
+import {
+  PROGRAMMATIC_SCROLL_TIMEOUT_MS,
+  activateScrollRestoreForDetail,
+  applyLatePersistedReadingPosition,
+  buildReadingPositionSnapshot,
+  classifyNonUserScrollEvent,
+  computeUnmeasuredExpansionMinHeight,
+  createInitialScrollRestoreState,
+  doesDetailSatisfyTargetTurns,
+  enqueuePendingRestoreEcho,
+  evaluateScrollRestoreStep,
+  flushDebouncedReadingPositionSave,
+  hydrateReadingPositionFromServer,
+  makeReadingPositionKey,
+  matchPendingRestoreEcho,
+  mergePendingBottomAck,
+  peekMemoryReadingPosition,
+  persistReadingPositionNow,
+  scheduleDebouncedReadingPositionSave,
+  type PendingBottomAck,
+  type PendingRestoreEcho,
+  type ProgrammaticAnimatedScroll,
+  type ScrollRestoreState,
+} from "./reading-position";
+import { useLatestRequestGuard, type RequestToken } from "./request-guard";
+import {
+  AnimatedCollapsiblePanel,
+  matchHeaderScrollAnchorEcho,
+  stepHeaderScrollAnchor,
+  useHeaderCollapseMotion,
+  type HeaderScrollAnchorState,
+} from "./mobile-motion";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
+
+export {
+  EMPTY_PENDING_QUEUE_STATE,
+  OPTIMISTIC_PENDING_TTL_MS,
+  OPTIMISTIC_POST_CONFIRM_GRACE_MS,
+  OPTIMISTIC_POST_CONFIRM_TTL_MS,
+  OPTIMISTIC_SLOW_SYNC_MS,
+  computeNextPendingQueueWakeupMs,
+  formatPendingQueueSummary,
+  pruneOptimisticPendingAdding,
+  pruneOptimisticPendingRemoving,
+  reconcilePendingQueue,
+  reducePendingQueueState,
+};
+export type {
+  OptimisticPendingAdd,
+  OptimisticPendingRemove,
+  OptimisticPruneContext,
+  PendingItemDisplayState,
+  PendingQueueMachineEvent,
+  PendingQueueMachineState,
+  PendingQueueSummaryDisplay,
+  ReconciledPendingItem,
+  ReconciledPendingQueue,
+};
 
 export interface ChatDetailProps {
   theme: PluginTheme;
   compact: boolean;
+  bottomInset?: number | null;
   sessionUri: string;
   initialTitle?: string;
   onBack?: () => void;
   onListRefreshNeeded?: () => void;
   onInputInteractionActiveChange?: (active: boolean) => void;
+  onRegisterBackHandler?: (handler: BackPressHandler | null) => void;
 }
 
 const DEFAULT_TURNS = 8;
+export const MAX_LOADABLE_TURNS = 50;
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
+const HEADER_TOP_EXPAND_THRESHOLD_PX = 4;
+const HEADER_SHORT_CONTENT_MARGIN_PX = 16;
+
+export interface HeaderScrollInput {
+  contentOffsetY: number;
+  contentHeight: number;
+  layoutHeight: number;
+  prevY: number;
+  anchorY: number;
+  direction: "up" | "down" | null;
+  currentlyCollapsed: boolean;
+  userDragging: boolean;
+  momentumScrolling: boolean;
+  nowMs: number;
+  cooldownUntilMs: number;
+  /**
+   * Extra viewport height gained while the header is collapsed (`expandedHeight - collapsedHeight`).
+   * Evaluating short-content checks against the expanded viewport height prevents oscillation when
+   * collapsing the header frees ~56-72px of ScrollView viewport height.
+   */
+  collapsedExtraViewportPx?: number;
+}
+
+export interface HeaderScrollDecision {
+  nextCollapsed: boolean;
+  changed: boolean;
+  nextY: number;
+  nextAnchorY: number;
+  nextDirection: "up" | "down" | null;
+  nextCooldownUntilMs: number;
+}
+
+/**
+ * Pure scroll state machine for ChatDetail's collapsible header:
+ * - Full header shows ONLY at the very top (`contentOffsetY <= 4`, including iOS negative bounce)
+ *   or when the conversation is shorter than the expanded viewport (`expandedMaxScrollY <= 16`).
+ * - Active downward drag past threshold collapses the header.
+ * - Mid-page upward scrolling, momentum coasting, momentum end, and auto-follow bottom
+ *   NEVER re-expand the full header.
+ */
+export function computeHeaderScrollTransition(input: HeaderScrollInput): HeaderScrollDecision {
+  const {
+    contentOffsetY,
+    contentHeight,
+    layoutHeight,
+    prevY,
+    anchorY,
+    direction,
+    currentlyCollapsed,
+    userDragging,
+    nowMs,
+    cooldownUntilMs,
+  } = input;
+
+  const y = Math.max(0, contentOffsetY);
+  const maxScrollY = Math.max(0, contentHeight - layoutHeight);
+  const extraViewportWhenCollapsed = currentlyCollapsed
+    ? Math.max(
+        0,
+        typeof input.collapsedExtraViewportPx === "number" &&
+          Number.isFinite(input.collapsedExtraViewportPx)
+          ? input.collapsedExtraViewportPx
+          : 68,
+      )
+    : 0;
+  const expandedEquivalentLayoutH = Math.max(1, layoutHeight - extraViewportWhenCollapsed);
+  const expandedMaxScrollY = Math.max(0, contentHeight - expandedEquivalentLayoutH);
+
+  // Content shorter than expanded viewport (empty / 1-screen chat): always keep full header.
+  if (layoutHeight > 0 && contentHeight > 0 && expandedMaxScrollY <= HEADER_SHORT_CONTENT_MARGIN_PX) {
+    return {
+      nextCollapsed: false,
+      changed: currentlyCollapsed,
+      nextY: y,
+      nextAnchorY: y,
+      nextDirection: null,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  // Ignore bottom rubber-band overscroll.
+  if (maxScrollY > 0 && contentOffsetY > maxScrollY + 4) {
+    return {
+      nextCollapsed: currentlyCollapsed,
+      changed: false,
+      nextY: prevY,
+      nextAnchorY: anchorY,
+      nextDirection: direction,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  const step = y - prevY;
+
+  // At the very top (scrollY ≈ 0, including iOS negative overscroll):
+  // ALWAYS expand whenever reaching the top — regardless of whether scroll was driven by
+  // touch drag, momentum coast, iOS status-bar scroll-to-top, or Web wheel/trackpad.
+  // (Keyboard-open collapse is enforced independently outside `scrollCollapsed` via `isKeyboardActive`.)
+  if (contentOffsetY <= HEADER_TOP_EXPAND_THRESHOLD_PX) {
+    if (currentlyCollapsed) {
+      return {
+        nextCollapsed: false,
+        changed: true,
+        nextY: y,
+        nextAnchorY: y,
+        nextDirection: null,
+        nextCooldownUntilMs: nowMs + 350,
+      };
+    }
+    return {
+      nextCollapsed: false,
+      changed: false,
+      nextY: y,
+      nextAnchorY: y,
+      nextDirection: null,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  // Cooldown guard prevents rapid collapse oscillation right after an expand/back-to-top
+  // or Jump-to-Latest, while preserving drag anchors so an ongoing downward drag collapses
+  // cleanly once cooldown expires instead of losing its origin anchor.
+  if (nowMs < cooldownUntilMs) {
+    const nextDir = step > 0 ? "down" : step < 0 ? "up" : direction;
+    const nextAnchor =
+      step > 0
+        ? direction !== "down"
+          ? Math.max(0, y - step)
+          : anchorY
+        : step < 0
+          ? direction !== "up"
+            ? y - step
+            : anchorY
+          : anchorY;
+    return {
+      nextCollapsed: currentlyCollapsed,
+      changed: false,
+      nextY: y,
+      nextAnchorY: nextAnchor,
+      nextDirection: nextDir,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  // Non-user-driven scroll (auto-follow bottom, programmatic scroll, momentum mid-page):
+  // strictly preserve current collapsed state.
+  if (!userDragging) {
+    return {
+      nextCollapsed: currentlyCollapsed,
+      changed: false,
+      nextY: y,
+      nextAnchorY: y,
+      nextDirection: direction,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  // Active downward drag collapses header once past threshold.
+  if (step > 0) {
+    const nextDir = "down" as const;
+    const nextAnchor = direction !== "down" ? Math.max(0, y - step) : anchorY;
+    if (!currentlyCollapsed && y >= 40 && y - nextAnchor >= 28) {
+      return {
+        nextCollapsed: true,
+        changed: true,
+        nextY: y,
+        nextAnchorY: y,
+        nextDirection: nextDir,
+        nextCooldownUntilMs: nowMs + 350,
+      };
+    }
+    return {
+      nextCollapsed: currentlyCollapsed,
+      changed: false,
+      nextY: y,
+      nextAnchorY: nextAnchor,
+      nextDirection: nextDir,
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  // Active upward drag mid-page (contentOffsetY > 4): NEVER expand full header!
+  if (step < 0) {
+    const nextAnchor = direction !== "up" ? y - step : anchorY;
+    return {
+      nextCollapsed: currentlyCollapsed,
+      changed: false,
+      nextY: y,
+      nextAnchorY: nextAnchor,
+      nextDirection: "up",
+      nextCooldownUntilMs: cooldownUntilMs,
+    };
+  }
+
+  return {
+    nextCollapsed: currentlyCollapsed,
+    changed: false,
+    nextY: y,
+    nextAnchorY: anchorY,
+    nextDirection: direction,
+    nextCooldownUntilMs: cooldownUntilMs,
+  };
+}
+
+export type CollapsedBadgeMode = "full" | "compact" | "dot";
+
+export interface CollapsedHeaderLayoutInput {
+  /** Measured inner width of `vsc-header-collapsed-bar` (or windowWidth - padding*2 pre-layout). */
+  barWidth: number;
+  hasBack: boolean;
+  hasInputBadge: boolean;
+  inputCount?: number;
+  hasHealthAlert: boolean;
+  healthLabel?: string | null;
+  isTurnRunning: boolean;
+  compact: boolean;
+}
+
+export interface CollapsedHeaderLayout {
+  gap: number;
+  showBackLabel: boolean;
+  showExpandLabel: boolean;
+  showStopLabel: boolean;
+  badgeMode: CollapsedBadgeMode;
+  estimatedFreeTitleWidth: number;
+}
+
+const MIN_COLLAPSED_TITLE_WIDTH_PX = 76;
+
+/**
+ * Pure priority-based layout planner for the single-row collapsed ChatDetail header.
+ * Uses the measured bar width (never a hardcoded device-width threshold like `< 380`)
+ * and degrades controls strictly in priority order so critical controls (`回顶` and
+ * `停止`, both `flexShrink: 0` outside the title's `overflow: "hidden"` container)
+ * are NEVER clipped and secondary badges NEVER truncate mid-word (e.g. `"可能停..."`).
+ */
+export function computeCollapsedHeaderLayout(
+  input: CollapsedHeaderLayoutInput,
+): CollapsedHeaderLayout {
+  const safeBarWidth = Number.isFinite(input.barWidth) && input.barWidth > 0 ? input.barWidth : 366;
+  const healthChars = countGraphemes((input.healthLabel ?? "").trim()) || 4;
+  const inputDigits = String(Math.max(1, input.inputCount ?? 1)).length;
+
+  const tiers: Array<{
+    tight: boolean;
+    showBackLabel: boolean;
+    showExpandLabel: boolean;
+    showStopLabel: boolean;
+    badgeMode: CollapsedBadgeMode;
+  }> = [
+    // Tier 0: Full labels everywhere when room allows
+    { tight: false, showBackLabel: true, showExpandLabel: true, showStopLabel: true, badgeMode: "full" },
+    // Tier 1: Compact secondary badges ("待N" / "停滞"/"中断") — clean semantic words, zero truncation
+    { tight: false, showBackLabel: true, showExpandLabel: true, showStopLabel: true, badgeMode: "compact" },
+    // Tier 2: Icon/dot secondary badges while keeping full critical button labels
+    { tight: true, showBackLabel: true, showExpandLabel: true, showStopLabel: true, badgeMode: "dot" },
+    // Tier 3: Icon-only ▴ expand button (44px)
+    { tight: true, showBackLabel: true, showExpandLabel: false, showStopLabel: true, badgeMode: "dot" },
+    // Tier 4: Icon-only ‹ back button (44px), keeping full "■ 停止"
+    { tight: true, showBackLabel: false, showExpandLabel: false, showStopLabel: true, badgeMode: "dot" },
+    // Tier 5: Icon-only ■ stop button (44px) as last resort on ultra-narrow viewports
+    { tight: true, showBackLabel: false, showExpandLabel: false, showStopLabel: false, badgeMode: "dot" },
+  ];
+
+  const evaluate = (tier: (typeof tiers)[number]): CollapsedHeaderLayout => {
+    const gap = tier.tight ? 4 : 6;
+    const backW = input.hasBack ? (tier.showBackLabel ? 64 : MIN_TOUCH_TARGET) : 0;
+    const expandW = tier.showExpandLabel ? 62 : MIN_TOUCH_TARGET;
+    const stopW = input.isTurnRunning ? (tier.showStopLabel ? 66 : MIN_TOUCH_TARGET) : 0;
+    const rightAuxW = input.compact ? MIN_TOUCH_TARGET : MIN_TOUCH_TARGET * 3 + gap * 2;
+    const inputW = input.hasInputBadge
+      ? tier.badgeMode === "full"
+        ? 56 + inputDigits * 8
+        : tier.badgeMode === "compact"
+          ? 28 + inputDigits * 8
+          : 22 + inputDigits * 6
+      : 0;
+    const healthW = input.hasHealthAlert
+      ? tier.badgeMode === "full"
+        ? Math.max(66, healthChars * 13 + 18)
+        : tier.badgeMode === "compact"
+          ? 42
+          : 26
+      : 0;
+    const dotAndInnerGaps =
+      7 + gap + (input.hasInputBadge ? gap : 0) + (input.hasHealthAlert ? gap : 0);
+    const outerGaps =
+      (input.hasBack ? gap : 0) +
+      gap + // between middle expand-toggle and dedicated expand button
+      gap + // between dedicated expand button and right toolbar actions
+      (input.isTurnRunning ? gap : 0);
+    const fixedTotal = backW + expandW + stopW + rightAuxW + inputW + healthW + dotAndInnerGaps + outerGaps;
+    return {
+      gap,
+      showBackLabel: tier.showBackLabel,
+      showExpandLabel: tier.showExpandLabel,
+      showStopLabel: tier.showStopLabel,
+      badgeMode: tier.badgeMode,
+      estimatedFreeTitleWidth: safeBarWidth - fixedTotal,
+    };
+  };
+
+  let fallbackLayout: CollapsedHeaderLayout | null = null;
+  for (const tier of tiers) {
+    const evaluated = evaluate(tier);
+    fallbackLayout = evaluated;
+    if (evaluated.estimatedFreeTitleWidth >= MIN_COLLAPSED_TITLE_WIDTH_PX) {
+      return evaluated;
+    }
+  }
+  return fallbackLayout!;
+}
 
 function buildPendingOrigin(pm: PendingMessage): PendingMessageOrigin {
-  const preview = pm.text.trim().slice(0, 80);
+  const preview = sliceGraphemes(pm.text.trim(), 80);
   return {
     id: pm.id,
     kind: pm.kind,
@@ -103,9 +554,11 @@ function buildPendingOrigin(pm: PendingMessage): PendingMessageOrigin {
   };
 }
 
-function computeDetailOutputSignature(detail: SessionDetail): string {
+export function computeDetailOutputSignature(detail: SessionDetail): string {
   const last = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : null;
-  const replyLen = last ? getTurnReplyText(last).length : 0;
+  const lastParts = last ? getTurnDisplayParts(last) : null;
+  const replyLen = lastParts ? lastParts.reply.length : 0;
+  const reasoningLen = lastParts ? lastParts.reasoning.length : 0;
   return [
     detail.chatUri ?? "",
     detail.totalTurns,
@@ -113,13 +566,384 @@ function computeDetailOutputSignature(detail: SessionDetail): string {
     last?.turnNumber ?? 0,
     last?.state ?? "",
     replyLen,
+    reasoningLen,
     last?.toolCalls.length ?? 0,
     last?.errors.length ?? 0,
     last?.inputRequests.length ?? 0,
     detail.inputNeeded.map((x) => x.id).join(","),
-    (detail.pendingMessages || []).map((x) => `${x.id}:${x.text.length}`).join(","),
-    detail.activity ?? "",
   ].join("|");
+}
+
+function areStringArraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i += 1) {
+    if (a![i] !== b![i]) return false;
+  }
+  return true;
+}
+
+function areToolCallsEqual(a: readonly ToolCall[], b: readonly ToolCall[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.displayName !== y.displayName ||
+      x.arg !== y.arg ||
+      x.status !== y.status ||
+      (x.contributorKind ?? null) !== (y.contributorKind ?? null) ||
+      (x.contributorClientId ?? null) !== (y.contributorClientId ?? null) ||
+      (x.errorMessage ?? null) !== (y.errorMessage ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areTurnUsageEqual(a: TurnUsage | null | undefined, b: TurnUsage | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  return (
+    a.model === b.model &&
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.cacheReadTokens === b.cacheReadTokens &&
+    a.credits === b.credits &&
+    a.sessionCredits === b.sessionCredits &&
+    a.cost === b.cost &&
+    a.durationMs === b.durationMs
+  );
+}
+
+export function areTurnsEqual(a: Turn, b: Turn): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.turnNumber === b.turnNumber &&
+    a.startedAt === b.startedAt &&
+    a.userText === b.userText &&
+    a.model === b.model &&
+    a.finalAssistantText === b.finalAssistantText &&
+    a.state === b.state &&
+    areTurnUsageEqual(a.usage, b.usage) &&
+    areToolCallsEqual(a.toolCalls, b.toolCalls) &&
+    areStringArraysEqual(a.assistantParts, b.assistantParts) &&
+    areStringArraysEqual(a.reasoningParts, b.reasoningParts) &&
+    areStringArraysEqual(a.agyRunIds, b.agyRunIds) &&
+    areStringArraysEqual(a.inputRequests, b.inputRequests) &&
+    areStringArraysEqual(a.errors, b.errors)
+  );
+}
+
+function mergeStableTurns(prev: Turn[], next: Turn[]): Turn[] {
+  if (prev === next) return prev;
+  if (prev.length === 0) return next;
+  const prevByKey = new Map<string, Turn>();
+  for (let i = 0; i < prev.length; i += 1) {
+    const t = prev[i];
+    prevByKey.set(t.id || `idx:${i}`, t);
+  }
+  let allSame = prev.length === next.length;
+  const merged = next.map((t, i) => {
+    const key = t.id || `idx:${i}`;
+    const existing = prevByKey.get(key);
+    if (existing && areTurnsEqual(existing, t)) {
+      if (allSame && prev[i] !== existing) allSame = false;
+      return existing;
+    }
+    allSame = false;
+    return t;
+  });
+  return allSame ? prev : merged;
+}
+
+function areChatsEqual(a: readonly ChatSummary[], b: readonly ChatSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.resource !== y.resource ||
+      x.title !== y.title ||
+      x.status !== y.status ||
+      x.statusKey !== y.statusKey ||
+      x.statusLabel !== y.statusLabel ||
+      x.modifiedAt !== y.modifiedAt ||
+      Boolean(x.isDefault) !== Boolean(y.isDefault) ||
+      (x.interactivity ?? null) !== (y.interactivity ?? null) ||
+      (x.originKind ?? null) !== (y.originKind ?? null) ||
+      (x.parentChat ?? null) !== (y.parentChat ?? null) ||
+      (x.toolCallId ?? null) !== (y.toolCallId ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function arePendingMessagesEqual(
+  a: readonly PendingMessage[] | undefined,
+  b: readonly PendingMessage[] | undefined,
+): boolean {
+  if (a === b) return true;
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i += 1) {
+    const x = a![i];
+    const y = b![i];
+    if (
+      x.id !== y.id ||
+      x.kind !== y.kind ||
+      x.text !== y.text ||
+      (x.model ?? null) !== (y.model ?? null) ||
+      (x.thinking ?? null) !== (y.thinking ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areInputNeededEqual(a: readonly InputNeededItem[], b: readonly InputNeededItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function areBackgroundWorkEqual(
+  a: SessionDetail["backgroundWork"],
+  b: SessionDetail["backgroundWork"],
+): boolean {
+  if (a === b) return true;
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i += 1) {
+    const x = a![i];
+    const y = b![i];
+    if (
+      x.id !== y.id ||
+      x.kind !== y.kind ||
+      (x.label ?? null) !== (y.label ?? null) ||
+      (x.command ?? null) !== (y.command ?? null) ||
+      (x.startedAt ?? null) !== (y.startedAt ?? null) ||
+      (x.shellId ?? null) !== (y.shellId ?? null) ||
+      (x.attachment ?? null) !== (y.attachment ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areActiveClientsEqual(
+  a: SessionDetail["activeClients"],
+  b: SessionDetail["activeClients"],
+): boolean {
+  if (a === b) return true;
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i += 1) {
+    const x = a![i];
+    const y = b![i];
+    if (x.clientId !== y.clientId || x.toolsCount !== y.toolsCount) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeNonAlertHealthDetail(detail: string | null | undefined): string | null {
+  if (!detail) return null;
+  // Strip only volatile elapsed-duration numbers (e.g. "已运行 45 秒" / "已持续运行 2 分钟")
+  // so routine heartbeat ticks don't churn the UI while real text transitions
+  // (different tool name, custom grace-window message, different runId/lastLine) ALWAYS propagate.
+  return detail.replace(/已(?:持续)?运行\s*\d+\s*(?:秒|分钟?)/g, "已运行");
+}
+
+function stripVolatileHealthTimestamps(h: SessionHealth | null | undefined): string {
+  if (!h) return "";
+  const agy = h.agyRun
+    ? {
+        runId: h.agyRun.runId,
+        alive: h.agyRun.alive,
+        status: h.agyRun.status,
+        model: h.agyRun.model,
+        requestedModel: h.agyRun.requestedModel ?? null,
+        conversationId: h.agyRun.conversationId ?? null,
+        conversationState: h.agyRun.conversationState ?? null,
+        steps: h.agyRun.steps ?? null,
+        toolSteps: h.agyRun.toolSteps ?? null,
+        activeActivity: h.agyRun.activeActivity ?? null,
+        changesSummary: h.agyRun.changesSummary ?? null,
+        warnings: h.agyRun.warnings ?? [],
+        errorMessage: h.agyRun.errorMessage ?? null,
+        finishedReason: h.agyRun.finishedReason ?? null,
+        healthState: h.agyRun.healthState ?? null,
+        stallReason: h.agyRun.stallReason ?? null,
+        lastLine: h.agyRun.lastLine ?? null,
+        matchConfidence: h.agyRun.matchConfidence ?? null,
+      }
+    : null;
+  const isAlert = h.state === "stalled" || h.state === "stalled_client_tool" || h.state === "interrupted";
+  return JSON.stringify({
+    state: h.state,
+    label: h.label,
+    detail: isAlert ? (h.detail ?? null) : normalizeNonAlertHealthDetail(h.detail),
+    reasonCode: h.reasonCode ?? null,
+    stuckToolName: h.stuckToolName ?? null,
+    stuckClientId: h.stuckClientId ?? null,
+    canRetry: Boolean(h.canRetry),
+    retryPrompt: h.retryPrompt ?? null,
+    failureKey: h.failureKey ?? null,
+    acknowledged: Boolean(h.acknowledged),
+    agy,
+  });
+}
+
+function areSessionUsageEqual(
+  a: SessionUsage | null | undefined,
+  b: SessionUsage | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  return (
+    a.totalCredits === b.totalCredits &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.totalOutputTokens === b.totalOutputTokens &&
+    a.totalCacheReadTokens === b.totalCacheReadTokens &&
+    a.totalCost === b.totalCost &&
+    a.hasCredits === b.hasCredits
+  );
+}
+
+/**
+ * Structurally shares unchanged subtrees (`turns`, `chats`, `inputNeeded`,
+ * `pendingMessages`, `backgroundWork`, `activeClients`, `health`, `sessionUsage`)
+ * across incoming `vsc.chat.watch` snapshots, returning the exact `prev`
+ * `SessionDetail` reference when nothing semantically visible changed so React
+ * skips re-rendering `ChatDetail` and memoized `TurnCard` / `InputRequestPanel`
+ * children (eliminating idle jitter).
+ */
+export function mergeStableDetail(
+  prev: SessionDetail | null,
+  incoming: SessionDetail,
+): SessionDetail {
+  if (!prev) return incoming;
+  if (prev === incoming) return prev;
+
+  const turns = mergeStableTurns(prev.turns, incoming.turns);
+  const chats = areChatsEqual(prev.chats, incoming.chats) ? prev.chats : incoming.chats;
+  const inputNeeded = areInputNeededEqual(prev.inputNeeded, incoming.inputNeeded)
+    ? prev.inputNeeded
+    : incoming.inputNeeded;
+  const pendingMessages = arePendingMessagesEqual(prev.pendingMessages, incoming.pendingMessages)
+    ? prev.pendingMessages
+    : incoming.pendingMessages;
+  const backgroundWork = areBackgroundWorkEqual(prev.backgroundWork, incoming.backgroundWork)
+    ? prev.backgroundWork
+    : incoming.backgroundWork;
+  const activeClients = areActiveClientsEqual(prev.activeClients, incoming.activeClients)
+    ? prev.activeClients
+    : incoming.activeClients;
+  const health =
+    stripVolatileHealthTimestamps(prev.health) === stripVolatileHealthTimestamps(incoming.health)
+      ? prev.health
+      : incoming.health;
+  const sessionUsage = areSessionUsageEqual(prev.sessionUsage, incoming.sessionUsage)
+    ? prev.sessionUsage
+    : incoming.sessionUsage;
+
+  const modifiedAtEquivalent =
+    prev.modifiedAt === incoming.modifiedAt ||
+    formatRelativeTimeZh(prev.modifiedAt) === formatRelativeTimeZh(incoming.modifiedAt);
+
+  if (
+    prev.resource === incoming.resource &&
+    (prev.defaultChat ?? null) === (incoming.defaultChat ?? null) &&
+    prev.chatUri === incoming.chatUri &&
+    prev.title === incoming.title &&
+    prev.provider === incoming.provider &&
+    prev.status === incoming.status &&
+    prev.statusKey === incoming.statusKey &&
+    prev.statusLabel === incoming.statusLabel &&
+    prev.folder === incoming.folder &&
+    prev.folderName === incoming.folderName &&
+    prev.workspaceless === incoming.workspaceless &&
+    prev.model === incoming.model &&
+    modifiedAtEquivalent &&
+    prev.createdAt === incoming.createdAt &&
+    prev.totalTurns === incoming.totalTurns &&
+    prev.turnOffset === incoming.turnOffset &&
+    prev.source === incoming.source &&
+    prev.activity === incoming.activity &&
+    turns === prev.turns &&
+    chats === prev.chats &&
+    inputNeeded === prev.inputNeeded &&
+    pendingMessages === prev.pendingMessages &&
+    backgroundWork === prev.backgroundWork &&
+    activeClients === prev.activeClients &&
+    health === prev.health &&
+    sessionUsage === prev.sessionUsage
+  ) {
+    return prev;
+  }
+
+  return {
+    ...incoming,
+    turns,
+    chats,
+    inputNeeded,
+    pendingMessages,
+    backgroundWork,
+    activeClients,
+    health,
+    sessionUsage,
+  };
+}
+
+function agyProgressVisualFingerprint(p: AgyRunProgress | null): string {
+  if (!p) return "";
+  const elapsedMinutes =
+    typeof p.elapsedSeconds === "number" && Number.isFinite(p.elapsedSeconds)
+      ? Math.floor(p.elapsedSeconds / 60)
+      : null;
+  const lastActivityMinutes =
+    typeof p.lastActivitySecondsAgo === "number" && Number.isFinite(p.lastActivitySecondsAgo)
+      ? Math.floor(p.lastActivitySecondsAgo / 60)
+      : null;
+  return JSON.stringify({
+    runId: p.runId,
+    alive: p.alive,
+    status: p.status,
+    healthState: p.healthState,
+    model: p.model,
+    requestedModel: p.requestedModel ?? null,
+    conversationId: p.conversationId ?? null,
+    conversationState: p.conversationState ?? null,
+    elapsedMinutes,
+    lastActivityMinutes,
+    steps: p.steps,
+    toolSteps: p.toolSteps,
+    activeActivity: p.activeActivity,
+    changesSummary: p.changesSummary,
+    finishedReason: p.finishedReason,
+    warnings: p.warnings,
+    errorMessage: p.errorMessage,
+    stallReason: p.stallReason ?? null,
+    entries: p.entries.map((e) => [e.seq, e.kind, e.summary, e.elapsedSeconds]),
+  });
 }
 
 interface DetailStreamState {
@@ -132,6 +956,7 @@ interface DetailStreamState {
   retryMaxAttempts: number | null;
   updatedAt: string | null;
   receivedOnce: boolean;
+  requestedMaxTurns: number | null;
 }
 
 const INITIAL_DETAIL_STATE: DetailStreamState = {
@@ -144,6 +969,7 @@ const INITIAL_DETAIL_STATE: DetailStreamState = {
   retryMaxAttempts: null,
   updatedAt: null,
   receivedOnce: false,
+  requestedMaxTurns: null,
 };
 
 // ─── Memoized Turn Card (prevents completed turns from re-rendering on deltas)
@@ -187,13 +1013,12 @@ const TurnCard = memo(function TurnCard({
   onCopyReply,
   onOpenStageChat,
 }: TurnCardProps) {
-  const replyText = getTurnReplyText(turn);
-  const reasoningText = getTurnReasoningText(turn);
+  const { reply: replyText, reasoning: reasoningText } = getTurnDisplayParts(turn);
   const promptLines = turn.userText ? turn.userText.split("\n") : [];
-  const promptIsLong = promptLines.length > 6 || turn.userText.length > 360;
+  const promptIsLong = promptLines.length > 6 || hasMoreGraphemesThan(turn.userText, 360);
   const shownPrompt =
     promptIsLong && !promptExpanded
-      ? promptLines.slice(0, 5).join("\n").slice(0, 320) + "…"
+      ? sliceGraphemes(promptLines.slice(0, 5).join("\n"), 320) + "…"
       : turn.userText;
 
   const runningTool = turn.toolCalls.find(
@@ -328,7 +1153,7 @@ const TurnCard = memo(function TurnCard({
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
               <Icon name="Wrench" size={15} color={theme.colors.foregroundMuted} />
               <Text
-                style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}
                 numberOfLines={1}
               >
                 工具调用 ({turn.toolCalls.length})
@@ -410,7 +1235,9 @@ const TurnCard = memo(function TurnCard({
               accessibilityRole="button"
               testID={`vsc-turn-stage-btn-${shortIdFromUri(sc.resource)}`}
               style={{
-                minHeight: 36,
+                minHeight: MIN_TOUCH_TARGET,
+                maxWidth: "100%",
+                flexShrink: 1,
                 paddingHorizontal: 10,
                 paddingVertical: 6,
                 borderRadius: 8,
@@ -424,7 +1251,10 @@ const TurnCard = memo(function TurnCard({
               onPress={() => onOpenStageChat(sc.resource)}
             >
               <Icon name="GitBranch" size={13} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              <Text
+                style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
+                numberOfLines={1}
+              >
                 查看子阶段：{sc.title}
               </Text>
             </Pressable>
@@ -474,6 +1304,7 @@ const TurnCard = memo(function TurnCard({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={reasoningExpanded ? "收起思考过程" : "查看思考过程"}
+            accessibilityState={{ expanded: reasoningExpanded }}
             testID={`vsc-reasoning-toggle-${idx}`}
             style={{
               minHeight: MIN_TOUCH_TARGET,
@@ -646,16 +1477,48 @@ const TurnCard = memo(function TurnCard({
 // draft GET without ever reading stale React Query cache from a prior mount.
 let chatDetailDraftMountEpoch = 0;
 
+type ChatDetailOverlayMap = {
+  modelPicker: void;
+  toolbarMore: void;
+  stagesDrawer: void;
+  confirmSend: "send" | "steer" | "queue";
+  confirmStop: void;
+  confirmRemovePending: PendingMessage;
+  confirmDraftOverwrite: void;
+  confirmCancelInput: string;
+};
+
+const FLOATING_OVERLAY_KINDS = new Set<keyof ChatDetailOverlayMap>([
+  "modelPicker",
+  "toolbarMore",
+  "stagesDrawer",
+]);
+
+const LOAD_OLDER_TIMEOUT_MS = 10_000;
+
+interface ChatDetailScope {
+  sessionUri: string;
+  chatUri: string | null;
+}
+
+const sameChatDetailScope = (a: ChatDetailScope, b: ChatDetailScope): boolean =>
+  a.sessionUri === b.sessionUri && a.chatUri === b.chatUri;
+
+const isSameSessionScope = (cur: ChatDetailScope, tok: ChatDetailScope): boolean =>
+  cur.sessionUri === tok.sessionUri;
+
 // ─── Main ChatDetail component ──────────────────────────────────────────────
 
 export function ChatDetail({
   theme,
   compact,
+  bottomInset = null,
   sessionUri,
   initialTitle,
   onBack,
   onListRefreshNeeded,
   onInputInteractionActiveChange,
+  onRegisterBackHandler,
 }: ChatDetailProps) {
   const toast = useToast();
   const { containerRef, onContainerLayout, onInputFocus, keyboardVerticalOffset, keyboardVisible } =
@@ -668,52 +1531,178 @@ export function ChatDetail({
   const fetchComposeOptions = useRpc(getComposeOptionsRpc);
   const fetchChatDraft = useRpc(getChatDraftRpc);
   const saveChatDraft = useRpc(saveChatDraftRpc);
+  const fetchUiState = useRpc(getUiStateRpc);
+  const saveUiState = useRpc(saveUiStateRpc);
   const fetchAgyRunProgress = useRpc(getAgyRunProgressRpc);
+  const fetchSessionDetailRpc = useRpc(getSessionDetailRpc);
+  const fetchSessionDetailRpcRef = useRef(fetchSessionDetailRpc);
+  const [composerPrefRevision, setComposerPrefRevision] = useState(0);
   const [appStateActive, setAppStateActive] = useState(
     () => (AppState?.currentState ?? "active") === "active",
   );
 
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const safeWindowWidth = windowWidth > 0 ? windowWidth : 390;
+  const safeWindowHeight = Math.max(320, windowHeight || 844);
+  const [kavViewportHeight, setKavViewportHeight] = useState(0);
+  const handleKavLayout = useCallback((e: LayoutChangeEvent) => {
+    const h = e?.nativeEvent?.layout?.height;
+    if (typeof h === "number" && Number.isFinite(h) && h > 0) {
+      const rounded = Math.round(h);
+      setKavViewportHeight((prev) => (Math.abs(prev - rounded) < 1 ? prev : rounded));
+    }
+  }, []);
+  const [chatSelection, setChatSelection] = useState<{
+    sessionUri: string;
+    chatUri: string | null;
+  }>(() => ({ sessionUri, chatUri: null }));
+  const selectedChatUri =
+    chatSelection.sessionUri === sessionUri ? chatSelection.chatUri : null;
+  const setSelectedChatUri = useCallback(
+    (nextChatUri: string | null) => {
+      setChatSelection({ sessionUri, chatUri: nextChatUri });
+    },
+    [sessionUri],
+  );
+  const initialReadingKey = makeReadingPositionKey(sessionUri, null);
+  const initialSavedReadingPos = peekMemoryReadingPosition(initialReadingKey);
   const scrollRef = useRef<NativeScrollView>(null);
-  const nearBottomRef = useRef(true);
+  const scrollRestoreRef = useRef<ScrollRestoreState>(
+    createInitialScrollRestoreState(initialSavedReadingPos),
+  );
+  const restoredProgrammaticEchoRef = useRef<PendingRestoreEcho[]>([]);
+  const pendingPrependDeltaHRef = useRef(0);
+  const expandedLayoutFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const programmaticScrollRef = useRef<ProgrammaticAnimatedScroll | null>(null);
+  const expandedHistoryBaselineRef = useRef<{
+    prevTurnCount: number;
+    prevTurnOffset: number;
+    prevMeasuredHeight: number | null;
+  } | null>(null);
+  const lastObservedScrollYRef = useRef<number | null>(null);
+  const pendingBottomAckRef = useRef<PendingBottomAck | null>(null);
+  const nearBottomRef = useRef(initialSavedReadingPos?.mode !== "offset");
   const userDraggingRef = useRef(false);
+  const momentumScrollingRef = useRef(false);
   const pendingInitialScrollRef = useRef(true);
   const pendingScrollModeRef = useRef<"none" | "initial" | "follow">("none");
   const lastMeasuredHeightRef = useRef(0);
   const lastScrolledHeightRef = useRef(0);
+  const lastLayoutHeightRef = useRef(0);
   const suppressAutoFollowRef = useRef(false);
   const lastOutputSigRef = useRef("");
-  const stopLockRef = useRef(false);
-  const sendLockRef = useRef(false);
-  const removeLockRef = useRef<string | null>(null);
+  const onListRefreshNeededRef = useRef(onListRefreshNeeded);
+  const prevStagesByTurnIdRef = useRef<Record<string, ChatSummary[]>>({});
+  const prevAgyProgressRef = useRef<{ fp: string; value: AgyRunProgress | null }>({
+    fp: "",
+    value: null,
+  });
+  const agyProgressCacheRef = useRef<{
+    runId: string;
+    response: Awaited<ReturnType<typeof fetchAgyRunProgress>>;
+  } | null>(null);
+  const agyProgressDeferredDuringScrollRef = useRef(false);
+  const agyManualRefreshRef = useRef(false);
+  const agyProgressRefetchRef = useRef<(() => Promise<unknown>) | null>(null);
+  const currentAgyRunIdRef = useRef<string | null>(null);
   // Deferred snapshot: during scroll, buffer the latest snapshot and apply
   // on scroll-end to prevent mid-scroll layout shifts (content height changes
   // in streaming turns cause visible jitter on iOS).
   const deferredSnapshotRef = useRef<DetailStreamState | null>(null);
   const currentSessionUriRef = useRef(sessionUri);
-  currentSessionUriRef.current = sessionUri;
+  const readingKey = makeReadingPositionKey(sessionUri, selectedChatUri);
+  const readingKeyRef = useRef(readingKey);
+  const fetchUiStateRef = useRef(fetchUiState);
+  const saveUiStateRef = useRef(saveUiState);
+  const [uiStateSettledKey, setUiStateSettledKey] = useState<string | null>(() =>
+    initialSavedReadingPos ? initialReadingKey : null,
+  );
+  const flushReadingPositionRef = useRef<
+    (opts?: { keyOverride?: string; immediate?: boolean; maxTurnsOverride?: number }) => void
+  >(() => {});
 
   const initialMemDraft = getMemoryChatDraft(sessionUri);
   const initialActivePreserved = initialMemDraft?.activePreservedEditId
     ? (initialMemDraft.preservedEdits ?? []).find((p) => p.id === initialMemDraft.activePreservedEditId) ?? null
     : null;
 
-  const [selectedChatUri, setSelectedChatUri] = useState<string | null>(null);
+  const requestGuard = useLatestRequestGuard<ChatDetailScope>(
+    { sessionUri, chatUri: selectedChatUri },
+    sameChatDetailScope,
+  );
+  const cancelExpandedLayoutFallback = useCallback(() => {
+    requestGuard.invalidateChannel("expandedLayoutFallback");
+    if (expandedLayoutFallbackTimerRef.current !== null) {
+      clearTimeout(expandedLayoutFallbackTimerRef.current);
+      expandedLayoutFallbackTimerRef.current = null;
+    }
+  }, [requestGuard]);
+  useEffect(() => {
+    return () => {
+      cancelExpandedLayoutFallback();
+    };
+  }, [cancelExpandedLayoutFallback]);
   const [switchingChat, setSwitchingChat] = useState(false);
-  const [stagesDrawerOpen, setStagesDrawerOpen] = useState(false);
-  const [maxTurns, setMaxTurns] = useState(DEFAULT_TURNS);
+  const switchingChatRef = useRef(false);
+  const [pendingListExpanded, setPendingListExpanded] = useState(false);
+  const currentSavedReadingPos = peekMemoryReadingPosition(readingKey);
+  const defaultMaxTurnsForReadingKey =
+    currentSavedReadingPos?.mode === "offset" &&
+    typeof currentSavedReadingPos.maxTurns === "number"
+      ? Math.max(DEFAULT_TURNS, Math.min(MAX_LOADABLE_TURNS, currentSavedReadingPos.maxTurns))
+      : DEFAULT_TURNS;
+  const [maxTurnsState, setMaxTurnsState] = useState<{
+    readingKey: string;
+    value: number;
+  }>(() => ({
+    readingKey: initialReadingKey,
+    value:
+      initialSavedReadingPos?.mode === "offset" && typeof initialSavedReadingPos.maxTurns === "number"
+        ? Math.max(DEFAULT_TURNS, Math.min(MAX_LOADABLE_TURNS, initialSavedReadingPos.maxTurns))
+        : DEFAULT_TURNS,
+  }));
+  const maxTurns =
+    maxTurnsState.readingKey === readingKey
+      ? maxTurnsState.value
+      : defaultMaxTurnsForReadingKey;
+  const setMaxTurns = useCallback(
+    (nextValue: number) => {
+      setMaxTurnsState({ readingKey, value: nextValue });
+    },
+    [readingKey],
+  );
+  const maxTurnsRef = useRef(maxTurns);
+  const committedMaxTurnsRef = useRef(maxTurns);
+  const activeSubMaxTurnsRef = useRef(maxTurns);
+  const [loadingOlderTurns, setLoadingOlderTurns] = useState(false);
+  const [loadOlderFailed, setLoadOlderFailed] = useState(false);
+  const loadOlderRetryNonceRef = useRef<number | null>(null);
+  const loadingOlderRef = useRef<{
+    targetMaxTurns: number;
+    prevTurnOffset: number;
+    prevTurnCount: number;
+  } | null>(null);
   const [nonce, setNonce] = useState(0);
+  const nonceRef = useRef(0);
+  const bumpNonce = useCallback((isLoadOlderRetry = false) => {
+    const next = nonceRef.current + 1;
+    nonceRef.current = next;
+    if (isLoadOlderRetry) {
+      loadOlderRetryNonceRef.current = next;
+    }
+    setNonce(next);
+  }, []);
   const [viewMode, setViewMode] = useState<MarkdownDisplayMode>("preview");
   const [streamState, setStreamState] = useState<DetailStreamState>(INITIAL_DETAIL_STATE);
+  const streamStateRef = useRef<DetailStreamState>(INITIAL_DETAIL_STATE);
   const [hasUnreadOutput, setHasUnreadOutput] = useState(false);
-  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [isNearBottom, setIsNearBottom] = useState(() => initialSavedReadingPos?.mode !== "offset");
+  const [collapsedBarWidth, setCollapsedBarWidth] = useState<number | null>(null);
 
   // Per-turn UI toggles
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
-
-  // Stop confirmation state (rendered inline in footer to prevent ScrollView shift!)
-  const [confirmingStop, setConfirmingStop] = useState(false);
 
   // Follow-up / Steer / Queue composer state + per-chat draft persistence
   const [composerOpen, setComposerOpen] = useState(() =>
@@ -735,14 +1724,242 @@ export function ChatDetail({
     Boolean(initialActivePreserved?.text.trim() || initialMemDraft?.prompt?.trim()),
   );
   const [followUpResetRev, setFollowUpResetRev] = useState(0);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
   const [modelQueryRev, setModelQueryRev] = useState(0);
+
+  // Unified pure-function optimistic pending-queue state machine:
+  const [pendingQueueState, setPendingQueueState] = useState<PendingQueueMachineState>(
+    EMPTY_PENDING_QUEUE_STATE,
+  );
+  const pendingQueueStateRef = useRef<PendingQueueMachineState>(EMPTY_PENDING_QUEUE_STATE);
+  const [queueClockMs, setQueueClockMs] = useState<number>(() => Date.now());
+  const [queueTimerTick, setQueueTimerTick] = useState(0);
+  const dispatchPendingQueue = useCallback((event: PendingQueueMachineEvent) => {
+    const prev = pendingQueueStateRef.current;
+    const next = reducePendingQueueState(prev, event);
+    if (next === prev) return;
+    pendingQueueStateRef.current = next;
+    setPendingQueueState(next);
+    setQueueClockMs(Date.now());
+  }, []);
+
   const [editingPending, setEditingPending] = useState<PendingMessage | null>(null);
-  const [confirmingRemovePending, setConfirmingRemovePending] = useState<PendingMessage | null>(null);
+  const [draftSaveWarning, setDraftSaveWarning] = useState<ChatDraftSaveWarning | null>(() =>
+    getMemoryDraftSaveWarning(sessionUri),
+  );
+
+  // Derive session detail & chat topology BEFORE `useExclusiveOverlay` so every overlay's
+  // availability guard is 100% isomorphic with its JSX mount condition (zero ghost backdrops).
+  const detail = streamState.detail;
+  const isTurnRunning =
+    detail?.statusKey === "running" ||
+    detail?.statusKey === "input" ||
+    Boolean(detail?.turns.some((t) => t.state === "running"));
+
+  // Partition main/peer chats vs read-only subagent/stage passes (Item 8!)
+  // Structurally preserve per-turn `stagesByTurnId[turnId]` array references so
+  // completed TurnCard instances remain memoized when the active turn streams.
+  // Pure during render: commits `prevStagesByTurnIdRef` in `useLayoutEffect`.
+  const partitionedChats = useMemo(() => {
+    if (!detail) {
+      return { defaultChat: null, peerChats: [], stageChats: [], stagesByTurnId: {} as Record<string, ChatSummary[]> };
+    }
+    const raw = partitionSessionChats(detail.chats, detail.defaultChat, detail.turns);
+    const prevMap = prevStagesByTurnIdRef.current;
+    const stableStagesByTurnId: Record<string, ChatSummary[]> = {};
+    for (const [turnId, list] of Object.entries(raw.stagesByTurnId)) {
+      const prevList = prevMap[turnId];
+      if (
+        prevList &&
+        prevList.length === list.length &&
+        prevList.every((item, idx) => item === list[idx])
+      ) {
+        stableStagesByTurnId[turnId] = prevList;
+      } else {
+        stableStagesByTurnId[turnId] = list;
+      }
+    }
+    return {
+      ...raw,
+      stagesByTurnId: stableStagesByTurnId,
+    };
+  }, [detail?.chats, detail?.defaultChat, detail?.turns]);
+  useLayoutEffect(() => {
+    prevStagesByTurnIdRef.current = partitionedChats.stagesByTurnId;
+  }, [partitionedChats.stagesByTurnId]);
+
+  const currentChatMeta = useMemo(() => {
+    if (!detail) return null;
+    return detail.chats.find((c) => c.resource === detail.chatUri) ?? null;
+  }, [detail?.chats, detail?.chatUri]);
+
+  const isViewingStageChat = Boolean(
+    detail &&
+      currentChatMeta &&
+      partitionedChats.defaultChat &&
+      currentChatMeta.resource !== partitionedChats.defaultChat.resource &&
+      (currentChatMeta.originKind === "tool" || currentChatMeta.interactivity === "read-only"),
+  );
+
+  // Unified mutually-exclusive overlay & confirmation controller with centralized
+  // availability guards: if ANY precondition becomes false (e.g. `streamState.fallback`,
+  // `!composerOpen`, `isViewingStageChat`, `!isTurnRunning`, consumed pending/input item,
+  // or session/chat switch), `overlay.active` and `overlay.hasVisibleBackdrop` flip to
+  // `null`/`false` synchronously in the SAME render AND clean up `rawActive` so later
+  // recovery can NEVER resurrect a stale overlay or leave a ghost `DismissBackdrop`.
+  const compactRef = useRef(compact);
+  const overlayAvailability = useMemo<Record<keyof ChatDetailOverlayMap, boolean>>(
+    () => ({
+      modelPicker: Boolean(detail) && !streamState.fallback && !isViewingStageChat && composerOpen,
+      toolbarMore: true,
+      stagesDrawer: Boolean(detail) && partitionedChats.stageChats.length > 0,
+      confirmSend:
+        Boolean(detail) &&
+        !streamState.fallback &&
+        !isViewingStageChat &&
+        composerOpen &&
+        !editingPending,
+      confirmStop: Boolean(detail) && isTurnRunning,
+      confirmRemovePending:
+        Boolean(detail) && !isViewingStageChat && (detail?.pendingMessages?.length ?? 0) > 0,
+      confirmDraftOverwrite:
+        Boolean(detail) &&
+        !streamState.fallback &&
+        !isViewingStageChat &&
+        Boolean(draftSaveWarning && draftSaveWarning.kind !== "error"),
+      confirmCancelInput:
+        Boolean(detail) && !streamState.fallback && (detail?.inputNeeded?.length ?? 0) > 0,
+    }),
+    [
+      detail,
+      streamState.fallback,
+      isViewingStageChat,
+      composerOpen,
+      compact,
+      partitionedChats.stageChats.length,
+      editingPending,
+      isTurnRunning,
+      draftSaveWarning,
+    ],
+  );
+  const [inputFocused, setInputFocused] = useState(false);
+  const [answerInputFocused, setAnswerInputFocused] = useState(false);
+  const [modelSearchFocused, setModelSearchFocused] = useState(false);
+  const inputFocusedRef = useRef(false);
+  const answerInputFocusedRef = useRef(false);
+  const modelSearchFocusedRef = useRef(false);
+  const keyboardVisibleRef = useRef(keyboardVisible);
+  const modelPickerKeyboardDismissedRef = useRef(false);
+  const modelPickerOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    keyboardVisibleRef.current = keyboardVisible;
+  }, [keyboardVisible]);
+
+  const dismissModelPickerKeyboardIfNeeded = useCallback(() => {
+    if (inputFocusedRef.current || answerInputFocusedRef.current) return;
+    const hadSearchFocus = modelSearchFocusedRef.current;
+    if (hadSearchFocus) {
+      modelSearchFocusedRef.current = false;
+      setModelSearchFocused(false);
+    }
+    if (hadSearchFocus || keyboardVisibleRef.current) {
+      modelPickerKeyboardDismissedRef.current = true;
+      Keyboard.dismiss();
+    }
+  }, []);
+
+  const overlay = useExclusiveOverlay<ChatDetailOverlayMap>(
+    `${sessionUri}\0${selectedChatUri ?? ""}`,
+    {
+      availability: overlayAvailability,
+      backdropKinds: FLOATING_OVERLAY_KINDS,
+      isEntryValid: (entry) => {
+        if (entry.kind === "confirmRemovePending") {
+          return Boolean(detail?.pendingMessages?.some((pm) => pm.id === entry.payload.id));
+        }
+        if (entry.kind === "confirmCancelInput") {
+          return Boolean(
+            detail?.inputNeeded?.some((it) => (it.requestId || it.id) === entry.payload),
+          );
+        }
+        return true;
+      },
+      onTransition: (prev, next) => {
+        if (next?.kind === "modelPicker" && prev?.kind !== "modelPicker") {
+          modelPickerKeyboardDismissedRef.current = false;
+        }
+        if (prev?.kind === "modelPicker" && next?.kind !== "modelPicker") {
+          const hadSearchFocus = modelSearchFocusedRef.current;
+          modelSearchFocusedRef.current = false;
+          setModelSearchFocused(false);
+          setModelQuery("");
+          setModelQueryRev((n) => n + 1);
+          const alreadyDismissed = modelPickerKeyboardDismissedRef.current;
+          modelPickerKeyboardDismissedRef.current = false;
+          if (
+            !alreadyDismissed &&
+            !inputFocusedRef.current &&
+            !answerInputFocusedRef.current &&
+            (hadSearchFocus || keyboardVisibleRef.current)
+          ) {
+            Keyboard.dismiss();
+          }
+        }
+        if (
+          next &&
+          (next.kind === "modelPicker" ||
+            next.kind === "toolbarMore" ||
+            (compactRef.current && next.kind === "stagesDrawer"))
+        ) {
+          setPendingListExpanded(false);
+        }
+      },
+    },
+  );
+  const {
+    open: openOverlay,
+    close: closeOverlay,
+    dismissMatching: dismissOverlaysMatching,
+    dismissAll: dismissAllOverlays,
+  } = overlay;
+  const isModelPickerActive = overlay.isOpen("modelPicker");
+  useLayoutEffect(() => {
+    modelPickerOpenRef.current = isModelPickerActive;
+  }, [isModelPickerActive]);
+
+  const closeModelPicker = useCallback(() => {
+    if (modelPickerOpenRef.current) {
+      dismissModelPickerKeyboardIfNeeded();
+    }
+    closeOverlay("modelPicker");
+  }, [closeOverlay, dismissModelPickerKeyboardIfNeeded]);
+
+  const dismissFloatingOverlays = useCallback(() => {
+    if (modelPickerOpenRef.current) {
+      dismissModelPickerKeyboardIfNeeded();
+    }
+    dismissOverlaysMatching((entry) => FLOATING_OVERLAY_KINDS.has(entry.kind));
+  }, [dismissOverlaysMatching, dismissModelPickerKeyboardIfNeeded]);
+
+  const dismissAllTransientOverlays = dismissFloatingOverlays;
+
+  const handleConfirmingCancelInputChange = useCallback(
+    (itemId: string, open: boolean) => {
+      if (open) {
+        openOverlay("confirmCancelInput", itemId);
+      } else {
+        dismissOverlaysMatching(
+          (entry) => entry.kind === "confirmCancelInput" && entry.payload === itemId,
+        );
+      }
+    },
+    [openOverlay, dismissOverlaysMatching],
+  );
+
   const [removeRequestId, setRemoveRequestId] = useState<string>(() => createClientRequestId("rmq"));
+  // Medium-4: Pure read in useState initializer (no Map.delete/set during render).
   const [removedPendingRecords, setRemovedPendingRecords] = useState<RemovedPendingRecord[]>(() =>
-    getActiveRemovedPendingRecords(sessionUri),
+    peekActiveRemovedPendingRecords(sessionUri),
   );
   const [removedPendingExpanded, setRemovedPendingExpanded] = useState(false);
   const [sourcePending, setSourcePending] = useState<PendingMessageOrigin | null>(
@@ -764,13 +1981,11 @@ export function ChatDetail({
     message: string;
   } | null>(null);
   const [duplicateExecutionWarning, setDuplicateExecutionWarning] = useState<string | null>(null);
-  const [inputFocused, setInputFocused] = useState(false);
   const [isFollowUpSelecting, setIsFollowUpSelecting] = useState(false);
   const [isInnerInputSelecting, setIsInnerInputSelecting] = useState(false);
   const followUpSelectingRef = useRef(false);
   const innerInputSelectingRef = useRef(false);
   const textSelectingRef = useRef(false);
-  textSelectingRef.current = isFollowUpSelecting || isInnerInputSelecting || followUpSelectingRef.current || innerInputSelectingRef.current;
   const handleFollowUpSelectionActiveChange = useCallback((active: boolean) => {
     followUpSelectingRef.current = active;
     textSelectingRef.current = active || innerInputSelectingRef.current;
@@ -781,9 +1996,25 @@ export function ChatDetail({
     textSelectingRef.current = followUpSelectingRef.current || active;
     setIsInnerInputSelecting(active);
   }, []);
-  const isKeyboardActive = keyboardVisible || inputFocused;
+  const prevKeyboardVisibleRef = useRef(keyboardVisible);
+  useEffect(() => {
+    const wasVisible = prevKeyboardVisibleRef.current;
+    prevKeyboardVisibleRef.current = keyboardVisible;
+    // On Android/iOS, dismissing the soft keyboard via system button or drag often
+    // hides the keyboard without firing TextInput.onBlur; reset focus flags so the
+    // header, compact banners, and BackHandler never stay stuck in keyboard mode.
+    if (wasVisible && !keyboardVisible) {
+      inputFocusedRef.current = false;
+      answerInputFocusedRef.current = false;
+      modelSearchFocusedRef.current = false;
+      setInputFocused(false);
+      setAnswerInputFocused(false);
+      setModelSearchFocused(false);
+    }
+  }, [keyboardVisible]);
+  const isKeyboardActive =
+    keyboardVisible || inputFocused || answerInputFocused || modelSearchFocused;
   const onInputInteractionActiveChangeRef = useRef(onInputInteractionActiveChange);
-  onInputInteractionActiveChangeRef.current = onInputInteractionActiveChange;
   const isInputInteractionActive =
     isKeyboardActive || isFollowUpSelecting || isInnerInputSelecting;
   useEffect(() => {
@@ -794,31 +2025,302 @@ export function ChatDetail({
       onInputInteractionActiveChangeRef.current?.(false);
     };
   }, []);
-  const [confirmingSendMode, setConfirmingSendMode] = useState<"send" | "steer" | "queue" | null>(null);
-  const [sendRequestId, setSendRequestId] = useState<string>(() => createClientRequestId("send"));
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [draftSaveWarning, setDraftSaveWarning] = useState<ChatDraftSaveWarning | null>(() =>
-    getMemoryDraftSaveWarning(sessionUri),
+  const sendTargetKey = `${sessionUri}\0${selectedChatUri ?? ""}`;
+  const [sendRequestIdsByTarget, setSendRequestIdsByTarget] = useState<Record<string, string>>(
+    () => ({
+      [`${sessionUri}\0`]: createClientRequestId("send"),
+    }),
   );
-  const [confirmingDraftOverwrite, setConfirmingDraftOverwrite] = useState(false);
-
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+  const sendRequestIdsByTargetRef = useRef<Record<string, string>>(sendRequestIdsByTarget);
+  const [sendError, setSendError] = useState<string | null>(null);
+  type UncertainSendRecord = {
+    token: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
+    targetScopeKey: string;
+    targetSessionUri: string;
+    targetChatUri: string | null;
+    baseRequestId: string;
+    requestId: string;
+    clientTurnId: string;
+    clientPendingId: string;
+    mode: "send" | "steer" | "queue";
+    sentRawPrompt: string;
+    sentPromptDraftEpoch: number;
+    sentPreservedEditEpoch: number;
+    consumedPreservedEditId?: string | null;
+    sourcePendingOrigin?: PendingMessageOrigin | null;
+    sourcePendingSnapshot?: PendingMessage | null;
+    optimisticId?: string | null;
+    preSendFallbackDraft?: {
+      model: string | null;
+      thinking: string | null;
+      inputDrafts: Record<string, Record<string, QuestionDraftState>>;
+      preservedEdits: PreservedQueueEdit[];
+      conflictSnapshots: PreservedChatDraftSnapshot[];
     };
+    phase: "checking" | "unconfirmed";
+    startedAtMs: number;
+  };
+  const [uncertainSendsByTarget, setUncertainSendsByTarget] = useState<
+    Record<string, UncertainSendRecord>
+  >({});
+  const uncertainSendsByTargetRef = useRef<Record<string, UncertainSendRecord>>({});
+  const reconciledUncertainReqIdsRef = useRef<Set<string>>(new Set());
+  const uncertainSend = uncertainSendsByTarget[sendTargetKey] ?? null;
+  const isUncertainSendBlockingCurrentDraft = Boolean(uncertainSend);
+
+  const rotateSendRequestIdForTarget = useCallback(
+    (targetKey: string, onlyIfBaseMatches?: string) => {
+      const current = sendRequestIdsByTargetRef.current;
+      if (onlyIfBaseMatches !== undefined && current[targetKey] !== onlyIfBaseMatches) {
+        return;
+      }
+      const nextId = createClientRequestId("send");
+      const protectedKeys = new Set(Object.keys(uncertainSendsByTargetRef.current));
+      const nextRef: Record<string, string> = { ...current, [targetKey]: nextId };
+      const refKeys = Object.keys(nextRef);
+      if (refKeys.length > 32) {
+        const trimmed: Record<string, string> = {};
+        let kept = 0;
+        for (let i = refKeys.length - 1; i >= 0; i -= 1) {
+          const k = refKeys[i];
+          if (k === targetKey || protectedKeys.has(k) || kept < 32) {
+            trimmed[k] = nextRef[k];
+            kept += 1;
+          }
+        }
+        sendRequestIdsByTargetRef.current = trimmed;
+      } else {
+        sendRequestIdsByTargetRef.current = nextRef;
+      }
+      setSendRequestIdsByTarget((prev) => {
+        if (onlyIfBaseMatches !== undefined && prev[targetKey] !== onlyIfBaseMatches) {
+          return prev;
+        }
+        const merged: Record<string, string> = { ...prev, [targetKey]: nextId };
+        const keys = Object.keys(merged);
+        if (keys.length <= 32) return merged;
+        const bounded: Record<string, string> = {};
+        let count = 0;
+        for (let i = keys.length - 1; i >= 0; i -= 1) {
+          const k = keys[i];
+          if (k === targetKey || protectedKeys.has(k) || count < 32) {
+            bounded[k] = merged[k];
+            count += 1;
+          }
+        }
+        return bounded;
+      });
+    },
+    [],
+  );
+
+  const ensureSendRequestIdForTarget = useCallback((targetKey: string): string => {
+    const existing = sendRequestIdsByTargetRef.current[targetKey];
+    if (existing) return existing;
+    const fresh = createClientRequestId("send");
+    sendRequestIdsByTargetRef.current = {
+      ...sendRequestIdsByTargetRef.current,
+      [targetKey]: fresh,
+    };
+    setSendRequestIdsByTarget((prev) =>
+      prev[targetKey] ? prev : { ...prev, [targetKey]: fresh },
+    );
+    return fresh;
   }, []);
+
+  const setUncertainSendForTarget = useCallback(
+    (
+      targetKey: string,
+      nextEntry: UncertainSendRecord | null,
+      onlyIfRequestId?: string,
+    ) => {
+      const curRef = uncertainSendsByTargetRef.current;
+      if (nextEntry === null) {
+        const existing = curRef[targetKey];
+        if (!existing) return;
+        if (onlyIfRequestId !== undefined && existing.requestId !== onlyIfRequestId) return;
+        const nextRef: Record<string, UncertainSendRecord> = {};
+        for (const k of Object.keys(curRef)) {
+          if (k !== targetKey) nextRef[k] = curRef[k];
+        }
+        uncertainSendsByTargetRef.current = nextRef;
+        setUncertainSendsByTarget((prev) => {
+          const prevEntry = prev[targetKey];
+          if (!prevEntry) return prev;
+          if (onlyIfRequestId !== undefined && prevEntry.requestId !== onlyIfRequestId) {
+            return prev;
+          }
+          const copy: Record<string, UncertainSendRecord> = {};
+          for (const k of Object.keys(prev)) {
+            if (k !== targetKey) copy[k] = prev[k];
+          }
+          return copy;
+        });
+        return;
+      }
+      const nextRef: Record<string, UncertainSendRecord> = {
+        ...curRef,
+        [targetKey]: nextEntry,
+      };
+      const refKeys = Object.keys(nextRef);
+      if (refKeys.length > 24) {
+        const boundedRef: Record<string, UncertainSendRecord> = {};
+        for (let i = Math.max(0, refKeys.length - 24); i < refKeys.length; i += 1) {
+          boundedRef[refKeys[i]] = nextRef[refKeys[i]];
+        }
+        uncertainSendsByTargetRef.current = boundedRef;
+      } else {
+        uncertainSendsByTargetRef.current = nextRef;
+      }
+      setUncertainSendsByTarget((prev) => {
+        const merged: Record<string, UncertainSendRecord> = {
+          ...prev,
+          [targetKey]: nextEntry,
+        };
+        const keys = Object.keys(merged);
+        if (keys.length <= 24) return merged;
+        const bounded: Record<string, UncertainSendRecord> = {};
+        for (let i = Math.max(0, keys.length - 24); i < keys.length; i += 1) {
+          bounded[keys[i]] = merged[keys[i]];
+        }
+        return bounded;
+      });
+    },
+    [],
+  );
+
+  const followUpPromptRef = useRef(followUpPrompt);
+  const editingPendingRef = useRef(editingPending);
+  const activePreservedEditIdRef = useRef(activePreservedEditId);
+  const inputDraftsRef = useRef(inputDrafts);
+
+  // Derived overlay visibility & confirmation states (strict single source of truth from guarded `overlay`):
+  const isModelPickerVisible = overlay.isOpen("modelPicker");
+  const isToolbarMoreVisible = overlay.isOpen("toolbarMore");
+  const isStagesDrawerVisible = overlay.isOpen("stagesDrawer");
+  const confirmingSendMode = overlay.getPayload("confirmSend");
+  const confirmingStop = overlay.isOpen("confirmStop");
+  const confirmingRemovePending = overlay.getPayload("confirmRemovePending");
+  const confirmingDraftOverwrite = overlay.isOpen("confirmDraftOverwrite");
+  const confirmingCancelInputItemId = overlay.getPayload("confirmCancelInput");
+  // Strictly derived from guarded `overlay.hasVisibleBackdrop` — ghost backdrops are structurally impossible.
+  const hasActiveTransientOverlay = overlay.hasVisibleBackdrop;
 
   useEffect(() => {
     setDraftSaveWarning(getMemoryDraftSaveWarning(sessionUri));
-    setConfirmingDraftOverwrite(false);
+    closeOverlay("confirmDraftOverwrite");
     return subscribeMemoryDraftSaveWarning(sessionUri, (nextWarn) => {
-      if (!mountedRef.current) return;
+      if (!requestGuard.isMounted()) return;
       setDraftSaveWarning(nextWarn);
-      setConfirmingDraftOverwrite(false);
+      closeOverlay("confirmDraftOverwrite");
     });
-  }, [sessionUri]);
+  }, [sessionUri, closeOverlay, requestGuard]);
+
+  // If an earlier unmounted ChatDetail's slow send / answer / remove succeeds while
+  // this remounted instance still displays the exact unchanged draft, sync UI cleanly;
+  // if the user already typed a newer draft (epoch changed), ignore completely.
+  useEffect(() => {
+    return subscribeChatDraftExternalClear(sessionUri, (info) => {
+      if (!requestGuard.isMounted()) return;
+      if (info.kind === "input_draft" && info.inputRequestId) {
+        const reqId = info.inputRequestId;
+        if (Object.prototype.hasOwnProperty.call(inputDraftsRef.current, reqId)) {
+          const next = { ...inputDraftsRef.current };
+          delete next[reqId];
+          inputDraftsRef.current = next;
+          setInputDrafts(next);
+        }
+        return;
+      }
+      if (info.kind === "source_pending" && info.removedPendingId) {
+        const rmId = info.removedPendingId;
+        setSourcePending((prev) => (prev?.id === rmId ? null : prev));
+        setPreservedEdits((prev) =>
+          prev.some((p) => p.id === rmId && p.originalTextHash)
+            ? prev.map((p) =>
+                p.id === rmId
+                  ? { ...p, originalTextHash: undefined, originalTextPreview: undefined }
+                  : p,
+              )
+            : prev,
+        );
+        if (preEditNormalDraftRef.current?.sourcePending?.id === rmId) {
+          preEditNormalDraftRef.current = {
+            ...preEditNormalDraftRef.current,
+            sourcePending: null,
+          };
+        }
+        return;
+      }
+      if (info.kind === "prompt") {
+        if (
+          info.clearedEpoch !== undefined &&
+          getChatPromptDraftEpoch(sessionUri) !== info.clearedEpoch
+        ) {
+          return;
+        }
+        // Medium-3 (B5): Even while `editingPending` is active, clear the sent normal prompt
+        // from `preEditNormalDraftRef` so clicking "取消编辑" NEVER resurrects sent draft A!
+        if (
+          preEditNormalDraftRef.current &&
+          (info.clearedEpoch === undefined ||
+            preEditNormalDraftRef.current.promptEpoch === info.clearedEpoch) &&
+          (!info.sentRawPrompt || preEditNormalDraftRef.current.prompt === info.sentRawPrompt)
+        ) {
+          preEditNormalDraftRef.current = {
+            ...preEditNormalDraftRef.current,
+            prompt: "",
+            sourcePending: null,
+          };
+        }
+        if (
+          editingPendingRef.current !== null ||
+          activePreservedEditIdRef.current !== null
+        ) {
+          return;
+        }
+        followUpPromptRef.current = "";
+        setFollowUpPrompt("");
+        setSourcePending(null);
+        setComposerOpen(false);
+        setDraftRestoredNotice(false);
+        setConvertedEditNotice(null);
+        setFollowUpResetRev((n) => n + 1);
+        closeOverlay("confirmSend");
+      } else if (info.kind === "preserved_edit" && info.preservedEditId) {
+        if (
+          info.clearedEpoch !== undefined &&
+          getChatPreservedEditEpoch(sessionUri, info.preservedEditId) !== info.clearedEpoch
+        ) {
+          return;
+        }
+        const peId = info.preservedEditId;
+        setPreservedEdits((prev) => prev.filter((p) => p.id !== peId));
+        if (preEditNormalDraftRef.current) {
+          preEditNormalDraftRef.current = {
+            ...preEditNormalDraftRef.current,
+            preservedEdits: preEditNormalDraftRef.current.preservedEdits.filter((p) => p.id !== peId),
+          };
+        }
+        if (activePreservedEditIdRef.current === peId && editingPendingRef.current === null) {
+          const latest = getMemoryChatDraft(sessionUri);
+          const untouchedPrompt = latest?.prompt ?? "";
+          activePreservedEditIdRef.current = null;
+          followUpPromptRef.current = untouchedPrompt;
+          setActivePreservedEditId(null);
+          setSourcePending(latest?.sourcePending ?? null);
+          setFollowUpPrompt(untouchedPrompt);
+          setFollowUpModel(latest?.model ?? null);
+          setFollowUpThinking(latest?.thinking ?? null);
+          setComposerOpen(false);
+          setDraftRestoredNotice(false);
+          setConvertedEditNotice(null);
+          setFollowUpResetRev((n) => n + 1);
+          closeOverlay("confirmSend");
+        }
+      }
+    });
+  }, [sessionUri, closeOverlay, requestGuard]);
 
   const userTouchedFollowUpRef = useRef(false);
   const userTouchedThinkingRef = useRef(
@@ -826,23 +2328,18 @@ export function ChatDetail({
   );
   const latestPendingIdsRef = useRef<Set<string>>(new Set());
   const latestPendingMessagesRef = useRef<PendingMessage[]>([]);
-  const userRemovingIdRef = useRef<string | null>(null);
+  // Low-3: Set tracks concurrent in-flight removals without overwriting each other.
+  const userRemovingIdsRef = useRef<Set<string>>(new Set());
   const preEditNormalDraftRef = useRef<{
     prompt: string;
+    promptEpoch: number;
     model: string | null;
     thinking: string | null;
     sourcePending: PendingMessageOrigin | null;
     preservedEdits: PreservedQueueEdit[];
   } | null>(null);
-  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingDraftFlushRef = useRef<{
-    sessionUri: string;
-    draft: ChatDraft | null;
-  } | null>(null);
   const saveChatDraftRef = useRef(saveChatDraft);
-  saveChatDraftRef.current = saveChatDraft;
   const removePendingRpcRef = useRef(removePendingRpc);
-  removePendingRpcRef.current = removePendingRpc;
 
   const dispatchSerializedChatDraft = useCallback(
     (
@@ -851,12 +2348,14 @@ export function ChatDetail({
       explicitExpected?: { revision?: number | null; updatedAt?: string | null },
       onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void,
       discardRecoverySnapshotIds?: string[],
+      options?: { skipSessionClearSeq?: boolean },
     ) => {
       enqueueSerializedChatDraftSave({
         sessionUri: uri,
         draft: clean,
         explicitExpected,
         discardRecoverySnapshotIds,
+        skipSessionClearSeq: options?.skipSessionClearSeq,
         saveRpc: (payload) => saveChatDraftRef.current(payload),
         onSettled,
       });
@@ -864,17 +2363,9 @@ export function ChatDetail({
     [],
   );
 
-  const flushPendingChatDraft = useCallback(() => {
-    if (draftSaveTimerRef.current) {
-      clearTimeout(draftSaveTimerRef.current);
-      draftSaveTimerRef.current = null;
-    }
-    if (pendingDraftFlushRef.current) {
-      const { sessionUri: uri, draft } = pendingDraftFlushRef.current;
-      pendingDraftFlushRef.current = null;
-      dispatchSerializedChatDraft(uri, draft);
-    }
-  }, [dispatchSerializedChatDraft]);
+  const flushPendingChatDraft = useCallback((uriOverride?: string) => {
+    flushDebouncedChatDraftSave(uriOverride || currentSessionUriRef.current);
+  }, []);
 
   const persistChatDraftNow = useCallback(
     (
@@ -883,84 +2374,185 @@ export function ChatDetail({
       explicitExpected?: { revision?: number | null; updatedAt?: string | null },
       onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void,
       discardRecoverySnapshotIds?: string[],
+      options?: { skipSessionClearSeq?: boolean },
     ) => {
-      if (draftSaveTimerRef.current) {
-        clearTimeout(draftSaveTimerRef.current);
-        draftSaveTimerRef.current = null;
-      }
-      pendingDraftFlushRef.current = null;
+      // High-2 (B2): Cancel any cross-mount 350ms debounced timer for this `uri` before
+      // updating memory & enqueuing the immediate write so stale closures NEVER win.
+      cancelDebouncedChatDraftSave(uri);
       const clean = nextDraft && isChatDraftNonEmpty(nextDraft) ? nextDraft : null;
+      if (!clean && !options?.skipSessionClearSeq) {
+        recordChatDraftClearSeq(uri);
+      }
       // Local memory mirror only — NEVER call queryClient.setQueryData, which would
       // masquerade as an authoritative server response and corrupt CAS bases.
       setMemoryChatDraft(uri, clean);
-      dispatchSerializedChatDraft(uri, clean, explicitExpected, onSettled, discardRecoverySnapshotIds);
+      dispatchSerializedChatDraft(
+        uri,
+        clean,
+        explicitExpected,
+        onSettled,
+        discardRecoverySnapshotIds,
+        options,
+      );
     },
     [dispatchSerializedChatDraft],
   );
 
-  const scheduleChatDraftSave = useCallback(
-    (uri: string, nextDraft: ChatDraft | null) => {
-      const clean = nextDraft && isChatDraftNonEmpty(nextDraft) ? nextDraft : null;
-      // Local memory mirror only — NEVER call queryClient.setQueryData.
-      setMemoryChatDraft(uri, clean);
-      pendingDraftFlushRef.current = { sessionUri: uri, draft: clean };
-      if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
-      draftSaveTimerRef.current = setTimeout(() => {
-        draftSaveTimerRef.current = null;
-        pendingDraftFlushRef.current = null;
-        dispatchSerializedChatDraft(uri, clean);
-      }, 350);
-    },
-    [dispatchSerializedChatDraft],
-  );
+  const scheduleChatDraftSave = useCallback((uri: string, nextDraft: ChatDraft | null) => {
+    // High-2 (B2): Module-level per-session debounced save reads latest memory mirror
+    // when firing and is cancelled atomically by any cross-mount `persistChatDraftNow`.
+    scheduleDebouncedChatDraftSave({
+      sessionUri: uri,
+      draft: nextDraft,
+      saveRpc: (payload) => saveChatDraftRef.current(payload),
+    });
+  }, []);
 
   const flushPendingChatDraftRef = useRef(flushPendingChatDraft);
-  flushPendingChatDraftRef.current = flushPendingChatDraft;
+
+  // Sync non-reactive refs in `useLayoutEffect` (zero render-phase ref writes).
+  useLayoutEffect(() => {
+    onListRefreshNeededRef.current = onListRefreshNeeded;
+    currentSessionUriRef.current = sessionUri;
+    readingKeyRef.current = readingKey;
+    maxTurnsRef.current = maxTurns;
+    fetchUiStateRef.current = fetchUiState;
+    saveUiStateRef.current = saveUiState;
+    fetchSessionDetailRpcRef.current = fetchSessionDetailRpc;
+    switchingChatRef.current = switchingChat;
+    streamStateRef.current = streamState;
+    pendingQueueStateRef.current = pendingQueueState;
+    sendRequestIdsByTargetRef.current = sendRequestIdsByTarget;
+    uncertainSendsByTargetRef.current = uncertainSendsByTarget;
+    compactRef.current = compact;
+    textSelectingRef.current =
+      isFollowUpSelecting ||
+      isInnerInputSelecting ||
+      followUpSelectingRef.current ||
+      innerInputSelectingRef.current;
+    onInputInteractionActiveChangeRef.current = onInputInteractionActiveChange;
+    saveChatDraftRef.current = saveChatDraft;
+    removePendingRpcRef.current = removePendingRpc;
+    flushPendingChatDraftRef.current = flushPendingChatDraft;
+    followUpPromptRef.current = followUpPrompt;
+    editingPendingRef.current = editingPending;
+    activePreservedEditIdRef.current = activePreservedEditId;
+    inputDraftsRef.current = inputDrafts;
+    nonceRef.current = nonce;
+  });
 
   useEffect(() => {
     return () => {
       flushPendingChatDraft();
+      flushReadingPositionRef.current({ immediate: true });
+      flushDebouncedReadingPositionSave();
     };
   }, [flushPendingChatDraft]);
+
+  // Medium-2 & Medium-4: Pure useState bound to target sessionUri + useEffect increment
+  // (zero render-phase module global writes, strictly 1 GET per mount or wide session switch).
+  const [draftQueryState, setDraftQueryState] = useState<{ sessionUri: string; epoch: number }>({
+    sessionUri: "",
+    epoch: 0,
+  });
+  useEffect(() => {
+    chatDetailDraftMountEpoch += 1;
+    setDraftQueryState({ sessionUri, epoch: chatDetailDraftMountEpoch });
+  }, [sessionUri]);
 
   // Reset per-session state cleanly ONLY when switching to a DIFFERENT sessionUri
   const prevSessionUriRef = useRef(sessionUri);
   useEffect(() => {
     if (prevSessionUriRef.current === sessionUri) return;
-    flushPendingChatDraft();
+    const outgoingReadingKey = makeReadingPositionKey(
+      prevSessionUriRef.current,
+      prevChatUriRef.current,
+    );
+    flushReadingPositionRef.current({
+      keyOverride: outgoingReadingKey,
+      maxTurnsOverride: committedMaxTurnsRef.current,
+      immediate: true,
+    });
+    flushDebouncedReadingPositionSave(outgoingReadingKey);
+    flushPendingChatDraft(prevSessionUriRef.current);
     prevSessionUriRef.current = sessionUri;
+    prevChatUriRef.current = null;
+    cancelExpandedLayoutFallback();
+    programmaticScrollRef.current = null;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    restoredProgrammaticEchoRef.current = [];
+    lastObservedScrollYRef.current = null;
+    pendingBottomAckRef.current = null;
+    requestGuard.invalidateChannel("agyProgress");
+    requestGuard.invalidateChannel("agyManualRefresh");
+    requestGuard.invalidateChannel("draftConversion");
+    requestGuard.invalidateChannel("rafScroll");
+    requestGuard.invalidateChannel("loadOlder");
+    requestGuard.invalidateChannel("uiState");
+    requestGuard.invalidateChannel("uncertainSendProbe");
 
     const mem = getMemoryChatDraft(sessionUri);
     const activePe = mem?.activePreservedEditId
       ? (mem.preservedEdits ?? []).find((p) => p.id === mem.activePreservedEditId) ?? null
       : null;
+    const nextReadingKey = makeReadingPositionKey(sessionUri, null);
+    const nextSavedReadingPos = peekMemoryReadingPosition(nextReadingKey);
+    const nextMaxTurns =
+      nextSavedReadingPos?.mode === "offset" && typeof nextSavedReadingPos.maxTurns === "number"
+        ? Math.max(DEFAULT_TURNS, Math.min(MAX_LOADABLE_TURNS, nextSavedReadingPos.maxTurns))
+        : DEFAULT_TURNS;
+    setUiStateSettledKey(nextSavedReadingPos ? nextReadingKey : null);
     userTouchedFollowUpRef.current = false;
     userTouchedThinkingRef.current = Boolean(activePe ? activePe.thinking : mem?.thinking);
     latestPendingIdsRef.current = new Set();
     latestPendingMessagesRef.current = [];
-    userRemovingIdRef.current = null;
+    userRemovingIdsRef.current.clear();
     preEditNormalDraftRef.current = null;
-    setSelectedChatUri(null);
+    setChatSelection({ sessionUri, chatUri: null });
+    switchingChatRef.current = false;
     setSwitchingChat(false);
-    setStagesDrawerOpen(false);
-    setMaxTurns(DEFAULT_TURNS);
+    dismissAllOverlays();
+    setPendingListExpanded(false);
+    momentumScrollingRef.current = false;
+    userDraggingRef.current = false;
+    deferredSnapshotRef.current = null;
+    agyProgressCacheRef.current = null;
+    agyProgressDeferredDuringScrollRef.current = false;
+    agyManualRefreshRef.current = false;
+    prevStagesByTurnIdRef.current = {};
+    maxTurnsRef.current = nextMaxTurns;
+    committedMaxTurnsRef.current = nextMaxTurns;
+    setMaxTurnsState({ readingKey: nextReadingKey, value: nextMaxTurns });
+    loadingOlderRef.current = null;
+    loadOlderRetryNonceRef.current = null;
+    setLoadingOlderTurns(false);
+    setLoadOlderFailed(false);
+    setCollapsedBarWidth(null);
+    streamStateRef.current = INITIAL_DETAIL_STATE;
     setStreamState(INITIAL_DETAIL_STATE);
     setExpandedTools({});
     setExpandedPrompts({});
-    setConfirmingStop(false);
+    setExpandedReasoning({});
+    dispatchPendingQueue({ type: "RESET" });
+    editingPendingRef.current = null;
     setEditingPending(null);
-    setConfirmingRemovePending(null);
-    removeLockRef.current = null;
     setRemoveRequestId(createClientRequestId("rmq"));
     setRemovedPendingRecords(getActiveRemovedPendingRecords(sessionUri));
     setRemovedPendingExpanded(false);
     setSourcePending(mem?.sourcePending ?? null);
     setPreservedEdits(mem?.preservedEdits ?? []);
     setConflictSnapshots(mem?.conflictSnapshots ?? []);
+    activePreservedEditIdRef.current = activePe?.id ?? null;
     setActivePreservedEditId(activePe?.id ?? null);
     setConvertedEditNotice(null);
     setDuplicateExecutionWarning(null);
+    inputFocusedRef.current = false;
+    answerInputFocusedRef.current = false;
+    modelSearchFocusedRef.current = false;
     setInputFocused(false);
+    setAnswerInputFocused(false);
+    setModelSearchFocused(false);
     followUpSelectingRef.current = false;
     innerInputSelectingRef.current = false;
     textSelectingRef.current = false;
@@ -968,65 +2560,153 @@ export function ChatDetail({
     setIsInnerInputSelecting(false);
     setScrollCollapsed(false);
     scrollCollapsedRef.current = false;
+    headerAnchorStateRef.current = null;
+    cancelledAnchorTransitionIdRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
     setHeaderManualExpand(false);
     setDraftSaveWarning(getMemoryDraftSaveWarning(sessionUri));
-    setConfirmingDraftOverwrite(false);
     setComposerOpen(Boolean(activePe?.text.trim() || mem?.prompt?.trim()));
-    setFollowUpPrompt(activePe?.text ?? mem?.prompt ?? "");
+    const nextPrompt = activePe?.text ?? mem?.prompt ?? "";
+    followUpPromptRef.current = nextPrompt;
+    setFollowUpPrompt(nextPrompt);
     setFollowUpModel(activePe ? (activePe.model ?? null) : (mem?.model ?? null));
     setFollowUpThinking(activePe ? (activePe.thinking ?? null) : (mem?.thinking ?? null));
-    setInputDrafts(mem?.inputDrafts ?? {});
+    const nextInputs = mem?.inputDrafts ?? {};
+    inputDraftsRef.current = nextInputs;
+    setInputDrafts(nextInputs);
     setDraftRestoredNotice(Boolean(activePe?.text.trim() || mem?.prompt?.trim()));
     setFollowUpResetRev((n) => n + 1);
-    setModelPickerOpen(false);
     setModelQuery("");
     setModelQueryRev((n) => n + 1);
-    setConfirmingSendMode(null);
     setSendError(null);
-    setSendRequestId(createClientRequestId("send"));
+    const nextSessionTargetKey = `${sessionUri}\0`;
+    if (!uncertainSendsByTargetRef.current[nextSessionTargetKey]) {
+      rotateSendRequestIdForTarget(nextSessionTargetKey);
+    }
+    scrollRestoreRef.current = createInitialScrollRestoreState(nextSavedReadingPos, {
+      inheritedContentHeight:
+        lastMeasuredHeightRef.current > 0 ? lastMeasuredHeightRef.current : null,
+    });
     pendingInitialScrollRef.current = true;
     pendingScrollModeRef.current = "none";
-    lastMeasuredHeightRef.current = 0;
     lastScrolledHeightRef.current = 0;
-    nearBottomRef.current = true;
-    setIsNearBottom(true);
+    lastScrollYRef.current = 0;
+    scrollAnchorYRef.current = 0;
+    scrollDirectionRef.current = null;
+    nearBottomRef.current = nextSavedReadingPos?.mode !== "offset";
+    setIsNearBottom(nextSavedReadingPos?.mode !== "offset");
     suppressAutoFollowRef.current = false;
     lastOutputSigRef.current = "";
     setHasUnreadOutput(false);
-  }, [sessionUri, flushPendingChatDraft]);
+  }, [sessionUri, flushPendingChatDraft, dismissAllOverlays, dispatchPendingQueue, requestGuard, cancelExpandedLayoutFallback, rotateSendRequestIdForTarget]);
 
   // When switching between main chat and a stage chat inside the SAME session,
   // NEVER wipe streamState (avoids unmounting ScrollView & flashing loading screen!)
   const prevChatUriRef = useRef<string | null>(selectedChatUri);
   useEffect(() => {
     if (prevChatUriRef.current === selectedChatUri) return;
+    const outgoingReadingKey = makeReadingPositionKey(sessionUri, prevChatUriRef.current);
+    flushReadingPositionRef.current({
+      keyOverride: outgoingReadingKey,
+      maxTurnsOverride: committedMaxTurnsRef.current,
+      immediate: true,
+    });
+    flushDebouncedReadingPositionSave(outgoingReadingKey);
     prevChatUriRef.current = selectedChatUri;
+    cancelExpandedLayoutFallback();
+    programmaticScrollRef.current = null;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    restoredProgrammaticEchoRef.current = [];
+    lastObservedScrollYRef.current = null;
+    pendingBottomAckRef.current = null;
+    const nextStageReadingKey = makeReadingPositionKey(sessionUri, selectedChatUri);
+    const nextSavedReadingPos = peekMemoryReadingPosition(nextStageReadingKey);
+    const nextMaxTurns =
+      nextSavedReadingPos?.mode === "offset" && typeof nextSavedReadingPos.maxTurns === "number"
+        ? Math.max(DEFAULT_TURNS, Math.min(MAX_LOADABLE_TURNS, nextSavedReadingPos.maxTurns))
+        : DEFAULT_TURNS;
+    requestGuard.invalidateChannel("rafScroll");
+    requestGuard.invalidateChannel("loadOlder");
+    requestGuard.invalidateChannel("uiState");
+    requestGuard.invalidateChannel("uncertainSendProbe");
+    setSendError(null);
+    const nextChatTargetKey = `${sessionUri}\0${selectedChatUri ?? ""}`;
+    if (!uncertainSendsByTargetRef.current[nextChatTargetKey]) {
+      rotateSendRequestIdForTarget(nextChatTargetKey);
+    }
+    setUiStateSettledKey(nextSavedReadingPos ? nextStageReadingKey : null);
+    switchingChatRef.current = true;
     setSwitchingChat(true);
-    setConfirmingStop(false);
-    setConfirmingSendMode(null);
+    maxTurnsRef.current = nextMaxTurns;
+    committedMaxTurnsRef.current = nextMaxTurns;
+    setMaxTurnsState({ readingKey: nextStageReadingKey, value: nextMaxTurns });
+    dismissAllOverlays();
+    setPendingListExpanded(false);
+    loadingOlderRef.current = null;
+    loadOlderRetryNonceRef.current = null;
+    setLoadingOlderTurns(false);
+    setLoadOlderFailed(false);
+    dispatchPendingQueue({ type: "RESET" });
+    userDraggingRef.current = false;
+    momentumScrollingRef.current = false;
+    deferredSnapshotRef.current = null;
+    answerInputFocusedRef.current = false;
+    modelSearchFocusedRef.current = false;
+    setAnswerInputFocused(false);
+    setModelSearchFocused(false);
+    innerInputSelectingRef.current = false;
+    textSelectingRef.current = followUpSelectingRef.current;
+    setIsInnerInputSelecting(false);
+    setScrollCollapsed(false);
+    scrollCollapsedRef.current = false;
+    headerAnchorStateRef.current = null;
+    cancelledAnchorTransitionIdRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    setHeaderManualExpand(false);
+    scrollRestoreRef.current = createInitialScrollRestoreState(nextSavedReadingPos, {
+      inheritedContentHeight:
+        lastMeasuredHeightRef.current > 0 ? lastMeasuredHeightRef.current : null,
+    });
     pendingInitialScrollRef.current = true;
     pendingScrollModeRef.current = "none";
-    lastMeasuredHeightRef.current = 0;
     lastScrolledHeightRef.current = 0;
-    nearBottomRef.current = true;
-    setIsNearBottom(true);
+    lastScrollYRef.current = 0;
+    scrollAnchorYRef.current = 0;
+    scrollDirectionRef.current = null;
+    nearBottomRef.current = nextSavedReadingPos?.mode !== "offset";
+    setIsNearBottom(nextSavedReadingPos?.mode !== "offset");
     suppressAutoFollowRef.current = false;
     lastOutputSigRef.current = "";
     setHasUnreadOutput(false);
-  }, [selectedChatUri]);
+  }, [sessionUri, selectedChatUri, dismissAllOverlays, dispatchPendingQueue, requestGuard, cancelExpandedLayoutFallback, rotateSendRequestIdForTarget]);
 
-  const [draftQueryEpoch] = useState(() => {
-    chatDetailDraftMountEpoch += 1;
-    return chatDetailDraftMountEpoch;
-  });
+  // Keep committedMaxTurnsRef in sync AFTER prevSessionUriRef / prevChatUriRef flush effects
+  // so outgoing chat flushes always preserve the outgoing chat's own maxTurns (never the
+  // incoming chat's render-derived maxTurns).
+  useEffect(() => {
+    committedMaxTurnsRef.current = maxTurns;
+  }, [maxTurns]);
 
   // Hydrate per-chat draft ONLY from genuine authoritative server GET responses.
   // Local writes never call queryClient.setQueryData, and a late server draft
-  // arriving after local typing started NEVER grants permission to overwrite
-  // unobserved remote text: instead it surfaces a conflict without loss.
+  // arriving during/after a local clear or after local typing started NEVER resurrects
+  // cleared drafts or silently overwrites unobserved remote text.
+  const draftQueryReady =
+    draftQueryState.sessionUri === sessionUri && draftQueryState.epoch > 0;
   const chatDraftQuery = useQuery({
-    queryKey: ["vsc-chat-draft", sessionUri, draftQueryEpoch],
-    queryFn: () => fetchChatDraft({ sessionUri }),
+    queryKey: ["vsc-chat-draft", sessionUri, draftQueryReady ? draftQueryState.epoch : 0],
+    queryFn: async () => {
+      const fetchStartClearSeq = getChatDraftClearSeq(sessionUri);
+      const fetchStartInputClearSeqs = getChatInputDraftClearSeqs(sessionUri);
+      const res = await fetchChatDraft({ sessionUri });
+      return {
+        ...res,
+        __fetchStartClearSeq: fetchStartClearSeq,
+        __fetchStartInputClearSeqs: fetchStartInputClearSeqs,
+      };
+    },
+    enabled: draftQueryReady,
     staleTime: 0,
     retry: false,
   });
@@ -1034,7 +2714,7 @@ export function ChatDetail({
   useEffect(() => {
     const res = chatDraftQuery.data;
     if (!res || chatDraftQuery.isError || chatDraftQuery.isFetching) return;
-    const disk = res.draft ?? null;
+    let disk = res.draft ?? null;
     if (disk && disk.sessionUri !== sessionUri) return;
 
     const serverRev: number | null =
@@ -1050,17 +2730,43 @@ export function ChatDetail({
         ? res.currentUpdatedAt
         : (disk?.updatedAt ?? null);
 
+    // High-1 / High-2 (Batch A conservative monotonic guard): silently ignore stale GETs
+    // with `serverRev <= existingAck.revision`, and never blindly drop first GETs when ACK is null.
+    const existingAck = getServerAckDraftVersion(sessionUri);
+    if (
+      shouldDropStaleDraftGet({
+        hasPendingOrInFlightSave: hasPendingOrInFlightChatDraftSave(sessionUri),
+        fetchStartClearSeq: res.__fetchStartClearSeq ?? 0,
+        currentClearSeq: getChatDraftClearSeq(sessionUri),
+        existingAck,
+        serverRevision: serverRev,
+      })
+    ) {
+      return;
+    }
+
+    // High-2: Strip any individual `inputDrafts[reqId]` answered/cleared locally after this
+    // GET began, without dropping the session's follow-up prompt or other pending questions.
+    if (disk?.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
+      const startInputSeqs = res.__fetchStartInputClearSeqs ?? {};
+      const curInputSeqs = getChatInputDraftClearSeqs(sessionUri);
+      let stripped = false;
+      const filteredInputs: Record<string, Record<string, QuestionDraftState>> = {};
+      for (const [reqId, val] of Object.entries(disk.inputDrafts)) {
+        if ((curInputSeqs[reqId] ?? 0) > (startInputSeqs[reqId] ?? 0)) {
+          stripped = true;
+        } else {
+          filteredInputs[reqId] = val;
+        }
+      }
+      if (stripped) {
+        disk = { ...disk, inputDrafts: filteredInputs };
+      }
+    }
+
     // Case 1: Server slot is empty (gen 0) or tombstoned (gen N > 0, draft: null)
     if (!disk || !isChatDraftNonEmpty(disk)) {
-      const existingAck = getServerAckDraftVersion(sessionUri);
-      // Fresh client observing empty/tombstone (or clean non-editing mount) records
-      // the authoritative server generation. If our own save is in-flight or the user is
-      // already editing on top of an older ACK and another client cleared the slot to a
-      // newer tombstone, do NOT blindly advance the ACK.
-      if (
-        !hasPendingOrInFlightChatDraftSave(sessionUri) &&
-        (!userTouchedFollowUpRef.current || !existingAck || serverRev === 0)
-      ) {
+      if (!userTouchedFollowUpRef.current || !existingAck || serverRev === 0) {
         recordServerAckDraftVersion(sessionUri, {
           revision: serverRev,
           updatedAt: serverTs,
@@ -1078,18 +2784,6 @@ export function ChatDetail({
         : userTouchedFollowUpRef.current;
 
     if (divergentFromDisk) {
-      // If our own flushed save is currently in-flight (e.g. fast Back -> Re-enter),
-      // a GET returning the previous/current ACK revision is simply our own pre-flush
-      // disk state — NOT a cross-client conflict!
-      const existingAck = getServerAckDraftVersion(sessionUri);
-      const isOwnInFlightLag =
-        hasPendingOrInFlightChatDraftSave(sessionUri) &&
-        (existingAck === null ||
-          serverRev === null ||
-          (existingAck.revision !== null && serverRev <= existingAck.revision));
-      if (isOwnInFlightLag) {
-        return;
-      }
       // NEVER advance serverAckVersion over unobserved remote text!
       setMemoryDraftSaveWarning(sessionUri, {
         kind: "conflict",
@@ -1206,44 +2900,149 @@ export function ChatDetail({
     );
   }, [eligibleModels, modelQuery]);
 
-  const handleEvent = useCallback((event: ChatWatchEvent) => {
-    if (event.type === "snapshot") {
-      if (event.detail.pendingMessages) {
-        latestPendingMessagesRef.current = event.detail.pendingMessages;
-        latestPendingIdsRef.current = new Set(event.detail.pendingMessages.map((pm) => pm.id));
+  const applyDetailSnapshot = useCallback(
+    (next: DetailStreamState, forcePruneOptimistic = false) => {
+      const nowMs = Date.now();
+      const cur = streamStateRef.current;
+      const wasDisconnected = forcePruneOptimistic || Boolean(cur.disconnectedReason);
+
+      if (switchingChatRef.current) {
+        switchingChatRef.current = false;
+        setSwitchingChat(false);
       }
-      const next: DetailStreamState = {
-        detail: event.detail,
-        fallback: event.fallback,
-        versionWarning: event.versionWarning,
-        disconnectedReason: null,
-        reconnecting: false,
-        retryAttempt: null,
-        retryMaxAttempts: null,
-        updatedAt: event.updatedAt,
-        receivedOnce: true,
-      };
-      // During active scroll/drag or text-selection drag, defer snapshot updates
-      // to avoid mid-gesture layout shifts that cause visible jitter or reverse scroll on iOS.
-      if (userDraggingRef.current || textSelectingRef.current) {
-        deferredSnapshotRef.current = next;
+
+      if (next.detail) {
+        const serverPending = next.detail.pendingMessages ?? [];
+        latestPendingMessagesRef.current = serverPending;
+        latestPendingIdsRef.current = new Set(serverPending.map((pm) => pm.id));
+
+        // Reconcile / prune optimistic pending add & remove entries ATOMICALLY with the
+        // applied snapshot through the pure state machine (zero React commits when empty
+        // or unchanged; never clears `inFlight === true` entries on streaming deltas).
+        if (
+          pendingQueueStateRef.current.adding.length > 0 ||
+          pendingQueueStateRef.current.removing.length > 0
+        ) {
+          dispatchPendingQueue({
+            type: "SNAPSHOT_APPLIED",
+            serverItems: serverPending,
+            statusKey: next.detail.statusKey,
+            totalTurns: next.detail.totalTurns,
+            nowMs,
+            forceClear: wasDisconnected,
+          });
+        }
+
+        if (loadingOlderRef.current) {
+          const pendingOlder = loadingOlderRef.current;
+          if (
+            next.detail.turnOffset < pendingOlder.prevTurnOffset ||
+            next.detail.turns.length > pendingOlder.prevTurnCount ||
+            next.detail.turnOffset === 0 ||
+            next.detail.turns.length >= pendingOlder.targetMaxTurns ||
+            next.detail.turns.length >= MAX_LOADABLE_TURNS
+          ) {
+            loadingOlderRef.current = null;
+            setLoadingOlderTurns(false);
+            setLoadOlderFailed(false);
+          }
+        }
+      }
+
+      const mergedDetail = next.detail ? mergeStableDetail(cur.detail, next.detail) : null;
+      if (
+        cur.receivedOnce &&
+        mergedDetail === cur.detail &&
+        cur.requestedMaxTurns === next.requestedMaxTurns &&
+        cur.fallback === next.fallback &&
+        cur.versionWarning === next.versionWarning &&
+        cur.disconnectedReason === null &&
+        !cur.reconnecting &&
+        cur.retryAttempt === null &&
+        cur.retryMaxAttempts === null
+      ) {
+        // Semantically identical snapshot — skip enqueuing any React state update
+        // so ChatDetail, TurnCard, MarkdownView, and InputRequestPanel do 0 work.
         return;
       }
-      setSwitchingChat(false);
-      setStreamState(next);
-    } else {
-      setSwitchingChat(false);
-      setStreamState((prev) => ({
-        ...prev,
-        disconnectedReason: event.reason,
-        reconnecting: Boolean(event.reconnecting),
-        retryAttempt: typeof event.attempt === "number" ? event.attempt : null,
-        retryMaxAttempts: typeof event.maxAttempts === "number" ? event.maxAttempts : null,
-        updatedAt: event.updatedAt,
-        receivedOnce: true,
-      }));
-    }
-  }, []);
+      const resolved: DetailStreamState = {
+        ...next,
+        detail: mergedDetail,
+      };
+      streamStateRef.current = resolved;
+      setStreamState(resolved);
+    },
+    [dispatchPendingQueue],
+  );
+
+  const handleEvent = useCallback(
+    (event: ChatWatchEvent) => {
+      if (!requestGuard.isMounted()) return;
+      if (event.type === "snapshot") {
+        const next: DetailStreamState = {
+          detail: event.detail,
+          fallback: event.fallback,
+          versionWarning: event.versionWarning,
+          disconnectedReason: null,
+          reconnecting: false,
+          retryAttempt: null,
+          retryMaxAttempts: null,
+          updatedAt: event.updatedAt,
+          receivedOnce: true,
+          requestedMaxTurns: activeSubMaxTurnsRef.current,
+        };
+        // During active scroll/drag, momentum coast, or text-selection drag, defer snapshot
+        // AND optimistic reconciliation atomically until gesture end to prevent mid-gesture
+        // layout shifts or optimistic-item flicker.
+        if (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current) {
+          deferredSnapshotRef.current = next;
+          return;
+        }
+        applyDetailSnapshot(next);
+      } else {
+        // Discard any stale pre-disconnect deferred snapshot so drag-end can never
+        // overwrite the live disconnected status banner.
+        deferredSnapshotRef.current = null;
+        if (switchingChatRef.current) {
+          switchingChatRef.current = false;
+          setSwitchingChat(false);
+        }
+        if (loadingOlderRef.current) {
+          loadingOlderRef.current = null;
+          setLoadingOlderTurns(false);
+          setLoadOlderFailed(true);
+        }
+        // Clear already-confirmed optimistic placeholders on stream drop while preserving
+        // genuinely `inFlight === true` RPCs until those RPCs explicitly resolve or reject.
+        dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
+        const prev = streamStateRef.current;
+        const nextReconnecting = Boolean(event.reconnecting);
+        const nextAttempt = typeof event.attempt === "number" ? event.attempt : null;
+        const nextMax = typeof event.maxAttempts === "number" ? event.maxAttempts : null;
+        if (
+          prev.receivedOnce &&
+          prev.disconnectedReason === event.reason &&
+          prev.reconnecting === nextReconnecting &&
+          prev.retryAttempt === nextAttempt &&
+          prev.retryMaxAttempts === nextMax
+        ) {
+          return;
+        }
+        const resolved: DetailStreamState = {
+          ...prev,
+          disconnectedReason: event.reason,
+          reconnecting: nextReconnecting,
+          retryAttempt: nextAttempt,
+          retryMaxAttempts: nextMax,
+          updatedAt: event.updatedAt,
+          receivedOnce: true,
+        };
+        streamStateRef.current = resolved;
+        setStreamState(resolved);
+      }
+    },
+    [applyDetailSnapshot, dispatchPendingQueue, requestGuard],
+  );
 
   const subInput = useMemo(
     () => ({
@@ -1254,36 +3053,154 @@ export function ChatDetail({
     }),
     [sessionUri, selectedChatUri, maxTurns, nonce],
   );
+  // Keep `activeSubMaxTurnsRef` synchronized strictly at the passive-effect boundary
+  // immediately before `useSubscription` re-subscribes so every snapshot carries the exact
+  // `maxTurns` requested by the subscription that produced it (even for synchronous emits).
+  useEffect(() => {
+    activeSubMaxTurnsRef.current = subInput.maxTurns;
+  }, [subInput]);
   const subscription = useSubscription(chatWatchSub, subInput, handleEvent);
 
+  // Clear stale confirmed optimistic placeholders on explicit reconnect (`nonce` bump)
+  // or subscription transport error/close, while preserving in-flight RPCs and allowing
+  // `handleLoadOlder` retries at the 50-turn cap to bump `nonce` without self-cancelling.
+  const prevNonceRef = useRef(nonce);
+  useEffect(() => {
+    if (prevNonceRef.current === nonce) return;
+    prevNonceRef.current = nonce;
+    dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
+    if (loadOlderRetryNonceRef.current === nonce) {
+      loadOlderRetryNonceRef.current = null;
+      return;
+    }
+    if (loadingOlderRef.current) {
+      loadingOlderRef.current = null;
+      setLoadingOlderTurns(false);
+    }
+    setLoadOlderFailed(false);
+  }, [nonce, dispatchPendingQueue]);
+
+  useEffect(() => {
+    if (subscription.status === "error" || subscription.status === "closed") {
+      if (switchingChatRef.current) {
+        switchingChatRef.current = false;
+        setSwitchingChat(false);
+      }
+      if (loadingOlderRef.current) {
+        loadingOlderRef.current = null;
+        setLoadingOlderTurns(false);
+        setLoadOlderFailed(true);
+      }
+      dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
+    }
+  }, [subscription.status, dispatchPendingQueue]);
+
+  // Event-driven wakeup timer for the pending-queue state machine:
+  // 1. At `createdAtMs + 8s` for `inFlight === true`: flips copy to "同步较慢"/"移除较慢" (NEVER drops!).
+  // 2. At `confirmedAtMs + 3s` for confirmed entries: expires post-confirm grace cleanly.
+  // 3. If JS timer fires early (premature wakeup), `queueTimerTick` re-arms accurately.
+  // Runs ZERO timers when idle or once all in-flight items are already marked slow.
+  useEffect(() => {
+    if (pendingQueueState.adding.length === 0 && pendingQueueState.removing.length === 0) return;
+    const nowMs = Date.now();
+    const nextWakeAt = computeNextPendingQueueWakeupMs(pendingQueueState, nowMs);
+    if (nextWakeAt === null) return;
+    const timerScopeGen = requestGuard.getScopeGen();
+    const delayMs = Math.max(16, nextWakeAt - nowMs + 16);
+    const timer = setTimeout(() => {
+      if (!requestGuard.isMounted() || requestGuard.getScopeGen() !== timerScopeGen) return;
+      const tickNow = Date.now();
+      setQueueClockMs(tickNow);
+      const curDetail = streamStateRef.current.detail;
+      dispatchPendingQueue({
+        type: "TICK",
+        serverItems: curDetail?.pendingMessages ?? [],
+        statusKey: curDetail?.statusKey ?? null,
+        totalTurns: curDetail?.totalTurns ?? null,
+        nowMs: tickNow,
+      });
+      if (computeNextPendingQueueWakeupMs(pendingQueueStateRef.current, tickNow) !== null) {
+        setQueueTimerTick((n) => n + 1);
+      }
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [pendingQueueState, queueTimerTick, dispatchPendingQueue, requestGuard]);
+
+  // Safety timeout for `loadingOlderTurns` so weak/stalled streams unlock retry clearly.
+  useEffect(() => {
+    if (!loadingOlderTurns) return;
+    const token = requestGuard.begin("loadOlder");
+    const timer = setTimeout(() => {
+      if (!requestGuard.isLatest(token)) return;
+      loadingOlderRef.current = null;
+      setLoadingOlderTurns(false);
+      setLoadOlderFailed(true);
+    }, LOAD_OLDER_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [loadingOlderTurns, requestGuard]);
+
   const needsResumeRetryRef = useRef(false);
-  needsResumeRetryRef.current = Boolean(
-    streamState.disconnectedReason || streamState.fallback || subscription.status === "error",
+  const needsResumeRetry = Boolean(
+    streamState.disconnectedReason ||
+      streamState.fallback ||
+      subscription.status === "error" ||
+      subscription.status === "closed",
   );
+  useLayoutEffect(() => {
+    needsResumeRetryRef.current = needsResumeRetry;
+  }, [needsResumeRetry]);
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
     let prev = AppState.currentState ?? "active";
     const sub = AppState.addEventListener("change", (next) => {
+      if (!requestGuard.isMounted()) return;
       setAppStateActive(next === "active");
       if (next === "background" || next === "inactive") {
         flushPendingChatDraftRef.current();
+        flushReadingPositionRef.current({ immediate: true });
+        flushDebouncedReadingPositionSave();
       }
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed && needsResumeRetryRef.current) {
-        setNonce((n) => n + 1);
+        bumpNonce();
       }
     });
     return () => {
       sub?.remove?.();
     };
-  }, []);
+  }, [bumpNonce, requestGuard]);
 
-  const detail = streamState.detail;
-  const isTurnRunning =
-    detail?.statusKey === "running" ||
-    detail?.statusKey === "input" ||
-    Boolean(detail?.turns.some((t) => t.state === "running"));
+  const hasInputNeeded = Boolean(detail && detail.inputNeeded.length > 0);
+  useEffect(() => {
+    if (!hasInputNeeded) {
+      answerInputFocusedRef.current = false;
+      setAnswerInputFocused(false);
+      if (innerInputSelectingRef.current) {
+        innerInputSelectingRef.current = false;
+        textSelectingRef.current = followUpSelectingRef.current;
+        setIsInnerInputSelecting(false);
+      }
+    }
+  }, [hasInputNeeded]);
+
+  const handleAnswerInputFocus = useCallback(() => {
+    // Mark answer input focused BEFORE dismissing overlays so transferring focus
+    // from modelPicker search directly to an answer input never dismisses the keyboard.
+    answerInputFocusedRef.current = true;
+    setAnswerInputFocused(true);
+    dismissFloatingOverlays();
+    onInputFocus();
+  }, [dismissFloatingOverlays, onInputFocus]);
+
+  const handleAnswerInputBlur = useCallback(() => {
+    answerInputFocusedRef.current = false;
+    setAnswerInputFocused(false);
+  }, []);
 
   // If the pending message being edited was consumed by the running turn
   // (removed from detail.pendingMessages by a snapshot), transition smoothly
@@ -1295,82 +3212,116 @@ export function ChatDetail({
     return detail.pendingMessages.some((pm) => pm.id === editingPending.id);
   }, [editingPending, detail?.pendingMessages]);
 
-  if (detail?.pendingMessages) {
-    latestPendingMessagesRef.current = detail.pendingMessages;
-    latestPendingIdsRef.current = new Set(detail.pendingMessages.map((pm) => pm.id));
-  }
+  useLayoutEffect(() => {
+    if (detail?.pendingMessages) {
+      latestPendingMessagesRef.current = detail.pendingMessages;
+      latestPendingIdsRef.current = new Set(detail.pendingMessages.map((pm) => pm.id));
+    }
+  }, [detail?.pendingMessages]);
 
-  // Partition main/peer chats vs read-only subagent/stage passes (Item 8!)
-  const partitionedChats = useMemo(
-    () =>
-      detail
-        ? partitionSessionChats(detail.chats, detail.defaultChat, detail.turns)
-        : { defaultChat: null, peerChats: [], stageChats: [], stagesByTurnId: {} },
-    [detail],
-  );
+  useEffect(() => {
+    const data = composeOptionsQuery.data;
+    if (!data) return;
+    if (data.lastComposerSelection || data.thinkingByModel) {
+      hydrateComposerPreferenceFromServer({
+        lastSelection: data.lastComposerSelection ?? null,
+        thinkingByModel: data.thinkingByModel ?? null,
+      });
+      setComposerPrefRevision((n) => n + 1);
+    }
+  }, [composeOptionsQuery.data]);
 
-  const currentChatMeta = useMemo(() => {
-    if (!detail) return null;
-    return detail.chats.find((c) => c.resource === detail.chatUri) ?? null;
-  }, [detail]);
+  const resolvedFollowUp = useMemo(() => {
+    const data = composeOptionsQuery.data;
+    const pref = peekMemoryComposerPreference();
+    const mergedThinkingByModel = {
+      ...(data?.thinkingByModel ?? {}),
+      ...pref.thinkingByModel,
+    };
+    const effectiveLastSelection = pref.lastSelection ?? data?.lastComposerSelection ?? null;
+    if (data?.connected && data.models.length > 0) {
+      return resolveFollowUpModelAndThinking({
+        draftModel: followUpModel,
+        draftThinking: followUpThinking,
+        userTouchedThinking: userTouchedThinkingRef.current,
+        editingPending: Boolean(editingPending),
+        chatModel: detail?.model ?? null,
+        models: data.models,
+        blockedModels,
+        lastSelection: effectiveLastSelection,
+        thinkingByModel: mergedThinkingByModel,
+        defaultModel: data.defaultModel,
+        defaultThinking: data.defaultThinking,
+      });
+    }
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    composeOptionsQuery.data,
+    blockedModels,
+    followUpModel,
+    followUpThinking,
+    editingPending,
+    detail?.model,
+    composerPrefRevision,
+  ]);
 
-  const isViewingStageChat = Boolean(
-    detail &&
-      currentChatMeta &&
-      partitionedChats.defaultChat &&
-      currentChatMeta.resource !== partitionedChats.defaultChat.resource &&
-      (currentChatMeta.originKind === "tool" || currentChatMeta.interactivity === "read-only"),
-  );
-
-  const effectiveFollowUpModelId =
-    followUpModel ||
-    (detail?.model && !isPolicyBlockedModelId(detail.model, blockedModels) ? detail.model : null) ||
-    composeOptionsQuery.data?.defaultModel ||
-    null;
+  const effectiveFollowUpModelId = useMemo(() => {
+    if (resolvedFollowUp?.model) {
+      return resolvedFollowUp.model.id;
+    }
+    const pref = peekMemoryComposerPreference();
+    const lastPrefModel =
+      pref.lastSelection?.model && !isPolicyBlockedModelId(pref.lastSelection.model, blockedModels)
+        ? pref.lastSelection.model
+        : composeOptionsQuery.data?.lastComposerSelection?.model &&
+            !isPolicyBlockedModelId(composeOptionsQuery.data.lastComposerSelection.model, blockedModels)
+          ? composeOptionsQuery.data.lastComposerSelection.model
+          : null;
+    return (
+      followUpModel ||
+      (detail?.model && !isPolicyBlockedModelId(detail.model, blockedModels) ? detail.model : null) ||
+      lastPrefModel ||
+      (composeOptionsQuery.data?.defaultModel &&
+      !isPolicyBlockedModelId(composeOptionsQuery.data.defaultModel, blockedModels)
+        ? composeOptionsQuery.data.defaultModel
+        : null) ||
+      null
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedFollowUp, followUpModel, detail?.model, blockedModels, composeOptionsQuery.data, composerPrefRevision]);
 
   const selectedModelObj: ModelOption | null = useMemo(() => {
+    if (resolvedFollowUp?.model) return resolvedFollowUp.model;
     if (!effectiveFollowUpModelId) return null;
     return (
       eligibleModels.find(
         (m) => m.id.toLowerCase() === effectiveFollowUpModelId.toLowerCase(),
       ) ?? null
     );
-  }, [eligibleModels, effectiveFollowUpModelId]);
+  }, [resolvedFollowUp, eligibleModels, effectiveFollowUpModelId]);
 
   // Hydrate / validate follow-up model & thinking level whenever compose options
-  // finish loading or the effective model changes. Only advertised thinkingLevels
-  // are ever kept or hydrated; unsupported levels are stripped to null.
+  // finish loading or the effective model changes. Existing valid per-chat choices
+  // are never silently overwritten; unavailable/blocked selections fall back cleanly
+  // to last explicitly used valid selection -> configured default -> host default.
   useEffect(() => {
     const data = composeOptionsQuery.data;
-    if (!data?.connected) return;
+    if (!data?.connected || !resolvedFollowUp) return;
 
-    const matched = effectiveFollowUpModelId
-      ? eligibleModels.find((m) => m.id.toLowerCase() === effectiveFollowUpModelId.toLowerCase()) ?? null
-      : null;
-
+    const matched = resolvedFollowUp.model;
     if (!matched) {
-      if (followUpModel) {
-        const fallback =
-          (data.defaultModel &&
-            eligibleModels.find((m) => m.id.toLowerCase() === data.defaultModel?.toLowerCase())) ||
-          eligibleModels[0] ||
-          null;
-        if (fallback) {
-          setFollowUpModel(fallback.id);
-          const defThink = data.defaultThinking?.toLowerCase() ?? null;
-          setFollowUpThinking(
-            !userTouchedThinkingRef.current &&
-              fallback.isDefault &&
-              defThink &&
-              fallback.thinkingLevels.includes(defThink)
-              ? defThink
-              : null,
-          );
-          return;
-        }
-      }
       if (followUpThinking) {
         setFollowUpThinking(null);
+      }
+      return;
+    }
+
+    // If an explicit per-chat draft model was unavailable/blocked, normalize to resolved fallback.
+    if (followUpModel && resolvedFollowUp.source !== "draft") {
+      setFollowUpModel(matched.id);
+      if (followUpThinking !== resolvedFollowUp.thinking) {
+        setFollowUpThinking(resolvedFollowUp.thinking);
       }
       return;
     }
@@ -1380,15 +3331,7 @@ export function ChatDetail({
     }
 
     if (followUpThinking && !matched.thinkingLevels.includes(followUpThinking)) {
-      const defThink = data.defaultThinking?.toLowerCase() ?? null;
-      setFollowUpThinking(
-        !userTouchedThinkingRef.current &&
-          matched.isDefault &&
-          defThink &&
-          matched.thinkingLevels.includes(defThink)
-          ? defThink
-          : null,
-      );
+      setFollowUpThinking(resolvedFollowUp.thinking);
       return;
     }
 
@@ -1396,18 +3339,14 @@ export function ChatDetail({
       !followUpThinking &&
       !userTouchedThinkingRef.current &&
       !editingPending &&
-      matched.isDefault &&
-      data.defaultThinking
+      resolvedFollowUp.thinking &&
+      matched.thinkingLevels.includes(resolvedFollowUp.thinking)
     ) {
-      const defThink = data.defaultThinking.toLowerCase();
-      if (matched.thinkingLevels.includes(defThink)) {
-        setFollowUpThinking(defThink);
-      }
+      setFollowUpThinking(resolvedFollowUp.thinking);
     }
   }, [
     composeOptionsQuery.data,
-    eligibleModels,
-    effectiveFollowUpModelId,
+    resolvedFollowUp,
     followUpModel,
     followUpThinking,
     editingPending,
@@ -1485,6 +3424,7 @@ export function ChatDetail({
         base?.prompt.trim() && base.prompt.trim() !== nextText.trim(),
       );
       if (hasDistinctNormal && base) {
+        bumpChatPreservedEditEpoch(sessionUri, pm.id);
         if (!nextText.length) {
           scheduleChatDraftSave(
             sessionUri,
@@ -1525,6 +3465,7 @@ export function ChatDetail({
         return;
       }
 
+      bumpChatPromptDraftEpoch(sessionUri);
       if (!nextText.length) {
         setSourcePending(null);
         scheduleChatDraftSave(
@@ -1592,7 +3533,7 @@ export function ChatDetail({
             : null;
 
       setEditingPending(null);
-      setConfirmingSendMode(null);
+      dismissAllOverlays();
       setSendError(null);
 
       if (!trimmed) {
@@ -1628,8 +3569,9 @@ export function ChatDetail({
       // Case 1: No competing ordinary follow-up draft exists — convert directly
       // into the chat's normal follow-up draft without disrupting IME typing.
       // Notice stays truthful ("正在保存到本地…") until the async disk save settles.
+      const convToken = requestGuard.begin("draftConversion", { pendingId: itemId });
       const handleConversionSaveSettled = (res: DraftSaveRpcOutcome<ChatDraft>) => {
-        if (!mountedRef.current || currentSessionUriRef.current !== sessionUri) return;
+        if (!requestGuard.isLatest(convToken)) return;
         setConvertedEditNotice((prev) => {
           if (!prev || prev.pendingId !== itemId) return prev;
           if (res.saved) {
@@ -1649,11 +3591,14 @@ export function ChatDetail({
       };
 
       if (!existingNormalPrompt.trim() || existingNormalPrompt.trim() === trimmed) {
+        bumpChatPromptDraftEpoch(sessionUri);
         const notice =
           customNotice ||
           (statusAtConversion === "still_queued"
             ? "原排队消息仍在队列中，不会被修改，仍将按原内容执行（新追问发送成功后将自动移除原排队项，避免重复）。已将你的修改转为追问草稿，正在保存到本地（未自动发送），可继续编辑后手动确认发送。"
             : "原排队消息已被对话消费；已将你的修改转为追问草稿，正在保存到本地（未自动发送），可继续编辑后手动确认发送。");
+        activePreservedEditIdRef.current = null;
+        followUpPromptRef.current = unsentPrompt;
         setActivePreservedEditId(null);
         setSourcePending(origin);
         setComposerOpen(true);
@@ -1686,6 +3631,7 @@ export function ChatDetail({
       // Preserve BOTH distinctly: keep `draft.prompt` untouched as the ordinary
       // draft, and store the edited text under `draft.preservedEdits` (no truncation!)
       // while keeping the composer open on the recovered edit (zero IME disruption).
+      bumpChatPreservedEditEpoch(sessionUri, itemId);
       const notice =
         customNotice ||
         (statusAtConversion === "still_queued"
@@ -1708,6 +3654,8 @@ export function ChatDetail({
       ];
 
       setPreservedEdits(nextPreserved);
+      activePreservedEditIdRef.current = itemId;
+      followUpPromptRef.current = unsentPrompt;
       setActivePreservedEditId(itemId);
       setComposerOpen(true);
       setFollowUpPrompt(unsentPrompt);
@@ -1744,14 +3692,95 @@ export function ChatDetail({
       buildChatDraft,
       persistChatDraftNow,
       toast,
+      dismissAllOverlays,
+      requestGuard,
     ],
   );
+
+  // Shared lossless exit from pending-edit mode when unmodified (used by fallback
+  // degradation, realtime snapshot removal, removePending RPC success, and cancel button).
+  const restorePreEditNormalDraft = useCallback(
+    (targetUri: string, opts?: { closeComposerIfEmpty?: boolean }) => {
+      const preEdit = preEditNormalDraftRef.current;
+      preEditNormalDraftRef.current = null;
+      editingPendingRef.current = null;
+      setEditingPending(null);
+      activePreservedEditIdRef.current = null;
+      setActivePreservedEditId(null);
+      setConvertedEditNotice(null);
+      const mem = getMemoryChatDraft(targetUri);
+      const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
+      const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
+      const restoredThinking = preEdit !== null ? preEdit.thinking : (mem?.thinking ?? null);
+      const restoredOrigin = preEdit !== null ? preEdit.sourcePending : (mem?.sourcePending ?? null);
+      const restoredPreserved =
+        preEdit !== null ? preEdit.preservedEdits : (mem?.preservedEdits ?? []);
+      setSourcePending(restoredOrigin);
+      setPreservedEdits(restoredPreserved);
+      followUpPromptRef.current = restoredPrompt;
+      setFollowUpPrompt(restoredPrompt);
+      setFollowUpModel(restoredModel);
+      setFollowUpThinking(restoredThinking);
+      userTouchedThinkingRef.current = Boolean(restoredThinking);
+      setFollowUpResetRev((n) => n + 1);
+      if (opts?.closeComposerIfEmpty) {
+        setComposerOpen(Boolean(restoredPrompt.trim()));
+      }
+      if (preEdit !== null) {
+        if (restoredPrompt !== (mem?.prompt ?? "")) {
+          bumpChatPromptDraftEpoch(targetUri);
+        }
+        const restoredDraft = buildChatDraft({
+          prompt: restoredPrompt,
+          model: restoredModel,
+          thinking: restoredThinking,
+          sourcePending: restoredOrigin,
+          preservedEdits: restoredPreserved,
+          activePreservedEditId: null,
+        });
+        persistChatDraftNow(
+          targetUri,
+          isChatDraftNonEmpty(restoredDraft) ? restoredDraft : null,
+        );
+      }
+    },
+    [buildChatDraft, persistChatDraftNow],
+  );
+
+  // Low-2: When stream degrades into read-only fallback mode while editing a pending item,
+  // auto-exit pending-edit mode losslessly so the `"编辑中"` badge in `vsc-pending-summary-bar`
+  // never gets stranded without a cancel button and modified text is preserved as a local draft.
+  useEffect(() => {
+    if (!streamState.fallback || !editingPending) return;
+    const modified = Boolean(
+      followUpPrompt.trim() && followUpPrompt.trim() !== editingPending.text.trim(),
+    );
+    if (modified) {
+      convertPendingEditToDraft(
+        editingPending.id,
+        editingPending.kind,
+        followUpPrompt,
+        latestPendingIdsRef.current.has(editingPending.id) ? "still_queued" : "consumed",
+        "连接已降级为只读快照，已自动退出排队编辑并将你的修改保留为本地追问草稿（未自动发送）。",
+        buildPendingOrigin(editingPending),
+      );
+      return;
+    }
+    restorePreEditNormalDraft(sessionUri, { closeComposerIfEmpty: true });
+  }, [
+    streamState.fallback,
+    editingPending,
+    followUpPrompt,
+    sessionUri,
+    convertPendingEditToDraft,
+    restorePreEditNormalDraft,
+  ]);
 
   // Convert unsent editing text into a follow-up draft immediately whenever the pending message disappears
   useEffect(() => {
     if (!editingPending || !detail?.pendingMessages || editingPendingStillExists) return;
-    if (userRemovingIdRef.current === editingPending.id) {
-      userRemovingIdRef.current = null;
+    if (userRemovingIdsRef.current.has(editingPending.id)) {
+      userRemovingIdsRef.current.delete(editingPending.id);
       const modified = Boolean(
         followUpPrompt.trim() && followUpPrompt.trim() !== editingPending.text.trim(),
       );
@@ -1765,23 +3794,9 @@ export function ChatDetail({
           null,
         );
       } else {
-        const preEdit = preEditNormalDraftRef.current;
-        preEditNormalDraftRef.current = null;
-        setEditingPending(null);
-        setActivePreservedEditId(null);
-        setConvertedEditNotice(null);
-        const mem = getMemoryChatDraft(sessionUri);
-        const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
-        const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
-        const restoredThinking = preEdit !== null ? preEdit.thinking : (mem?.thinking ?? null);
-        const restoredOrigin = preEdit !== null ? preEdit.sourcePending : (mem?.sourcePending ?? null);
-        setSourcePending(restoredOrigin);
-        setFollowUpPrompt(restoredPrompt);
-        setFollowUpModel(restoredModel);
-        setFollowUpThinking(restoredThinking);
-        userTouchedThinkingRef.current = Boolean(restoredThinking);
-        setFollowUpResetRev((n) => n + 1);
-        setComposerOpen(Boolean(restoredPrompt.trim()));
+        // Low-3 (B9): Align with removePendingMutation.onSuccess by restoring preservedEdits
+        // and persisting the restored draft immediately when snapshot wins the race.
+        restorePreEditNormalDraft(sessionUri, { closeComposerIfEmpty: true });
       }
       return;
     }
@@ -1800,6 +3815,7 @@ export function ChatDetail({
     followUpPrompt,
     sessionUri,
     convertPendingEditToDraft,
+    restorePreEditNormalDraft,
   ]);
 
   // Late transition: if the user converted a still-queued edit into a follow-up
@@ -1824,24 +3840,29 @@ export function ChatDetail({
     }
   }, [convertedEditNotice, detail?.pendingMessages]);
 
-  // Dismiss stale pending-remove confirmation if the host already consumed that item.
-  useEffect(() => {
-    if (!confirmingRemovePending || !detail?.pendingMessages) return;
-    if (!detail.pendingMessages.some((pm) => pm.id === confirmingRemovePending.id)) {
-      setConfirmingRemovePending(null);
-    }
-  }, [confirmingRemovePending, detail?.pendingMessages]);
+  // NOTE: Stale `confirmRemovePending` dismissal is enforced synchronously inside
+  // `useExclusiveOverlay`'s `isEntryValid` guard (no delayed band-aid effect needed).
 
-  // Flush snapshots deferred while dragging text selection once selection completes.
-  useEffect(() => {
-    if (isFollowUpSelecting || isInnerInputSelecting || userDraggingRef.current) return;
+  const flushDeferredAfterGesture = useCallback(() => {
+    if (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current) {
+      return;
+    }
     const deferred = deferredSnapshotRef.current;
     if (deferred) {
       deferredSnapshotRef.current = null;
-      setSwitchingChat(false);
-      setStreamState(deferred);
+      applyDetailSnapshot(deferred);
     }
-  }, [isFollowUpSelecting, isInnerInputSelecting]);
+    if (agyProgressDeferredDuringScrollRef.current) {
+      agyProgressDeferredDuringScrollRef.current = false;
+      void agyProgressRefetchRef.current?.();
+    }
+  }, [applyDetailSnapshot]);
+
+  // Flush snapshots and deferred Gemini progress ticks once text selection completes.
+  useEffect(() => {
+    if (isFollowUpSelecting || isInnerInputSelecting) return;
+    flushDeferredAfterGesture();
+  }, [isFollowUpSelecting, isInnerInputSelecting, flushDeferredAfterGesture]);
 
   const handleRestoreRemovedPending = useCallback(
     (rec: RemovedPendingRecord) => {
@@ -1944,11 +3965,15 @@ export function ChatDetail({
         rec.model && !isPolicyBlockedModelId(rec.model, blockedModels) ? (rec.thinking ?? null) : followUpThinking;
 
       preEditNormalDraftRef.current = null;
+      editingPendingRef.current = null;
+      activePreservedEditIdRef.current = null;
+      followUpPromptRef.current = rec.text;
+      bumpChatPromptDraftEpoch(sessionUri);
       setEditingPending(null);
       setActivePreservedEditId(null);
       setConvertedEditNotice(null);
       setDuplicateExecutionWarning(null);
-      setConfirmingSendMode(null);
+      dismissAllOverlays();
       setSendError(null);
       // Already removed from host queue: clear sourcePending so manual re-submit
       // does not attempt to auto-remove the already-removed item.
@@ -1960,7 +3985,7 @@ export function ChatDetail({
       setFollowUpResetRev((n) => n + 1);
       setComposerOpen(true);
       setDraftRestoredNotice(false);
-      setSendRequestId(createClientRequestId("send"));
+      rotateSendRequestIdForTarget(sendTargetKey);
 
       const nextRemoved = dismissRemovedPendingRecord(sessionUri, rec.id, rec.removedAtMs);
       setRemovedPendingRecords(nextRemoved);
@@ -1993,141 +4018,612 @@ export function ChatDetail({
       buildChatDraft,
       persistChatDraftNow,
       toast,
+      dismissAllOverlays,
+      sendTargetKey,
+      rotateSendRequestIdForTarget,
     ],
   );
 
   const handleDismissRemovedPending = useCallback(
     (rec: RemovedPendingRecord) => {
+      dismissFloatingOverlays();
       const next = dismissRemovedPendingRecord(sessionUri, rec.id, rec.removedAtMs);
       setRemovedPendingRecords(next);
     },
-    [sessionUri],
+    [sessionUri, dismissFloatingOverlays],
   );
 
+  // High-2: Pure event handler with ZERO side effects inside setState updaters.
+  // Explicitly keyed by `targetSessionUri` so cross-session and post-unmount answer
+  // clears NEVER read another session's React state or contaminate its stored draft.
   const handleInputDraftChange = useCallback(
-    (reqId: string, qDrafts: Record<string, QuestionDraftState> | null) => {
-      userTouchedFollowUpRef.current = true;
-      setInputDrafts((prev) => {
-        const next = { ...prev };
-        if (!qDrafts || Object.keys(qDrafts).length === 0) {
-          delete next[reqId];
-        } else {
-          next[reqId] = qDrafts;
+    (reqId: string, qDrafts: Record<string, QuestionDraftState> | null, targetSessionUri?: string) => {
+      const targetUri = targetSessionUri || currentSessionUriRef.current;
+      const isSameSession =
+        requestGuard.isMounted() && targetUri === currentSessionUriRef.current;
+      const isClearing = !qDrafts || Object.keys(qDrafts).length === 0;
+
+      const targetMem = getMemoryChatDraft(targetUri);
+      const baseInputs = isSameSession
+        ? (targetMem?.inputDrafts ?? inputDraftsRef.current)
+        : (targetMem?.inputDrafts ?? {});
+      const hadLocalInputDraft = Object.prototype.hasOwnProperty.call(baseInputs, reqId);
+      if (isClearing) {
+        // High-2: Track per-reqId input clear seq (NEVER bump whole-session clearSeq).
+        recordChatInputDraftClearSeq(targetUri, reqId);
+        if (!hadLocalInputDraft) {
+          return;
         }
-        scheduleChatDraftSave(sessionUri, buildChatDraft({ inputDrafts: next }));
-        return next;
-      });
+      }
+      const nextInputs: Record<string, Record<string, QuestionDraftState>> = { ...baseInputs };
+      if (isClearing) {
+        delete nextInputs[reqId];
+      } else {
+        nextInputs[reqId] = qDrafts!;
+      }
+
+      if (isSameSession) {
+        inputDraftsRef.current = nextInputs;
+        setInputDrafts(nextInputs);
+      }
+
+      const nextDraft: ChatDraft = isSameSession
+        ? buildChatDraft({ inputDrafts: nextInputs })
+        : targetMem
+          ? {
+              ...targetMem,
+              sessionUri: targetUri,
+              inputDrafts: nextInputs,
+              updatedAt: new Date().toISOString(),
+            }
+          : {
+              sessionUri: targetUri,
+              prompt: "",
+              model: null,
+              thinking: null,
+              inputDrafts: nextInputs,
+              updatedAt: new Date().toISOString(),
+            };
+
+      if (!isSameSession || isClearing) {
+        const clean = isChatDraftNonEmpty(nextDraft) ? nextDraft : null;
+        if (isClearing && !clean && getServerAckDraftVersion(targetUri) === null) {
+          // High-2: Cold start not yet hydrated — clear local memory/debounce only and
+          // NEVER blind-write `save(null)` over an unobserved server follow-up draft.
+          cancelDebouncedChatDraftSave(targetUri);
+          setMemoryChatDraft(targetUri, null);
+        } else {
+          persistChatDraftNow(
+            targetUri,
+            clean,
+            undefined,
+            undefined,
+            undefined,
+            isClearing ? { skipSessionClearSeq: true } : undefined,
+          );
+        }
+        if (isClearing && !isSameSession) {
+          notifyChatDraftExternalClear(targetUri, {
+            kind: "input_draft",
+            inputRequestId: reqId,
+          });
+        }
+      } else {
+        scheduleChatDraftSave(targetUri, nextDraft);
+      }
     },
-    [sessionUri, buildChatDraft, scheduleChatDraftSave],
+    [buildChatDraft, persistChatDraftNow, scheduleChatDraftSave, requestGuard],
   );
 
   const stopMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (payload: {
+      token: RequestToken<ChatDetailScope, undefined>;
+      requestId: string;
+      targetSessionUri: string;
+      targetChatUri: string | null;
+    }) =>
       stopChat({
-        sessionUri,
-        chatUri: streamState.detail?.chatUri ?? selectedChatUri,
+        sessionUri: payload.targetSessionUri,
+        chatUri: payload.targetChatUri,
       }),
-    onSuccess: (res) => {
-      setConfirmingStop(false);
-      toast.show(res.message, { variant: "success" });
-      onListRefreshNeeded?.();
+    onSuccess: (res, variables) => {
+      if (requestGuard.isScopeCurrent(variables.token)) {
+        overlay.close("confirmStop");
+      }
+      if (requestGuard.isMounted()) {
+        toast.show(res.message, { variant: "success" });
+      }
+      onListRefreshNeededRef.current?.();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (requestGuard.isMounted()) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     },
-    onSettled: () => {
-      stopLockRef.current = false;
+    onSettled: (_data, _err, variables) => {
+      requestGuard.release(variables.token);
     },
   });
 
+  const applyAcceptedSendDraftClear = useCallback(
+    (params: {
+      targetSessionUri: string;
+      sameSession: boolean;
+      sentRawPrompt: string;
+      sentPromptDraftEpoch: number;
+      sentPreservedEditEpoch: number;
+      consumedPreservedEditId?: string | null;
+      preSendFallbackDraft?: {
+        model: string | null;
+        thinking: string | null;
+        inputDrafts: Record<string, Record<string, QuestionDraftState>>;
+        preservedEdits: PreservedQueueEdit[];
+        conflictSnapshots: PreservedChatDraftSnapshot[];
+      };
+    }): boolean => {
+      // High-1: Clear memory/disk/UI draft ONLY if the user has NOT modified the draft
+      // since this send began (epoch AND raw text snapshot unchanged). If the user typed
+      // a newer draft (same mount, after unmount+re-enter, or after session switch),
+      // preserve the newer draft 100% untouched and only mark the old send complete.
+      const latestForTarget = getMemoryChatDraft(params.targetSessionUri);
+      const fallbackMeta = params.preSendFallbackDraft;
+      let clearedActiveComposerDraft = false;
+
+      if (params.consumedPreservedEditId) {
+        const peId = params.consumedPreservedEditId;
+        const currentPeEpoch = getChatPreservedEditEpoch(params.targetSessionUri, peId);
+        const currentPeEntry =
+          latestForTarget?.preservedEdits?.find((p) => p.id === peId) ?? null;
+        const editingSamePeInUi =
+          params.sameSession &&
+          activePreservedEditIdRef.current === peId &&
+          editingPendingRef.current === null;
+        const preservedUnchanged = isDraftUnchangedSinceSubmit({
+          sentPrompt: params.sentRawPrompt,
+          sentEditEpoch: params.sentPreservedEditEpoch,
+          currentEditEpoch: currentPeEpoch,
+          memoryPrompt: currentPeEntry?.text,
+          livePrompt: followUpPromptRef.current,
+          checkLiveUi: editingSamePeInUi,
+        });
+
+        if (preservedUnchanged) {
+          recordChatDraftClearSeq(params.targetSessionUri);
+          const basePreserved =
+            latestForTarget?.preservedEdits ?? fallbackMeta?.preservedEdits ?? [];
+          const nextPreserved = basePreserved.filter((p) => p.id !== peId);
+          const keepSnapshots =
+            latestForTarget?.conflictSnapshots ?? fallbackMeta?.conflictSnapshots;
+          const keepInputs = latestForTarget?.inputDrafts ?? fallbackMeta?.inputDrafts ?? {};
+          const untouchedNormalPrompt = latestForTarget?.prompt ?? "";
+          const keepActivePeId =
+            latestForTarget?.activePreservedEditId &&
+            latestForTarget.activePreservedEditId !== peId
+              ? latestForTarget.activePreservedEditId
+              : undefined;
+          const nextDraft: ChatDraft = {
+            sessionUri: params.targetSessionUri,
+            prompt: untouchedNormalPrompt,
+            model: latestForTarget?.model ?? null,
+            thinking: latestForTarget?.thinking ?? null,
+            mode: latestForTarget?.mode,
+            ...(latestForTarget?.sourcePending
+              ? { sourcePending: latestForTarget.sourcePending }
+              : {}),
+            ...(keepActivePeId ? { activePreservedEditId: keepActivePeId } : {}),
+            inputDrafts: keepInputs,
+            ...(nextPreserved.length > 0 ? { preservedEdits: nextPreserved } : {}),
+            ...(keepSnapshots && keepSnapshots.length > 0
+              ? { conflictSnapshots: keepSnapshots }
+              : {}),
+            updatedAt: new Date().toISOString(),
+          };
+          persistChatDraftNow(
+            params.targetSessionUri,
+            isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+          );
+          if (params.sameSession) {
+            setPreservedEdits(nextPreserved);
+            if (preEditNormalDraftRef.current) {
+              preEditNormalDraftRef.current = {
+                ...preEditNormalDraftRef.current,
+                preservedEdits: preEditNormalDraftRef.current.preservedEdits.filter((p) => p.id !== peId),
+              };
+            }
+            if (editingSamePeInUi) {
+              clearedActiveComposerDraft = true;
+              activePreservedEditIdRef.current = null;
+              followUpPromptRef.current = untouchedNormalPrompt;
+              setActivePreservedEditId(null);
+              setSourcePending(latestForTarget?.sourcePending ?? null);
+              setFollowUpPrompt(untouchedNormalPrompt);
+              setFollowUpModel(latestForTarget?.model ?? null);
+              setFollowUpThinking(latestForTarget?.thinking ?? null);
+              setFollowUpResetRev((n) => n + 1);
+              setComposerOpen(false);
+            }
+          } else {
+            notifyChatDraftExternalClear(params.targetSessionUri, {
+              kind: "preserved_edit",
+              clearedEpoch: params.sentPreservedEditEpoch,
+              preservedEditId: peId,
+            });
+          }
+        }
+      } else {
+        const currentPromptEpoch = getChatPromptDraftEpoch(params.targetSessionUri);
+        const editingOtherModeInUi =
+          params.sameSession &&
+          (editingPendingRef.current !== null || activePreservedEditIdRef.current !== null);
+        const checkLiveUi = params.sameSession && !editingOtherModeInUi;
+        const preEditMatches =
+          !editingOtherModeInUi ||
+          !preEditNormalDraftRef.current ||
+          preEditNormalDraftRef.current.prompt === "" ||
+          preEditNormalDraftRef.current.prompt === params.sentRawPrompt;
+        const promptUnchanged =
+          preEditMatches &&
+          isDraftUnchangedSinceSubmit({
+            sentPrompt: params.sentRawPrompt,
+            sentEditEpoch: params.sentPromptDraftEpoch,
+            currentEditEpoch: currentPromptEpoch,
+            memoryPrompt: latestForTarget?.prompt,
+            livePrompt: followUpPromptRef.current,
+            checkLiveUi,
+          });
+
+        if (promptUnchanged) {
+          recordChatDraftClearSeq(params.targetSessionUri);
+          const keepPreservedRaw =
+            latestForTarget?.preservedEdits ?? fallbackMeta?.preservedEdits;
+          const cleanPreserved =
+            Array.isArray(keepPreservedRaw) && keepPreservedRaw.length > 0
+              ? keepPreservedRaw.filter((item) => item.text.length > 0)
+              : undefined;
+          const keepSnapshots =
+            latestForTarget?.conflictSnapshots ?? fallbackMeta?.conflictSnapshots;
+          const keepInputs = latestForTarget?.inputDrafts ?? fallbackMeta?.inputDrafts ?? {};
+          const keepModel = latestForTarget?.model ?? fallbackMeta?.model ?? null;
+          const keepThinking = latestForTarget?.thinking ?? fallbackMeta?.thinking ?? null;
+          const nextDraft: ChatDraft = {
+            sessionUri: params.targetSessionUri,
+            prompt: "",
+            model: keepModel,
+            thinking: keepThinking,
+            mode: latestForTarget?.mode,
+            inputDrafts: keepInputs,
+            ...(cleanPreserved ? { preservedEdits: cleanPreserved } : {}),
+            ...(keepSnapshots && keepSnapshots.length > 0
+              ? { conflictSnapshots: keepSnapshots }
+              : {}),
+            updatedAt: new Date().toISOString(),
+          };
+          persistChatDraftNow(
+            params.targetSessionUri,
+            isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+          );
+          if (params.sameSession && !editingOtherModeInUi) {
+            clearedActiveComposerDraft = true;
+            followUpPromptRef.current = "";
+            activePreservedEditIdRef.current = null;
+            setComposerOpen(false);
+            setFollowUpPrompt("");
+            setSourcePending(null);
+            setActivePreservedEditId(null);
+            setFollowUpResetRev((n) => n + 1);
+          } else if (params.sameSession && editingOtherModeInUi) {
+            // Medium-3 (B5): User entered pending-edit mode while send A was in-flight;
+            // clear sent draft A from `preEditNormalDraftRef` without disrupting the active edit!
+            if (
+              preEditNormalDraftRef.current &&
+              (preEditNormalDraftRef.current.prompt === params.sentRawPrompt ||
+                preEditNormalDraftRef.current.promptEpoch === params.sentPromptDraftEpoch)
+            ) {
+              preEditNormalDraftRef.current = {
+                ...preEditNormalDraftRef.current,
+                prompt: "",
+                sourcePending: null,
+              };
+            }
+          } else {
+            notifyChatDraftExternalClear(params.targetSessionUri, {
+              kind: "prompt",
+              clearedEpoch: params.sentPromptDraftEpoch,
+              sentRawPrompt: params.sentRawPrompt,
+            });
+          }
+        }
+      }
+
+      return clearedActiveComposerDraft;
+    },
+    [persistChatDraftNow],
+  );
+
+  const reconcileReplacedOriginAfterAcceptedSend = useCallback(
+    (params: {
+      token: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
+      targetSessionUri: string;
+      targetChatUri: string | null;
+      sameSession: boolean;
+      sameTargetChat?: boolean;
+      origin?: PendingMessageOrigin | null;
+      sourcePendingSnapshot?: PendingMessage | null;
+      replacedPending?: SendReceipt["replacedPending"];
+      authoritativePendingMessages?: readonly PendingMessage[] | null;
+    }) => {
+      const origin = params.origin;
+      if (!origin || !origin.id || !origin.originalTextHash) return;
+
+      const allowUiStateUpdate = params.sameTargetChat ?? params.sameSession;
+      const isStillSameSessionNow = () =>
+        requestGuard.matchesScope(params.token, isSameSessionScope);
+      const isStillSameTargetChatNow = () =>
+        requestGuard.matchesScope(params.token, sameChatDetailScope);
+
+      const finishFallbackOriginRemove = (removed: boolean) => {
+        if (!origin.id || !isStillSameTargetChatNow()) return;
+        dispatchPendingQueue({
+          type: "REMOVE_SUCCEEDED",
+          id: origin.id,
+          removed,
+          serverItems: latestPendingMessagesRef.current,
+          nowMs: Date.now(),
+        });
+      };
+      const recordAutoRemovedUndo = (snap: PendingMessage | null | undefined) => {
+        const undoText = snap?.text || origin.originalTextPreview || "";
+        if (!undoText.trim()) return;
+        const nextRemoved = recordRemovedPending(params.targetSessionUri, {
+          id: origin.id,
+          kind: origin.kind,
+          text: undoText,
+          model: snap?.model ?? null,
+          thinking: snap?.thinking ?? null,
+          removedAtMs: Date.now(),
+          source: "auto_after_edit",
+        });
+        if (isStillSameSessionNow()) {
+          setRemovedPendingRecords(nextRemoved);
+        }
+      };
+
+      if (params.replacedPending) {
+        const rp = params.replacedPending;
+        if (rp.status === "already_consumed") {
+          const warnMsg = "原排队项已被执行，请注意重复。";
+          if (allowUiStateUpdate) setDuplicateExecutionWarning(warnMsg);
+          if (requestGuard.isMounted()) toast.show(warnMsg, { variant: "warning" });
+        } else if (rp.status === "content_mismatch") {
+          const warnMsg = "原排队项内容已变化，未自动移除，请检查队列。";
+          if (allowUiStateUpdate) setDuplicateExecutionWarning(warnMsg);
+          if (requestGuard.isMounted()) toast.show(warnMsg, { variant: "warning" });
+        } else if (rp.status === "remove_failed") {
+          const warnMsg = "新消息已发送，但自动移除原排队项失败，请检查队列避免重复。";
+          if (allowUiStateUpdate) setDuplicateExecutionWarning(warnMsg);
+          if (requestGuard.isMounted()) toast.show(warnMsg, { variant: "warning" });
+        } else if (rp.removed) {
+          recordAutoRemovedUndo(params.sourcePendingSnapshot);
+          if (requestGuard.isMounted()) {
+            toast.show("已自动移除原排队项，避免重复执行（可点提示条找回原排队消息）。", {
+              variant: "info",
+            });
+          }
+        }
+        return;
+      }
+
+      const liveMatch = Array.isArray(params.authoritativePendingMessages)
+        ? params.authoritativePendingMessages.find(
+            (pm) => pm.id === origin.id && pm.kind === origin.kind,
+          )
+        : (params.sourcePendingSnapshot ??
+          (isStillSameTargetChatNow()
+            ? latestPendingMessagesRef.current.find(
+                (pm) => pm.id === origin.id && pm.kind === origin.kind,
+              )
+            : undefined));
+
+      if (!liveMatch) {
+        finishFallbackOriginRemove(false);
+        const warnMsg = "原排队项已被执行，请注意重复。";
+        if (allowUiStateUpdate) setDuplicateExecutionWarning(warnMsg);
+        if (requestGuard.isMounted()) toast.show(warnMsg, { variant: "warning" });
+      } else if (hashPendingMessageText(liveMatch.text) !== origin.originalTextHash) {
+        finishFallbackOriginRemove(false);
+        const warnMsg = "原排队项内容已变化，未自动移除，请检查队列。";
+        if (allowUiStateUpdate) setDuplicateExecutionWarning(warnMsg);
+        if (requestGuard.isMounted()) toast.show(warnMsg, { variant: "warning" });
+      } else {
+        const removedSnapshot: PendingMessage = {
+          id: liveMatch.id,
+          kind: liveMatch.kind,
+          text: liveMatch.text,
+          model: liveMatch.model ?? null,
+          thinking: liveMatch.thinking ?? null,
+        };
+        void removePendingRpcRef
+          .current({
+            requestId: createClientRequestId("autormq"),
+            sessionUri: params.targetSessionUri,
+            chatUri: params.targetChatUri,
+            id: origin.id,
+            kind: origin.kind,
+            expectedTextHash: origin.originalTextHash,
+          })
+          .then((rmRes) => {
+            if (rmRes.status === "already_consumed") {
+              finishFallbackOriginRemove(false);
+              const warnMsg = "原排队项已被执行，请注意重复。";
+              if (isStillSameTargetChatNow()) {
+                setDuplicateExecutionWarning(warnMsg);
+              }
+              if (requestGuard.isMounted()) {
+                toast.show(warnMsg, { variant: "warning" });
+              }
+            } else if (rmRes.status === "content_mismatch") {
+              finishFallbackOriginRemove(false);
+              const warnMsg = "原排队项内容已变化，未自动移除，请检查队列。";
+              if (isStillSameTargetChatNow()) {
+                setDuplicateExecutionWarning(warnMsg);
+              }
+              if (requestGuard.isMounted()) {
+                toast.show(warnMsg, { variant: "warning" });
+              }
+            } else if (rmRes.removed !== false) {
+              finishFallbackOriginRemove(true);
+              recordAutoRemovedUndo(removedSnapshot);
+              if (requestGuard.isMounted()) {
+                toast.show("已自动移除原排队项，避免重复执行（可点提示条找回原排队消息）。", {
+                  variant: "info",
+                });
+              }
+            } else {
+              finishFallbackOriginRemove(false);
+            }
+          })
+          .catch(() => {
+            finishFallbackOriginRemove(false);
+            const warnMsg = "新消息已发送，但自动移除原排队项失败，请检查队列避免重复。";
+            if (isStillSameTargetChatNow()) {
+              setDuplicateExecutionWarning(warnMsg);
+            }
+            if (requestGuard.isMounted()) {
+              toast.show(warnMsg, { variant: "warning" });
+            }
+          });
+      }
+    },
+    [requestGuard, dispatchPendingQueue, toast],
+  );
+
   const sendMutation = useMutation({
     mutationFn: (payload: {
+      token: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
+      targetScopeKey: string;
       targetSessionUri: string;
       targetChatUri: string | null;
       prompt: string;
+      sentRawPrompt: string;
+      sentPromptDraftEpoch: number;
+      sentPreservedEditEpoch: number;
       model?: string;
       thinking?: string | null;
       mode: "send" | "steer" | "queue";
+      baseRequestId: string;
       requestId: string;
       consumedPreservedEditId?: string | null;
       sourcePendingOrigin?: PendingMessageOrigin | null;
-    }) =>
-      sendFollowUp({
+      sourcePendingSnapshot?: PendingMessage | null;
+      optimisticId?: string | null;
+      preSendFallbackDraft?: {
+        model: string | null;
+        thinking: string | null;
+        inputDrafts: Record<string, Record<string, QuestionDraftState>>;
+        preservedEdits: PreservedQueueEdit[];
+        conflictSnapshots: PreservedChatDraftSnapshot[];
+      };
+    }) => {
+      const subIds = deriveSubmissionIds(payload.requestId);
+      return sendFollowUp({
         requestId: payload.requestId,
+        clientTurnId: subIds.turnId,
+        clientPendingId: subIds.pendingId,
         sessionUri: payload.targetSessionUri,
         chatUri: payload.targetChatUri,
         prompt: payload.prompt,
         model: payload.model,
         thinking: payload.thinking,
         mode: payload.mode,
-      }),
+        ...(payload.sourcePendingOrigin &&
+        payload.sourcePendingOrigin.id &&
+        payload.sourcePendingOrigin.originalTextHash
+          ? {
+              replacePending: {
+                id: payload.sourcePendingOrigin.id,
+                kind: payload.sourcePendingOrigin.kind,
+                expectedTextHash: payload.sourcePendingOrigin.originalTextHash,
+              },
+            }
+          : {}),
+      });
+    },
     onSuccess: (res, variables) => {
-      if (variables.targetSessionUri === currentSessionUriRef.current) {
-        const latest = getMemoryChatDraft(variables.targetSessionUri);
-        setConfirmingSendMode(null);
-        setDraftRestoredNotice(false);
-        setConvertedEditNotice(null);
-        setDuplicateExecutionWarning(null);
-        setModelPickerOpen(false);
-        setSendError(null);
-        setSendRequestId(createClientRequestId("send"));
+      const sameSession = requestGuard.matchesScope(variables.token, isSameSessionScope);
+      const isSameTargetChat = requestGuard.matchesScope(variables.token, sameChatDetailScope);
+      if (isSameTargetChat) {
+        requestGuard.invalidateChannel("uncertainSendProbe");
+      }
+      setUncertainSendForTarget(variables.targetScopeKey, null, variables.requestId);
+      rotateSendRequestIdForTarget(variables.targetScopeKey, variables.baseRequestId);
+
+      // NEVER modify another peer chat's draft or UI within the same session when a late
+      // response for Peer A settles while the user is currently viewing Peer B!
+      const clearedActiveComposerDraft =
+        isSameTargetChat || !sameSession
+          ? applyAcceptedSendDraftClear({
+              targetSessionUri: variables.targetSessionUri,
+              sameSession: isSameTargetChat,
+              sentRawPrompt: variables.sentRawPrompt,
+              sentPromptDraftEpoch: variables.sentPromptDraftEpoch,
+              sentPreservedEditEpoch: variables.sentPreservedEditEpoch,
+              consumedPreservedEditId: variables.consumedPreservedEditId,
+              preSendFallbackDraft: variables.preSendFallbackDraft,
+            })
+          : false;
+
+      const origin = variables.sourcePendingOrigin;
+      const originOutcome: "removed" | "not_removed" | "fallback_pending" | undefined =
+        origin && origin.id && origin.originalTextHash
+          ? res.replacedPending
+            ? res.replacedPending.removed &&
+              res.replacedPending.status !== "already_consumed" &&
+              res.replacedPending.status !== "content_mismatch" &&
+              res.replacedPending.status !== "remove_failed"
+              ? "removed"
+              : "not_removed"
+            : "fallback_pending"
+          : undefined;
+
+      if (isSameTargetChat) {
+        if (clearedActiveComposerDraft) {
+          overlay.dismissAll();
+          setDraftRestoredNotice(false);
+          setConvertedEditNotice(null);
+          setDuplicateExecutionWarning(null);
+          setSendError(null);
+          rotateSendRequestIdForTarget(variables.targetScopeKey);
+        } else {
+          // Medium-2 (B4): User already moved on to a newer draft (or pending edit) — NEVER
+          // close `confirmSend` belonging to the newer draft! Only clear stale error if latest.
+          if (requestGuard.isLatest(variables.token)) {
+            setSendError(null);
+          }
+        }
+        scrollRestoreRef.current = {
+          ...scrollRestoreRef.current,
+          phase: "settled",
+          userInteracted: true,
+        };
         nearBottomRef.current = true;
         setIsNearBottom(true);
         pendingScrollModeRef.current = "follow";
         setHasUnreadOutput(false);
 
-        if (variables.consumedPreservedEditId) {
-          // User explicitly sent a recovered queue edit: remove ONLY that entry
-          // and keep any untouched ordinary follow-up draft & conflictSnapshots intact!
-          const nextPreserved = (latest?.preservedEdits ?? preservedEdits).filter(
-            (p) => p.id !== variables.consumedPreservedEditId,
-          );
-          const keepSnapshots = latest?.conflictSnapshots ?? conflictSnapshots;
-          const untouchedNormalPrompt = latest?.prompt ?? "";
-          setPreservedEdits(nextPreserved);
-          setActivePreservedEditId(null);
-          setFollowUpPrompt(untouchedNormalPrompt);
-          setFollowUpModel(latest?.model ?? null);
-          setFollowUpThinking(latest?.thinking ?? null);
-          setFollowUpResetRev((n) => n + 1);
-          setComposerOpen(false);
-          const remainingDraft = buildChatDraft({
-            prompt: untouchedNormalPrompt,
-            model: latest?.model ?? null,
-            thinking: latest?.thinking ?? null,
-            sourcePending: latest?.sourcePending ?? null,
-            activePreservedEditId: null,
-            preservedEdits: nextPreserved,
-            conflictSnapshots: keepSnapshots,
+        if (variables.optimisticId || (origin?.id && originOutcome)) {
+          dispatchPendingQueue({
+            type: "SEND_SUCCEEDED",
+            optimisticId: variables.optimisticId ?? null,
+            mode: res.mode,
+            pendingId: res.pendingId,
+            originId: origin?.id ?? null,
+            originOutcome,
+            serverItems: latestPendingMessagesRef.current,
+            nowMs: Date.now(),
           });
-          persistChatDraftNow(
-            variables.targetSessionUri,
-            isChatDraftNonEmpty(remainingDraft) ? remainingDraft : null,
-          );
-        } else {
-          const keepPreserved = latest?.preservedEdits ?? preservedEdits;
-          const keepSnapshots = latest?.conflictSnapshots ?? conflictSnapshots;
-          setComposerOpen(false);
-          setFollowUpPrompt("");
-          setSourcePending(null);
-          setActivePreservedEditId(null);
-          setFollowUpResetRev((n) => n + 1);
-          const remainingDraft = buildChatDraft({
-            prompt: "",
-            model: followUpModel,
-            thinking: followUpThinking,
-            sourcePending: null,
-            activePreservedEditId: null,
-            inputDrafts,
-            preservedEdits: keepPreserved,
-            conflictSnapshots: keepSnapshots,
-          });
-          persistChatDraftNow(
-            variables.targetSessionUri,
-            isChatDraftNonEmpty(remainingDraft) ? remainingDraft : null,
-          );
         }
       }
+
       const label = res.deduplicated
         ? "已提交（去重保护）"
         : res.mode === "steering"
@@ -2135,107 +4631,357 @@ export function ChatDetail({
           : res.mode === "queued"
             ? `已加入发送队列（${res.model}）`
             : `已发送到 ${res.model}`;
-      toast.show(label, { variant: "success" });
-
-      // Post-send safe dedup for drafts edited from a queued message:
-      // Remove the original queued item ONLY if it still exists AND matches the edit-origin hash.
-      // Never delete any other queued item if the original was already consumed by the host.
-      const origin = variables.sourcePendingOrigin;
-      if (origin && origin.id && origin.originalTextHash) {
-        const livePending = latestPendingMessagesRef.current;
-        const liveMatch = livePending.find((pm) => pm.id === origin.id && pm.kind === origin.kind);
-        if (!liveMatch) {
-          const warnMsg = "原排队项已被执行，请注意重复。";
-          if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-            setDuplicateExecutionWarning(warnMsg);
-          }
-          toast.show(warnMsg, { variant: "warning" });
-        } else if (hashPendingMessageText(liveMatch.text) !== origin.originalTextHash) {
-          const warnMsg = "原排队项内容已变化，未自动移除，请检查队列。";
-          if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-            setDuplicateExecutionWarning(warnMsg);
-          }
-          toast.show(warnMsg, { variant: "warning" });
-        } else {
-          const removedSnapshot: PendingMessage = {
-            id: liveMatch.id,
-            kind: liveMatch.kind,
-            text: liveMatch.text,
-            model: liveMatch.model ?? null,
-            thinking: liveMatch.thinking ?? null,
-          };
-          void removePendingRpcRef
-            .current({
-              requestId: createClientRequestId("autormq"),
-              sessionUri: variables.targetSessionUri,
-              chatUri: variables.targetChatUri,
-              id: origin.id,
-              kind: origin.kind,
-              expectedTextHash: origin.originalTextHash,
-            })
-            .then((rmRes) => {
-              if (rmRes.status === "already_consumed") {
-                const warnMsg = "原排队项已被执行，请注意重复。";
-                if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-                  setDuplicateExecutionWarning(warnMsg);
-                }
-                toast.show(warnMsg, { variant: "warning" });
-              } else if (rmRes.status === "content_mismatch") {
-                const warnMsg = "原排队项内容已变化，未自动移除，请检查队列。";
-                if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-                  setDuplicateExecutionWarning(warnMsg);
-                }
-                toast.show(warnMsg, { variant: "warning" });
-              } else if (rmRes.removed !== false) {
-                const nextRemoved = recordRemovedPending(variables.targetSessionUri, {
-                  id: removedSnapshot.id,
-                  kind: removedSnapshot.kind,
-                  text: removedSnapshot.text,
-                  model: removedSnapshot.model ?? null,
-                  thinking: removedSnapshot.thinking ?? null,
-                  removedAtMs: Date.now(),
-                  source: "auto_after_edit",
-                });
-                if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-                  setRemovedPendingRecords(nextRemoved);
-                }
-                toast.show("已自动移除原排队项，避免重复执行（可点提示条找回原排队消息）。", {
-                  variant: "info",
-                });
-              }
-            })
-            .catch(() => {
-              const warnMsg = "新消息已发送，但自动移除原排队项失败，请检查队列避免重复。";
-              if (mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current) {
-                setDuplicateExecutionWarning(warnMsg);
-              }
-              toast.show(warnMsg, { variant: "warning" });
-            });
-        }
+      if (requestGuard.isMounted()) {
+        toast.show(label, { variant: "success" });
       }
 
-      onListRefreshNeeded?.();
+      reconcileReplacedOriginAfterAcceptedSend({
+        token: variables.token,
+        targetSessionUri: variables.targetSessionUri,
+        targetChatUri: variables.targetChatUri,
+        sameSession,
+        sameTargetChat: isSameTargetChat,
+        origin,
+        sourcePendingSnapshot: variables.sourcePendingSnapshot,
+        replacedPending: res.replacedPending,
+      });
+
+      onListRefreshNeededRef.current?.();
     },
     onError: (err, variables) => {
       const msg = err instanceof Error ? err.message : String(err);
-      if (variables.targetSessionUri === currentSessionUriRef.current) {
-        setSendError(msg);
+      const isSameTargetChat = requestGuard.matchesScope(variables.token, sameChatDetailScope);
+      if (isUncertainFollowUpSendError(err)) {
+        const subIds = deriveSubmissionIds(variables.requestId);
+        const nextUncertain: UncertainSendRecord = {
+          token: variables.token,
+          targetScopeKey: variables.targetScopeKey,
+          targetSessionUri: variables.targetSessionUri,
+          targetChatUri: variables.targetChatUri,
+          baseRequestId: variables.baseRequestId,
+          requestId: variables.requestId,
+          clientTurnId: subIds.turnId,
+          clientPendingId: subIds.pendingId,
+          mode: variables.mode,
+          sentRawPrompt: variables.sentRawPrompt,
+          sentPromptDraftEpoch: variables.sentPromptDraftEpoch,
+          sentPreservedEditEpoch: variables.sentPreservedEditEpoch,
+          consumedPreservedEditId: variables.consumedPreservedEditId,
+          sourcePendingOrigin: variables.sourcePendingOrigin,
+          sourcePendingSnapshot: variables.sourcePendingSnapshot ?? null,
+          optimisticId: variables.optimisticId,
+          preSendFallbackDraft: variables.preSendFallbackDraft,
+          phase: "checking" as const,
+          startedAtMs: Date.now(),
+        };
+        // Preserve unresolved uncertain state under its originating target key even if the user
+        // already switched to a peer chat (without mutating the active peer chat's draft or UI).
+        setUncertainSendForTarget(variables.targetScopeKey, nextUncertain);
+        if (isSameTargetChat) {
+          dispatchPendingQueue({
+            type: "SEND_FAILED",
+            optimisticId: variables.optimisticId ?? null,
+            originId: variables.sourcePendingOrigin?.id ?? null,
+          });
+          setSendError(null);
+          if (requestGuard.isMounted()) {
+            toast.show(
+              "发送回执中断：正在核对 VS Code 是否已接收（草稿已安全保留，未自动重发）。",
+              { variant: "warning" },
+            );
+          }
+        }
+        return;
       }
-      toast.error(msg);
+      setUncertainSendForTarget(variables.targetScopeKey, null, variables.requestId);
+      if (isSameTargetChat) {
+        dispatchPendingQueue({
+          type: "SEND_FAILED",
+          optimisticId: variables.optimisticId ?? null,
+          originId: variables.sourcePendingOrigin?.id ?? null,
+        });
+        const draftUnchanged = variables.consumedPreservedEditId
+          ? getChatPreservedEditEpoch(
+              variables.targetSessionUri,
+              variables.consumedPreservedEditId,
+            ) === variables.sentPreservedEditEpoch
+          : getChatPromptDraftEpoch(variables.targetSessionUri) ===
+            variables.sentPromptDraftEpoch;
+        if (requestGuard.isLatest(variables.token) && draftUnchanged) {
+          setSendError(msg);
+        }
+        if (requestGuard.isMounted()) {
+          toast.error(msg);
+        }
+      }
     },
-    onSettled: () => {
-      sendLockRef.current = false;
+    onSettled: (_data, _err, variables) => {
+      requestGuard.release(variables.token);
     },
   });
 
+  const reconcileAcceptedUncertainSend = useCallback(
+    (
+      target: UncertainSendRecord,
+      reconcileCtx?: {
+        replacedPending?: SendReceipt["replacedPending"];
+        authoritativePendingMessages?: readonly PendingMessage[] | null;
+      },
+    ) => {
+      if (reconciledUncertainReqIdsRef.current.has(target.requestId)) return;
+      reconciledUncertainReqIdsRef.current.add(target.requestId);
+      while (reconciledUncertainReqIdsRef.current.size > 64) {
+        const oldest = reconciledUncertainReqIdsRef.current.values().next().value;
+        if (oldest === undefined) break;
+        reconciledUncertainReqIdsRef.current.delete(oldest);
+      }
+
+      const sameSession = requestGuard.matchesScope(target.token, isSameSessionScope);
+      const isSameTargetChat = requestGuard.matchesScope(target.token, sameChatDetailScope);
+      if (isSameTargetChat) {
+        requestGuard.invalidateChannel("uncertainSendProbe");
+      }
+      setUncertainSendForTarget(target.targetScopeKey, null, target.requestId);
+      rotateSendRequestIdForTarget(target.targetScopeKey, target.baseRequestId);
+
+      // Never modify a peer chat's active draft/UI when an older peer chat's uncertain send reconciles.
+      const clearedActiveComposerDraft =
+        isSameTargetChat || !sameSession
+          ? applyAcceptedSendDraftClear({
+              targetSessionUri: target.targetSessionUri,
+              sameSession: isSameTargetChat,
+              sentRawPrompt: target.sentRawPrompt,
+              sentPromptDraftEpoch: target.sentPromptDraftEpoch,
+              sentPreservedEditEpoch: target.sentPreservedEditEpoch,
+              consumedPreservedEditId: target.consumedPreservedEditId,
+              preSendFallbackDraft: target.preSendFallbackDraft,
+            })
+          : false;
+
+      const origin = target.sourcePendingOrigin;
+      const receiptReplaced = reconcileCtx?.replacedPending;
+      const originOutcome: "removed" | "not_removed" | "fallback_pending" | undefined =
+        origin && origin.id && origin.originalTextHash
+          ? receiptReplaced
+            ? receiptReplaced.removed &&
+              receiptReplaced.status !== "already_consumed" &&
+              receiptReplaced.status !== "content_mismatch" &&
+              receiptReplaced.status !== "remove_failed"
+              ? "removed"
+              : "not_removed"
+            : "fallback_pending"
+          : undefined;
+
+      if (isSameTargetChat) {
+        if (clearedActiveComposerDraft) {
+          dismissAllOverlays();
+          setDraftRestoredNotice(false);
+          setConvertedEditNotice(null);
+          setDuplicateExecutionWarning(null);
+          setSendError(null);
+          rotateSendRequestIdForTarget(target.targetScopeKey);
+        } else {
+          setSendError(null);
+        }
+        scrollRestoreRef.current = {
+          ...scrollRestoreRef.current,
+          phase: "settled",
+          userInteracted: true,
+        };
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        pendingScrollModeRef.current = "follow";
+        setHasUnreadOutput(false);
+
+        if (target.optimisticId || (origin?.id && originOutcome)) {
+          dispatchPendingQueue({
+            type: "SEND_SUCCEEDED",
+            optimisticId: target.optimisticId ?? null,
+            mode:
+              target.mode === "steer"
+                ? "steering"
+                : target.mode === "queue"
+                  ? "queued"
+                  : "turn",
+            pendingId:
+              target.mode === "steer" || target.mode === "queue"
+                ? target.clientPendingId
+                : null,
+            originId: origin?.id ?? null,
+            originOutcome,
+            serverItems:
+              reconcileCtx?.authoritativePendingMessages != null
+                ? [...reconcileCtx.authoritativePendingMessages]
+                : latestPendingMessagesRef.current,
+            nowMs: Date.now(),
+          });
+        }
+      }
+      if (requestGuard.isMounted()) {
+        toast.show("已确认 VS Code 接收该追问", { variant: "success" });
+      }
+
+      reconcileReplacedOriginAfterAcceptedSend({
+        token: target.token,
+        targetSessionUri: target.targetSessionUri,
+        targetChatUri: target.targetChatUri,
+        sameSession,
+        sameTargetChat: isSameTargetChat,
+        origin,
+        sourcePendingSnapshot: target.sourcePendingSnapshot ?? null,
+        replacedPending: receiptReplaced,
+        authoritativePendingMessages:
+          reconcileCtx?.authoritativePendingMessages ??
+          (isSameTargetChat ? latestPendingMessagesRef.current : undefined),
+      });
+
+      onListRefreshNeededRef.current?.();
+    },
+    [
+      requestGuard,
+      applyAcceptedSendDraftClear,
+      dismissAllOverlays,
+      dispatchPendingQueue,
+      reconcileReplacedOriginAfterAcceptedSend,
+      rotateSendRequestIdForTarget,
+      setUncertainSendForTarget,
+      toast,
+    ],
+  );
+
+  const handleCancelUncertainSend = useCallback(() => {
+    requestGuard.invalidateChannel("uncertainSendProbe");
+    closeOverlay("confirmSend");
+    const curTarget = uncertainSendsByTargetRef.current[sendTargetKey] ?? null;
+    setUncertainSendForTarget(sendTargetKey, null);
+    if (curTarget?.baseRequestId) {
+      rotateSendRequestIdForTarget(sendTargetKey, curTarget.baseRequestId);
+    }
+  }, [
+    requestGuard,
+    closeOverlay,
+    sendTargetKey,
+    setUncertainSendForTarget,
+    rotateSendRequestIdForTarget,
+  ]);
+
+  // Authoritative stream reconciliation: match ONLY exact `clientTurnId` or `clientPendingId`
+  // on the exact target session/chat (never foreign turns that happen to share `userText`).
+  useEffect(() => {
+    if (!uncertainSend || !detail) return;
+    if (detail.resource !== uncertainSend.targetSessionUri) return;
+    const watchChatMatches = uncertainSend.targetChatUri
+      ? detail.chatUri === uncertainSend.targetChatUri
+      : !detail.defaultChat || !detail.chatUri || detail.chatUri === detail.defaultChat;
+    if (!watchChatMatches) {
+      return;
+    }
+    const matchedTurn = detail.turns.some((t) => t.id === uncertainSend.clientTurnId);
+    const matchedPending =
+      Array.isArray(detail.pendingMessages) &&
+      detail.pendingMessages.some((pm) => pm.id === uncertainSend.clientPendingId);
+    if (matchedTurn || matchedPending) {
+      reconcileAcceptedUncertainSend(uncertainSend, {
+        authoritativePendingMessages: detail.pendingMessages ?? [],
+      });
+    }
+  }, [detail, uncertainSend, reconcileAcceptedUncertainSend]);
+
+  // Bounded read-only probe + timeout transition: queries `vsc.session.detail` with
+  // `checkSendRequestId` (never resending) on entry and on watch reconnect, and transitions
+  // from "checking" to "unconfirmed" strictly 15s after `startedAtMs` (without resetting on reconnect churn).
+  useEffect(() => {
+    if (!uncertainSend) return;
+    const target = uncertainSend;
+    const probeToken = requestGuard.begin("uncertainSendProbe", {
+      requestId: target.requestId,
+      targetScopeKey: target.targetScopeKey,
+    });
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetchSessionDetailRpcRef.current({
+          sessionUri: target.targetSessionUri,
+          chatUri: target.targetChatUri,
+          turns: Math.min(20, maxTurnsRef.current),
+          checkSendRequestId: target.requestId,
+        });
+        if (!requestGuard.isMounted()) return;
+        const receiptMatchesTarget =
+          res.sendReceipt?.status === "accepted" &&
+          (!res.sendReceipt.requestId || res.sendReceipt.requestId === target.requestId) &&
+          (!res.sendReceipt.sessionUri || res.sendReceipt.sessionUri === target.targetSessionUri) &&
+          (!target.targetChatUri ||
+            !res.sendReceipt.chatUri ||
+            res.sendReceipt.chatUri === target.targetChatUri);
+        const detailMatchesTarget =
+          res.detail?.resource === target.targetSessionUri &&
+          (target.targetChatUri
+            ? res.detail.chatUri === target.targetChatUri
+            : !res.detail.defaultChat ||
+              !res.detail.chatUri ||
+              res.detail.chatUri === res.detail.defaultChat);
+        const acceptedInDetail =
+          detailMatchesTarget &&
+          (res.detail.turns.some((t) => t.id === target.clientTurnId) ||
+            (Array.isArray(res.detail.pendingMessages) &&
+              res.detail.pendingMessages.some((pm) => pm.id === target.clientPendingId)));
+        if (receiptMatchesTarget || acceptedInDetail) {
+          // Even if the user switched chats while this read-only probe was in-flight,
+          // resolve ONLY `target`'s own uncertain state (never modifying the active peer chat!).
+          reconcileAcceptedUncertainSend(target, {
+            replacedPending: res.sendReceipt?.replacedPending,
+            authoritativePendingMessages: detailMatchesTarget
+              ? (res.detail.pendingMessages ?? [])
+              : undefined,
+          });
+        } else if (cancelled || !requestGuard.isLatest(probeToken)) {
+          return;
+        }
+      } catch {
+        // Keep uncertain banner & draft intact without automatic resend.
+      }
+    })();
+
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    if (target.phase === "checking") {
+      const elapsedMs = Math.max(0, Date.now() - target.startedAtMs);
+      const remainingMs = Math.max(0, 15_000 - elapsedMs);
+      expiryTimer = setTimeout(() => {
+        if (cancelled || !requestGuard.isMounted()) return;
+        const cur = uncertainSendsByTargetRef.current[target.targetScopeKey];
+        if (cur && cur.requestId === target.requestId && cur.phase === "checking") {
+          setUncertainSendForTarget(
+            target.targetScopeKey,
+            { ...cur, phase: "unconfirmed" },
+          );
+        }
+      }, remainingMs);
+      (expiryTimer as unknown as { unref?: () => void })?.unref?.();
+    }
+
+    return () => {
+      cancelled = true;
+      if (expiryTimer !== null) clearTimeout(expiryTimer);
+    };
+  }, [
+    uncertainSend?.requestId,
+    uncertainSend?.targetScopeKey,
+    streamState.disconnectedReason,
+    requestGuard,
+    reconcileAcceptedUncertainSend,
+    setUncertainSendForTarget,
+  ]);
+
   const removePendingMutation = useMutation({
     mutationFn: (payload: {
+      token: RequestToken<ChatDetailScope, { itemId: string }>;
       item: PendingMessage;
       targetSessionUri: string;
       targetChatUri: string | null;
       requestId: string;
     }) => {
-      userRemovingIdRef.current = payload.item.id;
+      userRemovingIdsRef.current.add(payload.item.id);
       return removePendingRpc({
         requestId: payload.requestId,
         sessionUri: payload.targetSessionUri,
@@ -2246,37 +4992,72 @@ export function ChatDetail({
       });
     },
     onSuccess: (res, variables) => {
-      if (userRemovingIdRef.current === res.id) {
-        userRemovingIdRef.current = null;
-      }
-      const isSameSession =
-        mountedRef.current && variables.targetSessionUri === currentSessionUriRef.current;
+      userRemovingIdsRef.current.delete(res.id);
+      const isSameSession = requestGuard.matchesScope(variables.token, isSameSessionScope);
+      const isCurrentScope = requestGuard.isScopeCurrent(variables.token);
 
       if (res.status === "already_consumed") {
         const warnMsg = "该排队消息已被宿主开始执行，未能移除，请注意避免重复发送。";
+        if (isCurrentScope) {
+          dispatchPendingQueue({
+            type: "REMOVE_SUCCEEDED",
+            id: res.id,
+            removed: false,
+            serverItems: latestPendingMessagesRef.current,
+            nowMs: Date.now(),
+          });
+          overlay.dismissMatching(
+            (entry) => entry.kind === "confirmRemovePending" && entry.payload.id === res.id,
+          );
+        }
         if (isSameSession) {
-          setConfirmingRemovePending((prev) => (prev?.id === res.id ? null : prev));
           setDuplicateExecutionWarning(warnMsg);
         }
-        toast.show(warnMsg, { variant: "warning" });
+        if (requestGuard.isMounted()) {
+          toast.show(warnMsg, { variant: "warning" });
+        }
         return;
       }
 
       if (res.status === "content_mismatch") {
         const warnMsg = "该排队消息内容已变化，未执行移除，请核对最新队列。";
+        if (isCurrentScope) {
+          dispatchPendingQueue({
+            type: "REMOVE_SUCCEEDED",
+            id: res.id,
+            removed: false,
+            serverItems: latestPendingMessagesRef.current,
+            nowMs: Date.now(),
+          });
+          overlay.dismissMatching(
+            (entry) => entry.kind === "confirmRemovePending" && entry.payload.id === res.id,
+          );
+        }
         if (isSameSession) {
-          setConfirmingRemovePending((prev) => (prev?.id === res.id ? null : prev));
           setDuplicateExecutionWarning(warnMsg);
         }
-        toast.show(warnMsg, { variant: "warning" });
+        if (requestGuard.isMounted()) {
+          toast.show(warnMsg, { variant: "warning" });
+        }
         return;
       }
 
       if (res.removed === false) {
-        if (isSameSession) {
-          setConfirmingRemovePending((prev) => (prev?.id === res.id ? null : prev));
+        if (isCurrentScope) {
+          dispatchPendingQueue({
+            type: "REMOVE_SUCCEEDED",
+            id: res.id,
+            removed: false,
+            serverItems: latestPendingMessagesRef.current,
+            nowMs: Date.now(),
+          });
+          overlay.dismissMatching(
+            (entry) => entry.kind === "confirmRemovePending" && entry.payload.id === res.id,
+          );
         }
-        toast.show(res.message || "未能移除该排队消息，请检查最新队列。", { variant: "warning" });
+        if (requestGuard.isMounted()) {
+          toast.show(res.message || "未能移除该排队消息，请检查最新队列。", { variant: "warning" });
+        }
         return;
       }
 
@@ -2295,34 +5076,83 @@ export function ChatDetail({
           })
         : null;
 
+      // ALWAYS strip origin linkage (`sourcePending` & `preservedEdits.originalTextHash`)
+      // on the originating session's stored draft even if the user switched sessions or
+      // unmounted while `removePending` was in-flight, so future submits never falsely warn.
+      const targetMem = getMemoryChatDraft(variables.targetSessionUri);
+      let cleanedMemPreserved: PreservedQueueEdit[] | undefined;
+      if (targetMem) {
+        const clearSource = targetMem.sourcePending?.id === res.id;
+        const hasLinkedPreserved = Boolean(
+          targetMem.preservedEdits?.some((p) => p.id === res.id && p.originalTextHash),
+        );
+        if (clearSource || hasLinkedPreserved) {
+          cleanedMemPreserved = hasLinkedPreserved
+            ? targetMem.preservedEdits!.map((p) =>
+                p.id === res.id
+                  ? { ...p, originalTextHash: undefined, originalTextPreview: undefined }
+                  : p,
+              )
+            : targetMem.preservedEdits;
+          const nextStored: ChatDraft = {
+            ...targetMem,
+            ...(clearSource ? { sourcePending: undefined } : {}),
+            ...(cleanedMemPreserved ? { preservedEdits: cleanedMemPreserved } : {}),
+            updatedAt: new Date().toISOString(),
+          };
+          if (clearSource) delete nextStored.sourcePending;
+          persistChatDraftNow(
+            variables.targetSessionUri,
+            isChatDraftNonEmpty(nextStored) ? nextStored : null,
+          );
+          if (!isSameSession) {
+            notifyChatDraftExternalClear(variables.targetSessionUri, {
+              kind: "source_pending",
+              removedPendingId: res.id,
+            });
+          }
+        }
+      }
+
       if (!isSameSession) {
-        toast.show(res.message, { variant: "success" });
+        if (requestGuard.isMounted()) {
+          toast.show(res.message, { variant: "success" });
+        }
         return;
       }
 
-      setConfirmingRemovePending((prev) => (prev?.id === res.id ? null : prev));
+      if (isCurrentScope) {
+        dispatchPendingQueue({
+          type: "REMOVE_SUCCEEDED",
+          id: res.id,
+          removed: true,
+          serverItems: latestPendingMessagesRef.current,
+          nowMs: Date.now(),
+        });
+
+        overlay.dismissMatching(
+          (entry) => entry.kind === "confirmRemovePending" && entry.payload.id === res.id,
+        );
+      }
       if (nextRemoved) {
         setRemovedPendingRecords(nextRemoved);
       }
 
-      // User manually removed this queued item: clear origin linkage so submitting
-      // a converted draft later does not falsely warn that the host already ran it.
       if (sourcePending?.id === res.id) {
         setSourcePending(null);
-        const curDraft = getMemoryChatDraft(variables.targetSessionUri);
-        if (curDraft) {
-          persistChatDraftNow(
-            variables.targetSessionUri,
-            buildChatDraft({ sourcePending: null }),
-          );
-        }
       }
       if (preservedEdits.some((p) => p.id === res.id && p.originalTextHash)) {
-        const cleaned = preservedEdits.map((p) =>
-          p.id === res.id ? { ...p, originalTextHash: undefined, originalTextPreview: undefined } : p,
-        );
+        const cleaned =
+          cleanedMemPreserved ??
+          preservedEdits.map((p) =>
+            p.id === res.id
+              ? { ...p, originalTextHash: undefined, originalTextPreview: undefined }
+              : p,
+          );
         setPreservedEdits(cleaned);
-        persistChatDraftNow(variables.targetSessionUri, buildChatDraft({ preservedEdits: cleaned }));
+        if (!targetMem) {
+          persistChatDraftNow(variables.targetSessionUri, buildChatDraft({ preservedEdits: cleaned }));
+        }
       }
       if (editingPending?.id === res.id) {
         const modified = Boolean(
@@ -2338,58 +5168,103 @@ export function ChatDetail({
             null,
           );
         } else {
-          const preEdit = preEditNormalDraftRef.current;
-          preEditNormalDraftRef.current = null;
-          setEditingPending(null);
-          setConvertedEditNotice(null);
-          const mem = getMemoryChatDraft(variables.targetSessionUri);
-          const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
-          const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
-          const restoredThinking = preEdit !== null ? preEdit.thinking : (mem?.thinking ?? null);
-          const restoredOrigin = preEdit !== null ? preEdit.sourcePending : (mem?.sourcePending ?? null);
-          setSourcePending(restoredOrigin);
-          setFollowUpPrompt(restoredPrompt);
-          setFollowUpModel(restoredModel);
-          setFollowUpThinking(restoredThinking);
-          userTouchedThinkingRef.current = Boolean(restoredThinking);
-          setFollowUpResetRev((n) => n + 1);
-          setComposerOpen(Boolean(restoredPrompt.trim()));
+          restorePreEditNormalDraft(variables.targetSessionUri, { closeComposerIfEmpty: true });
         }
       }
-      toast.show(res.message, { variant: "success" });
+      if (requestGuard.isMounted()) {
+        toast.show(res.message, { variant: "success" });
+      }
     },
     onError: (err, variables) => {
-      if (userRemovingIdRef.current === variables.item.id) {
-        userRemovingIdRef.current = null;
+      userRemovingIdsRef.current.delete(variables.item.id);
+      if (requestGuard.isScopeCurrent(variables.token)) {
+        dispatchPendingQueue({
+          type: "REMOVE_FAILED",
+          id: variables.item.id,
+        });
       }
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (requestGuard.isMounted()) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     },
     onSettled: (_data, _err, variables) => {
-      if (removeLockRef.current === variables.requestId) {
-        removeLockRef.current = null;
-      }
+      requestGuard.release(variables.token);
     },
   });
 
-  // Wide split-screen keeps ChatDetail mounted across session switches: reset
-  // observer state (`isPending` -> false) so an in-flight removal on the old
-  // session does not gray out remove buttons on the newly selected session
-  // (the old mutation still runs to completion and stores its record under
-  // `variables.targetSessionUri`).
+  const releaseClientMutation = useMutation({
+    mutationFn: (payload: {
+      token: RequestToken<ChatDetailScope, { clientId: string }>;
+      targetSessionUri: string;
+      clientId: string;
+    }) =>
+      releaseClientRpc({
+        sessionUri: payload.targetSessionUri,
+        clientId: payload.clientId,
+      }),
+    onSuccess: (res, variables) => {
+      if (requestGuard.isMounted()) {
+        toast.show(res.message, { variant: "success" });
+      }
+      if (requestGuard.matchesScope(variables.token, isSameSessionScope)) {
+        bumpNonce();
+      }
+    },
+    onError: (err, variables) => {
+      if (requestGuard.matchesScope(variables.token, isSameSessionScope)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    onSettled: (_data, _err, variables) => {
+      requestGuard.release(variables.token);
+    },
+  });
+
+  // Low-2 (B8): Reset mutation observers on BOTH sessionUri AND selectedChatUri switch
+  // so an in-flight RPC on one session or peer chat never grays out controls on another.
   const removePendingResetRef = useRef(removePendingMutation.reset);
-  removePendingResetRef.current = removePendingMutation.reset;
-  const prevRemoveResetSessionRef = useRef(sessionUri);
+  const sendResetRef = useRef(sendMutation.reset);
+  const stopResetRef = useRef(stopMutation.reset);
+  const releaseClientResetRef = useRef(releaseClientMutation.reset);
+  useLayoutEffect(() => {
+    removePendingResetRef.current = removePendingMutation.reset;
+    sendResetRef.current = sendMutation.reset;
+    stopResetRef.current = stopMutation.reset;
+    releaseClientResetRef.current = releaseClientMutation.reset;
+  }, [
+    removePendingMutation.reset,
+    sendMutation.reset,
+    stopMutation.reset,
+    releaseClientMutation.reset,
+  ]);
+  const mutationScopeKey = `${sessionUri}\0${selectedChatUri ?? ""}`;
+  const prevRemoveResetScopeRef = useRef(mutationScopeKey);
   useEffect(() => {
-    if (prevRemoveResetSessionRef.current === sessionUri) return;
-    prevRemoveResetSessionRef.current = sessionUri;
+    if (prevRemoveResetScopeRef.current === mutationScopeKey) return;
+    prevRemoveResetScopeRef.current = mutationScopeKey;
     removePendingResetRef.current();
-  }, [sessionUri]);
+    sendResetRef.current();
+    stopResetRef.current();
+    releaseClientResetRef.current();
+  }, [mutationScopeKey]);
 
   const handleConfirmRemovePending = () => {
     if (!confirmingRemovePending) return;
-    if (removeLockRef.current !== null || removePendingMutation.isPending) return;
-    removeLockRef.current = removeRequestId;
+    if (requestGuard.isLocked("removePending") || removePendingMutation.isPending) return;
+    const token = requestGuard.begin(
+      "removePending",
+      { itemId: confirmingRemovePending.id },
+      { lock: true },
+    );
+    const targetId = confirmingRemovePending.id;
+    userRemovingIdsRef.current.add(targetId);
+    dispatchPendingQueue({
+      type: "REMOVE_STARTED",
+      id: targetId,
+      nowMs: Date.now(),
+    });
     removePendingMutation.mutate({
+      token,
       item: confirmingRemovePending,
       targetSessionUri: sessionUri,
       targetChatUri: streamState.detail?.chatUri ?? selectedChatUri,
@@ -2397,41 +5272,35 @@ export function ChatDetail({
     });
   };
 
-  const releaseClientMutation = useMutation({
-    mutationFn: (clientId: string) =>
-      releaseClientRpc({
-        sessionUri,
-        clientId,
-      }),
-    onSuccess: (res) => {
-      toast.show(res.message, { variant: "success" });
-      setNonce((n) => n + 1);
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
   const handleCopy = useCallback(
     async (text: string, label: string) => {
       try {
         await copyText(text);
-        toast.show(`已复制${label}`, { variant: "success" });
+        if (requestGuard.isMounted()) {
+          toast.show(`已复制${label}`, { variant: "success" });
+        }
       } catch {
-        toast.error("复制失败，请长按文本手动复制。");
+        if (requestGuard.isMounted()) {
+          toast.error("复制失败，请长按文本手动复制。");
+        }
       }
     },
-    [toast],
+    [toast, requestGuard],
   );
 
-  // Automatically dismiss stale stop confirmation when running state finishes.
-  // Keep send confirmation open if running state flips so the UI updates its
-  // mode labels truthfully (never mislabeling a running chat as idle).
-  useEffect(() => {
-    if (!isTurnRunning && confirmingStop) {
-      setConfirmingStop(false);
+  // NOTE: Stale `confirmStop` dismissal when `isTurnRunning` becomes false is enforced
+  // synchronously inside `useExclusiveOverlay`'s `availability.confirmStop` guard.
+
+  // rAF handle to batch rapid scroll-to-end calls during streaming, avoiding
+  // iOS layout races that cause visible jitter / displacement.
+  const rAFScrollHandleRef = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
+
+  const cancelQueuedRafScroll = useCallback(() => {
+    if (rAFScrollHandleRef.current) {
+      cancelAnimationFrame(rAFScrollHandleRef.current);
+      rAFScrollHandleRef.current = null;
     }
-  }, [isTurnRunning, confirmingStop]);
+  }, []);
 
   // Shared rAF-batched scroll-to-end: during rapid streaming, multiple scroll
   // requests arrive from both the useEffect detail watcher *and* the
@@ -2439,45 +5308,669 @@ export function ChatDetail({
   // and cause visible jitter/displacement.  Firing only the last request per
   // animation frame eliminates the race.
   const scheduleRafScrollToEnd = useCallback(() => {
-    if (textSelectingRef.current) return;
+    if (
+      textSelectingRef.current ||
+      userDraggingRef.current ||
+      momentumScrollingRef.current ||
+      !nearBottomRef.current
+    ) {
+      return;
+    }
+    if (
+      lastLayoutHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current <= lastLayoutHeightRef.current
+    ) {
+      lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+      return;
+    }
     const rafAvailable = typeof requestAnimationFrame === "function";
     if (!rafAvailable) {
+      const nowMs = Date.now();
+      const prevBottomY =
+        lastLayoutHeightRef.current > 0 && lastScrolledHeightRef.current > 0
+          ? Math.max(0, lastScrolledHeightRef.current - lastLayoutHeightRef.current)
+          : null;
+      pendingBottomAckRef.current = mergePendingBottomAck(
+        pendingBottomAckRef.current,
+        {
+          prevObservedY: lastObservedScrollYRef.current,
+          prevBottomY,
+          prevLayoutHeight:
+            lastLayoutHeightRef.current > 0 ? lastLayoutHeightRef.current : null,
+          expiresAtMs: nowMs + 300,
+        },
+        nowMs,
+      );
       lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+      if (lastLayoutHeightRef.current > 0) {
+        lastScrollYRef.current = Math.max(
+          0,
+          lastMeasuredHeightRef.current - lastLayoutHeightRef.current,
+        );
+      }
       scrollRef.current?.scrollToEnd({ animated: false });
       return;
     }
     if (rAFScrollHandleRef.current) {
       cancelAnimationFrame(rAFScrollHandleRef.current);
     }
+    const rafToken = requestGuard.begin("rafScroll");
     rAFScrollHandleRef.current = requestAnimationFrame(() => {
       rAFScrollHandleRef.current = null;
-      if (textSelectingRef.current) return;
+      if (!requestGuard.isLatest(rafToken)) {
+        return;
+      }
+      if (
+        textSelectingRef.current ||
+        userDraggingRef.current ||
+        momentumScrollingRef.current ||
+        !nearBottomRef.current
+      ) {
+        return;
+      }
+      if (
+        lastLayoutHeightRef.current > 0 &&
+        lastMeasuredHeightRef.current > 0 &&
+        lastMeasuredHeightRef.current <= lastLayoutHeightRef.current
+      ) {
+        lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+        return;
+      }
       // Re-read: during streaming the content height may have grown since the
-      // rAF was scheduled.
+      // rAF was scheduled. Preserve any active shrink's pre-shrink prevLayoutHeight.
+      const nowMs = Date.now();
+      const prevBottomY =
+        lastLayoutHeightRef.current > 0 && lastScrolledHeightRef.current > 0
+          ? Math.max(0, lastScrolledHeightRef.current - lastLayoutHeightRef.current)
+          : null;
+      pendingBottomAckRef.current = mergePendingBottomAck(
+        pendingBottomAckRef.current,
+        {
+          prevObservedY: lastObservedScrollYRef.current,
+          prevBottomY,
+          prevLayoutHeight:
+            lastLayoutHeightRef.current > 0 ? lastLayoutHeightRef.current : null,
+          expiresAtMs: nowMs + 300,
+        },
+        nowMs,
+      );
       lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+      if (lastLayoutHeightRef.current > 0) {
+        lastScrollYRef.current = Math.max(
+          0,
+          lastMeasuredHeightRef.current - lastLayoutHeightRef.current,
+        );
+      }
       scrollRef.current?.scrollToEnd({ animated: false });
     });
+  }, [requestGuard]);
+
+  useEffect(() => {
+    return () => {
+      cancelQueuedRafScroll();
+    };
+  }, [cancelQueuedRafScroll]);
+
+  const [scrollCollapsed, setScrollCollapsed] = useState(false);
+  const [headerManualExpand, setHeaderManualExpand] = useState(false);
+  const headerCollapsed = !headerManualExpand && (scrollCollapsed || isKeyboardActive);
+  const lastScrollYRef = useRef(0);
+  const scrollAnchorYRef = useRef(0);
+  const scrollDirectionRef = useRef<"up" | "down" | null>(null);
+  const headerToggleCooldownUntilRef = useRef(0);
+  const prevKeyboardActiveRef = useRef(isKeyboardActive);
+  const scrollCollapsedRef = useRef(false);
+  const headerAnchorStateRef = useRef<HeaderScrollAnchorState | null>(null);
+  const cancelledAnchorTransitionIdRef = useRef<number | null>(null);
+  const pendingMomentumUntilMsRef = useRef<number>(0);
+  const getActiveHeaderTransitionIdRef = useRef<() => number>(() => 0);
+
+  const handleHeaderAnimatedHeightStep = useCallback(
+    (_curH: number, deltaH: number, transitionId: number) => {
+      const nowMs = Date.now();
+      // NEVER issue programmatic scrollTo corrections during active touch drag,
+      // momentum coasting, or the brief drag-release velocity handoff window.
+      if (
+        userDraggingRef.current ||
+        momentumScrollingRef.current ||
+        nowMs < pendingMomentumUntilMsRef.current
+      ) {
+        cancelledAnchorTransitionIdRef.current = transitionId;
+        headerAnchorStateRef.current = null;
+        return;
+      }
+      if (cancelledAnchorTransitionIdRef.current === transitionId) {
+        return;
+      }
+      const activeProg =
+        programmaticScrollRef.current && nowMs <= programmaticScrollRef.current.expiresAtMs
+          ? programmaticScrollRef.current
+          : null;
+      if (
+        activeProg ||
+        switchingChatRef.current ||
+        scrollRestoreRef.current.phase !== "settled" ||
+        textSelectingRef.current
+      ) {
+        cancelledAnchorTransitionIdRef.current = transitionId;
+        headerAnchorStateRef.current = null;
+        return;
+      }
+      const layoutH = lastLayoutHeightRef.current;
+      const contentH = lastMeasuredHeightRef.current;
+      if (layoutH <= 0 || contentH <= layoutH + HEADER_SHORT_CONTENT_MARGIN_PX) {
+        return;
+      }
+      const existingAnchor =
+        headerAnchorStateRef.current && nowMs <= headerAnchorStateRef.current.expiresAtMs
+          ? headerAnchorStateRef.current
+          : null;
+      const baseY = existingAnchor ? existingAnchor.lastTargetY : lastScrollYRef.current;
+      if (!existingAnchor && baseY <= HEADER_TOP_EXPAND_THRESHOLD_PX) {
+        return;
+      }
+      const maxScrollY = Math.max(0, contentH - layoutH);
+      if (!existingAnchor && nearBottomRef.current && maxScrollY - baseY <= 4) {
+        return;
+      }
+      const minAnchoredY = scrollCollapsedRef.current ? HEADER_TOP_EXPAND_THRESHOLD_PX + 4 : 0;
+      const step = stepHeaderScrollAnchor(headerAnchorStateRef.current, {
+        transitionId,
+        deltaH,
+        currentScrollY: baseY,
+        minAnchoredY,
+        maxScrollY,
+        nowMs,
+      });
+      headerAnchorStateRef.current = step.nextState;
+      if (!step.dispatched) {
+        return;
+      }
+      lastObservedScrollYRef.current = step.targetY;
+      lastScrollYRef.current = step.targetY;
+      scrollAnchorYRef.current = Math.max(minAnchoredY, scrollAnchorYRef.current + step.actualDeltaY);
+      scrollRef.current?.scrollTo?.({ y: step.targetY, animated: false });
+    },
+    [],
+  );
+
+  const headerMotion = useHeaderCollapseMotion({
+    collapsed: headerCollapsed,
+    compact,
+    disabled: isFollowUpSelecting || isInnerInputSelecting,
+    onAnimatedHeightStep: handleHeaderAnimatedHeightStep,
+  });
+  const headerDeltaPxRef = useRef(headerMotion.headerDeltaPx);
+  useLayoutEffect(() => {
+    scrollCollapsedRef.current = scrollCollapsed;
+    headerDeltaPxRef.current = headerMotion.headerDeltaPx;
+    getActiveHeaderTransitionIdRef.current = headerMotion.getActiveTransitionId;
+  }, [scrollCollapsed, headerMotion.headerDeltaPx, headerMotion.getActiveTransitionId]);
+
+  const recordCurrentReadingPosition = useCallback(
+    (opts?: {
+      immediate?: boolean;
+      force?: boolean;
+      keyOverride?: string;
+      offsetYOverride?: number;
+      headerCollapsedOverride?: boolean;
+      maxTurnsOverride?: number;
+    }) => {
+      if (!streamStateRef.current.detail) return;
+      if (switchingChatRef.current && !opts?.force) return;
+      const st = scrollRestoreRef.current;
+      // Never write a local reading position before genuine user interaction (unless forced
+      // by an explicit user action like Jump-to-Latest / Scroll-to-Top / Load-Older), so
+      // initial default scrollToEnd snapshots never stamp localWriteTimestampByKey or
+      // suppress a late-arriving persisted position on cold start.
+      if (!opts?.force && !st.userInteracted) {
+        return;
+      }
+      const nowMs = Date.now();
+      const activeProg =
+        programmaticScrollRef.current && nowMs <= programmaticScrollRef.current.expiresAtMs
+          ? programmaticScrollRef.current
+          : null;
+      const activeBottomAck =
+        pendingBottomAckRef.current && nowMs <= pendingBottomAckRef.current.expiresAtMs
+          ? pendingBottomAckRef.current
+          : null;
+      const currentBottomY =
+        lastLayoutHeightRef.current > 0 && lastMeasuredHeightRef.current > 0
+          ? Math.max(0, lastMeasuredHeightRef.current - lastLayoutHeightRef.current)
+          : lastScrollYRef.current;
+      const effectiveOffsetY =
+        opts?.offsetYOverride !== undefined
+          ? opts.offsetYOverride
+          : activeProg?.target === "top"
+            ? 0
+            : activeProg?.target === "bottom"
+              ? currentBottomY
+              : nearBottomRef.current &&
+                  (pendingScrollModeRef.current === "follow" ||
+                    rAFScrollHandleRef.current !== null ||
+                    activeBottomAck !== null)
+                ? currentBottomY
+                : lastScrollYRef.current;
+      const effectiveHeaderCollapsed =
+        opts?.headerCollapsedOverride !== undefined
+          ? opts.headerCollapsedOverride
+          : activeProg?.target === "top"
+            ? false
+            : scrollCollapsedRef.current;
+      const effectiveOutputSig =
+        !st.userInteracted && !nearBottomRef.current && st.savedOutputSig
+          ? st.savedOutputSig
+          : lastOutputSigRef.current;
+      const pos = buildReadingPositionSnapshot({
+        offsetY: effectiveOffsetY,
+        contentHeight: lastMeasuredHeightRef.current,
+        layoutHeight: lastLayoutHeightRef.current,
+        headerCollapsed: effectiveHeaderCollapsed,
+        maxTurns: opts?.maxTurnsOverride ?? maxTurnsRef.current,
+        outputSig: effectiveOutputSig,
+        nearBottomThresholdPx: NEAR_BOTTOM_THRESHOLD_PX,
+        shortContentMarginPx: HEADER_SHORT_CONTENT_MARGIN_PX,
+      });
+      if (!pos) return;
+      const key = opts?.keyOverride || readingKeyRef.current;
+      if (opts?.immediate) {
+        persistReadingPositionNow({
+          key,
+          position: pos,
+          saveRpc: (payload) => saveUiStateRef.current(payload),
+        });
+      } else {
+        scheduleDebouncedReadingPositionSave({
+          key,
+          position: pos,
+          saveRpc: (payload) => saveUiStateRef.current(payload),
+        });
+      }
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    flushReadingPositionRef.current = (opts) => {
+      recordCurrentReadingPosition({
+        immediate: opts?.immediate ?? true,
+        keyOverride: opts?.keyOverride,
+        maxTurnsOverride: opts?.maxTurnsOverride,
+      });
+    };
+  }, [recordCurrentReadingPosition]);
+
+  const runScrollRestoreStep = useCallback(() => {
+    const res = evaluateScrollRestoreStep(scrollRestoreRef.current, {
+      hasDetail: Boolean(streamStateRef.current.detail) && !switchingChatRef.current,
+      contentHeight: lastMeasuredHeightRef.current,
+      layoutHeight: lastLayoutHeightRef.current,
+      canScrollTo: typeof scrollRef.current?.scrollTo === "function",
+      canScrollToEnd: typeof scrollRef.current?.scrollToEnd === "function",
+      textSelecting: textSelectingRef.current,
+      userDragging: userDraggingRef.current,
+      momentumScrolling: momentumScrollingRef.current,
+      nearBottomThresholdPx: NEAR_BOTTOM_THRESHOLD_PX,
+      shortContentMarginPx: HEADER_SHORT_CONTENT_MARGIN_PX,
+      headerCollapseMinYPx: 36,
+    });
+    scrollRestoreRef.current = res.nextState;
+    if (res.nearBottom !== null) {
+      nearBottomRef.current = res.nearBottom;
+      setIsNearBottom((prev) => (prev === res.nearBottom ? prev : res.nearBottom!));
+    }
+    if (res.headerCollapsed !== null && res.headerCollapsed !== scrollCollapsedRef.current) {
+      scrollCollapsedRef.current = res.headerCollapsed;
+      setScrollCollapsed(res.headerCollapsed);
+      if (res.headerCollapsed) {
+        setHeaderManualExpand(false);
+      }
+    }
+    if (res.command.kind === "scrollToEnd") {
+      const nowMs = Date.now();
+      const prevBottomY =
+        lastLayoutHeightRef.current > 0 && lastScrolledHeightRef.current > 0
+          ? Math.max(0, lastScrolledHeightRef.current - lastLayoutHeightRef.current)
+          : 0;
+      pendingBottomAckRef.current = mergePendingBottomAck(
+        pendingBottomAckRef.current,
+        {
+          prevObservedY: lastObservedScrollYRef.current,
+          prevBottomY,
+          prevLayoutHeight:
+            lastLayoutHeightRef.current > 0 ? lastLayoutHeightRef.current : null,
+          expiresAtMs: nowMs + 300,
+        },
+        nowMs,
+      );
+      lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+      if (lastLayoutHeightRef.current > 0) {
+        lastScrollYRef.current = Math.max(
+          0,
+          lastMeasuredHeightRef.current - lastLayoutHeightRef.current,
+        );
+      }
+      scrollRef.current?.scrollToEnd({ animated: false });
+    } else if (res.command.kind === "scrollTo") {
+      const nowMs = Date.now();
+      const preDispatchY = lastObservedScrollYRef.current;
+      const prependDeltaH = pendingPrependDeltaHRef.current;
+      pendingPrependDeltaHRef.current = 0;
+      pendingBottomAckRef.current = null;
+      lastObservedScrollYRef.current = res.command.y;
+      lastScrollYRef.current = res.command.y;
+      scrollAnchorYRef.current = res.command.y;
+      scrollDirectionRef.current = null;
+      headerToggleCooldownUntilRef.current = nowMs + 250;
+      restoredProgrammaticEchoRef.current = enqueuePendingRestoreEcho(
+        restoredProgrammaticEchoRef.current,
+        {
+          expectedY: res.command.y,
+          preDispatchY,
+          prependDeltaH,
+          expiresAtMs: nowMs + 300,
+        },
+        nowMs,
+      );
+      scrollRef.current?.scrollTo({ y: res.command.y, animated: false });
+    }
   }, []);
 
-  // Decide initial bottom scroll vs non-jittering streaming follow vs unread badge
+  const armExpandedLayoutFallback = useCallback(() => {
+    cancelExpandedLayoutFallback();
+    const token = requestGuard.begin("expandedLayoutFallback");
+    expandedLayoutFallbackTimerRef.current = setTimeout(() => {
+      expandedLayoutFallbackTimerRef.current = null;
+      if (!requestGuard.isLatest(token)) return;
+      const cur = scrollRestoreRef.current;
+      if (
+        cur.userInteracted ||
+        cur.phase !== "restoring_offset" ||
+        cur.awaitingExpandedLayoutFromHeight === null
+      ) {
+        return;
+      }
+      scrollRestoreRef.current = {
+        ...cur,
+        awaitingExpandedLayoutFromHeight: null,
+        pendingUnmeasuredExpansionMinHeight: null,
+        inheritedContentHeight: null,
+        settledWithInheritedHeight: false,
+      };
+      runScrollRestoreStep();
+    }, 300);
+  }, [cancelExpandedLayoutFallback, requestGuard, runScrollRestoreStep]);
+
+  // Hydrate persisted reading position (and composer preferences) from daemon ui-state.json
+  // on cold app relaunch / chat switch. Uses a requestGuard-tracked microtask-settling effect
+  // so cold starts wait cleanly for persisted history offsets before defaulting to bottom,
+  // without TanStack Query's macrotask timer lag or stale cross-chat overwrites.
+  const hasKnownMemoryReadingPos = peekMemoryReadingPosition(readingKey) !== null;
+  const awaitingInitialUiState =
+    Boolean(readingKey) &&
+    !hasKnownMemoryReadingPos &&
+    uiStateSettledKey !== readingKey;
+
   useEffect(() => {
-    if (!detail) return;
+    if (!readingKey) return;
+    const token = requestGuard.begin("uiState");
+    let cancelled = false;
+    void (async () => {
+      let res: Awaited<ReturnType<typeof fetchUiState>> | null = null;
+      try {
+        res = await fetchUiStateRef.current({ sessionKey: readingKey });
+      } catch {
+        res = null;
+      }
+      if (cancelled || !requestGuard.isLatest(token)) return;
+      if (res && res.ok) {
+        if (res.state?.lastComposerSelection || res.state?.thinkingByModel) {
+          hydrateComposerPreferenceFromServer({
+            lastSelection: res.state.lastComposerSelection ?? null,
+            thinkingByModel: res.state.thinkingByModel ?? null,
+          });
+          setComposerPrefRevision((n) => n + 1);
+        }
+        const serverPos = res.readingPosition ?? null;
+        if (serverPos) {
+          const hydrated = hydrateReadingPositionFromServer(readingKey, serverPos);
+          const curDetail = streamStateRef.current.detail;
+          const hasDetail = Boolean(curDetail) && !switchingChatRef.current;
+          const currentSig =
+            hasDetail && curDetail
+              ? computeDetailOutputSignature(curDetail)
+              : lastOutputSigRef.current;
+          const targetMaxTurns =
+            hydrated?.mode === "offset" &&
+            typeof hydrated.maxTurns === "number" &&
+            hydrated.maxTurns > 0
+              ? Math.min(MAX_LOADABLE_TURNS, Math.round(hydrated.maxTurns))
+              : null;
+          const detailSatisfiesTurns =
+            hasDetail && curDetail
+              ? doesDetailSatisfyTargetTurns({
+                  turnsCount: curDetail.turns.length,
+                  turnOffset: curDetail.turnOffset,
+                  totalTurns: curDetail.totalTurns,
+                  targetMaxTurns,
+                  defaultTurns: DEFAULT_TURNS,
+                  maxLoadableTurns: MAX_LOADABLE_TURNS,
+                  requestedMaxTurns: streamStateRef.current.requestedMaxTurns,
+                })
+              : false;
+          const applied = applyLatePersistedReadingPosition(
+            scrollRestoreRef.current,
+            hydrated,
+            hasDetail,
+            currentSig,
+            { detailSatisfiesTurns },
+          );
+          if (applied.applied) {
+            scrollRestoreRef.current = applied.nextState;
+            nearBottomRef.current = false;
+            setIsNearBottom(false);
+            if (applied.hasNewOutputWhileAway) {
+              setHasUnreadOutput(true);
+            }
+            if (
+              targetMaxTurns !== null &&
+              targetMaxTurns > maxTurnsRef.current &&
+              (!hasDetail || !detailSatisfiesTurns)
+            ) {
+              maxTurnsRef.current = targetMaxTurns;
+              setMaxTurnsState({ readingKey, value: targetMaxTurns });
+            }
+            if (hasDetail && detailSatisfiesTurns) {
+              pendingInitialScrollRef.current = false;
+              lastOutputSigRef.current = currentSig;
+              pendingScrollModeRef.current = "none";
+              expandedHistoryBaselineRef.current = null;
+              runScrollRestoreStep();
+            } else {
+              // Wait for the full requested expanded-history snapshot & layout before settling.
+              pendingInitialScrollRef.current = true;
+              pendingScrollModeRef.current = "none";
+              if (hasDetail && curDetail) {
+                expandedHistoryBaselineRef.current = {
+                  prevTurnCount: curDetail.turns.length,
+                  prevTurnOffset: curDetail.turnOffset,
+                  prevMeasuredHeight:
+                    lastMeasuredHeightRef.current > 0 &&
+                    scrollRestoreRef.current.inheritedContentHeight === null
+                      ? lastMeasuredHeightRef.current
+                      : null,
+                };
+                lastOutputSigRef.current = currentSig;
+              }
+            }
+          }
+        }
+      }
+      setUiStateSettledKey(readingKey);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [readingKey, requestGuard, runScrollRestoreStep]);
+
+  // Resume deferred restoration if text selection paused it
+  useEffect(() => {
+    if (!isFollowUpSelecting && !isInnerInputSelecting) {
+      const phase = scrollRestoreRef.current.phase;
+      if (phase === "restoring_bottom" || phase === "restoring_offset") {
+        runScrollRestoreStep();
+      }
+    }
+  }, [isFollowUpSelecting, isInnerInputSelecting, runScrollRestoreStep]);
+
+  // Decide initial reading position restoration (first visit -> bottom; reopen -> saved offset)
+  // vs non-jittering streaming follow vs unread badge
+  useEffect(() => {
+    if (
+      !detail ||
+      streamStateRef.current.detail !== detail ||
+      switchingChat ||
+      switchingChatRef.current
+    ) {
+      return;
+    }
     const sig = computeDetailOutputSignature(detail);
     if (pendingInitialScrollRef.current) {
+      // Wait for initial cold-start ui-state hydration before defaulting to bottom so a
+      // persisted history reading position is never raced or overwritten on app relaunch.
+      if (awaitingInitialUiState) {
+        return;
+      }
+      const curRestore = scrollRestoreRef.current;
+      const satisfiesTurns = doesDetailSatisfyTargetTurns({
+        turnsCount: detail.turns.length,
+        turnOffset: detail.turnOffset,
+        totalTurns: detail.totalTurns,
+        targetMaxTurns: curRestore.targetMaxTurns,
+        defaultTurns: DEFAULT_TURNS,
+        maxLoadableTurns: MAX_LOADABLE_TURNS,
+        requestedMaxTurns: streamStateRef.current.requestedMaxTurns,
+      });
+      if (!satisfiesTurns) {
+        if (!expandedHistoryBaselineRef.current) {
+          expandedHistoryBaselineRef.current = {
+            prevTurnCount: detail.turns.length,
+            prevTurnOffset: detail.turnOffset,
+            prevMeasuredHeight:
+              lastMeasuredHeightRef.current > 0 && curRestore.inheritedContentHeight === null
+                ? lastMeasuredHeightRef.current
+                : null,
+          };
+        } else if (
+          expandedHistoryBaselineRef.current.prevMeasuredHeight === null &&
+          detail.turns.length === expandedHistoryBaselineRef.current.prevTurnCount &&
+          lastMeasuredHeightRef.current > 0 &&
+          curRestore.inheritedContentHeight === null
+        ) {
+          expandedHistoryBaselineRef.current = {
+            ...expandedHistoryBaselineRef.current,
+            prevMeasuredHeight: lastMeasuredHeightRef.current,
+          };
+        }
+        if (
+          curRestore.targetMaxTurns !== null &&
+          curRestore.targetMaxTurns > maxTurnsRef.current
+        ) {
+          const capped = Math.min(MAX_LOADABLE_TURNS, curRestore.targetMaxTurns);
+          maxTurnsRef.current = capped;
+          setMaxTurnsState({ readingKey, value: capped });
+        }
+        nearBottomRef.current = false;
+        setIsNearBottom(false);
+        lastOutputSigRef.current = sig;
+        return;
+      }
+      const baseline = expandedHistoryBaselineRef.current;
+      expandedHistoryBaselineRef.current = null;
+      const turnsExpanded = Boolean(baseline && detail.turns.length > baseline.prevTurnCount);
+      const baselineMeasuredH = baseline?.prevMeasuredHeight ?? null;
+      const expandedHeightAlreadyMeasured = Boolean(
+        turnsExpanded &&
+          baselineMeasuredH !== null &&
+          lastMeasuredHeightRef.current > 0 &&
+          Math.abs(lastMeasuredHeightRef.current - baselineMeasuredH) > 1,
+      );
+      if (expandedHeightAlreadyMeasured && baselineMeasuredH !== null) {
+        pendingPrependDeltaHRef.current = Math.max(
+          0,
+          lastMeasuredHeightRef.current - baselineMeasuredH,
+        );
+      }
+      const turnsExpandedOverMeasuredSlice = Boolean(
+        turnsExpanded && baselineMeasuredH !== null && !expandedHeightAlreadyMeasured,
+      );
+      const turnsExpandedOverUnmeasuredSlice = Boolean(
+        turnsExpanded && baselineMeasuredH === null,
+      );
+      const unmeasuredMinHeight =
+        turnsExpandedOverUnmeasuredSlice && baseline
+          ? computeUnmeasuredExpansionMinHeight({
+              savedContentHeight: curRestore.targetContentHeight,
+              prevTurnCount: baseline.prevTurnCount,
+              expandedTurnCount: detail.turns.length,
+              targetMaxTurns: curRestore.targetMaxTurns,
+            })
+          : null;
+      const earlySmallHeightBeforeEffect = Boolean(
+        turnsExpandedOverUnmeasuredSlice &&
+          unmeasuredMinHeight !== null &&
+          lastMeasuredHeightRef.current > 0 &&
+          lastMeasuredHeightRef.current < unmeasuredMinHeight,
+      );
+      const warmInheritedHeightMismatch = Boolean(
+        !turnsExpanded &&
+          curRestore.inheritedContentHeight !== null &&
+          curRestore.targetOffsetY !== null &&
+          curRestore.targetContentHeight !== null &&
+          curRestore.targetContentHeight > curRestore.inheritedContentHeight + 1 &&
+          lastMeasuredHeightRef.current > 0 &&
+          Math.abs(lastMeasuredHeightRef.current - curRestore.inheritedContentHeight) <= 1,
+      );
       pendingInitialScrollRef.current = false;
       lastOutputSigRef.current = sig;
-      nearBottomRef.current = true;
-      setIsNearBottom(true);
-      setHasUnreadOutput(false);
-      if (
-        lastMeasuredHeightRef.current > 0 &&
-        lastMeasuredHeightRef.current !== lastScrolledHeightRef.current
-      ) {
-        pendingScrollModeRef.current = "none";
-        scheduleRafScrollToEnd();
-      } else {
-        pendingScrollModeRef.current = "initial";
+      const baseStateForActivation = turnsExpandedOverUnmeasuredSlice
+        ? {
+            ...scrollRestoreRef.current,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          }
+        : scrollRestoreRef.current;
+      const act = activateScrollRestoreForDetail(baseStateForActivation, sig, {
+        awaitingExpandedLayoutFromHeight: turnsExpandedOverMeasuredSlice
+          ? baselineMeasuredH
+          : earlySmallHeightBeforeEffect
+            ? lastMeasuredHeightRef.current
+            : warmInheritedHeightMismatch
+              ? curRestore.inheritedContentHeight
+              : null,
+        pendingUnmeasuredExpansionMinHeight:
+          turnsExpandedOverUnmeasuredSlice && lastMeasuredHeightRef.current <= 0
+            ? unmeasuredMinHeight
+            : null,
+        unmeasuredExpansionArmed: turnsExpandedOverUnmeasuredSlice,
+      });
+      scrollRestoreRef.current = act.nextState;
+      if (earlySmallHeightBeforeEffect || warmInheritedHeightMismatch) {
+        armExpandedLayoutFallback();
       }
+      if (act.nextState.phase === "restoring_offset") {
+        nearBottomRef.current = false;
+        setIsNearBottom(false);
+        setHasUnreadOutput(act.hasNewOutputWhileAway);
+      } else if (act.nextState.phase === "restoring_bottom") {
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        setHasUnreadOutput(false);
+      }
+      pendingScrollModeRef.current = "none";
+      runScrollRestoreStep();
       return;
     }
     if (suppressAutoFollowRef.current) {
@@ -2487,7 +5980,16 @@ export function ChatDetail({
     }
     if (sig !== lastOutputSigRef.current) {
       lastOutputSigRef.current = sig;
-      if (nearBottomRef.current && !userDraggingRef.current && !textSelectingRef.current) {
+      if (scrollRestoreRef.current.settledAfterUnmeasuredExpansion) {
+        scrollRestoreRef.current = {
+          ...scrollRestoreRef.current,
+          settledAfterUnmeasuredExpansion: false,
+          unmeasuredExpansionArmed: false,
+        };
+      }
+      if (scrollRestoreRef.current.phase === "restoring_offset") {
+        setHasUnreadOutput(true);
+      } else if (nearBottomRef.current && !userDraggingRef.current && !textSelectingRef.current) {
         if (
           lastMeasuredHeightRef.current > 0 &&
           lastMeasuredHeightRef.current > lastScrolledHeightRef.current
@@ -2501,202 +6003,1096 @@ export function ChatDetail({
         setHasUnreadOutput(true);
       }
     }
-  }, [detail, scheduleRafScrollToEnd]);
+  }, [
+    detail,
+    streamState.requestedMaxTurns,
+    switchingChat,
+    awaitingInitialUiState,
+    readingKey,
+    armExpandedLayoutFallback,
+    scheduleRafScrollToEnd,
+    runScrollRestoreStep,
+  ]);
 
-  const [scrollCollapsed, setScrollCollapsed] = useState(false);
-  const [headerManualExpand, setHeaderManualExpand] = useState(false);
-  const headerCollapsed = !headerManualExpand && (scrollCollapsed || isKeyboardActive);
-  const scrollCollapsedRef = useRef(false);
-  scrollCollapsedRef.current = scrollCollapsed;
-  const lastScrollYRef = useRef(0);
-  const scrollAnchorYRef = useRef(0);
-  const scrollDirectionRef = useRef<"up" | "down" | null>(null);
-  const headerToggleCooldownUntilRef = useRef(0);
-  const prevKeyboardActiveRef = useRef(isKeyboardActive);
-
-  const triggerHeaderLayoutAnimation = useCallback(() => {
-    // Suppress global LayoutAnimation while dragging text selection handles so
-    // iOS UIKit does not animate the UITextView frame mid-gesture.
-    if (textSelectingRef.current) return;
-    try {
-      if (typeof LayoutAnimation?.configureNext === "function") {
-        LayoutAnimation.configureNext({
-          duration: 160,
-          create: {
-            type: LayoutAnimation.Types?.easeInEaseOut ?? "easeInEaseOut",
-            property: LayoutAnimation.Properties?.opacity ?? "opacity",
-          },
-          update: {
-            type: LayoutAnimation.Types?.easeInEaseOut ?? "easeInEaseOut",
-          },
-          delete: {
-            type: LayoutAnimation.Types?.easeInEaseOut ?? "easeInEaseOut",
-            property: LayoutAnimation.Properties?.opacity ?? "opacity",
-          },
-        });
-      }
-    } catch {
-      // Ignore if host environment does not support LayoutAnimation
-    }
-  }, []);
-
-  // Collapse header by default whenever the keyboard opens or composer focuses
+  // Collapse header by default whenever the keyboard opens or composer focuses,
+  // and clear manual override once keyboard closes so headerManualExpand never lingers.
+  // Smooth transition is driven by `useHeaderCollapseMotion` without global LayoutAnimation.
   useEffect(() => {
     const wasActive = prevKeyboardActiveRef.current;
     prevKeyboardActiveRef.current = isKeyboardActive;
     if (!wasActive && isKeyboardActive) {
-      triggerHeaderLayoutAnimation();
+      setHeaderManualExpand(false);
+    } else if (wasActive && !isKeyboardActive) {
       setHeaderManualExpand(false);
     }
-  }, [isKeyboardActive, triggerHeaderLayoutAnimation]);
+  }, [isKeyboardActive]);
+
+  // Close compact "More" menu & stages drawer when header transitions from expanded -> collapsed
+  // (while still allowing the user to deliberately open ⋯ from the collapsed single-row bar).
+  const prevHeaderCollapsedRef = useRef(headerCollapsed);
+  useEffect(() => {
+    const wasCollapsed = prevHeaderCollapsedRef.current;
+    prevHeaderCollapsedRef.current = headerCollapsed;
+    if (!wasCollapsed && headerCollapsed) {
+      dismissOverlaysMatching(
+        (entry) => entry.kind === "toolbarMore" || entry.kind === "stagesDrawer",
+      );
+    }
+  }, [headerCollapsed, dismissOverlaysMatching]);
 
   const handleDismissKeyboard = useCallback(() => {
     flushPendingChatDraft();
+    inputFocusedRef.current = false;
+    answerInputFocusedRef.current = false;
+    modelSearchFocusedRef.current = false;
     setInputFocused(false);
+    setAnswerInputFocused(false);
+    setModelSearchFocused(false);
     Keyboard.dismiss();
   }, [flushPendingChatDraft]);
 
-  const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-    const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-    const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
-    nearBottomRef.current = near;
-    setIsNearBottom((prev) => (prev === near ? prev : near));
-    if (near) {
-      setHasUnreadOutput(false);
+  // iOS status-bar tap (`scrollsToTop` -> `onScrollToTop`) reaches y=0 without firing
+  // `onScrollBeginDrag`/`onMomentumScrollBegin`; always restore full header cleanly.
+  const handleScrollToTop = useCallback(() => {
+    cancelQueuedRafScroll();
+    cancelExpandedLayoutFallback();
+    userDraggingRef.current = false;
+    momentumScrollingRef.current = false;
+    pendingScrollModeRef.current = "none";
+    pendingBottomAckRef.current = null;
+    programmaticScrollRef.current = null;
+    headerAnchorStateRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    suppressAutoFollowRef.current = false;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
+    dismissFloatingOverlays();
+    if (
+      lastLayoutHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current > lastLayoutHeightRef.current + NEAR_BOTTOM_THRESHOLD_PX
+    ) {
+      nearBottomRef.current = false;
+      setIsNearBottom(false);
     }
+    scrollCollapsedRef.current = false;
+    lastObservedScrollYRef.current = 0;
+    lastScrollYRef.current = 0;
+    scrollAnchorYRef.current = 0;
+    scrollDirectionRef.current = null;
+    headerToggleCooldownUntilRef.current = Date.now() + 350;
+    setScrollCollapsed(false);
+    flushDeferredAfterGesture();
+    recordCurrentReadingPosition({
+      immediate: true,
+      force: true,
+      offsetYOverride: 0,
+      headerCollapsedOverride: false,
+    });
+  }, [
+    cancelQueuedRafScroll,
+    cancelExpandedLayoutFallback,
+    dismissFloatingOverlays,
+    flushDeferredAfterGesture,
+    recordCurrentReadingPosition,
+  ]);
 
-    // Anchor-based cumulative scroll tracking so smooth 60fps 2–6px/frame user drags
-    // reliably collapse the header on scroll-down and expand on scroll-up without
-    // oscillating from iOS rubber-band bounce, layout clamping, or programmatic scrollToEnd.
-    const y = Math.max(0, contentOffset.y);
-    const maxScrollY = Math.max(0, contentSize.height - layoutMeasurement.height);
-    if (maxScrollY > 0 && y > maxScrollY + 4) {
-      return;
-    }
-
+  const handleExpandHeaderToTop = useCallback(() => {
     const nowMs = Date.now();
-    if (nowMs < headerToggleCooldownUntilRef.current) {
-      lastScrollYRef.current = y;
-      scrollAnchorYRef.current = y;
-      return;
+    const activeProg =
+      programmaticScrollRef.current && nowMs <= programmaticScrollRef.current.expiresAtMs
+        ? programmaticScrollRef.current
+        : null;
+    const startY =
+      activeProg?.lastFrameY ??
+      lastObservedScrollYRef.current ??
+      lastScrollYRef.current;
+    cancelQueuedRafScroll();
+    cancelExpandedLayoutFallback();
+    userDraggingRef.current = false;
+    momentumScrollingRef.current = false;
+    pendingScrollModeRef.current = "none";
+    pendingBottomAckRef.current = null;
+    headerAnchorStateRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    suppressAutoFollowRef.current = false;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
+    dismissAllTransientOverlays();
+    if (
+      lastLayoutHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current > lastLayoutHeightRef.current + NEAR_BOTTOM_THRESHOLD_PX
+    ) {
+      nearBottomRef.current = false;
+      setIsNearBottom(false);
     }
-
-    const step = y - lastScrollYRef.current;
-    lastScrollYRef.current = y;
-
-    if (y <= 12) {
-      if (scrollCollapsedRef.current) {
-        scrollCollapsedRef.current = false;
-        headerToggleCooldownUntilRef.current = nowMs + 250;
-        triggerHeaderLayoutAnimation();
-        setScrollCollapsed(false);
-      }
-      scrollAnchorYRef.current = y;
-      scrollDirectionRef.current = null;
-      return;
+    const kbWasActive = isKeyboardActive;
+    if (kbWasActive) {
+      handleDismissKeyboard();
     }
-
-    // Ignore non-user-driven scroll jumps (e.g. initial programmatic scrollToEnd)
-    // so the header stays visible until the user actually scrolls or opens the keyboard.
-    if (!userDraggingRef.current) {
-      scrollAnchorYRef.current = y;
-      return;
+    scrollCollapsedRef.current = false;
+    if (startY > HEADER_TOP_EXPAND_THRESHOLD_PX) {
+      programmaticScrollRef.current = {
+        target: "top",
+        startedAtMs: nowMs,
+        expiresAtMs: nowMs + PROGRAMMATIC_SCROLL_TIMEOUT_MS,
+        lastFrameY: startY,
+        observedFrame: false,
+      };
+    } else {
+      programmaticScrollRef.current = null;
+      lastObservedScrollYRef.current = 0;
     }
+    lastScrollYRef.current = 0;
+    scrollAnchorYRef.current = 0;
+    scrollDirectionRef.current = null;
+    headerToggleCooldownUntilRef.current = nowMs + 450;
+    setScrollCollapsed(false);
+    setHeaderManualExpand(kbWasActive);
+    flushDeferredAfterGesture();
+    scrollRef.current?.scrollTo?.({ y: 0, animated: true });
+    recordCurrentReadingPosition({
+      immediate: true,
+      force: true,
+      offsetYOverride: 0,
+      headerCollapsedOverride: false,
+    });
+  }, [
+    cancelQueuedRafScroll,
+    cancelExpandedLayoutFallback,
+    dismissAllTransientOverlays,
+    isKeyboardActive,
+    handleDismissKeyboard,
+    flushDeferredAfterGesture,
+    recordCurrentReadingPosition,
+  ]);
 
-    if (step > 0) {
-      if (scrollDirectionRef.current !== "down") {
-        scrollDirectionRef.current = "down";
-        scrollAnchorYRef.current = Math.max(0, y - step);
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      const prevContentHeight = lastMeasuredHeightRef.current;
+      const prevLayoutHeight = lastLayoutHeightRef.current;
+      if (layoutMeasurement?.height > 0) {
+        lastLayoutHeightRef.current = layoutMeasurement.height;
       }
-      if (!scrollCollapsedRef.current && y >= 40 && y - scrollAnchorYRef.current >= 28) {
-        scrollCollapsedRef.current = true;
-        headerToggleCooldownUntilRef.current = nowMs + 250;
-        triggerHeaderLayoutAnimation();
-        setScrollCollapsed(true);
-        setHeaderManualExpand(false);
+      if (contentSize?.height > 0) {
+        lastMeasuredHeightRef.current = contentSize.height;
+        const curSt = scrollRestoreRef.current;
+        if (
+          curSt.settledWithInheritedHeight &&
+          !curSt.userInteracted &&
+          !switchingChatRef.current &&
+          streamStateRef.current.detail &&
+          curSt.targetOffsetY !== null &&
+          Math.abs(contentSize.height - curSt.lastDispatchedContentHeight) > 1
+        ) {
+          pendingPrependDeltaHRef.current = Math.max(
+            0,
+            contentSize.height - curSt.lastDispatchedContentHeight,
+          );
+          scrollRestoreRef.current = {
+            ...curSt,
+            phase: "restoring_offset",
+            restored: false,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          };
+          runScrollRestoreStep();
+          return;
+        }
+        if (
+          curSt.settledAfterUnmeasuredExpansion &&
+          !curSt.userInteracted &&
+          !userDraggingRef.current &&
+          !momentumScrollingRef.current &&
+          !switchingChatRef.current &&
+          streamStateRef.current.detail &&
+          curSt.targetOffsetY !== null &&
+          contentSize.height > curSt.lastDispatchedContentHeight + 1
+        ) {
+          pendingPrependDeltaHRef.current = Math.max(
+            0,
+            contentSize.height - curSt.lastDispatchedContentHeight,
+          );
+          scrollRestoreRef.current = {
+            ...curSt,
+            phase: "restoring_offset",
+            restored: false,
+            unmeasuredExpansionArmed: false,
+            settledAfterUnmeasuredExpansion: false,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          };
+          runScrollRestoreStep();
+          return;
+        }
+        if (
+          curSt.inheritedContentHeight !== null &&
+          !switchingChatRef.current &&
+          streamStateRef.current.detail &&
+          Math.abs(contentSize.height - curSt.inheritedContentHeight) > 1
+        ) {
+          scrollRestoreRef.current = {
+            ...curSt,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          };
+        }
       }
-    } else if (step < 0) {
-      if (scrollDirectionRef.current !== "up") {
-        scrollDirectionRef.current = "up";
-        scrollAnchorYRef.current = y - step;
+      const safeY = Math.max(0, contentOffset.y);
+      const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+      const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+      const st = scrollRestoreRef.current;
+      const isUserDriven = userDraggingRef.current || momentumScrollingRef.current;
+      const nowMs = Date.now();
+
+      // Guard 1b: Consume FIFO native echoes of our own programmatic restore scrollTo calls
+      // (and ignore queued maintainVisibleContentPosition prepend shifts arriving before them)
+      // so multi-step restore echoes never mark userInteracted or overwrite saved reading positions.
+      const echoMatch = matchPendingRestoreEcho(restoredProgrammaticEchoRef.current, {
+        contentOffsetY: contentOffset.y,
+        isUserDriven,
+        nowMs,
+      });
+      restoredProgrammaticEchoRef.current = echoMatch.nextQueue;
+      if (echoMatch.kind === "matched_echo") {
+        if (echoMatch.isFinal) {
+          lastObservedScrollYRef.current = safeY;
+          lastScrollYRef.current = safeY;
+        }
+        return;
       }
-      if (scrollCollapsedRef.current && scrollAnchorYRef.current - y >= 36) {
-        scrollCollapsedRef.current = false;
-        headerToggleCooldownUntilRef.current = nowMs + 250;
-        triggerHeaderLayoutAnimation();
-        setScrollCollapsed(false);
+      if (echoMatch.kind === "matched_prepend_shift") {
+        return;
       }
-    }
-  }, [triggerHeaderLayoutAnimation]);
+      const anchorEcho = matchHeaderScrollAnchorEcho(headerAnchorStateRef.current, {
+        y: safeY,
+        isUserDriven,
+        nowMs,
+      });
+      headerAnchorStateRef.current = anchorEcho.nextState;
+      if (anchorEcho.kind === "matched_echo") {
+        return;
+      }
+      if (anchorEcho.kind === "user_override") {
+        const activeTid = getActiveHeaderTransitionIdRef.current();
+        if (activeTid > 0) {
+          cancelledAnchorTransitionIdRef.current = activeTid;
+        }
+      }
+
+      // Non-user scroll classification: handles cold-start awaiting_detail, restoring_offset,
+      // intermediate animated programmatic frames (Jump-to-Latest / Return-to-Top),
+      // progressive async layout & mount echoes during restoring_bottom, and >80px streaming /
+      // collapsible content growth while following bottom — while still letting genuine
+      // non-drag scrolls (e.g. desktop web mouse wheel or direction reversal) take control.
+      if (!isUserDriven) {
+        const disposition = classifyNonUserScrollEvent({
+          phase: st.phase,
+          restored: st.restored,
+          wasNearBottom: nearBottomRef.current,
+          nearNow: near,
+          contentOffsetY: contentOffset.y,
+          contentHeight: contentSize.height,
+          layoutHeight: layoutMeasurement.height,
+          prevContentHeight,
+          prevLayoutHeight,
+          lastDispatchedContentHeight: st.lastDispatchedContentHeight,
+          lastDispatchedLayoutHeight: st.lastDispatchedLayoutHeight,
+          lastScrolledHeight: lastScrolledHeightRef.current,
+          lastObservedScrollY: lastObservedScrollYRef.current,
+          hasPendingFollow:
+            pendingScrollModeRef.current === "follow" || rAFScrollHandleRef.current !== null,
+          pendingBottomAck: pendingBottomAckRef.current,
+          programmaticScroll: programmaticScrollRef.current,
+          nowMs,
+          nearBottomThresholdPx: NEAR_BOTTOM_THRESHOLD_PX,
+          topThresholdPx: HEADER_TOP_EXPAND_THRESHOLD_PX,
+        });
+
+        if (disposition.kind === "ignore_awaiting_detail") {
+          return;
+        }
+        if (disposition.kind === "ignore_restoring_offset") {
+          lastObservedScrollYRef.current = safeY;
+          lastScrollYRef.current = safeY;
+          if (st.pendingUnmeasuredExpansionMinHeight !== null && contentSize.height > 0) {
+            if (contentSize.height < st.pendingUnmeasuredExpansionMinHeight) {
+              scrollRestoreRef.current = {
+                ...st,
+                pendingUnmeasuredExpansionMinHeight: null,
+                awaitingExpandedLayoutFromHeight: contentSize.height,
+                inheritedContentHeight: null,
+                settledWithInheritedHeight: false,
+              };
+              armExpandedLayoutFallback();
+            } else {
+              scrollRestoreRef.current = {
+                ...st,
+                pendingUnmeasuredExpansionMinHeight: null,
+                inheritedContentHeight: null,
+                settledWithInheritedHeight: false,
+              };
+              runScrollRestoreStep();
+            }
+            return;
+          }
+          if (
+            st.awaitingExpandedLayoutFromHeight !== null &&
+            contentSize.height > 0 &&
+            Math.abs(contentSize.height - st.awaitingExpandedLayoutFromHeight) > 1
+          ) {
+            cancelExpandedLayoutFallback();
+            pendingPrependDeltaHRef.current = Math.max(
+              0,
+              contentSize.height - st.awaitingExpandedLayoutFromHeight,
+            );
+            scrollRestoreRef.current = {
+              ...st,
+              awaitingExpandedLayoutFromHeight: null,
+              pendingUnmeasuredExpansionMinHeight: null,
+              unmeasuredExpansionArmed: false,
+              settledAfterUnmeasuredExpansion: false,
+              inheritedContentHeight: null,
+              settledWithInheritedHeight: false,
+            };
+            runScrollRestoreStep();
+          } else if (
+            st.awaitingExpandedLayoutFromHeight === null &&
+            contentSize.height > 0 &&
+            Math.abs(contentSize.height - prevContentHeight) > 1
+          ) {
+            runScrollRestoreStep();
+          }
+          return;
+        }
+        if (disposition.kind === "programmatic_animation") {
+          const activeProg = programmaticScrollRef.current;
+          if (disposition.completed) {
+            programmaticScrollRef.current = null;
+            lastObservedScrollYRef.current = safeY;
+            lastScrollYRef.current = safeY;
+            scrollAnchorYRef.current = safeY;
+            scrollDirectionRef.current = null;
+            if (disposition.target === "bottom") {
+              pendingBottomAckRef.current = null;
+              nearBottomRef.current = true;
+              setIsNearBottom(true);
+              setHasUnreadOutput(false);
+              const needsFollowScroll =
+                disposition.shouldScheduleFollow &&
+                contentSize.height > lastScrolledHeightRef.current &&
+                !textSelectingRef.current;
+              if (needsFollowScroll) {
+                pendingScrollModeRef.current = "none";
+                scheduleRafScrollToEnd();
+              } else if (
+                distanceFromBottom <= 2 &&
+                contentSize.height > lastScrolledHeightRef.current
+              ) {
+                lastScrolledHeightRef.current = contentSize.height;
+              }
+              recordCurrentReadingPosition({
+                offsetYOverride: needsFollowScroll ? undefined : safeY,
+              });
+            } else {
+              scrollCollapsedRef.current = false;
+              setScrollCollapsed(false);
+              const isShort =
+                layoutMeasurement.height > 0 &&
+                contentSize.height <= layoutMeasurement.height + HEADER_SHORT_CONTENT_MARGIN_PX;
+              nearBottomRef.current = isShort;
+              setIsNearBottom(isShort);
+            }
+          } else if (activeProg) {
+            programmaticScrollRef.current = {
+              ...activeProg,
+              lastFrameY: disposition.nextLastFrameY,
+              observedFrame: true,
+            };
+            lastObservedScrollYRef.current = safeY;
+            if (
+              disposition.target === "bottom" &&
+              disposition.shouldScheduleFollow &&
+              contentSize.height > lastScrolledHeightRef.current &&
+              !textSelectingRef.current
+            ) {
+              pendingScrollModeRef.current = "none";
+              scheduleRafScrollToEnd();
+            }
+          }
+          return;
+        }
+        if (programmaticScrollRef.current) {
+          const prevProg = programmaticScrollRef.current;
+          programmaticScrollRef.current = null;
+          if (nowMs <= prevProg.expiresAtMs) {
+            lastScrollYRef.current = prevProg.lastFrameY;
+            scrollAnchorYRef.current = prevProg.lastFrameY;
+          }
+        }
+        if (disposition.kind === "continue_restoring_bottom") {
+          if (disposition.recordObservedY) {
+            lastObservedScrollYRef.current = safeY;
+            lastScrollYRef.current = safeY;
+          }
+          if (disposition.shouldStepRestore) {
+            runScrollRestoreStep();
+          }
+          return;
+        }
+        if (disposition.kind === "preserve_bottom_follow") {
+          lastObservedScrollYRef.current = safeY;
+          lastScrollYRef.current = safeY;
+          const shrankFromPrev =
+            prevLayoutHeight > 0 &&
+            layoutMeasurement.height > 0 &&
+            layoutMeasurement.height < prevLayoutHeight - 1;
+          if (shrankFromPrev) {
+            pendingBottomAckRef.current = mergePendingBottomAck(
+              pendingBottomAckRef.current,
+              {
+                prevObservedY: safeY,
+                prevBottomY: Math.max(0, contentSize.height - prevLayoutHeight),
+                prevLayoutHeight,
+                expiresAtMs: nowMs + 900,
+              },
+              nowMs,
+            );
+          }
+          if (
+            disposition.shouldScheduleFollow &&
+            !textSelectingRef.current &&
+            (shrankFromPrev ||
+              (pendingScrollModeRef.current === "follow" &&
+                contentSize.height > lastScrolledHeightRef.current) ||
+              (pendingBottomAckRef.current !== null &&
+                nowMs <= pendingBottomAckRef.current.expiresAtMs &&
+                typeof pendingBottomAckRef.current.prevLayoutHeight === "number" &&
+                layoutMeasurement.height > 0 &&
+                layoutMeasurement.height < pendingBottomAckRef.current.prevLayoutHeight - 1))
+          ) {
+            pendingScrollModeRef.current = "follow";
+            scheduleRafScrollToEnd();
+          }
+          return;
+        }
+      }
+
+      restoredProgrammaticEchoRef.current = [];
+      lastObservedScrollYRef.current = safeY;
+      const shrankOnPassiveScroll =
+        !isUserDriven &&
+        prevLayoutHeight > 0 &&
+        layoutMeasurement.height > 0 &&
+        layoutMeasurement.height < prevLayoutHeight - 1;
+      if (shrankOnPassiveScroll && near && nearBottomRef.current && distanceFromBottom > 2) {
+        // Multi-frame `<20px` iOS shrink arriving via onScroll before onLayout: capture the
+        // pre-shrink high-water layoutHeight while still within NEAR_BOTTOM_THRESHOLD_PX so
+        // later frames never forget the original layout height.
+        pendingBottomAckRef.current = mergePendingBottomAck(
+          pendingBottomAckRef.current,
+          {
+            prevObservedY: safeY,
+            prevBottomY: Math.max(0, contentSize.height - prevLayoutHeight),
+            prevLayoutHeight,
+            expiresAtMs: nowMs + 900,
+          },
+          nowMs,
+        );
+        if (!textSelectingRef.current) {
+          pendingScrollModeRef.current = "follow";
+          scheduleRafScrollToEnd();
+        }
+      }
+      const hasActiveShrinkAck =
+        pendingBottomAckRef.current !== null &&
+        nowMs <= pendingBottomAckRef.current.expiresAtMs &&
+        typeof pendingBottomAckRef.current.prevLayoutHeight === "number" &&
+        layoutMeasurement.height > 0 &&
+        layoutMeasurement.height < pendingBottomAckRef.current.prevLayoutHeight - 1;
+      if (
+        isUserDriven ||
+        (near && !shrankOnPassiveScroll && (!hasActiveShrinkAck || distanceFromBottom <= 2))
+      ) {
+        pendingBottomAckRef.current = null;
+      }
+
+      // Any scroll away from bottom after initial restore (touch drag, momentum, or web wheel)
+      // marks deliberate history reading and settles restoration.
+      if (!near || isUserDriven) {
+        cancelExpandedLayoutFallback();
+        if (st.phase !== "settled" || !st.userInteracted) {
+          scrollRestoreRef.current = {
+            ...st,
+            phase: "settled",
+            userInteracted: true,
+            awaitingExpandedLayoutFromHeight: null,
+            pendingUnmeasuredExpansionMinHeight: null,
+            unmeasuredExpansionArmed: false,
+            settledAfterUnmeasuredExpansion: false,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          };
+        }
+      }
+
+      nearBottomRef.current = near;
+      setIsNearBottom((prev) => (prev === near ? prev : near));
+      if (near) {
+        setHasUnreadOutput(false);
+      } else {
+        // Once the user scrolls away from bottom, immediately cancel any pending
+        // follow scroll so an in-flight rAF can never snap them back down.
+        cancelQueuedRafScroll();
+        if (pendingScrollModeRef.current === "follow") {
+          pendingScrollModeRef.current = "none";
+        }
+      }
+
+      const decision = computeHeaderScrollTransition({
+        contentOffsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        layoutHeight: layoutMeasurement.height,
+        prevY: lastScrollYRef.current,
+        anchorY: scrollAnchorYRef.current,
+        direction: scrollDirectionRef.current,
+        currentlyCollapsed: scrollCollapsedRef.current,
+        userDragging: userDraggingRef.current,
+        momentumScrolling: momentumScrollingRef.current,
+        nowMs,
+        cooldownUntilMs: headerToggleCooldownUntilRef.current,
+        collapsedExtraViewportPx: headerDeltaPxRef.current,
+      });
+      lastScrollYRef.current = decision.nextY;
+      scrollAnchorYRef.current = decision.nextAnchorY;
+      scrollDirectionRef.current = decision.nextDirection;
+      headerToggleCooldownUntilRef.current = decision.nextCooldownUntilMs;
+
+      if (decision.changed) {
+        // Do NOT call global LayoutAnimation.configureNext during active scroll drag:
+        // animating the ScrollView frame mid-scroll produces visible jumping on iOS.
+        scrollCollapsedRef.current = decision.nextCollapsed;
+        setScrollCollapsed(decision.nextCollapsed);
+        if (decision.nextCollapsed) {
+          setHeaderManualExpand(false);
+        }
+      }
+
+      recordCurrentReadingPosition({
+        offsetYOverride: safeY,
+        headerCollapsedOverride: decision.nextCollapsed,
+      });
+    },
+    [
+      armExpandedLayoutFallback,
+      cancelExpandedLayoutFallback,
+      cancelQueuedRafScroll,
+      runScrollRestoreStep,
+      scheduleRafScrollToEnd,
+      recordCurrentReadingPosition,
+    ],
+  );
 
   const handleScrollBeginDrag = useCallback(() => {
+    const nowMs = Date.now();
+    const rawProg = programmaticScrollRef.current;
+    const activeProg = rawProg && nowMs <= rawProg.expiresAtMs ? rawProg : null;
+    programmaticScrollRef.current = null;
+    headerAnchorStateRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    const activeHeaderTid = getActiveHeaderTransitionIdRef.current();
+    if (activeHeaderTid > 0) {
+      cancelledAnchorTransitionIdRef.current = activeHeaderTid;
+    }
     userDraggingRef.current = true;
+    cancelExpandedLayoutFallback();
+    pendingBottomAckRef.current = null;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
+    cancelQueuedRafScroll();
     pendingScrollModeRef.current = "none";
     scrollDirectionRef.current = null;
-    scrollAnchorYRef.current = lastScrollYRef.current;
-  }, []);
+    if (activeProg) {
+      lastObservedScrollYRef.current = activeProg.lastFrameY;
+      lastScrollYRef.current = activeProg.lastFrameY;
+      scrollAnchorYRef.current = activeProg.lastFrameY;
+      if (lastLayoutHeightRef.current > 0 && lastMeasuredHeightRef.current > 0) {
+        const nearAtInterrupt =
+          lastMeasuredHeightRef.current - (activeProg.lastFrameY + lastLayoutHeightRef.current) <=
+          NEAR_BOTTOM_THRESHOLD_PX;
+        nearBottomRef.current = nearAtInterrupt;
+        setIsNearBottom(nearAtInterrupt);
+      } else {
+        nearBottomRef.current = false;
+        setIsNearBottom(false);
+      }
+      recordCurrentReadingPosition({
+        immediate: true,
+        force: true,
+        offsetYOverride: activeProg.lastFrameY,
+      });
+    } else {
+      scrollAnchorYRef.current = lastScrollYRef.current;
+    }
+    dismissAllTransientOverlays();
+  }, [
+    cancelExpandedLayoutFallback,
+    cancelQueuedRafScroll,
+    dismissAllTransientOverlays,
+    recordCurrentReadingPosition,
+  ]);
 
-  const handleScrollEndDrag = useCallback(() => {
-    userDraggingRef.current = false;
-    // Flush any snapshot deferred during the drag
-    const deferred = deferredSnapshotRef.current;
-    if (deferred) {
-      deferredSnapshotRef.current = null;
-      setSwitchingChat(false);
-      setStreamState(deferred);
+  const handleScrollEndDrag = useCallback(
+    (e?: NativeSyntheticEvent<NativeScrollEvent>) => {
+      userDraggingRef.current = false;
+      const velY = e?.nativeEvent?.velocity?.y;
+      if (typeof velY === "number" && Number.isFinite(velY) && Math.abs(velY) > 0.05) {
+        pendingMomentumUntilMsRef.current = Date.now() + 120;
+        headerAnchorStateRef.current = null;
+        const activeHeaderTid = getActiveHeaderTransitionIdRef.current();
+        if (activeHeaderTid > 0) {
+          cancelledAnchorTransitionIdRef.current = activeHeaderTid;
+        }
+      }
+      flushDeferredAfterGesture();
+    },
+    [flushDeferredAfterGesture],
+  );
+
+  const handleMomentumScrollBegin = useCallback(() => {
+    const nowMs = Date.now();
+    const rawProg = programmaticScrollRef.current;
+    const activeProg = rawProg && nowMs <= rawProg.expiresAtMs ? rawProg : null;
+    programmaticScrollRef.current = null;
+    headerAnchorStateRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    const activeHeaderTid = getActiveHeaderTransitionIdRef.current();
+    if (activeHeaderTid > 0) {
+      cancelledAnchorTransitionIdRef.current = activeHeaderTid;
+    }
+    momentumScrollingRef.current = true;
+    cancelExpandedLayoutFallback();
+    pendingBottomAckRef.current = null;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
+    if (activeProg) {
+      lastObservedScrollYRef.current = activeProg.lastFrameY;
+      lastScrollYRef.current = activeProg.lastFrameY;
+      scrollAnchorYRef.current = activeProg.lastFrameY;
+      if (lastLayoutHeightRef.current > 0 && lastMeasuredHeightRef.current > 0) {
+        const nearAtInterrupt =
+          lastMeasuredHeightRef.current - (activeProg.lastFrameY + lastLayoutHeightRef.current) <=
+          NEAR_BOTTOM_THRESHOLD_PX;
+        nearBottomRef.current = nearAtInterrupt;
+        setIsNearBottom(nearAtInterrupt);
+      } else {
+        nearBottomRef.current = false;
+        setIsNearBottom(false);
+      }
+      recordCurrentReadingPosition({
+        immediate: true,
+        force: true,
+        offsetYOverride: activeProg.lastFrameY,
+      });
+    }
+    cancelQueuedRafScroll();
+    pendingScrollModeRef.current = "none";
+  }, [cancelExpandedLayoutFallback, cancelQueuedRafScroll, recordCurrentReadingPosition]);
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    momentumScrollingRef.current = false;
+    pendingMomentumUntilMsRef.current = 0;
+    flushDeferredAfterGesture();
+  }, [flushDeferredAfterGesture]);
+
+  const ensureShortContentExpanded = useCallback(() => {
+    const effectiveExpandedLayoutH = scrollCollapsedRef.current
+      ? Math.max(1, lastLayoutHeightRef.current - headerDeltaPxRef.current)
+      : lastLayoutHeightRef.current;
+    if (
+      lastLayoutHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current > 0 &&
+      lastMeasuredHeightRef.current <= effectiveExpandedLayoutH + HEADER_SHORT_CONTENT_MARGIN_PX &&
+      scrollCollapsedRef.current
+    ) {
+      scrollCollapsedRef.current = false;
+      setScrollCollapsed(false);
     }
   }, []);
 
-  // rAF handle to batch rapid scroll-to-end calls during streaming, avoiding
-  // iOS layout races that cause visible jitter / displacement.
-  const rAFScrollHandleRef = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
+  const handleScrollLayout = useCallback(
+    (e: { nativeEvent?: { layout?: { height?: number } } }) => {
+      const h = e?.nativeEvent?.layout?.height;
+      if (typeof h === "number" && Number.isFinite(h) && h > 0) {
+        const prevLayoutH = lastLayoutHeightRef.current;
+        const shouldFollowShrink =
+          (scrollRestoreRef.current.phase === "settled" ||
+            (scrollRestoreRef.current.phase === "restoring_bottom" &&
+              scrollRestoreRef.current.restored)) &&
+          nearBottomRef.current &&
+          prevLayoutH > 0 &&
+          h < prevLayoutH - 1 &&
+          !userDraggingRef.current &&
+          !momentumScrollingRef.current &&
+          !textSelectingRef.current &&
+          lastMeasuredHeightRef.current > h + HEADER_SHORT_CONTENT_MARGIN_PX;
+        lastLayoutHeightRef.current = h;
+        ensureShortContentExpanded();
+        if (shouldFollowShrink) {
+          // Arm / merge BEFORE `runScrollRestoreStep` so even a synchronous native `scrollToEnd`
+          // echo or multi-frame iOS keyboard shrink (`600 -> 450 -> 320` / `<20px` per-frame steps)
+          // preserves the original high-water `prevLayoutHeight`.
+          const nowMs = Date.now();
+          pendingBottomAckRef.current = mergePendingBottomAck(
+            pendingBottomAckRef.current,
+            {
+              prevObservedY: lastObservedScrollYRef.current ?? lastScrollYRef.current,
+              prevBottomY: Math.max(0, lastMeasuredHeightRef.current - prevLayoutH),
+              prevLayoutHeight: prevLayoutH,
+              expiresAtMs: nowMs + 900,
+            },
+            nowMs,
+          );
+        }
+        runScrollRestoreStep();
+        if (shouldFollowShrink) {
+          pendingScrollModeRef.current = "follow";
+          scheduleRafScrollToEnd();
+        }
+      }
+    },
+    [ensureShortContentExpanded, runScrollRestoreStep, scheduleRafScrollToEnd],
+  );
 
   const handleContentSizeChange = useCallback(
     (_width: number, height: number) => {
       if (height <= 0) return;
       const prevHeight = lastMeasuredHeightRef.current;
       lastMeasuredHeightRef.current = height;
+      ensureShortContentExpanded();
+      const baseline = expandedHistoryBaselineRef.current;
+      const curDetailForBaseline = streamStateRef.current.detail;
+      if (
+        pendingInitialScrollRef.current &&
+        baseline &&
+        curDetailForBaseline &&
+        !switchingChatRef.current &&
+        curDetailForBaseline.turns.length === baseline.prevTurnCount
+      ) {
+        expandedHistoryBaselineRef.current = {
+          ...baseline,
+          prevMeasuredHeight: height,
+        };
+      }
+      const st = scrollRestoreRef.current;
+      if (st.pendingUnmeasuredExpansionMinHeight !== null) {
+        if (height < st.pendingUnmeasuredExpansionMinHeight) {
+          scrollRestoreRef.current = {
+            ...st,
+            pendingUnmeasuredExpansionMinHeight: null,
+            awaitingExpandedLayoutFromHeight: height,
+            inheritedContentHeight: null,
+            settledWithInheritedHeight: false,
+          };
+          armExpandedLayoutFallback();
+          return;
+        }
+        scrollRestoreRef.current = {
+          ...st,
+          pendingUnmeasuredExpansionMinHeight: null,
+          inheritedContentHeight: null,
+          settledWithInheritedHeight: false,
+        };
+        runScrollRestoreStep();
+        return;
+      }
+      if (st.awaitingExpandedLayoutFromHeight !== null) {
+        if (Math.abs(height - st.awaitingExpandedLayoutFromHeight) <= 1) {
+          return;
+        }
+        cancelExpandedLayoutFallback();
+        pendingPrependDeltaHRef.current = Math.max(
+          0,
+          height - st.awaitingExpandedLayoutFromHeight,
+        );
+        scrollRestoreRef.current = {
+          ...st,
+          awaitingExpandedLayoutFromHeight: null,
+          pendingUnmeasuredExpansionMinHeight: null,
+          unmeasuredExpansionArmed: false,
+          settledAfterUnmeasuredExpansion: false,
+          inheritedContentHeight: null,
+          settledWithInheritedHeight: false,
+        };
+        runScrollRestoreStep();
+        return;
+      }
+      if (
+        st.settledWithInheritedHeight &&
+        !st.userInteracted &&
+        st.targetOffsetY !== null &&
+        Math.abs(height - st.lastDispatchedContentHeight) > 1
+      ) {
+        pendingPrependDeltaHRef.current = Math.max(
+          0,
+          height - st.lastDispatchedContentHeight,
+        );
+        scrollRestoreRef.current = {
+          ...st,
+          phase: "restoring_offset",
+          restored: false,
+          inheritedContentHeight: null,
+          settledWithInheritedHeight: false,
+        };
+        runScrollRestoreStep();
+        return;
+      }
+      if (
+        st.settledAfterUnmeasuredExpansion &&
+        !st.userInteracted &&
+        st.targetOffsetY !== null &&
+        height > st.lastDispatchedContentHeight + 1
+      ) {
+        pendingPrependDeltaHRef.current = Math.max(
+          0,
+          height - st.lastDispatchedContentHeight,
+        );
+        scrollRestoreRef.current = {
+          ...st,
+          phase: "restoring_offset",
+          restored: false,
+          unmeasuredExpansionArmed: false,
+          settledAfterUnmeasuredExpansion: false,
+          inheritedContentHeight: null,
+          settledWithInheritedHeight: false,
+        };
+        runScrollRestoreStep();
+        return;
+      }
+      if (
+        st.inheritedContentHeight !== null &&
+        !switchingChatRef.current &&
+        streamStateRef.current.detail
+      ) {
+        scrollRestoreRef.current = {
+          ...st,
+          inheritedContentHeight: null,
+          settledWithInheritedHeight: false,
+        };
+      }
+      const phase = scrollRestoreRef.current.phase;
+      if (phase === "restoring_bottom" || phase === "restoring_offset") {
+        runScrollRestoreStep();
+        return;
+      }
       const mode = pendingScrollModeRef.current;
-      if (mode === "initial") {
-        if (textSelectingRef.current) return;
-        pendingScrollModeRef.current = "none";
-        lastScrolledHeightRef.current = height;
-        scrollRef.current?.scrollToEnd({ animated: false });
-      } else if (mode === "follow") {
-        pendingScrollModeRef.current = "none";
+      const activeBottomAnim =
+        programmaticScrollRef.current !== null &&
+        programmaticScrollRef.current.target === "bottom" &&
+        Date.now() <= programmaticScrollRef.current.expiresAtMs;
+      if (mode === "follow" || activeBottomAnim) {
+        if (mode === "follow") {
+          pendingScrollModeRef.current = "none";
+        }
         if (
           nearBottomRef.current &&
           !userDraggingRef.current &&
+          !momentumScrollingRef.current &&
           !textSelectingRef.current &&
-          height >= prevHeight
+          (height > prevHeight || height > lastScrolledHeightRef.current)
         ) {
           scheduleRafScrollToEnd();
         }
       }
     },
-    [scheduleRafScrollToEnd],
+    [
+      armExpandedLayoutFallback,
+      cancelExpandedLayoutFallback,
+      scheduleRafScrollToEnd,
+      ensureShortContentExpanded,
+      runScrollRestoreStep,
+    ],
   );
 
   const handleJumpToLatest = useCallback(() => {
+    const nowMs = Date.now();
+    const activeProg =
+      programmaticScrollRef.current && nowMs <= programmaticScrollRef.current.expiresAtMs
+        ? programmaticScrollRef.current
+        : null;
+    const startY =
+      activeProg?.lastFrameY ??
+      lastObservedScrollYRef.current ??
+      lastScrollYRef.current;
+    cancelQueuedRafScroll();
+    cancelExpandedLayoutFallback();
     userDraggingRef.current = false;
+    momentumScrollingRef.current = false;
+    suppressAutoFollowRef.current = false;
+    pendingBottomAckRef.current = null;
+    headerAnchorStateRef.current = null;
+    pendingMomentumUntilMsRef.current = 0;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
     nearBottomRef.current = true;
     setIsNearBottom(true);
     pendingScrollModeRef.current = "none";
+    let bottomY = lastScrollYRef.current;
     if (lastMeasuredHeightRef.current > 0) {
       lastScrolledHeightRef.current = lastMeasuredHeightRef.current;
+      if (lastLayoutHeightRef.current > 0) {
+        bottomY = Math.max(0, lastMeasuredHeightRef.current - lastLayoutHeightRef.current);
+        lastScrollYRef.current = bottomY;
+      }
+    }
+    if (lastLayoutHeightRef.current <= 0 || startY < bottomY - 2) {
+      programmaticScrollRef.current = {
+        target: "bottom",
+        startedAtMs: nowMs,
+        expiresAtMs: nowMs + PROGRAMMATIC_SCROLL_TIMEOUT_MS,
+        lastFrameY: startY,
+        observedFrame: false,
+      };
+    } else {
+      programmaticScrollRef.current = null;
     }
     setHasUnreadOutput(false);
+    flushDeferredAfterGesture();
     scrollRef.current?.scrollToEnd({ animated: true });
-  }, []);
+    recordCurrentReadingPosition({
+      immediate: true,
+      force: true,
+      offsetYOverride: bottomY,
+    });
+  }, [
+    cancelQueuedRafScroll,
+    cancelExpandedLayoutFallback,
+    flushDeferredAfterGesture,
+    recordCurrentReadingPosition,
+  ]);
 
   const handleLoadOlder = useCallback(() => {
+    if (loadingOlderRef.current) return;
+    const curDetail = streamStateRef.current.detail;
+    const nextMaxTurns = Math.min(MAX_LOADABLE_TURNS, maxTurns + 10);
+    const hasUnloadedWithinCap = Boolean(
+      curDetail &&
+        (curDetail.turnOffset > 0 || curDetail.totalTurns > curDetail.turns.length) &&
+        curDetail.turns.length < maxTurns,
+    );
+    const canRetryAtCurrentMax = loadOlderFailed || hasUnloadedWithinCap;
+    if (nextMaxTurns === maxTurns && !canRetryAtCurrentMax) return;
+    loadingOlderRef.current = {
+      targetMaxTurns: nextMaxTurns,
+      prevTurnOffset: curDetail?.turnOffset ?? 0,
+      prevTurnCount: curDetail?.turns.length ?? 0,
+    };
+    setLoadingOlderTurns(true);
+    setLoadOlderFailed(false);
     suppressAutoFollowRef.current = true;
+    cancelExpandedLayoutFallback();
+    programmaticScrollRef.current = null;
+    restoredProgrammaticEchoRef.current = [];
+    pendingInitialScrollRef.current = false;
+    expandedHistoryBaselineRef.current = null;
+    pendingPrependDeltaHRef.current = 0;
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+      awaitingExpandedLayoutFromHeight: null,
+      pendingUnmeasuredExpansionMinHeight: null,
+      unmeasuredExpansionArmed: false,
+      settledAfterUnmeasuredExpansion: false,
+      inheritedContentHeight: null,
+      settledWithInheritedHeight: false,
+    };
     nearBottomRef.current = false;
     setIsNearBottom(false);
     pendingScrollModeRef.current = "none";
-    setMaxTurns((n) => Math.min(50, n + 10));
-  }, []);
+    recordCurrentReadingPosition({
+      immediate: true,
+      force: true,
+      maxTurnsOverride: nextMaxTurns,
+    });
+    if (nextMaxTurns > maxTurns) {
+      setMaxTurns(nextMaxTurns);
+    } else {
+      bumpNonce(true);
+    }
+  }, [
+    maxTurns,
+    loadOlderFailed,
+    bumpNonce,
+    setMaxTurns,
+    cancelExpandedLayoutFallback,
+    recordCurrentReadingPosition,
+  ]);
 
   const toggleTools = useCallback((turnId: string) => {
     setExpandedTools((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
@@ -2711,28 +7107,33 @@ export function ChatDetail({
   }, []);
 
   const handleOpenStageChat = useCallback((chatUri: string) => {
-    setStagesDrawerOpen(false);
+    dismissAllOverlays();
     setSelectedChatUri(chatUri);
-  }, []);
+  }, [dismissAllOverlays, setSelectedChatUri]);
 
   const handleReturnMainChat = useCallback(() => {
-    setStagesDrawerOpen(false);
+    dismissAllOverlays();
     setSelectedChatUri(null);
-  }, []);
+  }, [dismissAllOverlays, setSelectedChatUri]);
 
   const handlePrefillRetry = useCallback(
     (retryPrompt: string) => {
       userTouchedFollowUpRef.current = true;
+      bumpChatPromptDraftEpoch(sessionUri);
+      editingPendingRef.current = null;
+      activePreservedEditIdRef.current = null;
+      followUpPromptRef.current = retryPrompt;
       setEditingPending(null);
+      setActivePreservedEditId(null);
       setFollowUpPrompt(retryPrompt);
       setFollowUpResetRev((n) => n + 1);
       setComposerOpen(true);
-      setConfirmingSendMode(null);
+      dismissAllOverlays();
       setSendError(null);
-      setSendRequestId(createClientRequestId("send"));
+      rotateSendRequestIdForTarget(sendTargetKey);
       scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: retryPrompt }));
     },
-    [sessionUri, buildChatDraft, scheduleChatDraftSave],
+    [sessionUri, buildChatDraft, scheduleChatDraftSave, dismissAllOverlays, sendTargetKey, rotateSendRequestIdForTarget],
   );
 
   /**
@@ -2759,6 +7160,7 @@ export function ChatDetail({
   // Retry ONLY transient storage/network errors with the unchanged observed server ACK.
   // NEVER used to silently overwrite a conflicting remote draft.
   const handleRetryDraftSave = useCallback(() => {
+    dismissFloatingOverlays();
     const latest = getMemoryChatDraft(sessionUri);
     const nextDraft = latest
       ? buildChatDraft({
@@ -2774,7 +7176,7 @@ export function ChatDetail({
         })
       : null;
     persistChatDraftNow(sessionUri, nextDraft);
-  }, [sessionUri, buildChatDraft, persistChatDraftNow]);
+  }, [sessionUri, buildChatDraft, persistChatDraftNow, dismissFloatingOverlays]);
 
   // Safe non-overwriting conflict resolution: keeps the local active draft 100% untouched
   // and stores the differing remote draft as a distinct, exact, restorable whole snapshot
@@ -2809,7 +7211,7 @@ export function ChatDetail({
     setPreservedEdits(merged.preservedEdits);
     setInputDrafts(merged.inputDrafts);
     setConflictSnapshots(merged.conflictSnapshots);
-    setConfirmingDraftOverwrite(false);
+    dismissAllOverlays();
     const nextDraft = buildChatDraft({
       prompt: merged.prompt,
       model: merged.model,
@@ -2840,6 +7242,7 @@ export function ChatDetail({
     inputDrafts,
     buildChatDraft,
     persistChatDraftNow,
+    dismissAllOverlays,
   ]);
 
   // Destructive overwrite ONLY after explicit two-step user confirmation.
@@ -2852,7 +7255,7 @@ export function ChatDetail({
       draftSaveWarning?.serverUpdatedAt !== undefined
         ? draftSaveWarning.serverUpdatedAt
         : (draftSaveWarning?.serverDraft?.updatedAt ?? null);
-    setConfirmingDraftOverwrite(false);
+    closeOverlay("confirmDraftOverwrite");
     const latest = getMemoryChatDraft(sessionUri);
     const nextDraft = latest
       ? buildChatDraft({
@@ -2874,7 +7277,7 @@ export function ChatDetail({
         ? { revision: serverRev, updatedAt: serverTs }
         : undefined,
     );
-  }, [sessionUri, draftSaveWarning, buildChatDraft, persistChatDraftNow]);
+  }, [sessionUri, draftSaveWarning, buildChatDraft, persistChatDraftNow, closeOverlay]);
 
   // Non-destructively restore a whole conflict snapshot into the active editor:
   // swaps any non-empty differing current active draft into `conflictSnapshots` first
@@ -2922,12 +7325,17 @@ export function ChatDetail({
 
       const restoredInputs = cloneInputDrafts(snap.inputDrafts) ?? {};
       const restoredEdits = snap.preservedEdits ? snap.preservedEdits.map((e) => ({ ...e })) : [];
+      bumpChatPromptDraftEpoch(sessionUri);
       preEditNormalDraftRef.current = null;
+      editingPendingRef.current = null;
+      activePreservedEditIdRef.current = null;
+      followUpPromptRef.current = snap.prompt;
+      inputDraftsRef.current = restoredInputs;
       setEditingPending(null);
       setActivePreservedEditId(null);
       setSourcePending(snap.sourcePending ?? null);
       setConvertedEditNotice(null);
-      setConfirmingSendMode(null);
+      dismissAllOverlays();
       setSendError(null);
       setFollowUpPrompt(snap.prompt);
       setFollowUpModel(snap.model ?? null);
@@ -2974,11 +7382,13 @@ export function ChatDetail({
       buildChatDraft,
       persistChatDraftNow,
       toast,
+      dismissAllOverlays,
     ],
   );
 
   const handleDiscardChatConflictSnapshot = useCallback(
     (snapId: string) => {
+      dismissFloatingOverlays();
       const latest = getMemoryChatDraft(sessionUri);
       const next = (latest?.conflictSnapshots ?? conflictSnapshots).filter((s) => s.id !== snapId);
       setConflictSnapshots(next);
@@ -2994,18 +7404,45 @@ export function ChatDetail({
         [snapId],
       );
     },
-    [sessionUri, conflictSnapshots, activePreservedEditId, followUpPrompt, buildChatDraft, persistChatDraftNow],
+    [
+      sessionUri,
+      conflictSnapshots,
+      activePreservedEditId,
+      followUpPrompt,
+      buildChatDraft,
+      persistChatDraftNow,
+      dismissFloatingOverlays,
+    ],
   );
 
   const handleDispatchSend = (mode: "send" | "steer" | "queue") => {
-    const trimmed = followUpPrompt.trim();
+    const rawPrompt = followUpPrompt;
+    const trimmed = rawPrompt.trim();
     if (!trimmed) return;
     if (editingPending) {
       handleSavePendingEditAsDraft();
       return;
     }
-    if (sendLockRef.current || sendMutation.isPending) return;
-    sendLockRef.current = true;
+    if (
+      requestGuard.isLocked("send") ||
+      sendMutation.isPending ||
+      Boolean(uncertainSendsByTargetRef.current[sendTargetKey]) ||
+      isUncertainSendBlockingCurrentDraft
+    ) {
+      return;
+    }
+    const activeBaseReqId = ensureSendRequestIdForTarget(sendTargetKey);
+    const effectiveReqId = mode === "send" ? activeBaseReqId : `${activeBaseReqId}:${mode}`;
+    const resolvedTargetChatUri =
+      selectedChatUri ??
+      (streamState.detail?.resource === sessionUri
+        ? (streamState.detail.defaultChat ?? (switchingChat ? null : streamState.detail.chatUri))
+        : null);
+    const sentPromptDraftEpoch = getChatPromptDraftEpoch(sessionUri);
+    const sentPreservedEditEpoch = activePreservedEditId
+      ? getChatPreservedEditEpoch(sessionUri, activePreservedEditId)
+      : 0;
+    const token = requestGuard.begin("send", { sentRawPrompt: rawPrompt }, { lock: true });
     setSendError(null);
 
     const chosenModel =
@@ -3013,9 +7450,12 @@ export function ChatDetail({
       (effectiveFollowUpModelId && !isPolicyBlockedModelId(effectiveFollowUpModelId, blockedModels)
         ? effectiveFollowUpModelId
         : undefined);
+    const effectiveThinkingForSend =
+      followUpThinking ??
+      (!userTouchedThinkingRef.current ? (resolvedFollowUp?.thinking ?? null) : null);
     const chosenThinking: string | null | undefined = selectedModelObj
-      ? followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
-        ? followUpThinking
+      ? effectiveThinkingForSend && selectedModelObj.thinkingLevels.includes(effectiveThinkingForSend)
+        ? effectiveThinkingForSend
         : null
       : null;
 
@@ -3034,18 +7474,99 @@ export function ChatDetail({
       activeOrigin = sourcePending;
     }
 
+    const sourcePendingSnapshot = activeOrigin
+      ? (latestPendingMessagesRef.current.find(
+          (pm) => pm.id === activeOrigin!.id && pm.kind === activeOrigin!.kind,
+        ) ?? null)
+      : null;
+
+    const nowMs = Date.now();
+    let optimisticId: string | null = null;
+    let optimisticAddEntry: OptimisticPendingAdd | null = null;
+    if (mode === "queue" || mode === "steer") {
+      optimisticId = `opt:${effectiveReqId}`;
+      const knownIds = new Set(latestPendingIdsRef.current);
+      const turnCountAtSend = streamStateRef.current.detail?.totalTurns ?? 0;
+      optimisticAddEntry = {
+        clientRequestId: effectiveReqId,
+        id: optimisticId,
+        kind: mode === "steer" ? "steering" : "queued",
+        text: trimmed,
+        model: chosenModel ?? null,
+        thinking: chosenThinking ?? null,
+        knownIdsBeforeSend: knownIds,
+        inFlight: true,
+        createdAtMs: nowMs,
+        confirmedAtMs: null,
+        turnCountAtSend,
+      };
+    }
+    if (optimisticAddEntry || activeOrigin?.id) {
+      dispatchPendingQueue({
+        type: "SEND_STARTED",
+        optimisticAdd: optimisticAddEntry,
+        replacingOriginId: activeOrigin?.id ?? null,
+        nowMs,
+      });
+    }
+
     sendMutation.mutate({
+      token,
+      targetScopeKey: sendTargetKey,
       targetSessionUri: sessionUri,
-      targetChatUri: streamState.detail?.chatUri ?? selectedChatUri,
+      targetChatUri: resolvedTargetChatUri,
       prompt: trimmed,
+      sentRawPrompt: rawPrompt,
+      sentPromptDraftEpoch,
+      sentPreservedEditEpoch,
       model: chosenModel,
       thinking: chosenThinking ?? null,
       mode,
-      requestId: mode === "send" ? sendRequestId : createClientRequestId(mode),
+      baseRequestId: activeBaseReqId,
+      requestId: effectiveReqId,
       consumedPreservedEditId: activePreservedEditId,
       sourcePendingOrigin: activeOrigin,
+      sourcePendingSnapshot,
+      optimisticId,
+      preSendFallbackDraft: {
+        model: followUpModel,
+        thinking: followUpThinking,
+        inputDrafts,
+        preservedEdits,
+        conflictSnapshots,
+      },
     });
   };
+
+  // Register unified Android/system BackHandler with parent shell so visibly open
+  // overlays, confirmation cards, or keyboard dismiss strictly in order before
+  // popping back (derived strictly from the guarded `overlay` state machine).
+  const backPressRef = useRef<BackPressHandler>(() => false);
+  useLayoutEffect(() => {
+    backPressRef.current = () => {
+      if (overlay.hasVisibleBackdrop) {
+        dismissFloatingOverlays();
+        return true;
+      }
+      if (overlay.active !== null) {
+        overlay.dismissAll();
+        return true;
+      }
+      if (isKeyboardActive) {
+        handleDismissKeyboard();
+        return true;
+      }
+      return false;
+    };
+  });
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    const handler: BackPressHandler = () => backPressRef.current();
+    onRegisterBackHandler(handler);
+    return () => {
+      onRegisterBackHandler(null);
+    };
+  }, [onRegisterBackHandler]);
 
   const styles = useMemo(() => {
     const pad = compact ? 12 : 18;
@@ -3059,19 +7580,38 @@ export function ChatDetail({
         flex: 1,
         minHeight: 0,
       },
+      kavInner: {
+        flex: 1,
+        minHeight: 0,
+        position: "relative" as const,
+        overflow: "hidden" as const,
+      },
+      headerShell: {
+        backgroundColor: theme.colors.surface0,
+        position: "relative" as const,
+      },
+      headerBottomHairline: {
+        position: "absolute" as const,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        height: 1,
+        backgroundColor: theme.colors.border,
+      },
       header: {
         paddingHorizontal: pad,
-        paddingTop: compact ? 10 : 14,
-        paddingBottom: 10,
-        gap: 8,
-        borderBottomWidth: 1,
-        borderBottomColor: theme.colors.border,
+        paddingTop: 12,
+        paddingBottom: compact ? 11 : 10,
+        gap: compact ? 10 : 8,
         backgroundColor: theme.colors.surface0,
       },
       headerCollapsed: {
-        paddingTop: compact ? 6 : 8,
-        paddingBottom: 6,
+        paddingTop: compact ? 7 : 8,
+        paddingBottom: 7,
         gap: 0,
+      },
+      headerExpandedContent: {
+        gap: compact ? 10 : 6,
       },
       headerTop: {
         flexDirection: "row" as const,
@@ -3090,6 +7630,7 @@ export function ChatDetail({
         alignItems: "center" as const,
         justifyContent: "center" as const,
         gap: 4,
+        flexShrink: 0,
       },
       backText: {
         color: theme.colors.foreground,
@@ -3098,32 +7639,59 @@ export function ChatDetail({
       },
       titleWrap: {
         flex: 1,
-        minWidth: 0,
-        gap: 3,
+        minWidth: 48,
       },
       title: {
         color: theme.colors.foreground,
-        fontSize: compact ? 16 : 18,
+        fontSize: compact ? 15 : 18,
         fontWeight: "700" as const,
       },
       titleCollapsed: {
         fontSize: 14,
       },
+      modeRawBadge: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 4,
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+        backgroundColor: theme.colors.surface1,
+        flexShrink: 0,
+      },
+      modeRawBadgeText: {
+        color: theme.colors.accent,
+        fontSize: 11,
+        fontWeight: "600" as const,
+      },
       metaRow: {
         flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
+        flexWrap: compact ? ("nowrap" as const) : ("wrap" as const),
         alignItems: "center" as const,
-        gap: 6,
+        gap: compact ? 8 : 6,
+        minHeight: 26,
+      },
+      metaRowScroll: {
+        flexGrow: 0,
+        minHeight: 26,
       },
       metaText: {
         color: theme.colors.foregroundMuted,
         fontSize: 12,
+      },
+      metaTextInline: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        flexShrink: 0,
       },
       idChip: {
         paddingHorizontal: 7,
         paddingVertical: 2,
         borderRadius: 6,
         backgroundColor: theme.colors.surface2,
+        flexShrink: 0,
       },
       idChipText: {
         color: theme.colors.foregroundMuted,
@@ -3138,6 +7706,7 @@ export function ChatDetail({
         paddingVertical: 3,
         borderRadius: 999,
         borderWidth: 1,
+        flexShrink: 0,
       },
       statusDot: {
         width: 7,
@@ -3150,13 +7719,15 @@ export function ChatDetail({
       },
       toolbar: {
         flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
+        flexWrap: "nowrap" as const,
+        overflow: "hidden" as const,
         alignItems: "center" as const,
         justifyContent: "space-between" as const,
-        gap: 8,
+        gap: compact ? 6 : 8,
       },
       segmented: {
         flexDirection: "row" as const,
+        flexShrink: 0,
         borderRadius: 10,
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -3165,18 +7736,18 @@ export function ChatDetail({
       },
       segBtn: {
         minHeight: MIN_TOUCH_TARGET,
-        paddingHorizontal: 14,
+        paddingHorizontal: compact ? 10 : 14,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         justifyContent: "center" as const,
-        gap: 6,
+        gap: compact ? 4 : 6,
       },
       segBtnActive: {
         backgroundColor: theme.colors.accent,
       },
       segText: {
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: compact ? 12 : 13,
         fontWeight: "600" as const,
       },
       segTextActive: {
@@ -3184,7 +7755,74 @@ export function ChatDetail({
       },
       toolActions: {
         flexDirection: "row" as const,
+        flexWrap: "nowrap" as const,
         alignItems: "center" as const,
+        justifyContent: "flex-end" as const,
+        gap: 6,
+        flexShrink: 1,
+        minWidth: 0,
+      },
+      compactToolbarBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        minWidth: MIN_TOUCH_TARGET,
+        paddingHorizontal: 9,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        gap: 4,
+        flexShrink: 0,
+      },
+      moreIconText: {
+        color: theme.colors.foreground,
+        fontSize: 18,
+        lineHeight: 20,
+        fontWeight: "700" as const,
+      },
+      toolbarMoreMenu: {
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden" as const,
+      },
+      toolbarMoreContent: {
+        paddingHorizontal: pad,
+        paddingVertical: 12,
+        gap: 12,
+      },
+      toolbarMoreModeRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+      },
+      toolbarMoreModeLabel: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        fontWeight: "600" as const,
+      },
+      toolbarMoreActionsRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 10,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+        paddingTop: 12,
+      },
+      toolbarMoreMenuItem: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
         gap: 6,
       },
       btn: {
@@ -3293,6 +7931,12 @@ export function ChatDetail({
         flex: 1,
         minHeight: 0,
         position: "relative" as const,
+        overflow: "hidden" as const,
+      },
+      dockedBannersWrap: {
+        flexShrink: 0,
+        zIndex: 1,
+        backgroundColor: theme.colors.surface1,
       },
       scroll: {
         flex: 1,
@@ -3388,11 +8032,38 @@ export function ChatDetail({
       },
       pendingBar: {
         paddingHorizontal: pad,
-        paddingVertical: 8,
+        paddingVertical: 6,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
         gap: 6,
+      },
+      pendingSummaryBar: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        flexDirection: "row" as const,
+        flexWrap: "nowrap" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        overflow: "hidden" as const,
+      },
+      pendingSummaryPreview: {
+        flex: 1,
+        minWidth: 0,
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+      },
+      pendingListScroll: {
+        flexGrow: 0,
+      },
+      pendingListScrollContent: {
+        gap: 6,
+        paddingBottom: 2,
       },
       pendingRow: {
         padding: 8,
@@ -3483,19 +8154,31 @@ export function ChatDetail({
         gap: 8,
       },
       footerBar: {
+        flexShrink: 0,
+        zIndex: 2,
         paddingHorizontal: pad,
         paddingTop: 8,
-        paddingBottom: isKeyboardActive ? 8 : compact ? 22 : 12,
+        paddingBottom: resolveBottomSafeAreaPadding({
+          compact,
+          keyboardActive: isKeyboardActive,
+          hostBottomInset: bottomInset,
+          fallbackCompact: safeWindowHeight >= 800 ? 34 : 22,
+        }),
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
         gap: 8,
       },
+      composerInputWrap: {
+        borderRadius: 10,
+        // Clip only on native iOS/Android so web <textarea> wheel/drag scrolling is never blocked.
+        ...(Platform.OS !== "web" ? { overflow: "hidden" as const } : {}),
+      },
       composerInput: {
         // Keep height & padding strictly constant whether keyboard/focus is active
-        // or not so iOS UIKit never mutates UITextView frame/textContainerInset mid-gesture,
-        // and leave ample vertical viewport so iOS selection edge auto-scroll doesn't
-        // swallow the box and push text upward.
+        // or not so iOS UIKit never mutates UITextView frame/textContainerInset mid-gesture.
+        // Native overflow clipping is applied on the outer wrapper container rather than
+        // on TextInput itself so web <textarea> remains freely scrollable when capped.
         minHeight: compact ? 76 : 88,
         maxHeight: compact ? 148 : 168,
         borderRadius: 10,
@@ -3509,7 +8192,7 @@ export function ChatDetail({
         textAlignVertical: "top" as const,
       },
       compactActionBtn: {
-        minHeight: 36,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 10,
         borderRadius: 8,
         borderWidth: 1,
@@ -3521,8 +8204,8 @@ export function ChatDetail({
         gap: 4,
       },
       dismissKbBtn: {
-        minWidth: 36,
-        minHeight: 36,
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 8,
         borderRadius: 8,
         borderWidth: 1,
@@ -3533,12 +8216,14 @@ export function ChatDetail({
       },
       collapsedBar: {
         flexDirection: "row" as const,
+        flexWrap: "nowrap" as const,
+        overflow: "hidden" as const,
         alignItems: "center" as const,
-        gap: 8,
+        gap: 6,
       },
       collapsedBackBtn: {
-        minWidth: 38,
-        minHeight: 38,
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 8,
         borderRadius: 8,
         borderWidth: 1,
@@ -3548,14 +8233,34 @@ export function ChatDetail({
         alignItems: "center" as const,
         justifyContent: "center" as const,
         gap: 2,
+        flexShrink: 0,
       },
       collapsedExpandBtn: {
         flex: 1,
-        minHeight: 38,
+        minHeight: MIN_TOUCH_TARGET,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 6,
         minWidth: 0,
+      },
+      collapsedExpandHint: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        gap: 3,
+        paddingHorizontal: 8,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        flexShrink: 0,
+      },
+      collapsedExpandHintText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        fontWeight: "600" as const,
       },
       modelRow: {
         flexDirection: "row" as const,
@@ -3564,7 +8269,7 @@ export function ChatDetail({
         gap: 8,
       },
       modelChip: {
-        minHeight: 36,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 10,
         paddingVertical: 6,
         borderRadius: 8,
@@ -3576,17 +8281,41 @@ export function ChatDetail({
         gap: 6,
         flexShrink: 1,
       },
+      followupOverlaySheetAnchor: {
+        position: "absolute" as const,
+        left: pad,
+        right: pad,
+        bottom: compact ? 8 : 12,
+        zIndex: 35,
+      },
       modelPickerBox: {
-        borderRadius: 10,
+        borderRadius: 14,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
-        padding: 8,
+        padding: 10,
         gap: 8,
-        maxHeight: 220,
+        overflow: "hidden" as const,
+      },
+      modelPickerHeader: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+      },
+      modelPickerCloseBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        minWidth: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
       },
       modelSearchInput: {
-        minHeight: 38,
+        minHeight: MIN_TOUCH_TARGET,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -3597,19 +8326,26 @@ export function ChatDetail({
         paddingVertical: 6,
       },
       modelItem: {
-        minHeight: 40,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 10,
         paddingVertical: 8,
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
+        justifyContent: "center" as const,
       },
       thinkingRow: {
         flexDirection: "row" as const,
         flexWrap: "wrap" as const,
         gap: 6,
       },
+      thinkingRowHorizontal: {
+        flexDirection: "row" as const,
+        flexWrap: "nowrap" as const,
+        gap: 6,
+        alignItems: "center" as const,
+      },
       thinkingChip: {
-        minHeight: 32,
+        minHeight: MIN_TOUCH_TARGET,
         paddingHorizontal: 10,
         borderRadius: 999,
         borderWidth: 1,
@@ -3653,26 +8389,85 @@ export function ChatDetail({
         textAlign: "center" as const,
       },
     };
-  }, [theme, compact, isKeyboardActive]);
+  }, [theme, compact, isKeyboardActive, bottomInset, safeWindowHeight]);
 
   const title = detail?.title || initialTitle || "VS Code 对话";
   const statusKey = detail?.statusKey || "unknown";
   const toneColor = statusColor(statusKey, theme);
   const shortId = shortIdFromUri(sessionUri);
   const subError = subscription.status === "error" ? subscription.error.message : null;
+  const isDetailScrollMounted =
+    !(!detail && !streamState.receivedOnce && subscription.status === "connecting") &&
+    !(!detail && (streamState.disconnectedReason || subError));
+  useEffect(() => {
+    if (!isDetailScrollMounted) {
+      cancelExpandedLayoutFallback();
+      lastMeasuredHeightRef.current = 0;
+      lastLayoutHeightRef.current = 0;
+      scrollRestoreRef.current = {
+        ...scrollRestoreRef.current,
+        inheritedContentHeight: null,
+        settledWithInheritedHeight: false,
+      };
+    }
+  }, [isDetailScrollMounted, cancelExpandedLayoutFallback]);
   const sessionUsageLine = formatSessionUsageLine(detail?.sessionUsage);
   const health = detail?.health ?? null;
   const agyRun = health?.agyRun ?? null;
   const agyRunId = agyRun?.runId ?? null;
   const agyRunAlive = Boolean(agyRun?.alive);
+
+  useLayoutEffect(() => {
+    currentAgyRunIdRef.current = agyRunId;
+  }, [agyRunId]);
+
+  useEffect(() => {
+    requestGuard.invalidateChannel("agyProgress");
+    agyProgressCacheRef.current = null;
+    agyProgressDeferredDuringScrollRef.current = false;
+  }, [agyRunId, requestGuard]);
+
+  // Only reactive React state controls whether the 15s polling timer is active.
+  // Never read non-reactive refs (e.g. userDraggingRef / momentumScrollingRef) inside
+  // `refetchInterval`, because TanStack Query clears the interval on mid-drag re-render
+  // and does not recreate it when refs flip back to false on finger lift.
+  const agyPollingEnabled = Boolean(
+    agyRunId &&
+      agyRunAlive &&
+      appStateActive &&
+      !isFollowUpSelecting &&
+      !isInnerInputSelecting,
+  );
   const agyProgressQuery = useQuery({
     queryKey: ["vsc-agy-progress", agyRunId],
-    queryFn: () => fetchAgyRunProgress({ runId: agyRunId!, maxEntries: 8 }),
+    queryFn: async () => {
+      const runId = agyRunId!;
+      const cached = agyProgressCacheRef.current;
+      // Pause network churn during active touch drag / momentum / text selection by
+      // returning the cached response inside queryFn and catching up on gesture end,
+      // keeping TanStack Query's 15s interval alive across scrolls.
+      if (
+        !agyManualRefreshRef.current &&
+        cached &&
+        cached.runId === runId &&
+        (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current)
+      ) {
+        agyProgressDeferredDuringScrollRef.current = true;
+        return cached.response;
+      }
+      agyProgressDeferredDuringScrollRef.current = false;
+      const token = requestGuard.begin("agyProgress", { runId });
+      const res = await fetchAgyRunProgress({ runId, maxEntries: 8 });
+      if (requestGuard.isLatest(token) && currentAgyRunIdRef.current === runId) {
+        agyProgressCacheRef.current = { runId, response: res };
+      }
+      return res;
+    },
     enabled: Boolean(agyRunId),
     staleTime: 5_000,
     retry: false,
     refetchInterval: (query) => {
-      if (!agyRunId || !agyRunAlive || !appStateActive || isFollowUpSelecting || isInnerInputSelecting) {
+      if (!agyPollingEnabled) {
         return false;
       }
       const latest = query.state.data;
@@ -3682,8 +8477,126 @@ export function ChatDetail({
       return 15_000;
     },
   });
-  const agyProgress = agyProgressQuery.data?.found ? (agyProgressQuery.data.run ?? null) : null;
-  const pendingMessages = detail?.pendingMessages ?? [];
+  const rawAgyProgress = agyProgressQuery.data?.found ? (agyProgressQuery.data.run ?? null) : null;
+  const agyProgressMemo = useMemo(() => {
+    const fp = agyProgressVisualFingerprint(rawAgyProgress);
+    if (fp === prevAgyProgressRef.current.fp) {
+      return prevAgyProgressRef.current;
+    }
+    return { fp, value: rawAgyProgress };
+  }, [rawAgyProgress]);
+  useLayoutEffect(() => {
+    prevAgyProgressRef.current = agyProgressMemo;
+  }, [agyProgressMemo]);
+  const agyProgress = agyProgressMemo.value;
+
+  useLayoutEffect(() => {
+    agyProgressRefetchRef.current = agyProgressQuery.refetch;
+  }, [agyProgressQuery.refetch]);
+  const handleAgyRefresh = useCallback(() => {
+    const token = requestGuard.begin("agyManualRefresh");
+    agyManualRefreshRef.current = true;
+    const req = agyProgressRefetchRef.current?.();
+    if (req && typeof req.finally === "function") {
+      void req.finally(() => {
+        if (requestGuard.isLatestInChannel(token)) {
+          agyManualRefreshRef.current = false;
+        }
+      });
+    } else if (requestGuard.isLatestInChannel(token)) {
+      agyManualRefreshRef.current = false;
+    }
+  }, [requestGuard]);
+
+  const handleInputResolved = useCallback(() => {
+    scrollRestoreRef.current = {
+      ...scrollRestoreRef.current,
+      phase: "settled",
+      userInteracted: true,
+    };
+    nearBottomRef.current = true;
+    setIsNearBottom(true);
+    pendingScrollModeRef.current = "follow";
+    const curDetail = streamStateRef.current.detail;
+    if (!curDetail || curDetail.inputNeeded.length <= 1) {
+      emitClientListSync({
+        kind: "input_resolved",
+        sessionUri: currentSessionUriRef.current,
+      });
+    }
+    onListRefreshNeededRef.current?.();
+  }, []);
+
+  const pendingQueue = useMemo(
+    () =>
+      reconcilePendingQueue(
+        detail?.pendingMessages ?? [],
+        pendingQueueState.adding,
+        pendingQueueState.removing,
+        {
+          statusKey: detail?.statusKey ?? null,
+          totalTurns: detail?.totalTurns ?? null,
+          nowMs: queueClockMs,
+        },
+      ),
+    [
+      detail?.pendingMessages,
+      detail?.statusKey,
+      detail?.totalTurns,
+      pendingQueueState.adding,
+      pendingQueueState.removing,
+      queueClockMs,
+    ],
+  );
+  const pendingDisplayItems = pendingQueue.displayItems;
+  const pendingListMaxHeight =
+    composerOpen || Boolean(editingPending)
+      ? Math.min(Math.round(safeWindowHeight * 0.24), 180)
+      : Math.min(Math.round(safeWindowHeight * 0.4), 280);
+  const pendingListHeight = Math.min(
+    Math.max(112, pendingDisplayItems.length * 116 + 10),
+    pendingListMaxHeight,
+  );
+  useEffect(() => {
+    // Reset expanded state whenever visible queue becomes empty (covers both authoritative
+    // N -> 0 AND optimistic-only 1 -> 0 rollback/consumption!) so future items start compact.
+    if (pendingDisplayItems.length === 0 && pendingListExpanded) {
+      setPendingListExpanded(false);
+    }
+  }, [pendingDisplayItems.length, pendingListExpanded]);
+
+  useEffect(() => {
+    if (removedPendingRecords.length <= 1 && removedPendingExpanded) {
+      setRemovedPendingExpanded(false);
+    }
+  }, [removedPendingRecords.length, removedPendingExpanded]);
+
+  // Medium-1 (B7) + Low-4: Single earliest-expiry timer bound strictly to `sessionUri`
+  // and the record's expiry timestamp — NEVER killed by visiting a stage chat (`scopeGen`).
+  useEffect(() => {
+    if (removedPendingRecords.length === 0) return;
+    const capturedSessionUri = sessionUri;
+    const nowMs = Date.now();
+    let earliestExpiryMs = Infinity;
+    for (const rec of removedPendingRecords) {
+      const exp = rec.removedAtMs + REMOVED_PENDING_RETENTION_MS;
+      if (exp < earliestExpiryMs) earliestExpiryMs = exp;
+    }
+    const delayMs = Math.max(16, earliestExpiryMs - nowMs + 16);
+    const timer = setTimeout(() => {
+      if (!requestGuard.isMounted() || currentSessionUriRef.current !== capturedSessionUri) return;
+      const next = getActiveRemovedPendingRecords(capturedSessionUri, Date.now());
+      setRemovedPendingRecords((prev) =>
+        prev.length === next.length &&
+        prev.every((p, i) => p.id === next[i]?.id && p.removedAtMs === next[i]?.removedAtMs)
+          ? prev
+          : next,
+      );
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [sessionUri, removedPendingRecords, requestGuard]);
 
   const stageBannerLabel = useMemo(() => {
     if (!isViewingStageChat || !currentChatMeta) return "";
@@ -3692,11 +8605,244 @@ export function ChatDetail({
     return `${turnPrefix}${currentChatMeta.title}`;
   }, [isViewingStageChat, currentChatMeta, partitionedChats.stageChats]);
 
+  const defaultChatUriForDetail =
+    detail?.defaultChat ||
+    detail?.chats?.find((c) => c.isDefault)?.resource ||
+    null;
+  const activeDetailChatUri = detail?.chatUri ?? selectedChatUri ?? null;
+  const isViewingPrimaryChat =
+    !defaultChatUriForDetail ||
+    !activeDetailChatUri ||
+    activeDetailChatUri === defaultChatUriForDetail;
+  const failureAckChatUri = isViewingPrimaryChat ? null : activeDetailChatUri;
+  const failureAckScopeKey = isViewingPrimaryChat
+    ? sessionUri
+    : makeReadingPositionKey(sessionUri, activeDetailChatUri);
+
+  const [localAckOverrides, setLocalAckOverrides] = useState<
+    Record<string, ClientLocalAckOverride>
+  >({});
+  const [ackSaving, setAckSaving] = useState(false);
+
+  const currentFailureKey = health?.state === "interrupted" ? (health.failureKey ?? null) : null;
+  const currentDetailSummaryModAt = isViewingPrimaryChat
+    ? (detail?.sessionModifiedAt ?? detail?.modifiedAt ?? null)
+    : null;
+  const currentDetailChatModAt = detail?.modifiedAt ?? null;
+  const localAckOverride = localAckOverrides[failureAckScopeKey];
+  const matchedLocalAckOverride =
+    localAckOverride &&
+    currentFailureKey &&
+    doesClientFailureKeyMatch(
+      {
+        failureKey: currentFailureKey,
+        summaryModifiedAt: currentDetailSummaryModAt,
+        chatModifiedAt: currentDetailChatModAt,
+      },
+      localAckOverride,
+    )
+      ? localAckOverride
+      : null;
+  const isFailureAcknowledged = Boolean(
+    health?.state === "interrupted" &&
+      (matchedLocalAckOverride ? matchedLocalAckOverride.acknowledged : health.acknowledged),
+  );
+
+  // Prune stale local ack overrides as soon as an authoritative detail snapshot
+  // arrives (e.g. failure cleared, server caught up, or a newer error generation arrived).
+  useEffect(() => {
+    if (!detail || detail.resource !== sessionUri) return;
+    setLocalAckOverrides((prev) => {
+      const entry = prev[failureAckScopeKey];
+      if (!entry) return prev;
+      const h = detail.health;
+      const matchesCurrent =
+        h?.state === "interrupted" &&
+        Boolean(h.failureKey) &&
+        doesClientFailureKeyMatch(
+          {
+            failureKey: h.failureKey,
+            summaryModifiedAt: isViewingPrimaryChat
+              ? (detail.sessionModifiedAt ?? detail.modifiedAt ?? null)
+              : null,
+            chatModifiedAt: detail.modifiedAt ?? null,
+          },
+          entry,
+        );
+      if (matchesCurrent && Boolean(h?.acknowledged) !== entry.acknowledged) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[failureAckScopeKey];
+      return next;
+    });
+  }, [detail, sessionUri, failureAckScopeKey, isViewingPrimaryChat]);
+
+  useEffect(() => {
+    if (!detail || !isViewingPrimaryChat) return;
+    syncCachedListSnapshotFromPrimaryDetail(detail, matchedLocalAckOverride);
+  }, [detail, isViewingPrimaryChat, matchedLocalAckOverride]);
+
+  useEffect(() => {
+    return subscribeClientListSync((ev) => {
+      if (!requestGuard.isMounted() || ev.kind !== "ack_failure") return;
+      if (ev.sessionUri !== currentSessionUriRef.current) return;
+      setLocalAckOverrides((prev) => {
+        const existing = prev[ev.sessionUri];
+        if (
+          existing &&
+          existing.failureKey === ev.failureKey &&
+          existing.acknowledged === ev.acknowledged &&
+          (existing.summaryModifiedAt ?? null) === (ev.summaryModifiedAt ?? null) &&
+          (existing.chatModifiedAt ?? null) === (ev.chatModifiedAt ?? null)
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [ev.sessionUri]: {
+            failureKey: ev.failureKey,
+            summaryModifiedAt: ev.summaryModifiedAt ?? null,
+            chatModifiedAt: ev.chatModifiedAt ?? null,
+            acknowledged: ev.acknowledged,
+          },
+        };
+      });
+    });
+  }, [requestGuard]);
+
+  const handleToggleFailureAck = useCallback(
+    (nextAck: boolean) => {
+      if (!currentFailureKey || ackSaving) return;
+      const targetSessionUri = sessionUri;
+      const targetChatUri = failureAckChatUri;
+      const targetScopeKey = failureAckScopeKey;
+      const targetIsPrimary = isViewingPrimaryChat;
+      const targetFailureKey = currentFailureKey;
+      const targetChatModAt = detail?.modifiedAt ?? null;
+      const targetSummaryModAt = targetIsPrimary
+        ? (detail?.sessionModifiedAt ?? detail?.modifiedAt ?? null)
+        : null;
+      setLocalAckOverrides((prev) => ({
+        ...prev,
+        [targetScopeKey]: {
+          failureKey: targetFailureKey,
+          summaryModifiedAt: targetSummaryModAt,
+          chatModifiedAt: targetChatModAt,
+          acknowledged: nextAck,
+        },
+      }));
+      if (targetIsPrimary) {
+        emitClientListSync({
+          kind: "ack_failure",
+          sessionUri: targetSessionUri,
+          failureKey: targetFailureKey,
+          summaryModifiedAt: targetSummaryModAt,
+          chatModifiedAt: targetChatModAt,
+          acknowledged: nextAck,
+        });
+      }
+      setAckSaving(true);
+      void Promise.resolve(
+        saveUiStateRef.current({
+          acknowledgedFailure: {
+            sessionUri: targetSessionUri,
+            ...(targetChatUri ? { chatUri: targetChatUri } : {}),
+            record: nextAck
+              ? {
+                  failureKey: targetFailureKey,
+                  summaryModifiedAt: targetSummaryModAt,
+                  chatModifiedAt: targetChatModAt,
+                  acknowledgedAt: new Date().toISOString(),
+                }
+              : null,
+          },
+        }),
+      )
+        .then((res) => {
+          if (!requestGuard.isMounted()) return;
+          if (res && res.saved === false) {
+            setLocalAckOverrides((prev) => ({
+              ...prev,
+              [targetScopeKey]: {
+                failureKey: targetFailureKey,
+                summaryModifiedAt: targetSummaryModAt,
+                chatModifiedAt: targetChatModAt,
+                acknowledged: !nextAck,
+              },
+            }));
+            if (targetIsPrimary) {
+              emitClientListSync({
+                kind: "ack_failure",
+                sessionUri: targetSessionUri,
+                failureKey: targetFailureKey,
+                summaryModifiedAt: targetSummaryModAt,
+                chatModifiedAt: targetChatModAt,
+                acknowledged: !nextAck,
+                rollback: true,
+              });
+            }
+            toast.error(res.error || "保存确认状态失败");
+          } else {
+            toast.show(
+              nextAck ? "已消除历史错误红标（新错误仍会提醒）" : "已恢复历史错误红标提示",
+              { variant: "info" },
+            );
+            if (targetIsPrimary) {
+              onListRefreshNeededRef.current?.();
+            }
+          }
+        })
+        .catch(() => {
+          if (!requestGuard.isMounted()) return;
+          setLocalAckOverrides((prev) => ({
+            ...prev,
+            [targetScopeKey]: {
+              failureKey: targetFailureKey,
+              summaryModifiedAt: targetSummaryModAt,
+              chatModifiedAt: targetChatModAt,
+              acknowledged: !nextAck,
+            },
+          }));
+          if (targetIsPrimary) {
+            emitClientListSync({
+              kind: "ack_failure",
+              sessionUri: targetSessionUri,
+              failureKey: targetFailureKey,
+              summaryModifiedAt: targetSummaryModAt,
+              chatModifiedAt: targetChatModAt,
+              acknowledged: !nextAck,
+              rollback: true,
+            });
+          }
+          toast.error("保存确认状态失败");
+        })
+        .finally(() => {
+          if (requestGuard.isMounted()) setAckSaving(false);
+        });
+    },
+    [
+      ackSaving,
+      currentFailureKey,
+      detail?.modifiedAt,
+      detail?.sessionModifiedAt,
+      failureAckChatUri,
+      failureAckScopeKey,
+      isViewingPrimaryChat,
+      requestGuard,
+      sessionUri,
+      toast,
+    ],
+  );
+
+  const effectiveToneColor =
+    statusKey === "error" && isFailureAcknowledged ? theme.colors.foregroundMuted : toneColor;
+
   const isHealthAlert = Boolean(
     health &&
       (health.state === "stalled" ||
         health.state === "stalled_client_tool" ||
-        health.state === "interrupted"),
+        (health.state === "interrupted" && !isFailureAcknowledged)),
   );
   const isHealthToolNeutral = Boolean(
     health &&
@@ -3714,55 +8860,297 @@ export function ChatDetail({
       health.label,
   );
 
+  const uncertainSendBannerNode = uncertainSend ? (
+    <View style={styles.alertInfoCard} testID="vsc-send-uncertain-banner">
+      <Text style={styles.alertTitle}>
+        {uncertainSend.phase === "checking"
+          ? "发送状态待确认（正在核对宿主回执）"
+          : "发送状态未确认（未自动重发，草稿已保留）"}
+      </Text>
+      <Text style={styles.alertText}>
+        {uncertainSend.phase === "checking"
+          ? "连接波动导致发送回执中断，正在只读核对 VS Code 是否已接收该追问；草稿已安全保留，不会自动重发。"
+          : "暂未观察到 VS Code 接收回执；为避免重复发送，系统未自动重发，草稿已完整保留。若对话中尚未出现该消息，可结束核对后手动重发。"}
+      </Text>
+      <View style={styles.confirmRow}>
+        <Pressable
+          accessibilityRole="button"
+          testID="vsc-send-uncertain-cancel"
+          style={styles.btn}
+          onPress={handleCancelUncertainSend}
+        >
+          <Text style={styles.btnText}>结束核对（保留草稿）</Text>
+        </Pressable>
+      </View>
+    </View>
+  ) : null;
+
+  const headerPadPx = compact ? 12 : 18;
+  const effectiveCollapsedBarWidth =
+    collapsedBarWidth !== null && collapsedBarWidth > 0
+      ? collapsedBarWidth
+      : Math.max(240, safeWindowWidth - headerPadPx * 2);
+  const collapsedLayout = useMemo(
+    () =>
+      computeCollapsedHeaderLayout({
+        barWidth: effectiveCollapsedBarWidth,
+        hasBack: Boolean(onBack),
+        hasInputBadge: Boolean(detail && detail.inputNeeded.length > 0),
+        inputCount: detail?.inputNeeded.length ?? 0,
+        hasHealthAlert: Boolean(isHealthAlert && health),
+        healthLabel: health?.label ?? null,
+        isTurnRunning,
+        compact,
+      }),
+    [
+      effectiveCollapsedBarWidth,
+      onBack,
+      detail?.inputNeeded.length,
+      isHealthAlert,
+      health?.label,
+      isTurnRunning,
+      compact,
+    ],
+  );
+  const handleCollapsedBarLayout = useCallback(
+    (e: { nativeEvent?: { layout?: { width?: number } } }) => {
+      const w = e?.nativeEvent?.layout?.width;
+      if (typeof w === "number" && Number.isFinite(w) && w > 0) {
+        setCollapsedBarWidth((prev) => (prev !== null && Math.abs(prev - w) < 1 ? prev : w));
+      }
+    },
+    [],
+  );
+
+  // On mobile (`compact`), collapse the entire low-frequency action row (Preview/Source,
+  // Stages, Refresh, Jump-to-Bottom) into `⋯` so the expanded header stays spacious and
+  // uncluttered at all phone widths (320..430px), keeping only Back, Title, running Stop, and `⋯`.
+  const showInlineStagesToggle = !compact && partitionedChats.stageChats.length > 0;
+  const showExpandedBackLabel = !(compact && isTurnRunning && Boolean(onBack) && safeWindowWidth < 350);
+  const moreMenuAccessibilityLabel =
+    compact && partitionedChats.stageChats.length > 0
+      ? viewMode === "raw"
+        ? `更多操作（当前：源码模式，含 ${partitionedChats.stageChats.length} 个子阶段）`
+        : `更多操作（当前：预览模式，含 ${partitionedChats.stageChats.length} 个子阶段）`
+      : viewMode === "raw"
+        ? "更多操作（当前：源码模式）"
+        : "更多操作（当前：预览模式）";
+
+  const followUpThinkingCount = selectedModelObj?.thinkingLevels.length ?? 0;
+  const followUpCompactChrome = resolveOverlayCompactChrome({
+    containerHeight: kavViewportHeight,
+    windowHeight: safeWindowHeight,
+    keyboardActive: isKeyboardActive,
+    compact,
+  });
+  // In extreme landscape/ultra-short keyboard containers (< ~164px) where single-row
+  // thinking chips would leave < 50px for model options, temporarily hide thinking chips
+  // so at least one full model row remains visible and tappable.
+  const hideFollowUpThinkingChipsForSpace =
+    followUpCompactChrome &&
+    kavViewportHeight > 60 &&
+    followUpThinkingCount > 0 &&
+    kavViewportHeight -
+      8 -
+      computeFollowUpPickerChromeHeight({
+        thinkingLevelsCount: followUpThinkingCount,
+        showThinkingUnavailableNote: false,
+        viewportWidth: safeWindowWidth,
+        compact,
+        compactChrome: true,
+      }) <
+      50;
+  const showFollowUpThinkingUnavailableNote =
+    Boolean(selectedModelObj && followUpThinkingCount === 0) &&
+    !followUpCompactChrome &&
+    !(compact && kavViewportHeight > 60 && kavViewportHeight < 420);
+  const followUpSheetBottomOffset = computeOverlaySheetBottomOffset({
+    compact,
+    keyboardVisible,
+    compactChrome: followUpCompactChrome,
+    bottomSafeAreaPx: resolveBottomSafeAreaPadding({
+      compact,
+      keyboardActive: keyboardVisible,
+      hostBottomInset: bottomInset,
+      fallbackCompact: safeWindowHeight >= 800 ? 34 : 14,
+    }),
+    footerPresentBelow: false,
+  });
+  const followUpRowHeight = followUpCompactChrome ? 46 : 54;
+  const followupModelMetrics = useMemo(
+    () =>
+      computeOverlaySheetMetrics({
+        containerHeight: kavViewportHeight,
+        windowHeight: safeWindowHeight,
+        keyboardActive: isKeyboardActive,
+        compact,
+        itemCount: filteredModels.length,
+        rowHeight: followUpRowHeight,
+        chromeHeight: computeFollowUpPickerChromeHeight({
+          thinkingLevelsCount: followUpThinkingCount,
+          showThinkingUnavailableNote: showFollowUpThinkingUnavailableNote,
+          viewportWidth: safeWindowWidth,
+          compact,
+          compactChrome: followUpCompactChrome,
+          hideThinkingChips: hideFollowUpThinkingChipsForSpace,
+        }),
+        verticalMargin:
+          followUpCompactChrome || keyboardVisible
+            ? 8
+            : Math.max(18, followUpSheetBottomOffset + 10),
+        maxListHeightCap: compact ? (isKeyboardActive ? 240 : 320) : 340,
+      }),
+    [
+      kavViewportHeight,
+      safeWindowHeight,
+      safeWindowWidth,
+      isKeyboardActive,
+      keyboardVisible,
+      compact,
+      filteredModels.length,
+      followUpRowHeight,
+      followUpThinkingCount,
+      followUpCompactChrome,
+      hideFollowUpThinkingChipsForSpace,
+      showFollowUpThinkingUnavailableNote,
+      followUpSheetBottomOffset,
+    ],
+  );
+  const isFollowUpListScrollable =
+    filteredModels.length * followUpRowHeight > followupModelMetrics.listHeight;
+  const stagesDrawerMaxHeight = useMemo(
+    () =>
+      computeTopDrawerMaxHeight({
+        containerHeight: kavViewportHeight,
+        windowHeight: safeWindowHeight,
+        keyboardActive: isKeyboardActive,
+        capPx: 240,
+      }),
+    [kavViewportHeight, safeWindowHeight, isKeyboardActive],
+  );
+  const toolbarMoreMaxHeight = useMemo(
+    () =>
+      computeTopDrawerMaxHeight({
+        containerHeight: kavViewportHeight,
+        windowHeight: safeWindowHeight,
+        keyboardActive: isKeyboardActive,
+        capPx: 260,
+      }),
+    [kavViewportHeight, safeWindowHeight, isKeyboardActive],
+  );
+
   return (
     <View ref={containerRef} onLayout={onContainerLayout} style={styles.container} testID="vsc-chat-detail">
-      <View style={[styles.header, headerCollapsed ? styles.headerCollapsed : null]}>
+      <Animated.View
+        testID="vsc-header-motion-shell"
+        style={
+          headerMotion.shellAnimatedStyle
+            ? [styles.headerShell, headerMotion.shellAnimatedStyle]
+            : styles.headerShell
+        }
+      >
+      <Pressable
+        accessible={false}
+        disabled={!hasActiveTransientOverlay}
+        onPress={dismissFloatingOverlays}
+        onLayout={headerCollapsed ? headerMotion.onCollapsedLayout : headerMotion.onExpandedLayout}
+        testID="vsc-header-dismiss-area"
+        style={[styles.header, headerCollapsed ? styles.headerCollapsed : null]}
+      >
+        <Animated.View
+          style={[
+            !headerCollapsed ? styles.headerExpandedContent : null,
+            headerMotion.contentAnimatedStyle ?? undefined,
+          ]}
+        >
         {headerCollapsed ? (
-          <View style={styles.collapsedBar} testID="vsc-header-collapsed-bar">
+          <View
+            onLayout={handleCollapsedBarLayout}
+            style={[styles.collapsedBar, { gap: collapsedLayout.gap }]}
+            testID="vsc-header-collapsed-bar"
+          >
             {onBack ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="返回对话列表"
                 testID="vsc-detail-back"
-                style={styles.collapsedBackBtn}
+                style={[
+                  styles.collapsedBackBtn,
+                  !collapsedLayout.showBackLabel ? { paddingHorizontal: 0 } : null,
+                ]}
                 onPress={() => {
+                  flushReadingPositionRef.current({ immediate: true });
                   flushPendingChatDraft();
                   onBack();
                 }}
               >
                 <Icon name="ChevronLeft" size={16} color={theme.colors.foreground} />
-                <Text style={styles.backText}>列表</Text>
+                {collapsedLayout.showBackLabel ? <Text style={styles.backText}>列表</Text> : null}
               </Pressable>
             ) : null}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="展开顶部详情栏"
+              accessibilityLabel="回到顶部并展开顶部详情栏"
+              accessibilityState={{ expanded: false }}
               testID="vsc-header-expand-toggle"
-              style={styles.collapsedExpandBtn}
-              onPress={() => {
-                triggerHeaderLayoutAnimation();
-                scrollCollapsedRef.current = false;
-                setScrollCollapsed(false);
-                setHeaderManualExpand(true);
-              }}
+              style={[
+                styles.collapsedExpandBtn,
+                { overflow: "hidden", gap: collapsedLayout.gap },
+              ]}
+              onPress={handleExpandHeaderToTop}
             >
-              <View style={[styles.statusDot, { backgroundColor: toneColor }]} />
-              <Text style={[styles.title, styles.titleCollapsed, { flex: 1 }]} numberOfLines={1}>
+              <View style={[styles.statusDot, { backgroundColor: effectiveToneColor, flexShrink: 0 }]} />
+              <Text
+                style={[styles.title, styles.titleCollapsed, { flex: 1, minWidth: 44 }]}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
                 {title}
               </Text>
               {detail && detail.inputNeeded.length > 0 ? (
                 <View
                   testID="vsc-header-collapsed-input-badge"
-                  style={[styles.statusBadge, { borderColor: theme.colors.statusWarning }]}
+                  accessibilityLabel={`有 ${detail.inputNeeded.length} 项待处理`}
+                  style={[
+                    styles.statusBadge,
+                    {
+                      borderColor: theme.colors.statusWarning,
+                      flexShrink: 0,
+                      paddingHorizontal:
+                        collapsedLayout.badgeMode === "full"
+                          ? 7
+                          : collapsedLayout.badgeMode === "compact"
+                            ? 5
+                            : 5,
+                    },
+                  ]}
                 >
-                  <Text style={[styles.statusBadgeText, { color: theme.colors.statusWarning }]}>
-                    需处理 {detail.inputNeeded.length}
-                  </Text>
+                  {collapsedLayout.badgeMode === "dot" ? (
+                    <Text
+                      style={[
+                        styles.statusBadgeText,
+                        { color: theme.colors.statusWarning, fontSize: 11 },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {detail.inputNeeded.length}
+                    </Text>
+                  ) : (
+                    <Text
+                      style={[styles.statusBadgeText, { color: theme.colors.statusWarning }]}
+                      numberOfLines={1}
+                    >
+                      {collapsedLayout.badgeMode === "compact"
+                        ? `待${detail.inputNeeded.length}`
+                        : `需处理 ${detail.inputNeeded.length}`}
+                    </Text>
+                  )}
                 </View>
               ) : null}
               {isHealthAlert && health ? (
                 <View
                   testID="vsc-header-health-badge"
+                  accessibilityLabel={health.label}
                   style={[
                     styles.statusBadge,
                     {
@@ -3770,58 +9158,282 @@ export function ChatDetail({
                         health.state === "interrupted"
                           ? theme.colors.statusDanger
                           : theme.colors.statusWarning,
+                      flexShrink: 0,
+                      paddingHorizontal:
+                        collapsedLayout.badgeMode === "full"
+                          ? 7
+                          : collapsedLayout.badgeMode === "compact"
+                            ? 5
+                            : 5,
                     },
                   ]}
                 >
-                  <Text
-                    style={[
-                      styles.statusBadgeText,
-                      {
-                        color:
-                          health.state === "interrupted"
-                            ? theme.colors.statusDanger
-                            : theme.colors.statusWarning,
-                      },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {health.label}
-                  </Text>
+                  {collapsedLayout.badgeMode === "dot" ? (
+                    <Icon
+                      name="AlertTriangle"
+                      size={12}
+                      color={
+                        health.state === "interrupted"
+                          ? theme.colors.statusDanger
+                          : theme.colors.statusWarning
+                      }
+                    />
+                  ) : (
+                    <Text
+                      style={[
+                        styles.statusBadgeText,
+                        {
+                          color:
+                            health.state === "interrupted"
+                              ? theme.colors.statusDanger
+                              : theme.colors.statusWarning,
+                        },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {collapsedLayout.badgeMode === "compact"
+                        ? health.state === "interrupted"
+                          ? "中断"
+                          : "停滞"
+                        : health.label}
+                    </Text>
+                  )}
                 </View>
               ) : null}
-              <View testID="vsc-header-expand-btn">
-                <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
-              </View>
             </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="回到顶部并展开顶部详情栏"
+              accessibilityState={{ expanded: false }}
+              style={[
+                styles.collapsedExpandHint,
+                !collapsedLayout.showExpandLabel ? { paddingHorizontal: 0 } : null,
+              ]}
+              testID="vsc-header-expand-btn"
+              onPress={handleExpandHeaderToTop}
+            >
+              <Icon name="ChevronUp" size={15} color={theme.colors.foregroundMuted} />
+              {collapsedLayout.showExpandLabel ? (
+                <Text style={styles.collapsedExpandHintText} numberOfLines={1}>
+                  回顶
+                </Text>
+              ) : null}
+            </Pressable>
+            <View
+              style={[styles.toolActions, { flexShrink: 0, gap: collapsedLayout.gap }]}
+              testID="vsc-collapsed-toolbar-actions"
+            >
+              {isTurnRunning ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="停止当前回复"
+                  testID="vsc-detail-stop"
+                  style={[
+                    styles.compactToolbarBtn,
+                    styles.btnDanger,
+                    !collapsedLayout.showStopLabel
+                      ? { paddingHorizontal: 0, minWidth: MIN_TOUCH_TARGET }
+                      : null,
+                  ]}
+                  onPress={() => {
+                    overlay.open("confirmStop");
+                  }}
+                >
+                  <Icon name="Square" size={13} color={theme.colors.statusDanger} />
+                  {collapsedLayout.showStopLabel ? (
+                    <Text style={styles.btnDangerText} numberOfLines={1}>停止</Text>
+                  ) : null}
+                </Pressable>
+              ) : null}
+              {!compact ? (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="刷新对话详情"
+                    testID="vsc-detail-refresh"
+                    style={styles.compactToolbarBtn}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      bumpNonce();
+                    }}
+                  >
+                    <Icon name="RefreshCw" size={15} color={theme.colors.foreground} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="滚动到最新回复"
+                    testID="vsc-detail-scroll-bottom"
+                    style={styles.compactToolbarBtn}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      handleJumpToLatest();
+                    }}
+                  >
+                    <Icon name="ChevronDown" size={15} color={theme.colors.foreground} />
+                  </Pressable>
+                </>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={moreMenuAccessibilityLabel}
+                accessibilityHint="切换预览或源码模式及其他操作"
+                accessibilityState={{ expanded: isToolbarMoreVisible }}
+                testID="vsc-toolbar-more"
+                style={[
+                  styles.compactToolbarBtn,
+                  isToolbarMoreVisible ? styles.nestedChipActive : null,
+                ]}
+                onPress={() => {
+                  if (!isToolbarMoreVisible) {
+                    setPendingListExpanded(false);
+                  }
+                  overlay.toggle("toolbarMore");
+                }}
+              >
+                <Text style={styles.moreIconText} numberOfLines={1}>⋯</Text>
+              </Pressable>
+            </View>
           </View>
         ) : (
           <>
-            <View style={styles.headerTop}>
+            <View style={styles.headerTop} testID="vsc-detail-header-top">
               {onBack ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="返回对话列表"
                   testID="vsc-detail-back"
-                  style={styles.backBtn}
+                  style={[
+                    styles.backBtn,
+                    !showExpandedBackLabel ? { paddingHorizontal: 0 } : null,
+                  ]}
                   onPress={() => {
+                    flushReadingPositionRef.current({ immediate: true });
                     flushPendingChatDraft();
                     onBack();
                   }}
                 >
                   <Icon name="ChevronLeft" size={18} color={theme.colors.foreground} />
-                  <Text style={styles.backText}>列表</Text>
+                  {showExpandedBackLabel ? <Text style={styles.backText}>列表</Text> : null}
                 </Pressable>
               ) : null}
               <View style={styles.titleWrap}>
-                <Text style={styles.title} numberOfLines={2}>
+                <Text style={styles.title} numberOfLines={2} ellipsizeMode="tail">
                   {title}
                 </Text>
-                <View style={styles.metaRow}>
+              </View>
+              <View style={[styles.toolActions, { flexShrink: 0 }]} testID="vsc-detail-toolbar-actions">
+                {showInlineStagesToggle ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`查看子阶段记录 (${partitionedChats.stageChats.length})`}
+                    accessibilityState={{ expanded: isStagesDrawerVisible }}
+                    testID="vsc-stages-toggle"
+                    style={[
+                      styles.btn,
+                      isStagesDrawerVisible ? styles.nestedChipActive : null,
+                    ]}
+                    onPress={() => {
+                      overlay.toggle("stagesDrawer");
+                    }}
+                  >
+                    <Icon name="GitBranch" size={15} color={theme.colors.foreground} />
+                    <Text style={styles.btnText} numberOfLines={1}>
+                      {`阶段 (${partitionedChats.stageChats.length})`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {!compact ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="刷新对话详情"
+                      testID="vsc-detail-refresh"
+                      style={styles.btn}
+                      onPress={() => {
+                        dismissFloatingOverlays();
+                        bumpNonce();
+                      }}
+                    >
+                      <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+                      <Text style={styles.btnText} numberOfLines={1}>刷新</Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="滚动到最新回复"
+                      testID="vsc-detail-scroll-bottom"
+                      style={styles.btn}
+                      onPress={() => {
+                        dismissFloatingOverlays();
+                        handleJumpToLatest();
+                      }}
+                    >
+                      <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
+                      <Text style={styles.btnText} numberOfLines={1}>底部</Text>
+                    </Pressable>
+                  </>
+                ) : null}
+
+                {isTurnRunning ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="停止当前回复"
+                    testID="vsc-detail-stop"
+                    style={[compact ? styles.compactToolbarBtn : styles.btn, styles.btnDanger]}
+                    onPress={() => {
+                      overlay.open("confirmStop");
+                    }}
+                  >
+                    <Icon name="Square" size={13} color={theme.colors.statusDanger} />
+                    <Text style={styles.btnDangerText} numberOfLines={1}>停止</Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={moreMenuAccessibilityLabel}
+                  accessibilityHint="切换预览或源码模式及其他操作"
+                  accessibilityState={{ expanded: isToolbarMoreVisible }}
+                  testID="vsc-toolbar-more"
+                  style={[
+                    styles.compactToolbarBtn,
+                    isToolbarMoreVisible ? styles.nestedChipActive : null,
+                  ]}
+                  onPress={() => {
+                    if (!isToolbarMoreVisible) {
+                      setPendingListExpanded(false);
+                    }
+                    overlay.toggle("toolbarMore");
+                  }}
+                >
+                  <Text style={styles.moreIconText} numberOfLines={1}>⋯</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {(() => {
+              const metaChildren = (
+                <>
                   {detail ? (
-                    <View style={[styles.statusBadge, { borderColor: toneColor }]}>
-                      <View style={[styles.statusDot, { backgroundColor: toneColor }]} />
-                      <Text style={[styles.statusBadgeText, { color: toneColor }]}>
-                        {statusDisplayLabel(detail.statusKey)}
+                    <View style={[styles.statusBadge, { borderColor: effectiveToneColor }]}>
+                      <View style={[styles.statusDot, { backgroundColor: effectiveToneColor }]} />
+                      <Text style={[styles.statusBadgeText, { color: effectiveToneColor }]} numberOfLines={1}>
+                        {detail.statusKey === "error" && isFailureAcknowledged
+                          ? "异常（已阅）"
+                          : statusDisplayLabel(detail.statusKey)}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {viewMode === "raw" ? (
+                    <View
+                      style={styles.modeRawBadge}
+                      testID="vsc-mode-raw-badge"
+                      accessibilityLabel="当前为源码模式"
+                    >
+                      <Icon name="Code" size={11} color={theme.colors.accent} />
+                      <Text style={styles.modeRawBadgeText} numberOfLines={1}>
+                        源码
                       </Text>
                     </View>
                   ) : null}
@@ -3848,6 +9460,7 @@ export function ChatDetail({
                                 : theme.colors.statusWarning,
                           },
                         ]}
+                        numberOfLines={1}
                       >
                         {health.label}
                       </Text>
@@ -3879,138 +9492,71 @@ export function ChatDetail({
                                 : theme.colors.foregroundMuted,
                           },
                         ]}
+                        numberOfLines={1}
                       >
                         {health.label}
                       </Text>
                     </View>
                   ) : null}
                   {switchingChat ? (
-                    <Text style={styles.metaText}>切换中…</Text>
+                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>切换中…</Text>
                   ) : null}
                   {streamState.fallback ? (
                     <View style={[styles.statusBadge, { borderColor: theme.colors.statusWarning }]}>
-                      <Text style={[styles.statusBadgeText, { color: theme.colors.statusWarning }]}>
+                      <Text style={[styles.statusBadgeText, { color: theme.colors.statusWarning }]} numberOfLines={1}>
                         非实时快照
                       </Text>
                     </View>
                   ) : null}
-                  {detail?.model ? <Text style={styles.metaText}>{detail.model}</Text> : null}
+                  {detail?.model ? (
+                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
+                      {detail.model}
+                    </Text>
+                  ) : null}
                   {detail ? (
-                    <Text style={styles.metaText} numberOfLines={1}>
+                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
                       {detail.workspaceless ? "无工作区" : (detail.folderName || detail.folder)}
                     </Text>
                   ) : null}
                   {detail?.modifiedAt ? (
-                    <Text style={styles.metaText}>{formatRelativeTimeZh(detail.modifiedAt)}</Text>
+                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
+                      {formatRelativeTimeZh(detail.modifiedAt)}
+                    </Text>
                   ) : null}
                   <View style={styles.idChip}>
-                    <Text selectable style={styles.idChipText}>
+                    <Text selectable style={styles.idChipText} numberOfLines={1}>
                       {shortId}
                     </Text>
                   </View>
                   {sessionUsageLine ? (
                     <View style={styles.idChip} testID="vsc-session-usage">
-                      <Text style={styles.idChipText}>{sessionUsageLine}</Text>
+                      <Text style={styles.idChipText} numberOfLines={1}>{sessionUsageLine}</Text>
                     </View>
                   ) : null}
+                </>
+              );
+              return compact ? (
+                <ScrollView
+                  horizontal
+                  keyboardShouldPersistTaps="handled"
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.metaRowScroll}
+                  contentContainerStyle={styles.metaRow}
+                  testID="vsc-header-meta-row"
+                >
+                  {metaChildren}
+                </ScrollView>
+              ) : (
+                <View style={styles.metaRow} testID="vsc-header-meta-row">
+                  {metaChildren}
                 </View>
-              </View>
-            </View>
-
-            <View style={styles.toolbar}>
-              <View style={styles.segmented} testID="vsc-markdown-toggle">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Markdown 预览模式"
-                  accessibilityState={{ selected: viewMode === "preview" }}
-                  testID="vsc-mode-preview"
-                  style={[styles.segBtn, viewMode === "preview" ? styles.segBtnActive : null]}
-                  onPress={() => setViewMode("preview")}
-                >
-                  <Icon
-                    name="Eye"
-                    size={15}
-                    color={viewMode === "preview" ? theme.colors.accentForeground : theme.colors.foreground}
-                  />
-                  <Text style={[styles.segText, viewMode === "preview" ? styles.segTextActive : null]}>
-                    预览
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Markdown 源码模式"
-                  accessibilityState={{ selected: viewMode === "raw" }}
-                  testID="vsc-mode-raw"
-                  style={[styles.segBtn, viewMode === "raw" ? styles.segBtnActive : null]}
-                  onPress={() => setViewMode("raw")}
-                >
-                  <Icon
-                    name="Code"
-                    size={15}
-                    color={viewMode === "raw" ? theme.colors.accentForeground : theme.colors.foreground}
-                  />
-                  <Text style={[styles.segText, viewMode === "raw" ? styles.segTextActive : null]}>
-                    源码
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View style={styles.toolActions}>
-                {partitionedChats.stageChats.length > 0 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="查看子阶段记录"
-                    testID="vsc-stages-toggle"
-                    style={[styles.btn, stagesDrawerOpen ? styles.nestedChipActive : null]}
-                    onPress={() => setStagesDrawerOpen((v) => !v)}
-                  >
-                    <Icon name="GitBranch" size={15} color={theme.colors.foreground} />
-                    <Text style={styles.btnText}>
-                      阶段 ({partitionedChats.stageChats.length})
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="刷新对话详情"
-                  testID="vsc-detail-refresh"
-                  style={styles.btn}
-                  onPress={() => setNonce((n) => n + 1)}
-                >
-                  <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
-                  {!compact ? <Text style={styles.btnText}>刷新</Text> : null}
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="滚动到最新回复"
-                  testID="vsc-detail-scroll-bottom"
-                  style={styles.btn}
-                  onPress={handleJumpToLatest}
-                >
-                  <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
-                  {!compact ? <Text style={styles.btnText}>底部</Text> : null}
-                </Pressable>
-
-                {isTurnRunning ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="停止当前回复"
-                    testID="vsc-detail-stop"
-                    style={[styles.btn, styles.btnDanger]}
-                    onPress={() => setConfirmingStop(true)}
-                  >
-                    <Icon name="Square" size={14} color={theme.colors.statusDanger} />
-                    <Text style={styles.btnDangerText}>停止</Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
+              );
+            })()}
 
             {partitionedChats.peerChats.length > 1 ? (
               <ScrollView
                 horizontal
+                keyboardShouldPersistTaps="handled"
                 showsHorizontalScrollIndicator={false}
                 style={styles.nestedScroll}
                 contentContainerStyle={styles.nestedRow}
@@ -4024,7 +9570,10 @@ export function ChatDetail({
                       accessibilityRole="button"
                       accessibilityState={{ selected: active }}
                       style={[styles.nestedChip, active ? styles.nestedChipActive : null]}
-                      onPress={() => setSelectedChatUri(c.resource === detail?.defaultChat ? null : c.resource)}
+                      onPress={() => {
+                        dismissFloatingOverlays();
+                        setSelectedChatUri(c.resource === detail?.defaultChat ? null : c.resource);
+                      }}
                     >
                       <Text style={styles.btnText} numberOfLines={1}>
                         {c.isDefault ? "主对话" : `对话 ${idx + 1}: ${c.title}`}
@@ -4036,7 +9585,156 @@ export function ChatDetail({
             ) : null}
           </>
         )}
-      </View>
+        </Animated.View>
+      </Pressable>
+      <View
+        pointerEvents="none"
+        testID="vsc-header-bottom-border"
+        style={styles.headerBottomHairline}
+      />
+      </Animated.View>
+
+        <AnimatedCollapsiblePanel
+          open={isToolbarMoreVisible}
+          estimatedHeight={116}
+          maxAnimatedHeight={toolbarMoreMaxHeight + 24}
+          disabled={isFollowUpSelecting || isInnerInputSelecting}
+          testID="vsc-toolbar-more-motion"
+        >
+          <View
+            style={[styles.toolbarMoreMenu, { maxHeight: toolbarMoreMaxHeight }]}
+            testID="vsc-toolbar-more-menu"
+            accessibilityLabel="更多操作菜单"
+          >
+            <ScrollView
+              bounces={false}
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.toolbarMoreContent}
+            >
+            <View style={styles.toolbarMoreModeRow} testID="vsc-more-mode-group">
+              <Text style={styles.toolbarMoreModeLabel}>显示模式</Text>
+              <View
+                style={styles.segmented}
+                testID="vsc-markdown-toggle"
+                accessibilityLabel="消息显示模式"
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Markdown 预览模式"
+                  accessibilityState={{ selected: viewMode === "preview" }}
+                  testID="vsc-mode-preview"
+                  style={[styles.segBtn, viewMode === "preview" ? styles.segBtnActive : null]}
+                  onPress={() => {
+                    overlay.close("toolbarMore");
+                    setViewMode("preview");
+                  }}
+                >
+                  <Icon
+                    name="Eye"
+                    size={compact ? 14 : 15}
+                    color={viewMode === "preview" ? theme.colors.accentForeground : theme.colors.foreground}
+                  />
+                  <Text
+                    style={[styles.segText, viewMode === "preview" ? styles.segTextActive : null]}
+                    numberOfLines={1}
+                  >
+                    预览
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Markdown 源码模式"
+                  accessibilityState={{ selected: viewMode === "raw" }}
+                  testID="vsc-mode-raw"
+                  style={[styles.segBtn, viewMode === "raw" ? styles.segBtnActive : null]}
+                  onPress={() => {
+                    overlay.close("toolbarMore");
+                    setViewMode("raw");
+                  }}
+                >
+                  <Icon
+                    name="Code"
+                    size={compact ? 14 : 15}
+                    color={viewMode === "raw" ? theme.colors.accentForeground : theme.colors.foreground}
+                  />
+                  <Text
+                    style={[styles.segText, viewMode === "raw" ? styles.segTextActive : null]}
+                    numberOfLines={1}
+                  >
+                    源码
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {compact || headerCollapsed || (partitionedChats.stageChats.length > 0 && !showInlineStagesToggle) ? (
+              <View style={styles.toolbarMoreActionsRow}>
+                {partitionedChats.stageChats.length > 0 && (headerCollapsed || !showInlineStagesToggle) ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`查看子阶段记录 (${partitionedChats.stageChats.length})`}
+                    testID="vsc-more-stages"
+                    style={styles.toolbarMoreMenuItem}
+                    onPress={() => {
+                      if (compact) setPendingListExpanded(false);
+                      overlay.open("stagesDrawer");
+                    }}
+                  >
+                    <Icon name="GitBranch" size={15} color={theme.colors.foreground} />
+                    <Text style={styles.btnText}>阶段 ({partitionedChats.stageChats.length})</Text>
+                  </Pressable>
+                ) : null}
+
+                {headerCollapsed ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="回到顶部并展开头部"
+                    testID="vsc-more-scroll-top"
+                    style={styles.toolbarMoreMenuItem}
+                    onPress={handleExpandHeaderToTop}
+                  >
+                    <Icon name="ChevronUp" size={16} color={theme.colors.foreground} />
+                    <Text style={styles.btnText}>回到顶部</Text>
+                  </Pressable>
+                ) : null}
+
+                {compact ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="刷新对话详情"
+                      testID="vsc-detail-refresh"
+                      style={styles.toolbarMoreMenuItem}
+                      onPress={() => {
+                        overlay.close("toolbarMore");
+                        bumpNonce();
+                      }}
+                    >
+                      <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+                      <Text style={styles.btnText}>刷新对话</Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="滚动到最新回复"
+                      testID="vsc-detail-scroll-bottom"
+                      style={styles.toolbarMoreMenuItem}
+                      onPress={() => {
+                        overlay.close("toolbarMore");
+                        handleJumpToLatest();
+                      }}
+                    >
+                      <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
+                      <Text style={styles.btnText}>滚到最新底部</Text>
+                    </Pressable>
+                  </>
+                ) : null}
+              </View>
+            ) : null}
+            </ScrollView>
+          </View>
+        </AnimatedCollapsiblePanel>
 
         {isViewingStageChat ? (
           <View style={styles.stageBanner} testID="vsc-stage-banner">
@@ -4059,86 +9757,117 @@ export function ChatDetail({
           </View>
         ) : null}
 
-        {stagesDrawerOpen && partitionedChats.stageChats.length > 0 ? (
+        <AnimatedCollapsiblePanel
+          open={isStagesDrawerVisible}
+          estimatedHeight={180}
+          maxAnimatedHeight={stagesDrawerMaxHeight + 80}
+          disabled={isFollowUpSelecting || isInnerInputSelecting}
+          testID="vsc-stages-drawer-motion"
+        >
           <View style={styles.stageDrawer} testID="vsc-stages-drawer">
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Text style={styles.alertTitle}>内部子阶段记录（按轮次从新到旧）</Text>
               <Pressable
                 accessibilityRole="button"
-                style={{ minHeight: 36, paddingHorizontal: 8, justifyContent: "center" }}
-                onPress={() => setStagesDrawerOpen(false)}
+                accessibilityLabel="收起子阶段记录"
+                testID="vsc-stages-close"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  minWidth: MIN_TOUCH_TARGET,
+                  paddingHorizontal: 10,
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+                onPress={() => overlay.close("stagesDrawer")}
               >
                 <Text style={styles.metaText}>收起</Text>
               </Pressable>
             </View>
-            {isViewingStageChat ? (
-              <Pressable
-                accessibilityRole="button"
-                style={[styles.stageItem, styles.stageItemActive]}
-                onPress={handleReturnMainChat}
-              >
-                <Text style={styles.btnText}>主对话（最新回复）</Text>
-                <Text style={styles.metaText}>切换回主线</Text>
-              </Pressable>
-            ) : null}
-            {partitionedChats.stageChats.slice(0, 12).map(({ chat: sc, turnNumber }) => {
-              const active = sc.resource === detail?.chatUri;
-              return (
+            <ScrollView
+              nestedScrollEnabled
+              scrollEnabled
+              showsVerticalScrollIndicator
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: stagesDrawerMaxHeight }}
+              contentContainerStyle={{ gap: 8 }}
+            >
+              {isViewingStageChat ? (
                 <Pressable
-                  key={sc.resource}
                   accessibilityRole="button"
-                  testID={`vsc-stage-item-${sc.resource}`}
-                  style={[styles.stageItem, active ? styles.stageItemActive : null]}
-                  onPress={() => handleOpenStageChat(sc.resource)}
+                  style={[styles.stageItem, styles.stageItemActive]}
+                  onPress={handleReturnMainChat}
                 >
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={styles.btnText} numberOfLines={1}>
-                      {turnNumber ? `第 ${turnNumber} 轮 · ` : "历史轮次 · "}
-                      {sc.title}
-                    </Text>
-                    <Text style={styles.metaText}>
-                      只读阶段 · {statusDisplayLabel(sc.statusKey)}
-                      {sc.modifiedAt ? ` · ${formatClockHm(sc.modifiedAt)}` : ""}
-                    </Text>
-                  </View>
-                  <Icon name="ChevronRight" size={16} color={theme.colors.foregroundMuted} />
+                  <Text style={styles.btnText}>主对话（最新回复）</Text>
+                  <Text style={styles.metaText}>切换回主线</Text>
                 </Pressable>
-              );
-            })}
+              ) : null}
+              {partitionedChats.stageChats.slice(0, 12).map(({ chat: sc, turnNumber }) => {
+                const active = sc.resource === detail?.chatUri;
+                return (
+                  <Pressable
+                    key={sc.resource}
+                    accessibilityRole="button"
+                    testID={`vsc-stage-item-${sc.resource}`}
+                    style={[styles.stageItem, active ? styles.stageItemActive : null]}
+                    onPress={() => handleOpenStageChat(sc.resource)}
+                  >
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={styles.btnText} numberOfLines={1}>
+                        {turnNumber ? `第 ${turnNumber} 轮 · ` : "历史轮次 · "}
+                        {sc.title}
+                      </Text>
+                      <Text style={styles.metaText}>
+                        只读阶段 · {statusDisplayLabel(sc.statusKey)}
+                        {sc.modifiedAt ? ` · ${formatClockHm(sc.modifiedAt)}` : ""}
+                      </Text>
+                    </View>
+                    <Icon name="ChevronRight" size={16} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           </View>
-        ) : null}
+        </AnimatedCollapsiblePanel>
 
         <KeyboardAvoidingView
           style={styles.kav}
           behavior={Platform.OS === "ios" ? "padding" : undefined}
           keyboardVerticalOffset={keyboardVerticalOffset}
         >
+        <View style={styles.kavInner} onLayout={handleKavLayout} testID="vsc-kav-inner">
         {!detail && !streamState.receivedOnce && subscription.status === "connecting" ? (
-          <View style={styles.centerState} testID="vsc-detail-loading">
-            <Icon name="RefreshCw" size={26} color={theme.colors.foregroundMuted} />
-            <Text style={styles.centerTitle}>正在加载对话内容…</Text>
-            <Text style={styles.centerBody}>正在连接 VS Code Agent Host 获取对话快照。</Text>
+          <View style={styles.bodyWrap}>
+            <View style={styles.centerState} testID="vsc-detail-loading">
+              <Icon name="RefreshCw" size={26} color={theme.colors.foregroundMuted} />
+              <Text style={styles.centerTitle}>正在加载对话内容…</Text>
+              <Text style={styles.centerBody}>正在连接 VS Code Agent Host 获取对话快照。</Text>
+            </View>
           </View>
         ) : !detail && (streamState.disconnectedReason || subError) ? (
-          <View style={styles.centerState} testID="vsc-detail-error">
-            <Icon name="WifiOff" size={28} color={theme.colors.statusWarning} />
-            <Text style={styles.centerTitle}>
-              {streamState.reconnecting ? "连接已断开 · 正在自动重连…" : "无法读取该对话"}
-            </Text>
-            <Text style={styles.centerBody}>
-              {streamState.disconnectedReason || subError}
-              {streamState.reconnecting && streamState.retryAttempt && streamState.retryMaxAttempts
-                ? `\n正在退避重连（第 ${streamState.retryAttempt}/${streamState.retryMaxAttempts} 次），也可手动立即重试。`
-                : ""}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              style={styles.btn}
-              onPress={() => setNonce((n) => n + 1)}
-            >
-              <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
-              <Text style={styles.btnText}>{streamState.reconnecting ? "立即重连" : "重试"}</Text>
-            </Pressable>
+          <View style={styles.bodyWrap}>
+            <View style={styles.centerState} testID="vsc-detail-error">
+              <Icon name="WifiOff" size={28} color={theme.colors.statusWarning} />
+              <Text style={styles.centerTitle}>
+                {streamState.reconnecting ? "连接已断开 · 正在自动重连…" : "无法读取该对话"}
+              </Text>
+              <Text style={styles.centerBody}>
+                {streamState.disconnectedReason || subError}
+                {streamState.reconnecting && streamState.retryAttempt && streamState.retryMaxAttempts
+                  ? `\n正在退避重连（第 ${streamState.retryAttempt}/${streamState.retryMaxAttempts} 次），也可手动立即重试。`
+                  : ""}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.btn}
+                onPress={() => {
+                  dismissFloatingOverlays();
+                  bumpNonce();
+                }}
+              >
+                <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+                <Text style={styles.btnText}>{streamState.reconnecting ? "立即重连" : "重试"}</Text>
+              </Pressable>
+            </View>
           </View>
         ) : (
           <>
@@ -4150,13 +9879,16 @@ export function ChatDetail({
               contentContainerStyle={styles.scrollContent}
               scrollEnabled={!isInnerInputSelecting}
               keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
+              keyboardDismissMode={answerInputFocused ? "none" : "on-drag"}
+              maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
               scrollEventThrottle={16}
+              onLayout={handleScrollLayout}
               onScroll={handleScroll}
+              onScrollToTop={handleScrollToTop}
               onScrollBeginDrag={handleScrollBeginDrag}
               onScrollEndDrag={handleScrollEndDrag}
-              onMomentumScrollBegin={handleScrollBeginDrag}
-              onMomentumScrollEnd={handleScrollEndDrag}
+              onMomentumScrollBegin={handleMomentumScrollBegin}
+              onMomentumScrollEnd={handleMomentumScrollEnd}
               onContentSizeChange={handleContentSizeChange}
             >
               {streamState.fallback || streamState.versionWarning ? (
@@ -4173,7 +9905,7 @@ export function ChatDetail({
               ) : null}
 
               {streamState.disconnectedReason || subError ? (
-                <View style={styles.alertCard} testID="vsc-detail-disconnected-banner">
+                <View style={styles.alertCard} testID="vsc-detail-disconnected-banner" accessibilityRole="alert">
                   <Text style={styles.alertTitle}>
                     {streamState.reconnecting ? "实时订阅已断开 · 正在自动重连" : "实时订阅已断开"}
                   </Text>
@@ -4188,7 +9920,7 @@ export function ChatDetail({
                   <Pressable
                     accessibilityRole="button"
                     style={[styles.btn, { alignSelf: "flex-start" }]}
-                    onPress={() => setNonce((n) => n + 1)}
+                    onPress={() => bumpNonce()}
                   >
                     <Icon name="RefreshCw" size={15} color={theme.colors.foreground} />
                     <Text style={styles.btnText}>{streamState.reconnecting ? "立即重连" : "重新连接"}</Text>
@@ -4213,20 +9945,64 @@ export function ChatDetail({
                 </Pressable>
               ) : null}
 
-              {detail && (detail.turnOffset > 0 || (detail.turns.length >= maxTurns && maxTurns < 50)) ? (
-                <Pressable
-                  accessibilityRole="button"
-                  testID="vsc-load-older"
-                  style={[styles.btn, { alignSelf: "center" }]}
-                  onPress={handleLoadOlder}
-                >
-                  <Text style={styles.btnText}>
-                    {detail.totalTurns > detail.turns.length
-                      ? `加载更早的轮次（当前第 ${detail.turnOffset + 1}–${detail.turnOffset + detail.turns.length} 轮 / 共 ${detail.totalTurns} 轮）`
-                      : `加载更早的轮次（当前显示最近 ${maxTurns} 轮）`}
-                  </Text>
-                </Pressable>
-              ) : null}
+              {detail
+                ? (() => {
+                    const hasUnloadedOlderTurns =
+                      detail.turnOffset > 0 ||
+                      detail.totalTurns > detail.turns.length ||
+                      (detail.totalTurns === 0 &&
+                        detail.turns.length >= maxTurns &&
+                        maxTurns < MAX_LOADABLE_TURNS);
+                    if (!hasUnloadedOlderTurns) return null;
+                    const reachedLoadOlderCap =
+                      maxTurns >= MAX_LOADABLE_TURNS &&
+                      detail.turns.length >= MAX_LOADABLE_TURNS &&
+                      !loadingOlderTurns &&
+                      !loadOlderFailed;
+                    if (reachedLoadOlderCap) {
+                      return (
+                        <View
+                          testID="vsc-load-older-cap-notice"
+                          style={[
+                            styles.refusalNote,
+                            { alignSelf: "center", justifyContent: "center" },
+                          ]}
+                        >
+                          <Icon name="Info" size={15} color={theme.colors.foregroundMuted} />
+                          <Text style={styles.metaText}>
+                            {detail.totalTurns > detail.turns.length
+                              ? `已达加载上限（最近 ${detail.turns.length} 轮 / 共 ${detail.totalTurns} 轮，更早轮次请在 VS Code 查看）`
+                              : `已达加载上限（最近 ${MAX_LOADABLE_TURNS} 轮，更早轮次请在 VS Code 查看）`}
+                          </Text>
+                        </View>
+                      );
+                    }
+                    return (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ busy: loadingOlderTurns, disabled: loadingOlderTurns }}
+                        disabled={loadingOlderTurns}
+                        testID="vsc-load-older"
+                        style={[
+                          styles.btn,
+                          { alignSelf: "center" },
+                          loadingOlderTurns ? styles.btnDisabled : null,
+                        ]}
+                        onPress={handleLoadOlder}
+                      >
+                        <Text style={styles.btnText}>
+                          {loadingOlderTurns
+                            ? "正在加载更早的轮次…"
+                            : loadOlderFailed
+                              ? "加载更早轮次失败或超时，点击重试"
+                              : detail.totalTurns > detail.turns.length
+                                ? `加载更早的轮次（当前第 ${detail.turnOffset + 1}–${detail.turnOffset + detail.turns.length} 轮 / 共 ${detail.totalTurns} 轮）`
+                                : `加载更早的轮次（当前显示最近 ${maxTurns} 轮）`}
+                        </Text>
+                      </Pressable>
+                    );
+                  })()
+                : null}
 
               {detail && detail.turns.length > 0 ? (
                 detail.turns.map((turn, idx) => (
@@ -4264,9 +10040,7 @@ export function ChatDetail({
                   agyRun={agyRun}
                   progress={agyProgress}
                   isFetching={agyProgressQuery.isFetching}
-                  onRefresh={() => {
-                    void agyProgressQuery.refetch();
-                  }}
+                  onRefresh={handleAgyRefresh}
                 />
               ) : null}
 
@@ -4280,13 +10054,11 @@ export function ChatDetail({
                 </View>
               ) : null}
 
-              {health &&
-              (health.state === "stalled" ||
-                health.state === "stalled_client_tool" ||
-                health.state === "interrupted") ? (
+              {isHealthAlert && health ? (
                 <View
                   style={health.state === "interrupted" ? styles.alertDangerCard : styles.alertCard}
                   testID="vsc-health-alert"
+                  accessibilityRole="alert"
                 >
                   <View style={styles.alertHeader}>
                     <Icon
@@ -4301,32 +10073,47 @@ export function ChatDetail({
                     <Text style={styles.alertTitle}>{health.label}</Text>
                   </View>
                   {health.detail ? <Text style={styles.alertText}>{health.detail}</Text> : null}
-                  {!streamState.fallback ? (
+                  {!streamState.fallback || (health.state === "interrupted" && currentFailureKey) ? (
                     <View style={styles.confirmRow}>
-                      {health.state === "stalled_client_tool" && health.stuckClientId ? (
+                      {!streamState.fallback &&
+                      health.state === "stalled_client_tool" &&
+                      health.stuckClientId ? (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-health-release-client"
                           disabled={releaseClientMutation.isPending}
                           style={[styles.btn, styles.btnWarn, releaseClientMutation.isPending ? styles.btnDisabled : null]}
-                          onPress={() => releaseClientMutation.mutate(health.stuckClientId!)}
+                          onPress={() => {
+                            if (requestGuard.isLocked("releaseClient") || releaseClientMutation.isPending) return;
+                            dismissFloatingOverlays();
+                            const token = requestGuard.begin(
+                              "releaseClient",
+                              { clientId: health.stuckClientId! },
+                              { lock: true },
+                            );
+                            releaseClientMutation.mutate({
+                              token,
+                              targetSessionUri: sessionUri,
+                              clientId: health.stuckClientId!,
+                            });
+                          }}
                         >
                           <Text style={styles.btnText}>
                             {releaseClientMutation.isPending ? "解绑中…" : "解绑无响应客户端"}
                           </Text>
                         </Pressable>
                       ) : null}
-                      {isTurnRunning ? (
+                      {!streamState.fallback && isTurnRunning ? (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-health-stop"
                           style={[styles.btn, styles.btnDanger]}
-                          onPress={() => setConfirmingStop(true)}
+                          onPress={() => overlay.open("confirmStop")}
                         >
                           <Text style={styles.btnDangerText}>停止当前轮</Text>
                         </Pressable>
                       ) : null}
-                      {health.canRetry && health.retryPrompt ? (
+                      {!streamState.fallback && health.canRetry && health.retryPrompt ? (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-health-retry"
@@ -4337,7 +10124,49 @@ export function ChatDetail({
                           <Text style={styles.btnPrimaryText}>重试上一条</Text>
                         </Pressable>
                       ) : null}
+                      {health.state === "interrupted" && currentFailureKey ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="已知晓此历史错误并消除红标"
+                          testID="vsc-health-acknowledge"
+                          disabled={ackSaving}
+                          style={[styles.btn, ackSaving ? styles.btnDisabled : null]}
+                          onPress={() => handleToggleFailureAck(true)}
+                        >
+                          <Icon name="Check" size={14} color={theme.colors.foreground} />
+                          <Text style={styles.btnText}>已知晓</Text>
+                        </Pressable>
+                      ) : null}
                     </View>
+                  ) : null}
+                </View>
+              ) : health?.state === "interrupted" && isFailureAcknowledged ? (
+                <View
+                  testID="vsc-health-acknowledged-note"
+                  style={[
+                    styles.refusalNote,
+                    { justifyContent: "space-between", flexWrap: "wrap", gap: 8 },
+                  ]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                    <Icon name="Check" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={styles.metaText}>已确认该历史异常（记录保留，新错误仍会提醒）</Text>
+                  </View>
+                  {currentFailureKey ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="恢复该历史错误的红标提醒"
+                      testID="vsc-health-unacknowledge"
+                      disabled={ackSaving}
+                      style={[
+                        styles.btn,
+                        { minHeight: 34, paddingHorizontal: 10 },
+                        ackSaving ? styles.btnDisabled : null,
+                      ]}
+                      onPress={() => handleToggleFailureAck(false)}
+                    >
+                      <Text style={styles.btnText}>恢复红标</Text>
+                    </Pressable>
                   ) : null}
                 </View>
               ) : null}
@@ -4351,14 +10180,15 @@ export function ChatDetail({
                   items={detail.inputNeeded}
                   fallback={streamState.fallback}
                   savedInputDrafts={inputDrafts}
+                  isAnswerInputFocused={answerInputFocused}
+                  confirmingCancelItemId={confirmingCancelInputItemId}
+                  onConfirmingCancelChange={handleConfirmingCancelInputChange}
+                  onDismissFloatingOverlays={dismissFloatingOverlays}
                   onInputDraftChange={handleInputDraftChange}
                   onInputSelectionActiveChange={handleInnerInputSelectionActiveChange}
-                  onResolved={() => {
-                    nearBottomRef.current = true;
-                    setIsNearBottom(true);
-                    pendingScrollModeRef.current = "follow";
-                    onListRefreshNeeded?.();
-                  }}
+                  onInputFocus={handleAnswerInputFocus}
+                  onInputBlur={handleAnswerInputBlur}
+                  onResolved={handleInputResolved}
                 />
               ) : null}
             </ScrollView>
@@ -4388,29 +10218,47 @@ export function ChatDetail({
                 <Text style={styles.btnPrimaryText}>有新输出 · 回到底部</Text>
               </Pressable>
             ) : null}
+          </View>
+
+          <Pressable
+            accessible={false}
+            disabled={!hasActiveTransientOverlay}
+            onPress={dismissFloatingOverlays}
+            style={styles.dockedBannersWrap}
+            testID="vsc-docked-banners"
+          >
             {(() => {
               if (!detail || isViewingStageChat) return null;
               const secondaryBannerItemCount =
-                pendingMessages.length +
+                pendingDisplayItems.length +
                 removedPendingRecords.length +
                 (!activePreservedEditId ? preservedEdits.length : 0) +
                 conflictSnapshots.length;
+              const extraDraftBannerCount = secondaryBannerItemCount - pendingDisplayItems.length;
+              const pendingQueueSummary = formatPendingQueueSummary(pendingQueue, {
+                expanded: pendingListExpanded,
+                extraDraftBannerCount,
+              });
               const collapseSecondaryBannersForKeyboard =
                 compact &&
                 isKeyboardActive &&
                 !confirmingRemovePending &&
                 secondaryBannerItemCount > 0;
               if (collapseSecondaryBannersForKeyboard) {
+                const summaryLabel =
+                  pendingQueueSummary?.compactKeyboardLabel ??
+                  `待发队列 / 恢复草稿共 ${secondaryBannerItemCount} 项（收起键盘查看）`;
                 return (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={summaryLabel}
                     testID="vsc-compact-banners-summary"
-                    style={styles.pendingBar}
+                    style={[styles.pendingBar, { minHeight: MIN_TOUCH_TARGET, justifyContent: "center" }]}
                     onPress={handleDismissKeyboard}
                   >
                     <View style={styles.pendingTop}>
-                      <Text style={styles.metaText} numberOfLines={1}>
-                        待发队列 / 恢复草稿共 {secondaryBannerItemCount} 项（收起键盘查看）
+                      <Text style={[styles.metaText, { flex: 1 }]} numberOfLines={1}>
+                        {summaryLabel}
                       </Text>
                       <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
                     </View>
@@ -4420,94 +10268,293 @@ export function ChatDetail({
               const visibleRemovedRecords = removedPendingExpanded
                 ? removedPendingRecords
                 : removedPendingRecords.slice(0, 1);
+              const previewPendingItem =
+                pendingDisplayItems.find((pm) => pm.displayState !== "removing") ??
+                pendingDisplayItems[0] ??
+                null;
+              const firstPendingPreview = previewPendingItem
+                ? previewPendingItem.text.replace(/\s+/g, " ").trim()
+                : "";
+              const hasSteeringPending = pendingQueueSummary?.hasSteeringPending ?? false;
               return (
                 <>
-            {pendingMessages.length > 0 ? (
+            {pendingQueueSummary ? (
               <View style={styles.pendingBar} testID="vsc-pending-messages">
-                {pendingMessages.map((pm, idx) => (
-                  <View key={pm.id} style={styles.pendingRow} testID={`vsc-pending-item-${pm.id}`}>
-                    <View style={styles.pendingTop}>
-                      <View
-                        style={[
-                          styles.pendingBadge,
-                          {
-                            borderColor: pm.kind === "steering" ? theme.colors.statusWarning : theme.colors.accent,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            fontWeight: "700",
-                            color: pm.kind === "steering" ? theme.colors.statusWarning : theme.colors.accent,
-                          }}
-                        >
-                          {pm.kind === "steering" ? "插队中 (Steer)" : `排队 #${idx + 1}`}
-                        </Text>
-                      </View>
-                    </View>
-                    <Text style={styles.alertText} numberOfLines={2}>
-                      {pm.text}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={pendingQueueSummary.accessibilityLabel}
+                  accessibilityState={{ expanded: pendingListExpanded }}
+                  testID="vsc-pending-summary-bar"
+                  style={styles.pendingSummaryBar}
+                  onPress={() => {
+                    const next = !pendingListExpanded;
+                    if (next) {
+                      dismissFloatingOverlays();
+                    }
+                    setPendingListExpanded(next);
+                  }}
+                >
+                  <View
+                    style={[
+                      styles.pendingBadge,
+                      {
+                        borderColor: hasSteeringPending ? theme.colors.statusWarning : theme.colors.accent,
+                        flexShrink: 0,
+                      },
+                    ]}
+                  >
+                    <Text
+                      testID="vsc-pending-count-badge"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "700",
+                        color: hasSteeringPending ? theme.colors.statusWarning : theme.colors.accent,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {pendingQueueSummary.countBadgeParts}
                     </Text>
-                    <View style={styles.pendingActionsRow} testID={`vsc-pending-actions-${pm.id}`}>
-                      {pm.kind === "queued" ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          testID={`vsc-pending-edit-${pm.id}`}
-                          style={styles.pendingEditBtn}
-                          onPress={() => {
-                            // Flush any debounced ordinary draft save BEFORE loading queued text
-                            // and snapshot the pre-edit ordinary draft so auto-saving edits during
-                            // pending-edit mode never clobbers a distinct pre-existing draft.
-                            flushPendingChatDraft();
-                            const latest = getMemoryChatDraft(sessionUri);
-                            preEditNormalDraftRef.current = {
-                              prompt: latest?.prompt ?? (activePreservedEditId ? "" : followUpPrompt),
-                              model: latest?.model ?? followUpModel,
-                              thinking: latest?.thinking ?? followUpThinking,
-                              sourcePending: latest?.sourcePending ?? sourcePending,
-                              preservedEdits: [...(latest?.preservedEdits ?? preservedEdits)],
-                            };
-                            userTouchedFollowUpRef.current = true;
-                            userTouchedThinkingRef.current = false;
-                            setConfirmingRemovePending(null);
-                            setActivePreservedEditId(null);
-                            setConvertedEditNotice(null);
-                            setDuplicateExecutionWarning(null);
-                            setEditingPending(pm);
-                            setFollowUpPrompt(pm.text);
-                            setFollowUpModel(pm.model ?? null);
-                            setFollowUpThinking(pm.thinking ?? null);
-                            setFollowUpResetRev((n) => n + 1);
-                            setComposerOpen(true);
-                            setConfirmingSendMode(null);
-                            setSendError(null);
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
-                            编辑
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                      <Pressable
-                        accessibilityRole="button"
-                        testID={`vsc-pending-remove-${pm.id}`}
-                        disabled={removePendingMutation.isPending}
-                        style={styles.pendingRemoveBtn}
-                        onPress={() => {
-                          setConfirmingStop(false);
-                          setConfirmingSendMode(null);
-                          setRemoveRequestId(createClientRequestId("rmq"));
-                          setConfirmingRemovePending(pm);
-                        }}
-                      >
-                        <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
-                          {pm.kind === "steering" ? "撤回" : "移除"}
-                        </Text>
-                      </Pressable>
-                    </View>
                   </View>
-                ))}
+                  {pendingQueueSummary.addingBadgeText ? (
+                    <Text
+                      testID="vsc-pending-syncing-badge"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.statusWarning,
+                        flexShrink: 0,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {pendingQueueSummary.addingBadgeText}
+                    </Text>
+                  ) : null}
+                  {pendingQueueSummary.removingBadgeText ? (
+                    <Text
+                      testID="vsc-pending-removing-badge"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.statusWarning,
+                        flexShrink: 0,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {pendingQueueSummary.removingBadgeText}
+                    </Text>
+                  ) : null}
+                  {editingPending && !streamState.fallback && !pendingListExpanded ? (
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.accent,
+                        flexShrink: 0,
+                      }}
+                      numberOfLines={1}
+                    >
+                      编辑中
+                    </Text>
+                  ) : null}
+                  <Text
+                    style={styles.pendingSummaryPreview}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    testID="vsc-pending-summary-preview"
+                  >
+                    {firstPendingPreview || "（空内容）"}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 3,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text
+                      testID="vsc-pending-toggle-label"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: theme.colors.accent,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {pendingListExpanded ? "收起" : "展开"}
+                    </Text>
+                    <Icon
+                      name={pendingListExpanded ? "ChevronUp" : "ChevronDown"}
+                      size={16}
+                      color={theme.colors.accent}
+                    />
+                  </View>
+                </Pressable>
+
+                <AnimatedCollapsiblePanel
+                  open={
+                    pendingListExpanded &&
+                    !(compact && isKeyboardActive) &&
+                    !(compact && confirmingRemovePending)
+                  }
+                  estimatedHeight={pendingListHeight}
+                  maxAnimatedHeight={pendingListMaxHeight + 16}
+                  slideOffsetPx={4}
+                  disabled={isFollowUpSelecting || isInnerInputSelecting}
+                  testID="vsc-pending-list-motion"
+                >
+                  <ScrollView
+                    testID="vsc-pending-list-scroll"
+                    nestedScrollEnabled
+                    scrollEnabled
+                    showsVerticalScrollIndicator
+                    bounces
+                    directionalLockEnabled
+                    keyboardShouldPersistTaps="handled"
+                    style={[
+                      styles.pendingListScroll,
+                      { height: pendingListHeight, maxHeight: pendingListMaxHeight },
+                    ]}
+                    contentContainerStyle={styles.pendingListScrollContent}
+                  >
+                    {pendingDisplayItems.map((pm, idx) => {
+                      const isOptimisticReplacing = pm.displayState === "replacing";
+                      const isOptimisticAdd = pm.displayState === "adding" || isOptimisticReplacing;
+                      const isOptimisticRemoving = pm.displayState === "removing";
+                      return (
+                      <View
+                        key={pm.id}
+                        style={[
+                          styles.pendingRow,
+                          isOptimisticAdd || isOptimisticRemoving ? { opacity: 0.78 } : null,
+                        ]}
+                        testID={`vsc-pending-item-${pm.id}`}
+                      >
+                        <View style={styles.pendingTop}>
+                          <View
+                            style={[
+                              styles.pendingBadge,
+                              {
+                                borderColor: pm.kind === "steering" ? theme.colors.statusWarning : theme.colors.accent,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "700",
+                                color: pm.kind === "steering" ? theme.colors.statusWarning : theme.colors.accent,
+                              }}
+                              numberOfLines={1}
+                            >
+                              {pm.kind === "steering" ? "插队中 (Steer)" : `排队 #${idx + 1}`}
+                            </Text>
+                          </View>
+                          {isOptimisticReplacing ? (
+                            <Text
+                              testID={`vsc-pending-optimistic-tag-${pm.id}`}
+                              style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}
+                              numberOfLines={1}
+                            >
+                              {pm.slowSync ? "替换同步较慢" : "替换同步中"}
+                            </Text>
+                          ) : isOptimisticAdd ? (
+                            <Text
+                              testID={`vsc-pending-optimistic-tag-${pm.id}`}
+                              style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}
+                              numberOfLines={1}
+                            >
+                              {pm.slowSync ? "同步较慢" : "同步中"}
+                            </Text>
+                          ) : isOptimisticRemoving ? (
+                            <Text
+                              testID={`vsc-pending-optimistic-tag-${pm.id}`}
+                              style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}
+                              numberOfLines={1}
+                            >
+                              {pm.slowSync ? "移除较慢" : "移除中…"}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <Text style={styles.alertText} numberOfLines={2} ellipsizeMode="tail">
+                          {pm.text}
+                        </Text>
+                        {!isOptimisticAdd ? (
+                        <View style={styles.pendingActionsRow} testID={`vsc-pending-actions-${pm.id}`}>
+                          {pm.kind === "queued" ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`编辑排队消息 #${idx + 1}`}
+                              testID={`vsc-pending-edit-${pm.id}`}
+                              disabled={isOptimisticRemoving}
+                              style={[
+                                styles.pendingEditBtn,
+                                isOptimisticRemoving ? styles.btnDisabled : null,
+                              ]}
+                              onPress={() => {
+                                // Flush any debounced ordinary draft save BEFORE loading queued text
+                                // and snapshot the pre-edit ordinary draft so auto-saving edits during
+                                // pending-edit mode never clobbers a distinct pre-existing draft.
+                                flushPendingChatDraft();
+                                const latest = getMemoryChatDraft(sessionUri);
+                                preEditNormalDraftRef.current = {
+                                  prompt: latest?.prompt ?? (activePreservedEditId ? "" : followUpPrompt),
+                                  promptEpoch: getChatPromptDraftEpoch(sessionUri),
+                                  model: latest?.model ?? followUpModel,
+                                  thinking: latest?.thinking ?? followUpThinking,
+                                  sourcePending: latest?.sourcePending ?? sourcePending,
+                                  preservedEdits: [...(latest?.preservedEdits ?? preservedEdits)],
+                                };
+                                userTouchedFollowUpRef.current = true;
+                                userTouchedThinkingRef.current = false;
+                                overlay.dismissAll();
+                                activePreservedEditIdRef.current = null;
+                                editingPendingRef.current = pm;
+                                followUpPromptRef.current = pm.text;
+                                setActivePreservedEditId(null);
+                                setConvertedEditNotice(null);
+                                setDuplicateExecutionWarning(null);
+                                setEditingPending(pm);
+                                setFollowUpPrompt(pm.text);
+                                setFollowUpModel(pm.model ?? null);
+                                setFollowUpThinking(pm.thinking ?? null);
+                                setFollowUpResetRev((n) => n + 1);
+                                setComposerOpen(true);
+                                setSendError(null);
+                              }}
+                            >
+                              <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                                编辑
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              pm.kind === "steering" ? `撤回插队消息 #${idx + 1}` : `移除排队消息 #${idx + 1}`
+                            }
+                            testID={`vsc-pending-remove-${pm.id}`}
+                            disabled={removePendingMutation.isPending || isOptimisticRemoving}
+                            style={[
+                              styles.pendingRemoveBtn,
+                              removePendingMutation.isPending || isOptimisticRemoving ? styles.btnDisabled : null,
+                            ]}
+                            onPress={() => {
+                              setRemoveRequestId(createClientRequestId("rmq"));
+                              overlay.open("confirmRemovePending", pm);
+                            }}
+                          >
+                            <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
+                              {pm.kind === "steering" ? "撤回" : "移除"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                        ) : null}
+                      </View>
+                      );
+                    })}
+                  </ScrollView>
+                </AnimatedCollapsiblePanel>
                 {confirmingRemovePending ? (
                   <View style={styles.pendingRemoveConfirmCard} testID="vsc-pending-remove-confirm">
                     <Text style={styles.pendingRemoveConfirmTitle}>
@@ -4545,8 +10592,8 @@ export function ChatDetail({
                         accessibilityRole="button"
                         testID="vsc-pending-remove-confirm-no"
                         disabled={removePendingMutation.isPending}
-                        style={styles.btn}
-                        onPress={() => setConfirmingRemovePending(null)}
+                        style={[styles.btn, removePendingMutation.isPending ? styles.btnDisabled : null]}
+                        onPress={() => overlay.close("confirmRemovePending")}
                       >
                         <Text style={styles.btnText}>取消</Text>
                       </Pressable>
@@ -4600,7 +10647,10 @@ export function ChatDetail({
                     accessibilityRole="button"
                     testID="vsc-removed-pending-expand-toggle"
                     style={styles.btn}
-                    onPress={() => setRemovedPendingExpanded((v) => !v)}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      setRemovedPendingExpanded((v) => !v);
+                    }}
                   >
                     <Text style={styles.btnText}>
                       {removedPendingExpanded
@@ -4626,10 +10676,14 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID={`vsc-load-preserved-${pe.id}`}
-                          style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
+                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
                           onPress={() => {
                             flushPendingChatDraft();
                             userTouchedFollowUpRef.current = true;
+                            overlay.dismissAll();
+                            editingPendingRef.current = null;
+                            activePreservedEditIdRef.current = pe.id;
+                            followUpPromptRef.current = pe.text;
                             setEditingPending(null);
                             setActivePreservedEditId(pe.id);
                             setFollowUpPrompt(pe.text);
@@ -4637,7 +10691,6 @@ export function ChatDetail({
                             setFollowUpThinking(pe.thinking ?? null);
                             setFollowUpResetRev((n) => n + 1);
                             setComposerOpen(true);
-                            setConfirmingSendMode(null);
                             setSendError(null);
                             setConvertedEditNotice({
                               kind: latestPendingIdsRef.current.has(pe.id) ? "still_queued" : "consumed",
@@ -4654,8 +10707,11 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID={`vsc-copy-preserved-${pe.id}`}
-                          style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
-                          onPress={() => void handleCopy(pe.text, "恢复草稿")}
+                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
+                          onPress={() => {
+                            dismissFloatingOverlays();
+                            void handleCopy(pe.text, "恢复草稿");
+                          }}
                         >
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                             复制
@@ -4664,8 +10720,10 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID={`vsc-remove-preserved-${pe.id}`}
-                          style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
+                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
                           onPress={() => {
+                            dismissFloatingOverlays();
+                            bumpChatPreservedEditEpoch(sessionUri, pe.id);
                             const next = preservedEdits.filter((item) => item.id !== pe.id);
                             setPreservedEdits(next);
                             const latest = getMemoryChatDraft(sessionUri);
@@ -4717,7 +10775,7 @@ export function ChatDetail({
                           <Pressable
                             accessibilityRole="button"
                             testID={`vsc-restore-chat-snap-${snap.id}`}
-                            style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
+                            style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
                             onPress={() => handleRestoreChatConflictSnapshot(snap)}
                           >
                             <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
@@ -4727,7 +10785,7 @@ export function ChatDetail({
                           <Pressable
                             accessibilityRole="button"
                             testID={`vsc-discard-chat-snap-${snap.id}`}
-                            style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
+                            style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
                             onPress={() => handleDiscardChatConflictSnapshot(snap.id)}
                           >
                             <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
@@ -4747,12 +10805,22 @@ export function ChatDetail({
                 </>
               );
             })()}
-          </View>
+          </Pressable>
 
         {detail ? (
-          <View style={styles.footerBar} testID="vsc-followup-bar">
+          <Pressable
+            accessible={false}
+            disabled={!hasActiveTransientOverlay}
+            onPress={dismissFloatingOverlays}
+            style={styles.footerBar}
+            testID="vsc-followup-bar"
+          >
             {duplicateExecutionWarning ? (
-              <View style={styles.alertCard} testID="vsc-pending-already-executed-notice">
+              <View
+                style={styles.alertCard}
+                testID="vsc-pending-already-executed-notice"
+                accessibilityRole="alert"
+              >
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <View style={[styles.alertHeader, { flex: 1 }]}>
                     <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
@@ -4761,8 +10829,11 @@ export function ChatDetail({
                   <Pressable
                     accessibilityRole="button"
                     testID="vsc-dismiss-duplicate-warning"
-                    style={{ minHeight: 32, paddingHorizontal: 8, justifyContent: "center" }}
-                    onPress={() => setDuplicateExecutionWarning(null)}
+                    style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      setDuplicateExecutionWarning(null);
+                    }}
                   >
                     <Text style={styles.metaText}>知道了</Text>
                   </Pressable>
@@ -4785,9 +10856,15 @@ export function ChatDetail({
                     disabled={stopMutation.isPending}
                     style={[styles.btn, styles.btnDangerFill, stopMutation.isPending ? styles.btnDisabled : null]}
                     onPress={() => {
-                      if (stopLockRef.current || stopMutation.isPending) return;
-                      stopLockRef.current = true;
-                      stopMutation.mutate();
+                      if (requestGuard.isLocked("stop") || stopMutation.isPending) return;
+                      const reqId = createClientRequestId("stop");
+                      const token = requestGuard.begin("stop", undefined, { lock: true });
+                      stopMutation.mutate({
+                        token,
+                        requestId: reqId,
+                        targetSessionUri: sessionUri,
+                        targetChatUri: streamState.detail?.chatUri ?? selectedChatUri,
+                      });
                     }}
                   >
                     <Text style={styles.btnPrimaryText}>
@@ -4799,7 +10876,7 @@ export function ChatDetail({
                     testID="vsc-stop-confirm-no"
                     disabled={stopMutation.isPending}
                     style={styles.btn}
-                    onPress={() => setConfirmingStop(false)}
+                    onPress={() => overlay.close("confirmStop")}
                   >
                     <Text style={styles.btnText}>取消</Text>
                   </Pressable>
@@ -4824,13 +10901,26 @@ export function ChatDetail({
             ) : !composerOpen ? (
               <View style={{ gap: 8 }}>
                 {chatDraftQuery.isError ? (
-                  <View style={styles.alertInfoCard} testID="vsc-draft-load-error">
+                  <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
                       本地草稿存储读取失败（已有文件未被覆盖）：
                       {chatDraftQuery.error instanceof Error
                         ? chatDraftQuery.error.message
                         : String(chatDraftQuery.error || "未知错误")}
                     </Text>
+                    <View style={styles.confirmRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        testID="vsc-draft-load-retry"
+                        style={styles.btn}
+                        onPress={() => {
+                          dismissFloatingOverlays();
+                          void chatDraftQuery.refetch();
+                        }}
+                      >
+                        <Text style={styles.btnText}>重试读取草稿</Text>
+                      </Pressable>
+                    </View>
                   </View>
                 ) : null}
                 {draftSaveWarning ? (
@@ -4877,7 +10967,7 @@ export function ChatDetail({
                             accessibilityRole="button"
                             testID="vsc-draft-overwrite-cancel"
                             style={styles.btn}
-                            onPress={() => setConfirmingDraftOverwrite(false)}
+                            onPress={() => overlay.close("confirmDraftOverwrite")}
                           >
                             <Text style={styles.btnText}>取消</Text>
                           </Pressable>
@@ -4899,7 +10989,7 @@ export function ChatDetail({
                           accessibilityRole="button"
                           testID="vsc-draft-overwrite-ask"
                           style={[styles.btn, styles.btnDanger]}
-                          onPress={() => setConfirmingDraftOverwrite(true)}
+                          onPress={() => overlay.open("confirmDraftOverwrite")}
                         >
                           <Text style={styles.btnDangerText}>覆盖服务端草稿…</Text>
                         </Pressable>
@@ -4907,28 +10997,69 @@ export function ChatDetail({
                     )}
                   </View>
                 ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={isTurnRunning ? "打开插队或排队输入框" : "打开追问输入框"}
-                  testID="vsc-open-followup"
-                  style={[styles.btn, styles.btnPrimary]}
-                  onPress={() => {
-                    setComposerOpen(true);
-                    setConfirmingSendMode(null);
-                    setSendError(null);
-                  }}
-                >
-                  <Icon name="Send" size={16} color={theme.colors.accentForeground} />
-                  <Text style={styles.btnPrimaryText}>
-                    {followUpPrompt.trim()
-                      ? isTurnRunning
-                        ? "继续编辑草稿（可插队 / 排队）"
-                        : "继续编辑追问草稿"
-                      : isTurnRunning
-                        ? "输入新消息（插队 Steer / 排队 Queue）"
-                        : "继续追问"}
-                  </Text>
-                </Pressable>
+                {uncertainSendBannerNode}
+                {isKeyboardActive ? (
+                  <View
+                    style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                    testID="vsc-footer-keyboard-row"
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={isTurnRunning ? "打开插队或排队输入框" : "打开追问输入框"}
+                      testID="vsc-open-followup"
+                      style={[styles.btn, styles.btnPrimary, { flex: 1 }]}
+                      onPress={() => {
+                        dismissFloatingOverlays();
+                        overlay.close("confirmSend");
+                        setComposerOpen(true);
+                        setSendError(null);
+                      }}
+                    >
+                      <Icon name="Send" size={15} color={theme.colors.accentForeground} />
+                      <Text style={styles.btnPrimaryText} numberOfLines={1}>
+                        {followUpPrompt.trim()
+                          ? "继续编辑草稿"
+                          : isTurnRunning
+                            ? "插队 / 排队"
+                            : "继续追问"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="收起键盘"
+                      testID="vsc-footer-dismiss-keyboard"
+                      style={[styles.btn, { paddingHorizontal: 12, flexShrink: 0 }]}
+                      onPress={handleDismissKeyboard}
+                    >
+                      <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
+                      <Text style={styles.btnText} numberOfLines={1}>收起键盘</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={isTurnRunning ? "打开插队或排队输入框" : "打开追问输入框"}
+                    testID="vsc-open-followup"
+                    style={[styles.btn, styles.btnPrimary]}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      overlay.close("confirmSend");
+                      setComposerOpen(true);
+                      setSendError(null);
+                    }}
+                  >
+                    <Icon name="Send" size={16} color={theme.colors.accentForeground} />
+                    <Text style={styles.btnPrimaryText}>
+                      {followUpPrompt.trim()
+                        ? isTurnRunning
+                          ? "继续编辑草稿（可插队 / 排队）"
+                          : "继续编辑追问草稿"
+                        : isTurnRunning
+                          ? "输入新消息（插队 Steer / 排队 Queue）"
+                          : "继续追问"}
+                    </Text>
+                  </Pressable>
+                )}
               </View>
             ) : confirmingSendMode !== null && !editingPending ? (
               <View style={{ gap: 8 }} testID="vsc-followup-confirm">
@@ -4955,14 +11086,21 @@ export function ChatDetail({
                   </Text>
                 ) : null}
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
+                {uncertainSendBannerNode}
                 <View style={styles.confirmRow}>
                   {isTurnRunning && confirmingSendMode === "send" ? (
                     <>
                       <Pressable
                         accessibilityRole="button"
                         testID="vsc-followup-confirm-steer"
-                        disabled={sendMutation.isPending}
-                        style={[styles.btn, styles.btnWarn, sendMutation.isPending ? styles.btnDisabled : null]}
+                        disabled={sendMutation.isPending || isUncertainSendBlockingCurrentDraft}
+                        style={[
+                          styles.btn,
+                          styles.btnWarn,
+                          sendMutation.isPending || isUncertainSendBlockingCurrentDraft
+                            ? styles.btnDisabled
+                            : null,
+                        ]}
                         onPress={() => handleDispatchSend("steer")}
                       >
                         <Text style={styles.btnText}>
@@ -4972,8 +11110,14 @@ export function ChatDetail({
                       <Pressable
                         accessibilityRole="button"
                         testID="vsc-followup-confirm-queue"
-                        disabled={sendMutation.isPending}
-                        style={[styles.btn, styles.btnPrimary, sendMutation.isPending ? styles.btnDisabled : null]}
+                        disabled={sendMutation.isPending || isUncertainSendBlockingCurrentDraft}
+                        style={[
+                          styles.btn,
+                          styles.btnPrimary,
+                          sendMutation.isPending || isUncertainSendBlockingCurrentDraft
+                            ? styles.btnDisabled
+                            : null,
+                        ]}
                         onPress={() => handleDispatchSend("queue")}
                       >
                         <Text style={styles.btnPrimaryText}>
@@ -4985,11 +11129,13 @@ export function ChatDetail({
                     <Pressable
                       accessibilityRole="button"
                       testID="vsc-followup-confirm-yes"
-                      disabled={sendMutation.isPending}
+                      disabled={sendMutation.isPending || isUncertainSendBlockingCurrentDraft}
                       style={[
                         styles.btn,
                         isTurnRunning && confirmingSendMode === "steer" ? styles.btnWarn : styles.btnPrimary,
-                        sendMutation.isPending ? styles.btnDisabled : null,
+                        sendMutation.isPending || isUncertainSendBlockingCurrentDraft
+                          ? styles.btnDisabled
+                          : null,
                       ]}
                       onPress={() =>
                         handleDispatchSend(
@@ -5023,7 +11169,7 @@ export function ChatDetail({
                     testID="vsc-followup-confirm-back"
                     disabled={sendMutation.isPending}
                     style={styles.btn}
-                    onPress={() => setConfirmingSendMode(null)}
+                    onPress={() => overlay.close("confirmSend")}
                   >
                     <Text style={styles.btnText}>返回修改</Text>
                   </Pressable>
@@ -5037,22 +11183,30 @@ export function ChatDetail({
                 <View style={styles.modelRow}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={isModelPickerVisible ? "收起模型选择列表" : "展开模型选择列表"}
+                    accessibilityState={{ expanded: isModelPickerVisible }}
                     testID="vsc-followup-model-toggle"
                     style={[
                       styles.modelChip,
-                      isKeyboardActive ? { minHeight: 34, paddingHorizontal: 8, maxWidth: "42%" } : null,
+                      isKeyboardActive ? { paddingHorizontal: 8, maxWidth: "42%" } : null,
                     ]}
                     onPress={() => {
-                      setModelPickerOpen((v) => {
-                        if (!v && isKeyboardActive) {
-                          // Dismiss keyboard when opening picker so the model
-                          // list has full screen height and isn't blocked by
-                          // the keyboard overlay.
-                          setInputFocused(false);
-                          Keyboard.dismiss();
-                        }
-                        return !v;
-                      });
+                      if (isModelPickerVisible) {
+                        closeModelPicker();
+                        return;
+                      }
+                      // Mutually collapse expanded queue list & sibling overlays via unified controller.
+                      setPendingListExpanded(false);
+                      if (isKeyboardActive) {
+                        inputFocusedRef.current = false;
+                        answerInputFocusedRef.current = false;
+                        modelSearchFocusedRef.current = false;
+                        setInputFocused(false);
+                        setAnswerInputFocused(false);
+                        setModelSearchFocused(false);
+                        Keyboard.dismiss();
+                      }
+                      overlay.open("modelPicker");
                     }}
                   >
                     <Icon name="Sparkles" size={14} color={theme.colors.accent} />
@@ -5063,7 +11217,7 @@ export function ChatDetail({
                         : ""}
                     </Text>
                     <Icon
-                      name={modelPickerOpen ? "ChevronUp" : "ChevronDown"}
+                      name={isModelPickerVisible ? "ChevronUp" : "ChevronDown"}
                       size={14}
                       color={theme.colors.foregroundMuted}
                     />
@@ -5090,16 +11244,24 @@ export function ChatDetail({
                           <Pressable
                             accessibilityRole="button"
                             testID="vsc-followup-steer"
-                            disabled={!followUpPrompt.trim() || sendMutation.isPending}
+                            disabled={
+                              !followUpPrompt.trim() ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                            }
                             style={[
                               styles.compactActionBtn,
                               styles.btnWarn,
-                              !followUpPrompt.trim() || sendMutation.isPending ? styles.btnDisabled : null,
+                              !followUpPrompt.trim() ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                                ? styles.btnDisabled
+                                : null,
                             ]}
                             onPress={() => {
-                              if (!followUpPrompt.trim()) return;
+                              if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                               setSendError(null);
-                              setConfirmingSendMode("steer");
+                              overlay.open("confirmSend", "steer");
                             }}
                           >
                             <Text style={styles.btnText}>插队</Text>
@@ -5107,16 +11269,24 @@ export function ChatDetail({
                           <Pressable
                             accessibilityRole="button"
                             testID="vsc-followup-queue"
-                            disabled={!followUpPrompt.trim() || sendMutation.isPending}
+                            disabled={
+                              !followUpPrompt.trim() ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                            }
                             style={[
                               styles.compactActionBtn,
                               styles.btnPrimary,
-                              !followUpPrompt.trim() || sendMutation.isPending ? styles.btnDisabled : null,
+                              !followUpPrompt.trim() ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                                ? styles.btnDisabled
+                                : null,
                             ]}
                             onPress={() => {
-                              if (!followUpPrompt.trim()) return;
+                              if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                               setSendError(null);
-                              setConfirmingSendMode("queue");
+                              overlay.open("confirmSend", "queue");
                             }}
                           >
                             <Text style={styles.btnPrimaryText}>排队</Text>
@@ -5126,16 +11296,18 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-next"
-                          disabled={!followUpPrompt.trim()}
+                          disabled={!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft}
                           style={[
                             styles.compactActionBtn,
                             styles.btnPrimary,
-                            !followUpPrompt.trim() ? styles.btnDisabled : null,
+                            !followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft
+                              ? styles.btnDisabled
+                              : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim()) return;
+                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                             setSendError(null);
-                            setConfirmingSendMode("send");
+                            overlay.open("confirmSend", "send");
                           }}
                         >
                           <Icon name="Send" size={13} color={theme.colors.accentForeground} />
@@ -5176,179 +11348,27 @@ export function ChatDetail({
                   )}
                 </View>
 
-                {modelPickerOpen ? (
-                  <View style={styles.modelPickerBox} testID="vsc-followup-model-picker">
-                    <ImeSafeTextInput
-                      accessibilityLabel="搜索追问模型"
-                      testID="vsc-followup-model-search"
-                      style={styles.modelSearchInput}
-                      placeholder="搜索模型名称或 ID…"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      initialValue={modelQuery}
-                      resetRevision={modelQueryRev}
-                      onFocus={onInputFocus}
-                      onChangeText={setModelQuery}
-                    />
-                    {selectedModelObj && selectedModelObj.thinkingLevels.length > 0 ? (
-                      <View style={styles.thinkingRow} testID="vsc-followup-thinking-chips">
-                        <Pressable
-                          accessibilityRole="button"
-                          testID="vsc-followup-think-default"
-                          style={[styles.thinkingChip, !followUpThinking ? styles.thinkingChipActive : null]}
-                          onPress={() => {
-                            userTouchedFollowUpRef.current = true;
-                            userTouchedThinkingRef.current = true;
-                            setFollowUpThinking(null);
-                            if (editingPending) {
-                              schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, null);
-                            } else if (activePreservedEditId) {
-                              const latest = getMemoryChatDraft(sessionUri);
-                              const nextPreserved = preservedEdits.map((pe) =>
-                                pe.id === activePreservedEditId
-                                  ? { ...pe, thinking: null, savedAt: new Date().toISOString() }
-                                  : pe,
-                              );
-                              setPreservedEdits(nextPreserved);
-                              scheduleChatDraftSave(
-                                sessionUri,
-                                buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
-                              );
-                            } else {
-                              scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: null }));
-                            }
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: "600",
-                              color: !followUpThinking ? theme.colors.accentForeground : theme.colors.foreground,
-                            }}
-                          >
-                            默认档
-                          </Text>
-                        </Pressable>
-                        {selectedModelObj.thinkingLevels.map((lvl) => {
-                          const active = followUpThinking === lvl;
-                          return (
-                            <Pressable
-                              key={lvl}
-                              accessibilityRole="button"
-                              testID={`vsc-followup-think-${lvl}`}
-                              style={[styles.thinkingChip, active ? styles.thinkingChipActive : null]}
-                              onPress={() => {
-                                userTouchedFollowUpRef.current = true;
-                                userTouchedThinkingRef.current = true;
-                                setFollowUpThinking(lvl);
-                                if (editingPending) {
-                                  schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, lvl);
-                                } else if (activePreservedEditId) {
-                                  const latest = getMemoryChatDraft(sessionUri);
-                                  const nextPreserved = preservedEdits.map((pe) =>
-                                    pe.id === activePreservedEditId
-                                      ? { ...pe, thinking: lvl, savedAt: new Date().toISOString() }
-                                      : pe,
-                                  );
-                                  setPreservedEdits(nextPreserved);
-                                  scheduleChatDraftSave(
-                                    sessionUri,
-                                    buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
-                                  );
-                                } else {
-                                  scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: lvl }));
-                                }
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 12,
-                                  fontWeight: "600",
-                                  color: active ? theme.colors.accentForeground : theme.colors.foreground,
-                                }}
-                              >
-                                {lvl}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    ) : selectedModelObj ? (
-                      <Text style={styles.metaText} testID="vsc-followup-thinking-unavailable">
-                        当前模型未通过 VS Code Host 暴露可调思考档位（按模型默认执行）。
-                      </Text>
-                    ) : null}
-                    <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 130 }}>
-                      {filteredModels.map((m) => {
-                        const active = m.id.toLowerCase() === (effectiveFollowUpModelId || "").toLowerCase();
-                        return (
-                          <Pressable
-                            key={m.id}
-                            accessibilityRole="button"
-                            testID={`vsc-followup-model-opt-${m.id}`}
-                            style={[
-                              styles.modelItem,
-                              active ? { backgroundColor: theme.colors.surface2 } : null,
-                            ]}
-                            onPress={() => {
-                              userTouchedFollowUpRef.current = true;
-                              let nextThink: string | null = null;
-                              if (m.thinkingLevels.length > 0) {
-                                if (followUpThinking && m.thinkingLevels.includes(followUpThinking)) {
-                                  nextThink = followUpThinking;
-                                } else if (!userTouchedThinkingRef.current) {
-                                  const defThink = composeOptionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
-                                  if (m.isDefault && defThink && m.thinkingLevels.includes(defThink)) {
-                                    nextThink = defThink;
-                                  }
-                                }
-                              }
-                              setFollowUpModel(m.id);
-                              setFollowUpThinking(nextThink);
-                              setModelPickerOpen(false);
-                              if (editingPending) {
-                                schedulePendingEditAutoSave(editingPending, followUpPrompt, m.id, nextThink);
-                              } else if (activePreservedEditId) {
-                                const latest = getMemoryChatDraft(sessionUri);
-                                const nextPreserved = preservedEdits.map((pe) =>
-                                  pe.id === activePreservedEditId
-                                    ? { ...pe, model: m.id, thinking: nextThink, savedAt: new Date().toISOString() }
-                                    : pe,
-                                );
-                                setPreservedEdits(nextPreserved);
-                                scheduleChatDraftSave(
-                                  sessionUri,
-                                  buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
-                                );
-                              } else {
-                                scheduleChatDraftSave(
-                                  sessionUri,
-                                  buildChatDraft({ model: m.id, thinking: nextThink }),
-                                );
-                              }
-                            }}
-                          >
-                            <Text style={styles.btnText} numberOfLines={1}>
-                              {m.name} {m.isDefault ? "· 默认" : ""}
-                            </Text>
-                            <Text style={styles.idChipText} numberOfLines={1}>
-                              {m.id}
-                              {m.thinkingLevels.length > 0 ? ` · ${m.thinkingLevels.join("/")}` : ""}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </ScrollView>
-                  </View>
-                ) : null}
-
                 {chatDraftQuery.isError ? (
-                  <View style={styles.alertInfoCard} testID="vsc-draft-load-error">
+                  <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
                       本地草稿存储读取失败（已有文件未被覆盖）：
                       {chatDraftQuery.error instanceof Error
                         ? chatDraftQuery.error.message
                         : String(chatDraftQuery.error || "未知错误")}
                     </Text>
+                    <View style={styles.confirmRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        testID="vsc-draft-load-retry"
+                        style={styles.btn}
+                        onPress={() => {
+                          dismissFloatingOverlays();
+                          void chatDraftQuery.refetch();
+                        }}
+                      >
+                        <Text style={styles.btnText}>重试读取草稿</Text>
+                      </Pressable>
+                    </View>
                   </View>
                 ) : null}
 
@@ -5396,7 +11416,7 @@ export function ChatDetail({
                             accessibilityRole="button"
                             testID="vsc-draft-overwrite-cancel"
                             style={styles.btn}
-                            onPress={() => setConfirmingDraftOverwrite(false)}
+                            onPress={() => overlay.close("confirmDraftOverwrite")}
                           >
                             <Text style={styles.btnText}>取消</Text>
                           </Pressable>
@@ -5418,7 +11438,7 @@ export function ChatDetail({
                           accessibilityRole="button"
                           testID="vsc-draft-overwrite-ask"
                           style={[styles.btn, styles.btnDanger]}
-                          onPress={() => setConfirmingDraftOverwrite(true)}
+                          onPress={() => overlay.open("confirmDraftOverwrite")}
                         >
                           <Text style={styles.btnDangerText}>覆盖服务端草稿…</Text>
                         </Pressable>
@@ -5427,70 +11447,87 @@ export function ChatDetail({
                   </View>
                 ) : null}
 
-                <ImeSafeTextInput
-                  accessibilityLabel="输入追问内容"
-                  testID="vsc-followup-input"
-                  style={styles.composerInput}
-                  multiline
-                  placeholder={
-                    editingPending
-                      ? "修改排队消息内容（已自动保存）…"
-                      : isTurnRunning
-                        ? "当前轮次运行中：输入后可选择「插队」或「排队」…"
-                        : "输入要继续发送给 VS Code 对话的内容…"
-                  }
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  initialValue={followUpPrompt}
-                  resetRevision={followUpResetRev}
-                  onSelectionActiveChange={handleFollowUpSelectionActiveChange}
-                  onFocus={() => {
-                    onInputFocus();
-                    setInputFocused(true);
-                  }}
-                  onBlur={() => {
-                    setInputFocused(false);
-                  }}
-                  onChangeText={(text) => {
-                    userTouchedFollowUpRef.current = true;
-                    setFollowUpPrompt(text);
-                    setDraftRestoredNotice(false);
-                    setSendRequestId(createClientRequestId("send"));
-                    if (editingPending) {
-                      const validThink =
-                        selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
-                          ? followUpThinking
-                          : null;
-                      schedulePendingEditAutoSave(editingPending, text, followUpModel, validThink);
-                      return;
+                <View style={styles.composerInputWrap} testID="vsc-followup-input-wrap">
+                  <ImeSafeTextInput
+                    accessibilityLabel="输入追问内容"
+                    testID="vsc-followup-input"
+                    style={styles.composerInput}
+                    multiline
+                    placeholder={
+                      editingPending
+                        ? "修改排队消息内容（已自动保存）…"
+                        : isTurnRunning
+                          ? "当前轮次运行中：输入后可选择「插队」或「排队」…"
+                          : "输入要继续发送给 VS Code 对话的内容…"
                     }
-                    if (activePreservedEditId) {
-                      const latest = getMemoryChatDraft(sessionUri);
-                      const nextPreserved = preservedEdits.map((pe) =>
-                        pe.id === activePreservedEditId
-                          ? { ...pe, text, savedAt: new Date().toISOString() }
-                          : pe,
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    initialValue={followUpPrompt}
+                    resetRevision={followUpResetRev}
+                    onSelectionActiveChange={handleFollowUpSelectionActiveChange}
+                    onFocus={() => {
+                      // Mark composer focused BEFORE dismissing overlays so transferring focus
+                      // from modelPicker search directly to the composer never dismisses the keyboard.
+                      inputFocusedRef.current = true;
+                      setInputFocused(true);
+                      // Dismiss any open floating popover or unconfirmed pending-removal card
+                      // when user shifts focus to the composer.
+                      overlay.dismissMatching(
+                        (entry) =>
+                          FLOATING_OVERLAY_KINDS.has(entry.kind) ||
+                          entry.kind === "confirmRemovePending",
                       );
-                      setPreservedEdits(nextPreserved);
-                      scheduleChatDraftSave(
-                        sessionUri,
-                        buildChatDraft({
-                          prompt: latest?.prompt ?? "",
-                          preservedEdits: nextPreserved,
-                          activePreservedEditId,
-                        }),
-                      );
-                      return;
-                    }
-                    if (text.trim().length === 0 && sourcePending) {
-                      setSourcePending(null);
-                      setConvertedEditNotice(null);
-                      scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: text, sourcePending: null }));
-                      return;
-                    }
-                    scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: text }));
-                  }}
-                />
+                      onInputFocus();
+                    }}
+                    onBlur={() => {
+                      inputFocusedRef.current = false;
+                      setInputFocused(false);
+                    }}
+                    onChangeText={(text) => {
+                      userTouchedFollowUpRef.current = true;
+                      followUpPromptRef.current = text;
+                      setFollowUpPrompt(text);
+                      setDraftRestoredNotice(false);
+                      rotateSendRequestIdForTarget(sendTargetKey);
+                      if (editingPending) {
+                        const validThink =
+                          selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
+                            ? followUpThinking
+                            : null;
+                        schedulePendingEditAutoSave(editingPending, text, followUpModel, validThink);
+                        return;
+                      }
+                      if (activePreservedEditId) {
+                        bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
+                        const latest = getMemoryChatDraft(sessionUri);
+                        const nextPreserved = preservedEdits.map((pe) =>
+                          pe.id === activePreservedEditId
+                            ? { ...pe, text, savedAt: new Date().toISOString() }
+                            : pe,
+                        );
+                        setPreservedEdits(nextPreserved);
+                        scheduleChatDraftSave(
+                          sessionUri,
+                          buildChatDraft({
+                            prompt: latest?.prompt ?? "",
+                            preservedEdits: nextPreserved,
+                            activePreservedEditId,
+                          }),
+                        );
+                        return;
+                      }
+                      bumpChatPromptDraftEpoch(sessionUri);
+                      if (text.trim().length === 0 && sourcePending) {
+                        setSourcePending(null);
+                        setConvertedEditNotice(null);
+                        scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: text, sourcePending: null }));
+                        return;
+                      }
+                      scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: text }));
+                    }}
+                  />
+                </View>
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
+                {uncertainSendBannerNode}
 
                 {/* Place non-keyboard contextual notices BELOW the TextInput so focusing or
                     long-pressing the input never shifts the TextInput's Y coordinate upward. */}
@@ -5521,10 +11558,15 @@ export function ChatDetail({
                         testID="vsc-switch-normal-draft"
                         style={styles.btn}
                         onPress={() => {
+                          dismissFloatingOverlays();
                           const latest = getMemoryChatDraft(sessionUri);
+                          const normalPrompt = latest?.prompt ?? "";
+                          activePreservedEditIdRef.current = null;
+                          followUpPromptRef.current = normalPrompt;
                           setActivePreservedEditId(null);
+                          setSourcePending(latest?.sourcePending ?? null);
                           setConvertedEditNotice(null);
-                          setFollowUpPrompt(latest?.prompt ?? "");
+                          setFollowUpPrompt(normalPrompt);
                           setFollowUpModel(latest?.model ?? null);
                           setFollowUpThinking(latest?.thinking ?? null);
                           setFollowUpResetRev((n) => n + 1);
@@ -5538,18 +11580,26 @@ export function ChatDetail({
                         testID="vsc-discard-active-preserved"
                         style={[styles.btn, styles.btnDanger]}
                         onPress={() => {
+                          dismissFloatingOverlays();
                           const removedId = activePreservedEditId;
+                          if (removedId) {
+                            bumpChatPreservedEditEpoch(sessionUri, removedId);
+                          }
                           const next = preservedEdits.filter((item) => item.id !== removedId);
                           const latest = getMemoryChatDraft(sessionUri);
+                          const nextNormalPrompt = latest?.prompt ?? "";
+                          activePreservedEditIdRef.current = null;
+                          followUpPromptRef.current = nextNormalPrompt;
                           setPreservedEdits(next);
                           setActivePreservedEditId(null);
+                          setSourcePending(latest?.sourcePending ?? null);
                           setConvertedEditNotice(null);
-                          setFollowUpPrompt(latest?.prompt ?? "");
+                          setFollowUpPrompt(nextNormalPrompt);
                           setFollowUpModel(latest?.model ?? null);
                           setFollowUpThinking(latest?.thinking ?? null);
                           setFollowUpResetRev((n) => n + 1);
                           const nextDraft = buildChatDraft({
-                            prompt: latest?.prompt ?? "",
+                            prompt: nextNormalPrompt,
                             preservedEdits: next,
                             activePreservedEditId: null,
                           });
@@ -5598,38 +11648,8 @@ export function ChatDetail({
                           testID="vsc-pending-cancel-edit"
                           style={styles.btn}
                           onPress={() => {
-                            const preEdit = preEditNormalDraftRef.current;
-                            preEditNormalDraftRef.current = null;
-                            setEditingPending(null);
-                            setConvertedEditNotice(null);
-                            const mem = getMemoryChatDraft(sessionUri);
-                            const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
-                            const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
-                            const restoredThinking = preEdit !== null ? preEdit.thinking : (mem?.thinking ?? null);
-                            const restoredOrigin = preEdit !== null ? preEdit.sourcePending : (mem?.sourcePending ?? null);
-                            const restoredPreserved = preEdit !== null ? preEdit.preservedEdits : (mem?.preservedEdits ?? []);
-                            setSourcePending(restoredOrigin);
-                            setPreservedEdits(restoredPreserved);
-                            setActivePreservedEditId(null);
-                            setFollowUpPrompt(restoredPrompt);
-                            setFollowUpModel(restoredModel);
-                            setFollowUpThinking(restoredThinking);
-                            userTouchedThinkingRef.current = Boolean(restoredThinking);
-                            setFollowUpResetRev((n) => n + 1);
-                            if (preEdit !== null) {
-                              const restoredDraft = buildChatDraft({
-                                prompt: restoredPrompt,
-                                model: restoredModel,
-                                thinking: restoredThinking,
-                                sourcePending: restoredOrigin,
-                                preservedEdits: restoredPreserved,
-                                activePreservedEditId: null,
-                              });
-                              persistChatDraftNow(
-                                sessionUri,
-                                isChatDraftNonEmpty(restoredDraft) ? restoredDraft : null,
-                              );
-                            }
+                            dismissAllOverlays();
+                            restorePreEditNormalDraft(sessionUri, { closeComposerIfEmpty: false });
                           }}
                         >
                           <Text style={styles.btnText}>取消编辑</Text>
@@ -5640,17 +11660,25 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-steer"
-                          disabled={!followUpPrompt.trim() || sendMutation.isPending}
+                          disabled={
+                            !followUpPrompt.trim() ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                          }
                           style={[
                             styles.btn,
                             styles.btnWarn,
                             { flex: 1 },
-                            !followUpPrompt.trim() || sendMutation.isPending ? styles.btnDisabled : null,
+                            !followUpPrompt.trim() ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                              ? styles.btnDisabled
+                              : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim()) return;
+                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                             setSendError(null);
-                            setConfirmingSendMode("steer");
+                            overlay.open("confirmSend", "steer");
                           }}
                         >
                           <Icon name="Zap" size={14} color={theme.colors.statusWarning} />
@@ -5661,17 +11689,25 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-queue"
-                          disabled={!followUpPrompt.trim() || sendMutation.isPending}
+                          disabled={
+                            !followUpPrompt.trim() ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                          }
                           style={[
                             styles.btn,
                             styles.btnPrimary,
                             { flex: 1 },
-                            !followUpPrompt.trim() || sendMutation.isPending ? styles.btnDisabled : null,
+                            !followUpPrompt.trim() ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                              ? styles.btnDisabled
+                              : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim()) return;
+                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                             setSendError(null);
-                            setConfirmingSendMode("queue");
+                            overlay.open("confirmSend", "queue");
                           }}
                         >
                           <Icon name="ListPlus" size={14} color={theme.colors.accentForeground} />
@@ -5685,8 +11721,7 @@ export function ChatDetail({
                           style={styles.btn}
                           onPress={() => {
                             setComposerOpen(false);
-                            setConfirmingSendMode(null);
-                            setModelPickerOpen(false);
+                            overlay.dismissAll();
                             setSendError(null);
                           }}
                         >
@@ -5698,17 +11733,19 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-next"
-                          disabled={!followUpPrompt.trim()}
+                          disabled={!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft}
                           style={[
                             styles.btn,
                             styles.btnPrimary,
                             { flex: 1 },
-                            !followUpPrompt.trim() ? styles.btnDisabled : null,
+                            !followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft
+                              ? styles.btnDisabled
+                              : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim()) return;
+                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
                             setSendError(null);
-                            setConfirmingSendMode("send");
+                            overlay.open("confirmSend", "send");
                           }}
                         >
                           <Text style={styles.btnPrimaryText}>下一步：确认发送</Text>
@@ -5719,8 +11756,7 @@ export function ChatDetail({
                           style={styles.btn}
                           onPress={() => {
                             setComposerOpen(false);
-                            setConfirmingSendMode(null);
-                            setModelPickerOpen(false);
+                            overlay.dismissAll();
                             setSendError(null);
                           }}
                         >
@@ -5732,10 +11768,376 @@ export function ChatDetail({
                 ) : null}
               </View>
             )}
-          </View>
+          </Pressable>
         ) : null}
           </>
         )}
+
+        {hasActiveTransientOverlay ? (
+          <DismissBackdrop
+            visible
+            onDismiss={dismissFloatingOverlays}
+            testID="vsc-dismiss-backdrop"
+            accessibilityLabel="收起已展开的菜单或列表"
+            zIndex={30}
+            backgroundColor={isModelPickerVisible ? "rgba(0,0,0,0.28)" : "transparent"}
+          />
+        ) : null}
+
+        <View
+          pointerEvents="box-none"
+          style={[
+            styles.followupOverlaySheetAnchor,
+            { bottom: followUpSheetBottomOffset },
+          ]}
+          testID="vsc-followup-overlay-sheet"
+        >
+          <AnimatedCollapsiblePanel
+            open={isModelPickerVisible}
+            estimatedHeight={Math.min(followupModelMetrics.maxSheetHeight, 220)}
+            maxAnimatedHeight={followupModelMetrics.maxAnimatedHeight}
+            slideOffsetPx={8}
+            disabled={isFollowUpSelecting || isInnerInputSelecting}
+            testID="vsc-followup-model-motion"
+          >
+            <View
+              style={[
+                styles.modelPickerBox,
+                followUpCompactChrome ? { paddingVertical: 6, paddingHorizontal: 10, gap: 5 } : null,
+                { maxHeight: followupModelMetrics.maxSheetHeight },
+              ]}
+              testID="vsc-followup-model-picker"
+            >
+              {!followUpCompactChrome ? (
+                <View style={[styles.modelPickerHeader, { flexShrink: 0 }]}>
+                  <Text style={styles.metaText} numberOfLines={1}>
+                    {`选择模型（${filteredModels.length} 项${isFollowUpListScrollable ? " · 可滑动" : ""}）`}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="收起模型选择列表"
+                    testID="vsc-followup-model-close"
+                    style={styles.modelPickerCloseBtn}
+                    onPress={closeModelPicker}
+                  >
+                    <Text style={styles.btnText}>收起</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <ImeSafeTextInput
+                  accessibilityLabel="搜索追问模型"
+                  testID="vsc-followup-model-search"
+                  style={[styles.modelSearchInput, { flex: 1, minWidth: 0 }]}
+                  placeholder={
+                    followUpCompactChrome
+                      ? `搜索模型（${filteredModels.length} 项）…`
+                      : "搜索模型名称或 ID…"
+                  }
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  initialValue={modelQuery}
+                  resetRevision={modelQueryRev}
+                  onFocus={() => {
+                    modelSearchFocusedRef.current = true;
+                    setModelSearchFocused(true);
+                    onInputFocus();
+                  }}
+                  onBlur={() => {
+                    modelSearchFocusedRef.current = false;
+                    setModelSearchFocused(false);
+                  }}
+                  onChangeText={setModelQuery}
+                />
+                {followUpCompactChrome ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="收起模型选择列表"
+                    testID="vsc-followup-model-close"
+                    style={[styles.modelPickerCloseBtn, { flexShrink: 0 }]}
+                    onPress={closeModelPicker}
+                  >
+                    <Text style={styles.btnText}>收起</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              {selectedModelObj &&
+              selectedModelObj.thinkingLevels.length > 0 &&
+              !hideFollowUpThinkingChipsForSpace ? (
+                (() => {
+                  const thinkingChipsContent = (
+                    <>
+                      <Pressable
+                        accessibilityRole="button"
+                        testID="vsc-followup-think-default"
+                        style={[
+                          styles.thinkingChip,
+                          !followUpThinking ? styles.thinkingChipActive : null,
+                        ]}
+                        onPress={() => {
+                          userTouchedFollowUpRef.current = true;
+                          userTouchedThinkingRef.current = true;
+                          if (selectedModelObj?.id) {
+                            const thinkPref = recordExplicitThinkingSelection(selectedModelObj.id, null);
+                            setComposerPrefRevision((n) => n + 1);
+                            if (thinkPref) {
+                              void Promise.resolve(
+                                saveUiState({
+                                  thinkingForModel: thinkPref.thinkingForModel,
+                                  ...(thinkPref.updatedLastSelection
+                                    ? { lastComposerSelection: thinkPref.updatedLastSelection }
+                                    : {}),
+                                }),
+                              ).catch(() => {});
+                            }
+                          }
+                          setFollowUpThinking(null);
+                          rotateSendRequestIdForTarget(sendTargetKey);
+                          if (editingPending) {
+                            schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, null);
+                          } else if (activePreservedEditId) {
+                            bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
+                            const latest = getMemoryChatDraft(sessionUri);
+                            const nextPreserved = preservedEdits.map((pe) =>
+                              pe.id === activePreservedEditId
+                                ? { ...pe, thinking: null, savedAt: new Date().toISOString() }
+                                : pe,
+                            );
+                            setPreservedEdits(nextPreserved);
+                            scheduleChatDraftSave(
+                              sessionUri,
+                              buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
+                            );
+                          } else {
+                            bumpChatPromptDraftEpoch(sessionUri);
+                            scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: null }));
+                          }
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "600",
+                            color: !followUpThinking
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                          }}
+                        >
+                          默认档
+                        </Text>
+                      </Pressable>
+                      {selectedModelObj.thinkingLevels.map((lvl) => {
+                        const active = followUpThinking === lvl;
+                        return (
+                          <Pressable
+                            key={lvl}
+                            accessibilityRole="button"
+                            testID={`vsc-followup-think-${lvl}`}
+                            style={[styles.thinkingChip, active ? styles.thinkingChipActive : null]}
+                            onPress={() => {
+                              userTouchedFollowUpRef.current = true;
+                              userTouchedThinkingRef.current = true;
+                              if (selectedModelObj?.id) {
+                                const thinkPref = recordExplicitThinkingSelection(selectedModelObj.id, lvl);
+                                setComposerPrefRevision((n) => n + 1);
+                                if (thinkPref) {
+                                  void Promise.resolve(
+                                    saveUiState({
+                                      thinkingForModel: thinkPref.thinkingForModel,
+                                      ...(thinkPref.updatedLastSelection
+                                        ? { lastComposerSelection: thinkPref.updatedLastSelection }
+                                        : {}),
+                                    }),
+                                  ).catch(() => {});
+                                }
+                              }
+                              setFollowUpThinking(lvl);
+                              rotateSendRequestIdForTarget(sendTargetKey);
+                              if (editingPending) {
+                                schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, lvl);
+                              } else if (activePreservedEditId) {
+                                bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
+                                const latest = getMemoryChatDraft(sessionUri);
+                                const nextPreserved = preservedEdits.map((pe) =>
+                                  pe.id === activePreservedEditId
+                                    ? { ...pe, thinking: lvl, savedAt: new Date().toISOString() }
+                                    : pe,
+                                );
+                                setPreservedEdits(nextPreserved);
+                                scheduleChatDraftSave(
+                                  sessionUri,
+                                  buildChatDraft({
+                                    prompt: latest?.prompt ?? "",
+                                    preservedEdits: nextPreserved,
+                                  }),
+                                );
+                              } else {
+                                bumpChatPromptDraftEpoch(sessionUri);
+                                scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: lvl }));
+                              }
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                fontWeight: "600",
+                                color: active
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foreground,
+                              }}
+                            >
+                              {lvl}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </>
+                  );
+                  return followUpCompactChrome ? (
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      keyboardShouldPersistTaps="handled"
+                      style={{ flexGrow: 0, flexShrink: 0 }}
+                      contentContainerStyle={styles.thinkingRowHorizontal}
+                      testID="vsc-followup-thinking-chips"
+                    >
+                      {thinkingChipsContent}
+                    </ScrollView>
+                  ) : (
+                    <View
+                      style={[styles.thinkingRow, { flexShrink: 0 }]}
+                      testID="vsc-followup-thinking-chips"
+                    >
+                      {thinkingChipsContent}
+                    </View>
+                  );
+                })()
+              ) : showFollowUpThinkingUnavailableNote ? (
+                <Text style={[styles.metaText, { flexShrink: 0 }]} testID="vsc-followup-thinking-unavailable">
+                  当前模型未通过 VS Code Host 暴露可调思考档位（按模型默认执行）。
+                </Text>
+              ) : null}
+              <ScrollView
+                testID="vsc-followup-model-scroll"
+                scrollEnabled
+                nestedScrollEnabled
+                persistentScrollbar
+                showsVerticalScrollIndicator
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+                contentContainerStyle={{ paddingBottom: 6 }}
+                style={{
+                  flexShrink: 1,
+                  height: followupModelMetrics.listHeight,
+                  maxHeight: followupModelMetrics.maxListHeight,
+                }}
+              >
+                {filteredModels.length === 0 ? (
+                  <View
+                    style={[styles.modelItem, followUpCompactChrome ? { paddingVertical: 5 } : null]}
+                    testID="vsc-followup-model-empty"
+                  >
+                    <Text style={styles.metaText}>无匹配模型，请清除搜索词重试。</Text>
+                  </View>
+                ) : (
+                  filteredModels.map((m) => {
+                    const active = m.id.toLowerCase() === (effectiveFollowUpModelId || "").toLowerCase();
+                    return (
+                      <Pressable
+                        key={m.id}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        testID={`vsc-followup-model-opt-${m.id}`}
+                        style={[
+                          styles.modelItem,
+                          {
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          },
+                          followUpCompactChrome ? { paddingVertical: 5 } : null,
+                          active ? { backgroundColor: theme.colors.surface2 } : null,
+                        ]}
+                        onPress={() => {
+                          userTouchedFollowUpRef.current = true;
+                          const pref = peekMemoryComposerPreference();
+                          let nextThink: string | null = null;
+                          if (m.thinkingLevels.length > 0) {
+                            const rememberedKey = Object.keys(pref.thinkingByModel).find(
+                              (k) => k.toLowerCase() === m.id.toLowerCase(),
+                            );
+                            if (userTouchedThinkingRef.current && followUpThinking && m.thinkingLevels.includes(followUpThinking)) {
+                              nextThink = followUpThinking;
+                            } else if (rememberedKey !== undefined) {
+                              const rem = pref.thinkingByModel[rememberedKey];
+                              nextThink = rem && m.thinkingLevels.includes(rem) ? rem : null;
+                            } else if (followUpThinking && m.thinkingLevels.includes(followUpThinking)) {
+                              nextThink = followUpThinking;
+                            } else if (!userTouchedThinkingRef.current) {
+                              const defThink = composeOptionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
+                              if (m.isDefault && defThink && m.thinkingLevels.includes(defThink)) {
+                                nextThink = defThink;
+                              }
+                            }
+                          }
+                          const savedPref = recordExplicitComposerModelSelection(m.id, nextThink);
+                          setComposerPrefRevision((n) => n + 1);
+                          if (savedPref) {
+                            void Promise.resolve(
+                              saveUiState({
+                                lastComposerSelection: savedPref,
+                                thinkingForModel: { model: m.id, thinking: nextThink },
+                              }),
+                            ).catch(() => {});
+                          }
+                          setFollowUpModel(m.id);
+                          setFollowUpThinking(nextThink);
+                          rotateSendRequestIdForTarget(sendTargetKey);
+                          closeModelPicker();
+                          if (editingPending) {
+                            schedulePendingEditAutoSave(editingPending, followUpPrompt, m.id, nextThink);
+                          } else if (activePreservedEditId) {
+                            bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
+                            const latest = getMemoryChatDraft(sessionUri);
+                            const nextPreserved = preservedEdits.map((pe) =>
+                              pe.id === activePreservedEditId
+                                ? { ...pe, model: m.id, thinking: nextThink, savedAt: new Date().toISOString() }
+                                : pe,
+                            );
+                            setPreservedEdits(nextPreserved);
+                            scheduleChatDraftSave(
+                              sessionUri,
+                              buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
+                            );
+                          } else {
+                            bumpChatPromptDraftEpoch(sessionUri);
+                            scheduleChatDraftSave(
+                              sessionUri,
+                              buildChatDraft({ model: m.id, thinking: nextThink }),
+                            );
+                          }
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={styles.btnText} numberOfLines={1}>
+                            {m.name} {m.isDefault ? "· 默认" : ""}
+                          </Text>
+                          <Text style={styles.idChipText} numberOfLines={1}>
+                            {m.id}
+                            {m.thinkingLevels.length > 0 ? ` · ${m.thinkingLevels.join("/")}` : ""}
+                          </Text>
+                        </View>
+                        {active ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                      </Pressable>
+                    );
+                  })
+                )}
+              </ScrollView>
+            </View>
+          </AnimatedCollapsiblePanel>
+        </View>
+        </View>
         </KeyboardAvoidingView>
     </View>
   );
@@ -5760,9 +12162,28 @@ const removedPendingBySession = new Map<string, RemovedPendingRecord[]>();
 
 export function formatPendingPreview80(text: string): string {
   const normalized = text.replace(/\r\n/g, "\n").trim();
-  const chars = Array.from(normalized);
-  if (chars.length <= 80) return normalized;
-  return `${chars.slice(0, 80).join("")}…`;
+  return truncateGraphemes(normalized, 80);
+}
+
+function sweepExpiredRemovedPendingSessions(nowMs: number): void {
+  for (const [uri, records] of removedPendingBySession.entries()) {
+    const active = records.filter((rec) => nowMs - rec.removedAtMs < REMOVED_PENDING_RETENTION_MS);
+    if (active.length === 0) {
+      removedPendingBySession.delete(uri);
+    } else if (active.length !== records.length) {
+      removedPendingBySession.set(uri, active);
+    }
+  }
+}
+
+/** Pure read (no Map mutation) safe for React `useState` initializers & render paths. */
+function peekActiveRemovedPendingRecords(
+  sessionUri: string,
+  nowMs = Date.now(),
+): RemovedPendingRecord[] {
+  const existing = removedPendingBySession.get(sessionUri);
+  if (!existing || existing.length === 0) return [];
+  return existing.filter((rec) => nowMs - rec.removedAtMs < REMOVED_PENDING_RETENTION_MS);
 }
 
 function getActiveRemovedPendingRecords(sessionUri: string, nowMs = Date.now()): RemovedPendingRecord[] {
@@ -5780,12 +12201,13 @@ function getActiveRemovedPendingRecords(sessionUri: string, nowMs = Date.now()):
 }
 
 function recordRemovedPending(sessionUri: string, record: RemovedPendingRecord): RemovedPendingRecord[] {
+  sweepExpiredRemovedPendingSessions(record.removedAtMs);
   const active = getActiveRemovedPendingRecords(sessionUri, record.removedAtMs);
   const next = [
     record,
     ...active.filter((r) => !(r.id === record.id && r.removedAtMs === record.removedAtMs)),
   ].slice(0, MAX_REMOVED_PENDING_PER_SESSION);
-  removedPendingBySession.set(sessionUri, next);
+  setBoundedMapEntry(removedPendingBySession, sessionUri, next, DEFAULT_BOUNDED_MAP_MAX);
   return next;
 }
 
@@ -5799,7 +12221,7 @@ function dismissRemovedPendingRecord(
   if (next.length === 0) {
     removedPendingBySession.delete(sessionUri);
   } else {
-    removedPendingBySession.set(sessionUri, next);
+    setBoundedMapEntry(removedPendingBySession, sessionUri, next, DEFAULT_BOUNDED_MAP_MAX);
   }
   return next;
 }
@@ -5813,4 +12235,15 @@ export function getActiveRemovedPendingRecordsForTests(
   nowMs?: number,
 ): RemovedPendingRecord[] {
   return getActiveRemovedPendingRecords(sessionUri, nowMs);
+}
+
+export function recordRemovedPendingForTests(
+  sessionUri: string,
+  record: RemovedPendingRecord,
+): RemovedPendingRecord[] {
+  return recordRemovedPending(sessionUri, record);
+}
+
+export function getRemovedPendingSessionCountForTests(): number {
+  return removedPendingBySession.size;
 }

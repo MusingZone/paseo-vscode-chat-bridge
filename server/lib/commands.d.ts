@@ -113,6 +113,7 @@ export interface BridgeSessionDetail {
   workspaceless: boolean;
   model: string | null;
   modifiedAt?: string;
+  sessionModifiedAt?: string | null;
   createdAt?: string;
   chats: AhpChatSummary[];
   activeClients?: ActiveClientSummary[];
@@ -127,6 +128,7 @@ export interface BridgeSessionDetail {
 
 export interface BridgeSessionDetailResult {
   detail: BridgeSessionDetail;
+  sessions?: SerializedSessionSummary[];
   fallback: boolean;
   versionWarning: string | null;
 }
@@ -185,12 +187,14 @@ export interface ConfirmBridgeToolCallResult {
 export interface SendBridgeFollowUpResult {
   resource: string;
   chatUri: string;
+  isDefaultChat?: boolean;
   turnId: string;
   pendingId: string | null;
   mode: 'turn' | 'steering' | 'queued';
   title: string;
   model: string;
   thinking: string | null;
+  reconciled?: boolean;
 }
 
 export interface UpdatePendingMessageResult {
@@ -320,6 +324,7 @@ export function sendBridgeFollowUp(
     mode?: 'send' | 'steer' | 'queue';
     steer?: boolean;
     queue?: boolean;
+    turnId?: string;
     pendingId?: string;
     endpointOptions?: Record<string, unknown>;
   }

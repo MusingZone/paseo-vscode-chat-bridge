@@ -2,37 +2,76 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AppState, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  AppState,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  useWindowDimensions,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   createChatRpc,
   getComposeDraftRpc,
   getComposeOptionsRpc,
   saveComposeDraftRpc,
+  saveUiStateRpc,
   type ComposeDraft,
   type ModelOption,
   type PreservedComposeDraft,
 } from "../shared/contracts";
 import { isPolicyBlockedModelId } from "../shared/formatters";
 import {
+  hydrateComposerPreferenceFromServer,
+  peekMemoryComposerPreference,
+  recordExplicitComposerModelSelection,
+  recordExplicitThinkingSelection,
+  resolveNewChatModelAndThinking,
+} from "./composer-model-policy";
+import {
   areComposeDraftContentsEquivalent,
+  bumpComposeDraftEditEpoch,
+  cancelDebouncedComposeDraftSave,
   clearComposeDraftStore,
   createComposeDraftSnapshot,
   enqueueSerializedComposeDraftSave,
+  flushDebouncedComposeDraftSave,
+  getComposeDraftClearSeq,
+  getComposeDraftEditEpoch,
   getComposeServerAckVersion,
   getMemoryComposeSaveWarning,
   hasPendingOrInFlightComposeDraftSave,
   isComposeDraftActiveNonEmpty,
   isComposeDraftNonEmpty,
+  isDraftUnchangedSinceSubmit,
   mergeConflictingComposeDraftsLosslessly,
   nextUniqueSnapshotId,
+  notifyComposeDraftExternalClear,
+  recordComposeDraftClearSeq,
   recordComposeServerAckVersion,
+  scheduleDebouncedComposeDraftSave,
   setMemoryComposeSaveWarning,
+  shouldDropStaleDraftGet,
+  subscribeComposeDraftExternalClear,
   subscribeMemoryComposeSaveWarning,
   type ComposeDraftSaveWarning,
 } from "./chat-draft-store";
+import { DismissBackdrop, useExclusiveOverlay, type BackPressHandler } from "./dismiss-layer";
+import {
+  computeNewChatPickerChromeHeight,
+  computeOverlaySheetBottomOffset,
+  computeOverlaySheetMetrics,
+  resolveOverlayCompactChrome,
+} from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
-import { useMeasuredKeyboardOffset } from "./keyboard-layout";
+import { resolveBottomSafeAreaPadding, useMeasuredKeyboardOffset } from "./keyboard-layout";
+import { AnimatedCollapsiblePanel } from "./mobile-motion";
+import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 export interface CreatedChatInfo {
@@ -49,16 +88,32 @@ export interface NewChatModalProps {
   onOpenChange: (open: boolean) => void;
   theme: PluginTheme;
   compact: boolean;
+  bottomInset?: number | null;
   preferredFolder?: string | null;
   onCreated: (created: CreatedChatInfo) => void;
   onDraftPresenceChange?: (hasDraft: boolean) => void;
+  onRegisterBackHandler?: (handler: BackPressHandler | null) => void;
 }
 
 // Client-session memory mirror so reopening the compose view restores immediately
 let memoryComposeDraft: ComposeDraft | null = null;
-// Monotonic epoch incremented each time the compose screen opens so React Query
+// Monotonic epoch incremented in useEffect each time the compose screen opens so React Query
 // NEVER surfaces stale cached pre-submit draft data on reopen.
 let composeDraftOpenEpoch = 0;
+// Bounded idempotency map keyed by client requestId so the same initiated create request
+// can NEVER invoke `vsc.chat.create` twice after succeeding.
+const MAX_SETTLED_CREATE_RESULTS = 32;
+const settledCreateResults = new Map<string, CreatedChatInfo>();
+
+function recordSettledCreateResult(reqId: string, info: CreatedChatInfo): void {
+  settledCreateResults.delete(reqId);
+  settledCreateResults.set(reqId, info);
+  while (settledCreateResults.size > MAX_SETTLED_CREATE_RESULTS) {
+    const oldest = settledCreateResults.keys().next().value;
+    if (oldest === undefined) break;
+    settledCreateResults.delete(oldest);
+  }
+}
 
 export function hasMemoryComposeDraft(): boolean {
   return isComposeDraftNonEmpty(memoryComposeDraft);
@@ -66,12 +121,26 @@ export function hasMemoryComposeDraft(): boolean {
 
 export function clearMemoryComposeDraft(): void {
   memoryComposeDraft = null;
+  settledCreateResults.clear();
   clearComposeDraftStore();
 }
 
 export function syncMemoryComposeDraft(draft: ComposeDraft | null): void {
+  // Programmatic mirror sync (e.g. cold-mount hydration) MUST NOT bump user-input edit epoch.
   memoryComposeDraft = draft && isComposeDraftNonEmpty(draft) ? draft : null;
 }
+
+type NewChatOverlayMap = {
+  modelPicker: void;
+  thinkingInfo: void;
+  discardConfirm: "close" | "clear";
+  confirmOverwriteRemote: void;
+};
+
+const NEW_CHAT_BACKDROP_KINDS: readonly (keyof NewChatOverlayMap)[] = [
+  "modelPicker",
+  "thinkingInfo",
+];
 
 /**
  * Full-screen in-shell compose view for creating native VS Code chats.
@@ -85,16 +154,27 @@ export function NewChatComposer({
   onOpenChange,
   theme,
   compact,
+  bottomInset = null,
   preferredFolder,
   onCreated,
   onDraftPresenceChange,
+  onRegisterBackHandler,
 }: NewChatModalProps) {
   const toast = useToast();
+  const scrollViewRef = useRef<ScrollView>(null);
+  const { width: rawWindowWidth, height: rawWindowHeight } = useWindowDimensions();
+  const safeWindowWidth =
+    Number.isFinite(rawWindowWidth) && rawWindowWidth > 0 ? rawWindowWidth : compact ? 390 : 960;
+  const safeWindowHeight =
+    Number.isFinite(rawWindowHeight) && rawWindowHeight > 0 ? rawWindowHeight : 760;
+  const [bodyViewportHeight, setBodyViewportHeight] = useState(0);
+  const [modelSearchFocused, setModelSearchFocused] = useState(false);
   const { containerRef, onContainerLayout, onInputFocus, keyboardVerticalOffset, keyboardVisible } =
     useMeasuredKeyboardOffset(compact);
   const fetchOptions = useRpc(getComposeOptionsRpc);
   const fetchDraft = useRpc(getComposeDraftRpc);
   const saveDraftRpc = useRpc(saveComposeDraftRpc);
+  const saveUiState = useRpc(saveUiStateRpc);
   const createChat = useRpc(createChatRpc);
 
   const [step, setStep] = useState<"edit" | "confirm">("edit");
@@ -106,8 +186,6 @@ export function NewChatComposer({
   const [prompt, setPrompt] = useState(() => memoryComposeDraft?.prompt ?? "");
   const [modelId, setModelId] = useState(() => memoryComposeDraft?.model ?? "");
   const [modelQuery, setModelQuery] = useState("");
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [showThinkingInfo, setShowThinkingInfo] = useState(false);
   const [thinking, setThinking] = useState<string | null>(() => memoryComposeDraft?.thinking ?? null);
   const [preservedDrafts, setPreservedDrafts] = useState<PreservedComposeDraft[]>(
     () => memoryComposeDraft?.preservedDrafts ?? [],
@@ -117,30 +195,10 @@ export function NewChatComposer({
   const [initializedForOpen, setInitializedForOpen] = useState(false);
   const [draftHydrated, setDraftHydrated] = useState(() => Boolean(memoryComposeDraft));
   const [restoredBanner, setRestoredBanner] = useState(() => isComposeDraftActiveNonEmpty(memoryComposeDraft));
-  const [discardMode, setDiscardMode] = useState<"close" | "clear" | null>(null);
   const [draftSaveWarning, setDraftSaveWarning] = useState<ComposeDraftSaveWarning | null>(() =>
     getMemoryComposeSaveWarning(),
   );
-  const [confirmingOverwriteRemote, setConfirmingOverwriteRemote] = useState(false);
   const [isInputSelecting, setIsInputSelecting] = useState(false);
-
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    setDraftSaveWarning(getMemoryComposeSaveWarning());
-    setConfirmingOverwriteRemote(false);
-    return subscribeMemoryComposeSaveWarning((nextWarn) => {
-      if (!mountedRef.current) return;
-      setDraftSaveWarning(nextWarn);
-      setConfirmingOverwriteRemote(false);
-    });
-  }, []);
 
   // Separate revision counters for programmatic updates only (never bumped while typing)
   const [titleRev, setTitleRev] = useState(0);
@@ -148,18 +206,107 @@ export function NewChatComposer({
   const [cwdRev, setCwdRev] = useState(0);
   const [folderQueryRev, setFolderQueryRev] = useState(0);
   const [modelQueryRev, setModelQueryRev] = useState(0);
+  const [focusedFieldId, setFocusedFieldId] = useState<string | null>(null);
+  const focusedFieldIdRef = useRef<string | null>(null);
 
+  // Medium-2 & Medium-4: Keep useState initializer pure (zero module-global writes during render),
+  // bind epoch to open state, and reset on close so reopening fires strictly 1 GET.
+  const [draftOpenState, setDraftOpenState] = useState<{ open: boolean; epoch: number }>({
+    open: false,
+    epoch: 0,
+  });
+  const prevEpochOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevEpochOpenRef.current;
+    prevEpochOpenRef.current = open;
+    if (open && !wasOpen) {
+      composeDraftOpenEpoch += 1;
+      setDraftOpenState({ open: true, epoch: composeDraftOpenEpoch });
+    } else if (!open && wasOpen) {
+      setDraftOpenState({ open: false, epoch: 0 });
+    }
+  }, [open]);
+  const draftOpenEpoch = draftOpenState.open ? draftOpenState.epoch : 0;
+
+  const requestGuard = useLatestRequestGuard(`${open ? "1" : "0"}:${draftOpenEpoch}`);
+
+  const onDraftPresenceChangeRef = useRef(onDraftPresenceChange);
+  const liveActiveFieldsRef = useRef({
+    title,
+    prompt,
+    cwd,
+    workspaceless,
+    model: modelId,
+    thinking,
+  });
+  const preservedDraftsRef = useRef(preservedDrafts);
   const userTouchedDraftRef = useRef(false);
   const userTouchedThinkingRef = useRef(false);
   const lastHandledDraftFetchRef = useRef(0);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const submitLockRef = useRef(false);
   const prevOpenRef = useRef(open);
+  const prevKeyboardVisibleRef = useRef(keyboardVisible);
+  const keyboardVisibleRef = useRef(keyboardVisible);
+  const modelSearchFocusedRef = useRef(false);
+  const modelPickerKeyboardDismissedRef = useRef(false);
 
-  const [draftOpenEpoch, setDraftOpenEpoch] = useState(() => {
-    composeDraftOpenEpoch += 1;
-    return composeDraftOpenEpoch;
-  });
+  useLayoutEffect(() => {
+    keyboardVisibleRef.current = keyboardVisible;
+    onDraftPresenceChangeRef.current = onDraftPresenceChange;
+    liveActiveFieldsRef.current = {
+      title,
+      prompt,
+      cwd,
+      workspaceless,
+      model: modelId,
+      thinking,
+    };
+    preservedDraftsRef.current = preservedDrafts;
+  }, [
+    keyboardVisible,
+    onDraftPresenceChange,
+    title,
+    prompt,
+    cwd,
+    workspaceless,
+    modelId,
+    thinking,
+    preservedDrafts,
+  ]);
+
+  useEffect(() => {
+    const wasVisible = prevKeyboardVisibleRef.current;
+    prevKeyboardVisibleRef.current = keyboardVisible;
+    if (wasVisible && !keyboardVisible) {
+      if (focusedFieldIdRef.current !== null) {
+        focusedFieldIdRef.current = null;
+        setFocusedFieldId(null);
+      }
+      modelSearchFocusedRef.current = false;
+      setModelSearchFocused(false);
+    }
+  }, [keyboardVisible]);
+
+  const dismissModelPickerKeyboardIfNeeded = useCallback(() => {
+    if (focusedFieldIdRef.current !== null) return;
+    const hadSearchFocus = modelSearchFocusedRef.current;
+    if (hadSearchFocus) {
+      modelSearchFocusedRef.current = false;
+      setModelSearchFocused(false);
+    }
+    if (hadSearchFocus || keyboardVisibleRef.current) {
+      modelPickerKeyboardDismissedRef.current = true;
+      Keyboard.dismiss();
+    }
+  }, []);
+
+  const isKeyboardActive = keyboardVisible || focusedFieldId !== null || modelSearchFocused;
+  const handleBodyLayout = useCallback((e: LayoutChangeEvent) => {
+    const h = e?.nativeEvent?.layout?.height;
+    if (typeof h === "number" && Number.isFinite(h) && h > 0) {
+      const rounded = Math.round(h);
+      setBodyViewportHeight((prev) => (Math.abs(prev - rounded) < 1 ? prev : rounded));
+    }
+  }, []);
 
   const optionsQuery = useQuery({
     queryKey: ["vsc-compose-options"],
@@ -170,15 +317,143 @@ export function NewChatComposer({
 
   const draftQuery = useQuery({
     queryKey: ["vsc-compose-draft", draftOpenEpoch],
-    queryFn: () => fetchDraft({}),
-    enabled: open,
+    queryFn: async () => {
+      const fetchStartClearSeq = getComposeDraftClearSeq();
+      const res = await fetchDraft({});
+      return { ...res, __fetchStartClearSeq: fetchStartClearSeq };
+    },
+    enabled: open && draftOpenEpoch > 0,
     staleTime: 0,
     retry: false,
   });
 
-  const pendingSaveDraftRef = useRef<{ draft: ComposeDraft | null } | null>(null);
+  const blockedModels = optionsQuery.data?.blockedModels ?? [];
+  const eligibleModels = useMemo(() => {
+    const raw = optionsQuery.data?.models ?? [];
+    return raw.filter((m) => !isPolicyBlockedModelId(m.id, blockedModels, m.name));
+  }, [optionsQuery.data, blockedModels]);
+
+  const selectedModel: ModelOption | null = useMemo(
+    () => eligibleModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase()) ?? null,
+    [eligibleModels, modelId],
+  );
+
+  const hostDisconnected =
+    optionsQuery.data && !optionsQuery.data.connected ? optionsQuery.data.hostError : null;
+  const isWaitingForInitialData = optionsQuery.isLoading || !draftHydrated;
+  const isEditFormMounted =
+    open &&
+    step === "edit" &&
+    !isWaitingForInitialData &&
+    !optionsQuery.isError &&
+    !hostDisconnected;
+  const hasUnsavedContent = Boolean(title.length > 0 || prompt.length > 0);
+
+  // Unified mutually-exclusive overlay & confirmation controller with centralized
+  // availability guard (single source of truth for rendered overlays, DismissBackdrop,
+  // and BackHandler): whenever the edit form unmounts (disconnect/error/loading/step
+  // switch) or a model exposes thinking levels, unavailable overlays close & clear
+  // immediately with zero ghost backdrops and zero later resurrection.
+  const overlay = useExclusiveOverlay<NewChatOverlayMap>(`${open ? "1" : "0"}:${step}`, {
+    enabled: open,
+    backdropKinds: NEW_CHAT_BACKDROP_KINDS,
+    availability: {
+      modelPicker: isEditFormMounted,
+      thinkingInfo:
+        isEditFormMounted && Boolean(selectedModel && selectedModel.thinkingLevels.length === 0),
+      discardConfirm: open && hasUnsavedContent,
+      confirmOverwriteRemote:
+        open && Boolean(draftSaveWarning && draftSaveWarning.kind !== "error"),
+    },
+    onTransition: (prev, next) => {
+      if (next?.kind === "modelPicker" && prev?.kind !== "modelPicker") {
+        modelPickerKeyboardDismissedRef.current = false;
+      }
+      if (prev?.kind === "modelPicker" && next?.kind !== "modelPicker") {
+        const hadSearchFocus = modelSearchFocusedRef.current;
+        modelSearchFocusedRef.current = false;
+        setModelSearchFocused(false);
+        setModelQuery("");
+        setModelQueryRev((n) => n + 1);
+        const alreadyDismissed = modelPickerKeyboardDismissedRef.current;
+        modelPickerKeyboardDismissedRef.current = false;
+        if (
+          !alreadyDismissed &&
+          focusedFieldIdRef.current === null &&
+          (hadSearchFocus || keyboardVisibleRef.current)
+        ) {
+          Keyboard.dismiss();
+        }
+      }
+    },
+  });
+  const {
+    close: closeOverlay,
+    dismissMatching: dismissOverlaysMatching,
+    dismissAll: dismissAllOverlays,
+  } = overlay;
+  const modelPickerOpen = overlay.isOpen("modelPicker");
+  const showThinkingInfo = overlay.isOpen("thinkingInfo");
+  const discardMode = overlay.getPayload("discardConfirm");
+  const confirmingOverwriteRemote = overlay.isOpen("confirmOverwriteRemote");
+  const hasVisibleBackdrop = overlay.hasVisibleBackdrop;
+
+  // Release scroll-lock if edit form unmounts (step switch, host disconnect, options error).
+  useEffect(() => {
+    if (!isEditFormMounted) {
+      setIsInputSelecting(false);
+    }
+  }, [isEditFormMounted]);
+
+  useEffect(() => {
+    setDraftSaveWarning(getMemoryComposeSaveWarning());
+    closeOverlay("confirmOverwriteRemote");
+    return subscribeMemoryComposeSaveWarning((nextWarn) => {
+      if (!requestGuard.isMounted()) return;
+      setDraftSaveWarning(nextWarn);
+      closeOverlay("confirmOverwriteRemote");
+    });
+  }, [closeOverlay, requestGuard]);
+
+  // If an unmounted earlier `createChat` RPC settles and clears the exact same unedited
+  // compose draft while a reopened NewChatComposer is displaying it, reset the active
+  // fields cleanly without touching any newer draft (epoch mismatch => no-op).
+  useEffect(() => {
+    return subscribeComposeDraftExternalClear((info) => {
+      if (!requestGuard.isMounted()) return;
+      if (getComposeDraftEditEpoch() !== info.clearedEpoch) return;
+      liveActiveFieldsRef.current = {
+        title: "",
+        prompt: "",
+        cwd: "",
+        workspaceless: false,
+        model: "",
+        thinking: null,
+      };
+      setStep("edit");
+      setTitle("");
+      setPrompt("");
+      setCwd("");
+      setWorkspaceless(false);
+      setModelId("");
+      setThinking(null);
+      setInitializedForOpen(false);
+      userTouchedDraftRef.current = false;
+      userTouchedThinkingRef.current = false;
+      dismissAllOverlays();
+      setValidationError(null);
+      setRestoredBanner(false);
+      setTitleRev((n) => n + 1);
+      setPromptRev((n) => n + 1);
+      setCwdRev((n) => n + 1);
+      setRequestId(createClientRequestId("new"));
+    });
+  }, [dismissAllOverlays, requestGuard]);
+
   const saveDraftRpcRef = useRef(saveDraftRpc);
-  saveDraftRpcRef.current = saveDraftRpc;
+  useLayoutEffect(() => {
+    saveDraftRpcRef.current = saveDraftRpc;
+  }, [saveDraftRpc]);
 
   const dispatchSerializedComposeDraft = useCallback(
     (
@@ -202,12 +477,11 @@ export function NewChatComposer({
       explicitExpected?: { revision?: number | null; updatedAt?: string | null },
       discardRecoverySnapshotIds?: string[],
     ) => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      pendingSaveDraftRef.current = null;
+      cancelDebouncedComposeDraftSave();
       const clean = nextDraft && isComposeDraftNonEmpty(nextDraft) ? nextDraft : null;
+      if (!clean || !isComposeDraftActiveNonEmpty(clean)) {
+        recordComposeDraftClearSeq();
+      }
       // Local memory mirror only — NEVER call queryClient.setQueryData.
       memoryComposeDraft = clean;
       onDraftPresenceChange?.(Boolean(clean));
@@ -221,31 +495,18 @@ export function NewChatComposer({
       const clean = isComposeDraftNonEmpty(nextDraft) ? nextDraft : null;
       // Local memory mirror only — NEVER call queryClient.setQueryData.
       memoryComposeDraft = clean;
-      pendingSaveDraftRef.current = { draft: clean };
       onDraftPresenceChange?.(Boolean(clean));
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-      }
-      saveTimerRef.current = setTimeout(() => {
-        saveTimerRef.current = null;
-        pendingSaveDraftRef.current = null;
-        dispatchSerializedComposeDraft(clean);
-      }, 350);
+      scheduleDebouncedComposeDraftSave({
+        readLatestDraft: () => memoryComposeDraft,
+        saveRpc: (payload) => saveDraftRpcRef.current(payload),
+      });
     },
-    [onDraftPresenceChange, dispatchSerializedComposeDraft],
+    [onDraftPresenceChange],
   );
 
   const flushPendingComposeDraft = useCallback(() => {
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (pendingSaveDraftRef.current) {
-      const { draft: toFlush } = pendingSaveDraftRef.current;
-      pendingSaveDraftRef.current = null;
-      dispatchSerializedComposeDraft(toFlush);
-    }
-  }, [dispatchSerializedComposeDraft]);
+    flushDebouncedComposeDraftSave();
+  }, []);
 
   // Flush any debounced draft write on unmount and on AppState background/inactive
   // so nothing is lost if the screen closes or the app switches to background abruptly.
@@ -260,6 +521,7 @@ export function NewChatComposer({
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
     const sub = AppState.addEventListener("change", (next) => {
+      if (!requestGuard.isMounted()) return;
       if (next === "background" || next === "inactive") {
         flushPendingComposeDraft();
       }
@@ -267,7 +529,7 @@ export function NewChatComposer({
     return () => {
       sub?.remove?.();
     };
-  }, [flushPendingComposeDraft]);
+  }, [flushPendingComposeDraft, requestGuard]);
 
   // Re-open initialization from memory draft (preserve draft instead of wiping on close)
   useEffect(() => {
@@ -276,14 +538,14 @@ export function NewChatComposer({
     if (!open) {
       flushPendingComposeDraft();
       setStep("edit");
-      setDiscardMode(null);
-      setModelPickerOpen(false);
-      setShowThinkingInfo(false);
+      dismissAllOverlays();
       setValidationError(null);
       setInitializedForOpen(false);
       setDraftHydrated(Boolean(memoryComposeDraft));
-      setConfirmingOverwriteRemote(false);
       setIsInputSelecting(false);
+      focusedFieldIdRef.current = null;
+      setFocusedFieldId(null);
+      setModelSearchFocused(false);
       setFolderQuery("");
       setModelQuery("");
       setFolderQueryRev((n) => n + 1);
@@ -296,13 +558,22 @@ export function NewChatComposer({
     }
 
     if (!wasOpen) {
-      composeDraftOpenEpoch += 1;
-      setDraftOpenEpoch(composeDraftOpenEpoch);
       setDraftSaveWarning(getMemoryComposeSaveWarning());
-      setConfirmingOverwriteRemote(false);
+      dismissAllOverlays();
       setIsInputSelecting(false);
+      focusedFieldIdRef.current = null;
+      setFocusedFieldId(null);
       lastHandledDraftFetchRef.current = 0;
       if (memoryComposeDraft) {
+        liveActiveFieldsRef.current = {
+          title: memoryComposeDraft.title,
+          prompt: memoryComposeDraft.prompt,
+          cwd: memoryComposeDraft.cwd,
+          workspaceless: memoryComposeDraft.workspaceless,
+          model: memoryComposeDraft.model,
+          thinking: memoryComposeDraft.thinking,
+        };
+        preservedDraftsRef.current = memoryComposeDraft.preservedDrafts ?? [];
         setTitle(memoryComposeDraft.title);
         setPrompt(memoryComposeDraft.prompt);
         setCwd(memoryComposeDraft.cwd);
@@ -316,15 +587,16 @@ export function NewChatComposer({
         setRestoredBanner(isComposeDraftActiveNonEmpty(memoryComposeDraft));
         setDraftHydrated(true);
       } else {
+        preservedDraftsRef.current = [];
         setPreservedDrafts([]);
         setDraftHydrated(false);
       }
     }
-  }, [open]);
+  }, [open, flushPendingComposeDraft, dismissAllOverlays]);
 
   // Hydrate daemon-persisted draft ONLY from genuine authoritative server GET responses.
   // Surface load errors visibly without overwriting disk, and never allow a late GET
-  // arriving after local typing started to silently overwrite unobserved remote text.
+  // arriving during/after a clear or after local typing started to resurrect or overwrite.
   useEffect(() => {
     if (!open) return;
     if (draftQuery.isError) {
@@ -353,8 +625,23 @@ export function NewChatComposer({
         ? draftQuery.data.currentUpdatedAt
         : (diskDraft?.updatedAt ?? null);
 
+    // High-3 (B3): Unconditionally drop stale GET responses initiated before an in-flight
+    // save or completed local clear (unless the server holds a strictly newer revision).
+    const existingAck = getComposeServerAckVersion();
+    if (
+      shouldDropStaleDraftGet({
+        hasPendingOrInFlightSave: hasPendingOrInFlightComposeDraftSave(),
+        fetchStartClearSeq: draftQuery.data.__fetchStartClearSeq ?? 0,
+        currentClearSeq: getComposeDraftClearSeq(),
+        existingAck,
+        serverRevision: serverRev,
+      })
+    ) {
+      setDraftHydrated(true);
+      return;
+    }
+
     if (!diskDraft || !isComposeDraftNonEmpty(diskDraft)) {
-      const existingAck = getComposeServerAckVersion();
       if (!userTouchedDraftRef.current || !existingAck || serverRev === 0) {
         recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
       }
@@ -369,16 +656,6 @@ export function NewChatComposer({
         : userTouchedDraftRef.current;
 
     if (divergentFromDisk) {
-      const existingAck = getComposeServerAckVersion();
-      const isOwnInFlightLag =
-        hasPendingOrInFlightComposeDraftSave() &&
-        (existingAck === null ||
-          serverRev === null ||
-          (existingAck.revision !== null && serverRev <= existingAck.revision));
-      if (isOwnInFlightLag) {
-        setDraftHydrated(true);
-        return;
-      }
       // NEVER advance server ACK over unobserved remote text!
       setMemoryComposeSaveWarning({
         kind: "conflict",
@@ -392,14 +669,33 @@ export function NewChatComposer({
       return;
     }
 
+    // Programmatic hydration MUST NOT bump user-input edit epoch.
     recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
     memoryComposeDraft = diskDraft;
+    const blocked = optionsQuery.data?.blockedModels ?? [];
+    const nextModel =
+      diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)
+        ? diskDraft.model
+        : liveActiveFieldsRef.current.model;
+    const nextThinking =
+      diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)
+        ? diskDraft.thinking
+        : liveActiveFieldsRef.current.thinking;
+    liveActiveFieldsRef.current = {
+      title: diskDraft.title,
+      prompt: diskDraft.prompt,
+      cwd: diskDraft.cwd,
+      workspaceless: diskDraft.workspaceless,
+      model: nextModel,
+      thinking: nextThinking,
+    };
+    preservedDraftsRef.current = diskDraft.preservedDrafts ?? [];
     setTitle(diskDraft.title);
     setPrompt(diskDraft.prompt);
     setCwd(diskDraft.cwd);
     setWorkspaceless(diskDraft.workspaceless);
     setPreservedDrafts(diskDraft.preservedDrafts ?? []);
-    if (diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, optionsQuery.data?.blockedModels)) {
+    if (diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)) {
       setModelId(diskDraft.model);
       setThinking(diskDraft.thinking);
     }
@@ -421,78 +717,73 @@ export function NewChatComposer({
   ]);
 
   // Pre-select defaults once options and draft hydration settle, without clobbering restored draft values
+  // or bumping user-input edit epoch.
   useEffect(() => {
     if (!open || !draftHydrated || initializedForOpen || !optionsQuery.data?.connected) return;
     const data = optionsQuery.data;
 
+    let nextCwd = cwd;
+    let nextWorkspaceless = workspaceless;
+    let nextModelId = modelId;
+    let nextThinking = thinking;
+
     if (!workspaceless && !cwd.trim()) {
       const initialFolder = preferredFolder?.trim() || data.folders[0]?.path || "";
       if (initialFolder) {
+        nextCwd = initialFolder;
         setCwd(initialFolder);
         setCwdRev((n) => n + 1);
       } else {
+        nextWorkspaceless = true;
         setWorkspaceless(true);
       }
     }
 
-    const blockedModels = data.blockedModels ?? [];
-    const eligible = data.models.filter((m) => !isPolicyBlockedModelId(m.id, blockedModels, m.name));
-    const matchedModel = modelId
-      ? eligible.find((m) => m.id.toLowerCase() === modelId.toLowerCase()) ?? null
-      : null;
+    const blocked = data.blockedModels ?? [];
+    hydrateComposerPreferenceFromServer({
+      lastSelection: data.lastComposerSelection ?? null,
+      thinkingByModel: data.thinkingByModel ?? null,
+    });
+    const pref = peekMemoryComposerPreference();
+    const resolved = resolveNewChatModelAndThinking({
+      draftModel: modelId,
+      draftThinking: thinking,
+      userTouchedThinking: userTouchedThinkingRef.current,
+      models: data.models,
+      blockedModels: blocked,
+      lastSelection: pref.lastSelection,
+      thinkingByModel: pref.thinkingByModel,
+      defaultModel: data.defaultModel,
+      defaultThinking: data.defaultThinking,
+    });
 
-    if (matchedModel) {
-      if (matchedModel.id !== modelId) {
-        setModelId(matchedModel.id);
+    if (resolved.model) {
+      if (resolved.model.id !== modelId) {
+        nextModelId = resolved.model.id;
+        setModelId(resolved.model.id);
       }
-      if (thinking && !matchedModel.thinkingLevels.includes(thinking)) {
-        const defaultThink = data.defaultThinking?.toLowerCase() ?? null;
-        setThinking(
-          matchedModel.isDefault && defaultThink && matchedModel.thinkingLevels.includes(defaultThink)
-            ? defaultThink
-            : null,
-        );
+      if (resolved.thinking !== thinking) {
+        nextThinking = resolved.thinking;
+        setThinking(resolved.thinking);
       }
-    } else {
-      const defaultMatch =
-        (data.defaultModel &&
-          eligible.find((m) => m.id.toLowerCase() === data.defaultModel?.toLowerCase())) ||
-        eligible.find((m) => m.policyState === "enabled") ||
-        eligible[0] ||
-        null;
-
-      if (defaultMatch) {
-        setModelId(defaultMatch.id);
-        const defaultThink = data.defaultThinking?.toLowerCase() ?? null;
-        if (
-          defaultMatch.isDefault &&
-          defaultThink &&
-          defaultMatch.thinkingLevels.includes(defaultThink)
-        ) {
-          setThinking(defaultThink);
-        } else {
-          setThinking(null);
-        }
-      }
+    } else if (thinking !== null) {
+      nextThinking = null;
+      setThinking(null);
     }
 
+    liveActiveFieldsRef.current = {
+      ...liveActiveFieldsRef.current,
+      cwd: nextCwd,
+      workspaceless: nextWorkspaceless,
+      model: nextModelId,
+      thinking: nextThinking,
+    };
     setInitializedForOpen(true);
   }, [open, draftHydrated, initializedForOpen, optionsQuery.data, preferredFolder, workspaceless, cwd, modelId, thinking]);
 
-  const blockedModels = optionsQuery.data?.blockedModels ?? [];
-  const eligibleModels = useMemo(() => {
-    const raw = optionsQuery.data?.models ?? [];
-    return raw.filter((m) => !isPolicyBlockedModelId(m.id, blockedModels, m.name));
-  }, [optionsQuery.data, blockedModels]);
-
-  const selectedModel: ModelOption | null = useMemo(
-    () => eligibleModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase()) ?? null,
-    [eligibleModels, modelId],
-  );
-
   useEffect(() => {
-    setShowThinkingInfo(false);
-  }, [modelId]);
+    closeOverlay("thinkingInfo");
+  }, [modelId, closeOverlay]);
 
   const allMatchingFolders = useMemo(() => {
     const all = optionsQuery.data?.folders ?? [];
@@ -512,37 +803,62 @@ export function NewChatComposer({
     );
   }, [eligibleModels, modelQuery]);
 
-  // Read latest memory mirror first so rapid same-tick updates (e.g. title + prompt
-  // in one React batch) never clobber each other with stale closure state.
-  const buildCurrentDraft = useCallback(
-    (overrides?: Partial<ComposeDraft>): ComposeDraft => {
-      const nextPreserved =
-        overrides && "preservedDrafts" in overrides
-          ? overrides.preservedDrafts
-          : (memoryComposeDraft?.preservedDrafts ?? preservedDrafts);
-      return {
-        title: overrides && "title" in overrides ? (overrides.title ?? "") : (memoryComposeDraft?.title ?? title),
-        prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : (memoryComposeDraft?.prompt ?? prompt),
-        cwd: overrides && "cwd" in overrides ? (overrides.cwd ?? "") : (memoryComposeDraft?.cwd ?? cwd),
-        workspaceless:
-          overrides && "workspaceless" in overrides
-            ? Boolean(overrides.workspaceless)
-            : (memoryComposeDraft?.workspaceless ?? workspaceless),
-        model: overrides && "model" in overrides ? (overrides.model ?? "") : (memoryComposeDraft?.model ?? modelId),
-        thinking:
-          overrides && "thinking" in overrides
-            ? (overrides.thinking ?? null)
-            : (memoryComposeDraft?.thinking ?? thinking),
-        ...(Array.isArray(nextPreserved) && nextPreserved.length > 0 ? { preservedDrafts: nextPreserved } : {}),
-        updatedAt: new Date().toISOString(),
-      };
-    },
-    [title, prompt, cwd, workspaceless, modelId, thinking, preservedDrafts],
-  );
+  // High-1: Always use live React state/ref (`liveActiveFieldsRef.current`) as the single
+  // source of truth so auto-filled defaults or cleared `""` fields in `memoryComposeDraft`
+  // (e.g. when `preservedDrafts` exists) NEVER shadow live values, while same-tick updates
+  // remain coherent because every handler updates `liveActiveFieldsRef.current` synchronously.
+  const buildCurrentDraft = useCallback((overrides?: Partial<ComposeDraft>): ComposeDraft => {
+    const live = liveActiveFieldsRef.current;
+    const nextPreserved =
+      overrides && "preservedDrafts" in overrides
+        ? overrides.preservedDrafts
+        : (memoryComposeDraft?.preservedDrafts ?? preservedDraftsRef.current);
+    return {
+      title: overrides && "title" in overrides ? (overrides.title ?? "") : live.title,
+      prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : live.prompt,
+      cwd: overrides && "cwd" in overrides ? (overrides.cwd ?? "") : live.cwd,
+      workspaceless:
+        overrides && "workspaceless" in overrides
+          ? Boolean(overrides.workspaceless)
+          : live.workspaceless,
+      model: overrides && "model" in overrides ? (overrides.model ?? "") : live.model,
+      thinking:
+        overrides && "thinking" in overrides ? (overrides.thinking ?? null) : live.thinking,
+      ...(Array.isArray(nextPreserved) && nextPreserved.length > 0
+        ? { preservedDrafts: nextPreserved }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  }, []);
+
+  // Clears ONLY the active compose fields in memory + disk; NEVER deletes retained
+  // recovery snapshots (`preservedDrafts`) — safe to run even after component unmount!
+  const clearActiveComposeDraftStorage = useCallback(() => {
+    cancelDebouncedComposeDraftSave();
+    recordComposeDraftClearSeq();
+    const keepPreserved = memoryComposeDraft?.preservedDrafts ?? [];
+    const nextDraft: ComposeDraft | null =
+      keepPreserved.length > 0
+        ? {
+            title: "",
+            prompt: "",
+            cwd: "",
+            workspaceless: false,
+            model: "",
+            thinking: null,
+            preservedDrafts: keepPreserved,
+            updatedAt: new Date().toISOString(),
+          }
+        : null;
+    memoryComposeDraft = nextDraft;
+    onDraftPresenceChangeRef.current?.(Boolean(nextDraft));
+    dispatchSerializedComposeDraft(nextDraft);
+  }, [dispatchSerializedComposeDraft]);
 
   // Clears ONLY the active compose fields; NEVER deletes retained recovery snapshots (`preservedDrafts`)!
   const resetAllFieldsAndClearDraft = useCallback(() => {
-    const keepPreserved = memoryComposeDraft?.preservedDrafts ?? preservedDrafts;
+    bumpComposeDraftEditEpoch();
+    const keepPreserved = memoryComposeDraft?.preservedDrafts ?? preservedDraftsRef.current;
     if (keepPreserved.length > 0) {
       persistDraftNow({
         title: "",
@@ -557,9 +873,19 @@ export function NewChatComposer({
     } else {
       persistDraftNow(null);
     }
+    liveActiveFieldsRef.current = {
+      title: "",
+      prompt: "",
+      cwd: "",
+      workspaceless: false,
+      model: "",
+      thinking: null,
+    };
     setStep("edit");
     setTitle("");
     setPrompt("");
+    setCwd("");
+    setWorkspaceless(false);
     setModelId("");
     setThinking(null);
     setInitializedForOpen(false);
@@ -568,65 +894,207 @@ export function NewChatComposer({
     setFolderQuery("");
     setModelQuery("");
     setManualFolderMode(false);
-    setModelPickerOpen(false);
+    setIsInputSelecting(false);
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+    modelSearchFocusedRef.current = false;
+    setModelSearchFocused(false);
+    dismissAllOverlays();
     setValidationError(null);
-    setDiscardMode(null);
     setRestoredBanner(false);
     setTitleRev((n) => n + 1);
     setPromptRev((n) => n + 1);
+    setCwdRev((n) => n + 1);
     setFolderQueryRev((n) => n + 1);
     setModelQueryRev((n) => n + 1);
     setRequestId(createClientRequestId("new"));
-  }, [persistDraftNow, preservedDrafts]);
+  }, [persistDraftNow, dismissAllOverlays]);
+
+  const modelPickerOpenRef = useRef(modelPickerOpen);
+  useLayoutEffect(() => {
+    modelPickerOpenRef.current = modelPickerOpen;
+  }, [modelPickerOpen]);
+
+  const closeModelPicker = useCallback(() => {
+    if (modelPickerOpenRef.current) {
+      dismissModelPickerKeyboardIfNeeded();
+    }
+    closeOverlay("modelPicker");
+  }, [closeOverlay, dismissModelPickerKeyboardIfNeeded]);
+
+  const dismissTransientOverlays = useCallback(() => {
+    if (modelPickerOpenRef.current) {
+      dismissModelPickerKeyboardIfNeeded();
+    }
+    dismissOverlaysMatching((entry) => entry.kind === "modelPicker" || entry.kind === "thinkingInfo");
+  }, [dismissOverlaysMatching, dismissModelPickerKeyboardIfNeeded]);
+
+  const handleComposerFieldFocus = useCallback(
+    (fieldId = "field") => {
+      // Mark the newly focused composer input BEFORE dismissing overlays so closing
+      // an open modelPicker during a direct focus transfer never dismisses the keyboard.
+      focusedFieldIdRef.current = fieldId;
+      setFocusedFieldId(fieldId);
+      dismissTransientOverlays();
+      onInputFocus();
+    },
+    [dismissTransientOverlays, onInputFocus],
+  );
+
+  const handleComposerFieldBlur = useCallback((fieldId: string) => {
+    if (focusedFieldIdRef.current !== fieldId) return;
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+  }, []);
+
+  const handleDismissComposeKeyboard = useCallback(() => {
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+    modelSearchFocusedRef.current = false;
+    setModelSearchFocused(false);
+    flushPendingComposeDraft();
+    Keyboard.dismiss();
+  }, [flushPendingComposeDraft]);
+
+  type CreateChatGuardSnapshot = {
+    reqId: string;
+    sentDraftEpoch: number;
+    sentRawPrompt: string;
+  };
 
   const createMutation = useMutation({
-    mutationFn: () => {
-      const effectiveModel = selectedModel?.id ?? modelId.trim();
-      const effectiveThinking =
-        selectedModel && thinking && selectedModel.thinkingLevels.includes(thinking)
-          ? thinking
-          : null;
-      return createChat({
-        requestId,
-        cwd: workspaceless ? null : cwd.trim(),
-        workspaceless,
-        prompt: prompt.trim(),
-        title: title.trim() || undefined,
-        model: effectiveModel,
-        thinking: effectiveThinking,
-      });
-    },
-    onSuccess: (res) => {
-      resetAllFieldsAndClearDraft();
-      toast.show(
-        res.deduplicated ? `已创建（去重保护）：${res.title}` : `已创建对话：${res.title}`,
-        { variant: "success" },
-      );
-      onOpenChange(false);
-      onCreated({
+    mutationFn: (payload: {
+      token: RequestToken<string, CreateChatGuardSnapshot>;
+      reqId: string;
+      cwd: string | null;
+      workspaceless: boolean;
+      prompt: string;
+      title?: string;
+      model: string;
+      thinking: string | null;
+    }) =>
+      createChat({
+        requestId: payload.reqId,
+        cwd: payload.cwd,
+        workspaceless: payload.workspaceless,
+        prompt: payload.prompt,
+        title: payload.title,
+        model: payload.model,
+        thinking: payload.thinking,
+      }),
+    onSuccess: (res, payload) => {
+      const { sentDraftEpoch, sentRawPrompt } = payload.token.snapshot;
+      const isSameOpenSession = requestGuard.isScopeCurrent(payload.token);
+      const createdInfo: CreatedChatInfo = {
         resource: res.resource,
         chatUri: res.chatUri,
         title: res.title,
         model: res.model,
         folder: res.folder,
         workspaceless: res.workspaceless,
+      };
+      // Record idempotency result so re-clicking submit for the same requestId never creates twice.
+      recordSettledCreateResult(payload.reqId, createdInfo);
+
+      // Narrow pure predicate: ONLY compares user-input edit epoch & prompt text.
+      // Auto-filled folder/model, restored defaults, preservedDrafts, and manual-folder toggles
+      // NEVER trigger a false mismatch or stall the modal.
+      const draftUnchanged = isDraftUnchangedSinceSubmit({
+        sentPrompt: sentRawPrompt,
+        sentEditEpoch: sentDraftEpoch,
+        currentEditEpoch: getComposeDraftEditEpoch(),
+        memoryPrompt: memoryComposeDraft?.prompt,
+        livePrompt: liveActiveFieldsRef.current.prompt,
+        checkLiveUi: isSameOpenSession,
       });
+
+      if (draftUnchanged) {
+        if (isSameOpenSession) {
+          resetAllFieldsAndClearDraft();
+          toast.show(
+            res.deduplicated ? `已创建（去重保护）：${res.title}` : `已创建对话：${res.title}`,
+            { variant: "success" },
+          );
+          onOpenChange(false);
+          onCreated(createdInfo);
+          return;
+        }
+        // Unmounted or closed (or reopened without editing yet) with unchanged draft:
+        // clear active fields on memory + disk (preserving `preservedDrafts`) and notify
+        // any freshly mounted unedited composer, WITHOUT closing or hijacking navigation.
+        clearActiveComposeDraftStorage();
+        notifyComposeDraftExternalClear({ clearedEpoch: sentDraftEpoch });
+        if (requestGuard.isMounted()) {
+          toast.show(
+            res.deduplicated ? `已创建（去重保护）：${res.title}` : `已创建对话：${res.title}`,
+            { variant: "success" },
+          );
+        }
+        return;
+      }
+
+      // Protective branch: user already started a newer draft — keep the newer draft 100%
+      // intact, and fail-open to a recoverable edit state if still on the same open modal
+      // (never leave the user stuck on `step === "confirm"` with the old `requestId`).
+      if (isSameOpenSession) {
+        setStep("edit");
+        setValidationError(null);
+        setRequestId(createClientRequestId("new"));
+      }
+      if (requestGuard.isMounted()) {
+        toast.show(
+          res.deduplicated
+            ? `前一条新建已创建（去重保护）：${res.title}，当前新草稿已保留（可直接关闭或继续编辑）`
+            : `前一条新建已创建：${res.title}，当前新草稿已保留（可直接关闭或继续编辑）`,
+          { variant: "success" },
+        );
+      }
     },
-    onError: (err) => {
+    onError: (err, payload) => {
+      if (!requestGuard.isMounted()) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setValidationError(msg);
+      if (
+        requestGuard.isLatest(payload.token) &&
+        getComposeDraftEditEpoch() === payload.token.snapshot.sentDraftEpoch
+      ) {
+        setValidationError(msg);
+      }
       toast.error(msg);
     },
-    onSettled: () => {
-      submitLockRef.current = false;
+    onSettled: (_data, _err, payload) => {
+      requestGuard.release(payload.token);
     },
   });
 
+  const createResetRef = useRef(createMutation.reset);
+  useLayoutEffect(() => {
+    createResetRef.current = createMutation.reset;
+  }, [createMutation.reset]);
+  const prevResetOpenRef = useRef(open);
+  useEffect(() => {
+    const wasOpen = prevResetOpenRef.current;
+    prevResetOpenRef.current = open;
+    if (!wasOpen && open) {
+      requestGuard.invalidateChannel("create");
+      createResetRef.current();
+    }
+  }, [open, requestGuard]);
+
   const handleSelectModel = (model: ModelOption) => {
     userTouchedDraftRef.current = true;
+    bumpComposeDraftEditEpoch();
+    const pref = peekMemoryComposerPreference();
     let nextThinking: string | null = null;
     if (model.thinkingLevels.length > 0) {
-      if (thinking && model.thinkingLevels.includes(thinking)) {
+      const rememberedKey = Object.keys(pref.thinkingByModel).find(
+        (k) => k.toLowerCase() === model.id.toLowerCase(),
+      );
+      if (userTouchedThinkingRef.current && thinking && model.thinkingLevels.includes(thinking)) {
+        nextThinking = thinking;
+      } else if (rememberedKey !== undefined) {
+        const rem = pref.thinkingByModel[rememberedKey];
+        nextThinking = rem && model.thinkingLevels.includes(rem) ? rem : null;
+      } else if (thinking && model.thinkingLevels.includes(thinking)) {
         nextThinking = thinking;
       } else if (!userTouchedThinkingRef.current) {
         const defaultThink = optionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
@@ -635,32 +1103,51 @@ export function NewChatComposer({
         }
       }
     }
+    const savedPref = recordExplicitComposerModelSelection(model.id, nextThinking);
+    if (savedPref) {
+      void Promise.resolve(
+        saveUiState({
+          lastComposerSelection: savedPref,
+          thinkingForModel: { model: model.id, thinking: nextThinking },
+        }),
+      ).catch(() => {});
+    }
+    liveActiveFieldsRef.current = {
+      ...liveActiveFieldsRef.current,
+      model: model.id,
+      thinking: nextThinking,
+    };
     setModelId(model.id);
     setThinking(nextThinking);
-    setModelPickerOpen(false);
+    dismissModelPickerKeyboardIfNeeded();
+    overlay.dismissAll();
     setRequestId(createClientRequestId("new"));
     scheduleDraftSave(buildCurrentDraft({ model: model.id, thinking: nextThinking }));
   };
 
   const handleProceedConfirm = () => {
+    dismissAllOverlays();
     if (!workspaceless && !cwd.trim()) {
       setValidationError("请选择一个工作目录，或选择“无工作区（不选目录）”。");
+      scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
     }
     if (!prompt.trim()) {
       setValidationError("请输入首条提示词。");
+      scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
     }
     if (!modelId.trim() || isPolicyBlockedModelId(modelId, blockedModels)) {
       setValidationError("请选择可用的模型（当前模型未填写或已被本地 blockedModels 配置拦截）。");
+      scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
     }
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+    Keyboard.dismiss();
     setValidationError(null);
-    setDiscardMode(null);
     setStep("confirm");
   };
-
-  const hasUnsavedContent = Boolean(title.length > 0 || prompt.length > 0);
 
   // Non-destructively restore a preserved compose snapshot into the active editor:
   // if current active fields have unsent content, snapshots them first so nothing is lost.
@@ -683,6 +1170,16 @@ export function NewChatComposer({
       }
       userTouchedDraftRef.current = true;
       userTouchedThinkingRef.current = true;
+      bumpComposeDraftEditEpoch();
+      liveActiveFieldsRef.current = {
+        title: snap.title,
+        prompt: snap.prompt,
+        cwd: snap.cwd,
+        workspaceless: Boolean(snap.workspaceless),
+        model: snap.model,
+        thinking: snap.thinking ?? null,
+      };
+      preservedDraftsRef.current = remaining;
       setInitializedForOpen(true);
       setTitle(snap.title);
       setPrompt(snap.prompt);
@@ -695,7 +1192,7 @@ export function NewChatComposer({
       setPromptRev((n) => n + 1);
       setCwdRev((n) => n + 1);
       setRestoredBanner(false);
-      setDiscardMode(null);
+      dismissAllOverlays();
       setValidationError(null);
       setRequestId(createClientRequestId("new"));
       const nextDraft: ComposeDraft = {
@@ -711,11 +1208,12 @@ export function NewChatComposer({
       persistDraftNow(nextDraft, undefined, [snap.id]);
       toast.show("已恢复该新建草稿快照到编辑器（未自动发送）", { variant: "info" });
     },
-    [preservedDrafts, buildCurrentDraft, persistDraftNow, toast],
+    [preservedDrafts, buildCurrentDraft, persistDraftNow, toast, dismissAllOverlays],
   );
 
   const handleDiscardPreservedDraft = useCallback(
     (snapId: string) => {
+      dismissTransientOverlays();
       const next = (memoryComposeDraft?.preservedDrafts ?? preservedDrafts).filter(
         (item) => item.id !== snapId,
       );
@@ -727,25 +1225,58 @@ export function NewChatComposer({
         [snapId],
       );
     },
-    [preservedDrafts, buildCurrentDraft, persistDraftNow],
+    [preservedDrafts, buildCurrentDraft, persistDraftNow, dismissTransientOverlays],
   );
 
   const handleAttemptClose = () => {
-    if (createMutation.isPending || submitLockRef.current) return;
+    if (requestGuard.isLocked("create") || createMutation.isPending) return;
     if (step === "confirm") {
+      overlay.dismissAll();
       setStep("edit");
       return;
     }
     if (hasUnsavedContent) {
-      setDiscardMode("close");
+      overlay.open("discardConfirm", "close");
       return;
     }
+    overlay.dismissAll();
     onOpenChange(false);
   };
 
+  const backPressRef = useRef<BackPressHandler>(() => false);
+  useLayoutEffect(() => {
+    backPressRef.current = () => {
+      if (!open) return false;
+      if (hasVisibleBackdrop) {
+        dismissTransientOverlays();
+        return true;
+      }
+      if (confirmingOverwriteRemote || discardMode !== null) {
+        overlay.dismissAll();
+        return true;
+      }
+      // Low-3: Dismiss soft keyboard first before stepping back or closing the composer.
+      if (isKeyboardActive) {
+        handleDismissComposeKeyboard();
+        return true;
+      }
+      handleAttemptClose();
+      return true;
+    };
+  });
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    const handler: BackPressHandler = () => backPressRef.current();
+    onRegisterBackHandler(handler);
+    return () => {
+      onRegisterBackHandler(null);
+    };
+  }, [onRegisterBackHandler]);
+
   const handleKeepDraftAndLeave = () => {
     persistDraftNow(buildCurrentDraft());
-    setDiscardMode(null);
+    overlay.dismissAll();
     toast.show("已保留草稿，下次打开将继续编辑", { variant: "info" });
     onOpenChange(false);
   };
@@ -862,6 +1393,36 @@ export function NewChatComposer({
         flex: 1,
         minHeight: 0,
       },
+      bodyContainer: {
+        flex: 1,
+        minHeight: 0,
+        position: "relative" as const,
+        overflow: "hidden" as const,
+      },
+      overlaySheetAnchor: {
+        position: "absolute" as const,
+        left: compact ? 10 : 18,
+        right: compact ? 10 : 18,
+        bottom: compact ? 8 : 14,
+        zIndex: 30,
+      },
+      modelPickerSheet: {
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        padding: compact ? 10 : 12,
+        gap: 8,
+        overflow: "hidden" as const,
+      },
+      thinkingInfoSheet: {
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+        backgroundColor: theme.colors.surface1,
+        padding: compact ? 12 : 14,
+        gap: 8,
+      },
       content: {
         padding: compact ? 14 : 20,
         paddingBottom: keyboardVisible ? 20 : compact ? 48 : 28,
@@ -880,6 +1441,7 @@ export function NewChatComposer({
         color: theme.colors.foreground,
         fontSize: 14,
         fontWeight: "600" as const,
+        flexShrink: 1,
       },
       hint: {
         color: theme.colors.foregroundMuted,
@@ -898,8 +1460,8 @@ export function NewChatComposer({
         paddingVertical: 10,
       },
       textarea: {
-        minHeight: 120,
-        maxHeight: 240,
+        minHeight: compact ? 104 : 120,
+        maxHeight: compact ? 168 : 240,
         borderRadius: 10,
         borderWidth: 1,
         borderColor: theme.colors.border,
@@ -1104,11 +1666,70 @@ export function NewChatComposer({
     [theme, compact, keyboardVisible],
   );
 
-  if (!open) return null;
+  const isPickerKeyboardActive = keyboardVisible || modelSearchFocused;
+  const hideFooterForCompactModelSearch = compact && modelPickerOpen && isPickerKeyboardActive;
+  const newChatCompactChrome = resolveOverlayCompactChrome({
+    containerHeight: bodyViewportHeight,
+    windowHeight: safeWindowHeight,
+    keyboardActive: isPickerKeyboardActive,
+    compact,
+  });
+  const showThinkingNoteInPicker =
+    Boolean(selectedModel && selectedModel.thinkingLevels.length === 0) &&
+    !newChatCompactChrome &&
+    !(compact && bodyViewportHeight > 0 && bodyViewportHeight < 420);
+  const newChatSheetBottomOffset = computeOverlaySheetBottomOffset({
+    compact,
+    keyboardVisible,
+    compactChrome: newChatCompactChrome,
+    bottomSafeAreaPx: resolveBottomSafeAreaPadding({
+      compact,
+      keyboardActive: keyboardVisible,
+      hostBottomInset: bottomInset,
+      fallbackCompact: safeWindowHeight >= 800 ? 34 : 14,
+    }),
+    footerPresentBelow: isEditFormMounted && !hideFooterForCompactModelSearch,
+  });
+  const modelPickerRowHeight = newChatCompactChrome ? 50 : 58;
+  const modelPickerMetrics = useMemo(
+    () =>
+      computeOverlaySheetMetrics({
+        containerHeight: bodyViewportHeight,
+        windowHeight: safeWindowHeight,
+        keyboardActive: isPickerKeyboardActive,
+        compact,
+        itemCount: filteredModels.length,
+        rowHeight: modelPickerRowHeight,
+        chromeHeight: computeNewChatPickerChromeHeight({
+          showThinkingNote: showThinkingNoteInPicker,
+          compact,
+          compactChrome: newChatCompactChrome,
+          viewportWidth: safeWindowWidth,
+        }),
+        verticalMargin:
+          newChatCompactChrome || keyboardVisible
+            ? 8
+            : Math.max(16, newChatSheetBottomOffset + 8),
+        maxListHeightCap: compact ? (isPickerKeyboardActive ? 280 : 360) : 380,
+      }),
+    [
+      bodyViewportHeight,
+      safeWindowHeight,
+      safeWindowWidth,
+      isPickerKeyboardActive,
+      keyboardVisible,
+      compact,
+      filteredModels.length,
+      modelPickerRowHeight,
+      newChatCompactChrome,
+      showThinkingNoteInPicker,
+      newChatSheetBottomOffset,
+    ],
+  );
+  const isModelListScrollable =
+    filteredModels.length * modelPickerRowHeight > modelPickerMetrics.listHeight;
 
-  const hostDisconnected =
-    optionsQuery.data && !optionsQuery.data.connected ? optionsQuery.data.hostError : null;
-  const isWaitingForInitialData = optionsQuery.isLoading || !draftHydrated;
+  if (!open) return null;
 
   return (
     <View ref={containerRef} onLayout={onContainerLayout} style={styles.root}>
@@ -1118,7 +1739,12 @@ export function NewChatComposer({
         keyboardVerticalOffset={keyboardVerticalOffset}
         testID="vsc-new-chat-screen"
       >
-      <View style={styles.header}>
+      <Pressable
+        accessible={false}
+        disabled={!hasVisibleBackdrop}
+        onPress={dismissTransientOverlays}
+        style={styles.header}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={step === "confirm" ? "返回修改" : "返回对话列表"}
@@ -1140,14 +1766,14 @@ export function NewChatComposer({
             accessibilityLabel="清空草稿"
             testID="vsc-new-clear-draft"
             style={styles.headerClearBtn}
-            onPress={() => setDiscardMode("clear")}
+            onPress={() => overlay.open("discardConfirm", "clear")}
           >
             <Text style={styles.headerClearText}>清空</Text>
           </Pressable>
         ) : (
           <View style={{ width: MIN_TOUCH_TARGET }} />
         )}
-      </View>
+      </Pressable>
 
       {discardMode !== null ? (
         <View style={styles.discardBanner} testID="vsc-new-discard-confirm">
@@ -1193,7 +1819,7 @@ export function NewChatComposer({
               accessibilityRole="button"
               testID="vsc-new-discard-cancel"
               style={styles.smallSecondaryBtn}
-              onPress={() => setDiscardMode(null)}
+              onPress={() => overlay.close("discardConfirm")}
             >
               <Text style={styles.secondaryBtnText}>继续编辑</Text>
             </Pressable>
@@ -1201,138 +1827,172 @@ export function NewChatComposer({
         </View>
       ) : null}
 
-      {draftQuery.isError ? (
-        <View style={[styles.errorBox, { marginHorizontal: compact ? 12 : 18, marginTop: 10 }]} testID="vsc-new-draft-load-error">
-          <Text style={styles.errorText}>
-            本地新建草稿读取失败（已有文件未被覆盖）：
-            {draftQuery.error instanceof Error
-              ? draftQuery.error.message
-              : String(draftQuery.error || "未知错误")}
-          </Text>
-        </View>
-      ) : null}
-
-      {draftSaveWarning ? (
-        <View style={[styles.errorBox, { marginHorizontal: compact ? 12 : 18, marginTop: 10, gap: 8 }]} testID="vsc-new-draft-save-warning">
-          <Text style={styles.errorText}>{draftSaveWarning.message}</Text>
-          {draftSaveWarning.serverDraft ? (
-            <Text style={styles.hint} numberOfLines={3} testID="vsc-new-draft-conflict-preview">
-              服务端草稿预览：
-              {[draftSaveWarning.serverDraft.title?.trim(), draftSaveWarning.serverDraft.prompt?.trim()]
-                .filter(Boolean)
-                .join(" — ") || "（空内容）"}
-            </Text>
-          ) : null}
-          {draftSaveWarning.kind === "error" ? (
-            <View style={styles.discardActions}>
-              <Pressable
-                accessibilityRole="button"
-                testID="vsc-new-draft-retry-save"
-                style={styles.smallSecondaryBtn}
-                onPress={() => {
-                  persistDraftNow(memoryComposeDraft);
-                }}
-              >
-                <Text style={styles.secondaryBtnText}>重试保存草稿</Text>
-              </Pressable>
-            </View>
-          ) : confirmingOverwriteRemote ? (
-            <View style={{ gap: 8 }} testID="vsc-new-draft-overwrite-confirm">
+      {draftQuery.isError || draftSaveWarning ? (
+        <Pressable
+          accessible={false}
+          disabled={!hasVisibleBackdrop}
+          onPress={dismissTransientOverlays}
+          testID="vsc-new-banners-dismiss-area"
+        >
+          {draftQuery.isError ? (
+            <View
+              style={[styles.errorBox, { marginHorizontal: compact ? 12 : 18, marginTop: 10, gap: 8 }]}
+              testID="vsc-new-draft-load-error"
+              accessibilityRole="alert"
+            >
               <Text style={styles.errorText}>
-                {draftSaveWarning.serverDraft
-                  ? "确认用当前本地内容覆盖服务端草稿？另一端未发送的新建草稿将被永久丢弃，无法恢复。"
-                  : "确认以当前本地内容重新写入磁盘？另一端此前已清空该草稿。"}
+                本地新建草稿读取失败（已有文件未被覆盖）：
+                {draftQuery.error instanceof Error
+                  ? draftQuery.error.message
+                  : String(draftQuery.error || "未知错误")}
               </Text>
               <View style={styles.discardActions}>
                 <Pressable
                   accessibilityRole="button"
-                  testID="vsc-new-draft-overwrite-yes"
-                  style={styles.dangerBtn}
+                  testID="vsc-new-draft-load-retry"
+                  style={styles.smallSecondaryBtn}
                   onPress={() => {
-                    const serverRev =
-                      draftSaveWarning.serverRevision !== undefined
-                        ? draftSaveWarning.serverRevision
-                        : (draftSaveWarning.serverDraft?.revision ?? null);
-                    const serverTs =
-                      draftSaveWarning.serverUpdatedAt !== undefined
-                        ? draftSaveWarning.serverUpdatedAt
-                        : (draftSaveWarning.serverDraft?.updatedAt ?? null);
-                    setConfirmingOverwriteRemote(false);
-                    persistDraftNow(
-                      memoryComposeDraft,
-                      serverRev !== null || serverTs !== null
-                        ? { revision: serverRev, updatedAt: serverTs }
-                        : undefined,
-                    );
+                    dismissTransientOverlays();
+                    void draftQuery.refetch();
                   }}
                 >
-                  <Text style={styles.primaryBtnText}>确认覆盖（丢弃另一端）</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  testID="vsc-new-draft-overwrite-cancel"
-                  style={styles.smallSecondaryBtn}
-                  onPress={() => setConfirmingOverwriteRemote(false)}
-                >
-                  <Text style={styles.secondaryBtnText}>取消</Text>
+                  <Text style={styles.secondaryBtnText}>重试读取草稿</Text>
                 </Pressable>
               </View>
             </View>
-          ) : (
-            <View style={styles.discardActions}>
+          ) : null}
+
+          {draftSaveWarning ? (
+            <View style={[styles.errorBox, { marginHorizontal: compact ? 12 : 18, marginTop: 10, gap: 8 }]} testID="vsc-new-draft-save-warning">
+              <Text style={styles.errorText}>{draftSaveWarning.message}</Text>
               {draftSaveWarning.serverDraft ? (
-                <Pressable
-                  accessibilityRole="button"
-                  testID="vsc-new-draft-keep-both"
-                  style={styles.smallPrimaryBtn}
-                  onPress={() => {
-                    const remote = draftSaveWarning.serverDraft!;
-                    const serverRev =
-                      draftSaveWarning.serverRevision !== undefined
-                        ? draftSaveWarning.serverRevision
-                        : (remote.revision ?? null);
-                    const serverTs =
-                      draftSaveWarning.serverUpdatedAt !== undefined
-                        ? draftSaveWarning.serverUpdatedAt
-                        : (remote.updatedAt ?? null);
-                    // Keep active local draft 100% UNCHANGED (no trimming, no concatenation!)
-                    // and persist remote draft verbatim as a distinct whole recovery snapshot.
-                    const localDraft = buildCurrentDraft();
-                    const merged = mergeConflictingComposeDraftsLosslessly(localDraft, remote, serverRev);
-                    setPreservedDrafts(merged.preservedDrafts ?? []);
-                    setConfirmingOverwriteRemote(false);
-                    persistDraftNow(
-                      merged,
-                      serverRev !== null || serverTs !== null
-                        ? { revision: serverRev, updatedAt: serverTs }
-                        : undefined,
-                    );
-                  }}
-                >
-                  <Text style={styles.primaryBtnText}>保留两份内容</Text>
-                </Pressable>
+                <Text style={styles.hint} numberOfLines={3} testID="vsc-new-draft-conflict-preview">
+                  服务端草稿预览：
+                  {[draftSaveWarning.serverDraft.title?.trim(), draftSaveWarning.serverDraft.prompt?.trim()]
+                    .filter(Boolean)
+                    .join(" — ") || "（空内容）"}
+                </Text>
               ) : null}
-              <Pressable
-                accessibilityRole="button"
-                testID="vsc-new-draft-overwrite-ask"
-                style={styles.dangerBtn}
-                onPress={() => setConfirmingOverwriteRemote(true)}
-              >
-                <Text style={styles.primaryBtnText}>覆盖服务端草稿…</Text>
-              </Pressable>
+              {draftSaveWarning.kind === "error" ? (
+                <View style={styles.discardActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-new-draft-retry-save"
+                    style={styles.smallSecondaryBtn}
+                    onPress={() => {
+                      dismissTransientOverlays();
+                      persistDraftNow(memoryComposeDraft);
+                    }}
+                  >
+                    <Text style={styles.secondaryBtnText}>重试保存草稿</Text>
+                  </Pressable>
+                </View>
+              ) : confirmingOverwriteRemote ? (
+                <View style={{ gap: 8 }} testID="vsc-new-draft-overwrite-confirm">
+                  <Text style={styles.errorText}>
+                    {draftSaveWarning.serverDraft
+                      ? "确认用当前本地内容覆盖服务端草稿？另一端未发送的新建草稿将被永久丢弃，无法恢复。"
+                      : "确认以当前本地内容重新写入磁盘？另一端此前已清空该草稿。"}
+                  </Text>
+                  <View style={styles.discardActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-new-draft-overwrite-yes"
+                      style={styles.dangerBtn}
+                      onPress={() => {
+                        const serverRev =
+                          draftSaveWarning.serverRevision !== undefined
+                            ? draftSaveWarning.serverRevision
+                            : (draftSaveWarning.serverDraft?.revision ?? null);
+                        const serverTs =
+                          draftSaveWarning.serverUpdatedAt !== undefined
+                            ? draftSaveWarning.serverUpdatedAt
+                            : (draftSaveWarning.serverDraft?.updatedAt ?? null);
+                        dismissAllOverlays();
+                        persistDraftNow(
+                          memoryComposeDraft,
+                          serverRev !== null || serverTs !== null
+                            ? { revision: serverRev, updatedAt: serverTs }
+                            : undefined,
+                        );
+                      }}
+                    >
+                      <Text style={styles.primaryBtnText}>确认覆盖（丢弃另一端）</Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-new-draft-overwrite-cancel"
+                      style={styles.smallSecondaryBtn}
+                      onPress={() => overlay.close("confirmOverwriteRemote")}
+                    >
+                      <Text style={styles.secondaryBtnText}>取消</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.discardActions}>
+                  {draftSaveWarning.serverDraft ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-new-draft-keep-both"
+                      style={styles.smallPrimaryBtn}
+                      onPress={() => {
+                        const remote = draftSaveWarning.serverDraft!;
+                        const serverRev =
+                          draftSaveWarning.serverRevision !== undefined
+                            ? draftSaveWarning.serverRevision
+                            : (remote.revision ?? null);
+                        const serverTs =
+                          draftSaveWarning.serverUpdatedAt !== undefined
+                            ? draftSaveWarning.serverUpdatedAt
+                            : (remote.updatedAt ?? null);
+                        // Keep active local draft 100% UNCHANGED (no trimming, no concatenation!)
+                        // and persist remote draft verbatim as a distinct whole recovery snapshot.
+                        const localDraft = buildCurrentDraft();
+                        const merged = mergeConflictingComposeDraftsLosslessly(localDraft, remote, serverRev);
+                        setPreservedDrafts(merged.preservedDrafts ?? []);
+                        dismissAllOverlays();
+                        persistDraftNow(
+                          merged,
+                          serverRev !== null || serverTs !== null
+                            ? { revision: serverRev, updatedAt: serverTs }
+                            : undefined,
+                        );
+                      }}
+                    >
+                      <Text style={styles.primaryBtnText}>保留两份内容</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-new-draft-overwrite-ask"
+                    style={styles.dangerBtn}
+                    onPress={() => overlay.open("confirmOverwriteRemote")}
+                  >
+                    <Text style={styles.primaryBtnText}>覆盖服务端草稿…</Text>
+                  </Pressable>
+                </View>
+              )}
             </View>
-          )}
-        </View>
+          ) : null}
+        </Pressable>
       ) : null}
 
+      <View style={styles.bodyContainer} onLayout={handleBodyLayout} testID="vsc-new-body-wrap">
       <ScrollView
+        ref={scrollViewRef}
         testID="vsc-new-chat-scroll"
         style={styles.scroll}
-        contentContainerStyle={styles.content}
-        scrollEnabled={!isInputSelecting}
+        contentContainerStyle={{ flexGrow: 1 }}
+        scrollEnabled={!isInputSelecting && !hasVisibleBackdrop}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
+        keyboardDismissMode={focusedFieldId === "prompt" ? "none" : "on-drag"}
+        onScrollBeginDrag={dismissTransientOverlays}
       >
+        <View
+          style={[styles.content, { flexGrow: 1, position: "relative" }]}
+          testID={isEditFormMounted ? "vsc-new-edit-step" : undefined}
+        >
         {restoredBanner && step === "edit" ? (
           <View style={styles.draftInfoBar} testID="vsc-new-draft-restored">
             <Icon name="FileText" size={16} color={theme.colors.accent} />
@@ -1340,7 +2000,7 @@ export function NewChatComposer({
             <Pressable
               accessibilityRole="button"
               style={styles.linkBtn}
-              onPress={() => setDiscardMode("clear")}
+              onPress={() => overlay.open("discardConfirm", "clear")}
             >
               <Text style={styles.linkText}>清空草稿</Text>
             </Pressable>
@@ -1482,9 +2142,38 @@ export function NewChatComposer({
                   createMutation.isPending ? styles.primaryBtnDisabled : null,
                 ]}
                 onPress={() => {
-                  if (submitLockRef.current || createMutation.isPending) return;
-                  submitLockRef.current = true;
-                  createMutation.mutate();
+                  if (requestGuard.isLocked("create") || createMutation.isPending) return;
+                  const existingCreated = settledCreateResults.get(requestId);
+                  if (existingCreated) {
+                    // Idempotency guard: this exact request already created a chat — reuse result
+                    // and close cleanly instead of creating a duplicate session.
+                    resetAllFieldsAndClearDraft();
+                    toast.show(`已创建（去重保护）：${existingCreated.title}`, { variant: "success" });
+                    onOpenChange(false);
+                    onCreated(existingCreated);
+                    return;
+                  }
+                  const chosenModel = selectedModel?.id ?? modelId.trim();
+                  const chosenThinking =
+                    selectedModel && thinking && selectedModel.thinkingLevels.includes(thinking)
+                      ? thinking
+                      : null;
+                  const sentDraftEpoch = getComposeDraftEditEpoch();
+                  const token = requestGuard.begin<CreateChatGuardSnapshot>(
+                    "create",
+                    { reqId: requestId, sentDraftEpoch, sentRawPrompt: prompt },
+                    { lock: true },
+                  );
+                  createMutation.mutate({
+                    token,
+                    reqId: requestId,
+                    cwd: workspaceless ? null : cwd.trim(),
+                    workspaceless,
+                    prompt: prompt.trim(),
+                    title: title.trim() || undefined,
+                    model: chosenModel,
+                    thinking: chosenThinking,
+                  });
                 }}
               >
                 <Text style={styles.primaryBtnText}>
@@ -1494,7 +2183,7 @@ export function NewChatComposer({
             </View>
           </View>
         ) : (
-          <View style={styles.section} testID="vsc-new-edit-step">
+          <>
             {/* Folder picker + Workspaceless option */}
             <View style={styles.section}>
               <View style={styles.labelRow}>
@@ -1504,8 +2193,21 @@ export function NewChatComposer({
                   testID="vsc-new-manual-folder-toggle"
                   style={styles.linkBtn}
                   onPress={() => {
+                    dismissTransientOverlays();
                     setManualFolderMode((v) => !v);
-                    if (workspaceless) setWorkspaceless(false);
+                    if (workspaceless) {
+                      userTouchedDraftRef.current = true;
+                      bumpComposeDraftEditEpoch();
+                      liveActiveFieldsRef.current = {
+                        ...liveActiveFieldsRef.current,
+                        workspaceless: false,
+                      };
+                      setWorkspaceless(false);
+                      setRequestId(createClientRequestId("new"));
+                      if (memoryComposeDraft && isComposeDraftNonEmpty(memoryComposeDraft)) {
+                        scheduleDraftSave(buildCurrentDraft({ workspaceless: false }));
+                      }
+                    }
                   }}
                 >
                   <Text style={styles.linkText}>
@@ -1523,7 +2225,13 @@ export function NewChatComposer({
                   workspaceless ? styles.workspacelessCardActive : null,
                 ]}
                 onPress={() => {
+                  dismissTransientOverlays();
                   userTouchedDraftRef.current = true;
+                  bumpComposeDraftEditEpoch();
+                  liveActiveFieldsRef.current = {
+                    ...liveActiveFieldsRef.current,
+                    workspaceless: true,
+                  };
                   setWorkspaceless(true);
                   setManualFolderMode(false);
                   setRequestId(createClientRequestId("new"));
@@ -1542,12 +2250,20 @@ export function NewChatComposer({
                   accessibilityLabel="输入已存在的文件夹绝对路径"
                   testID="vsc-new-cwd-input"
                   style={styles.input}
-                  placeholder="例如 D:\Projects\my-app 或 /workspace/my-app"
+                  placeholder="例如 D:\Projects\my-project"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   initialValue={cwd}
                   resetRevision={cwdRev}
+                  onFocus={() => handleComposerFieldFocus("cwd")}
+                  onBlur={() => handleComposerFieldBlur("cwd")}
                   onChangeText={(text) => {
                     userTouchedDraftRef.current = true;
+                    bumpComposeDraftEditEpoch();
+                    liveActiveFieldsRef.current = {
+                      ...liveActiveFieldsRef.current,
+                      cwd: text,
+                      workspaceless: false,
+                    };
                     setCwd(text);
                     setWorkspaceless(false);
                     setRequestId(createClientRequestId("new"));
@@ -1579,6 +2295,8 @@ export function NewChatComposer({
                     placeholderTextColor={theme.colors.foregroundMuted}
                     initialValue={folderQuery}
                     resetRevision={folderQueryRev}
+                    onFocus={() => handleComposerFieldFocus("folderSearch")}
+                    onBlur={() => handleComposerFieldBlur("folderSearch")}
                     onChangeText={setFolderQuery}
                   />
 
@@ -1599,7 +2317,14 @@ export function NewChatComposer({
                             accessibilityState={{ selected }}
                             style={[styles.pickerRow, selected ? styles.pickerRowSelected : null]}
                             onPress={() => {
+                              dismissTransientOverlays();
                               userTouchedDraftRef.current = true;
+                              bumpComposeDraftEditEpoch();
+                              liveActiveFieldsRef.current = {
+                                ...liveActiveFieldsRef.current,
+                                cwd: f.path,
+                                workspaceless: false,
+                              };
                               setWorkspaceless(false);
                               setCwd(f.path);
                               setCwdRev((n) => n + 1);
@@ -1610,7 +2335,7 @@ export function NewChatComposer({
                             <Text style={styles.pickerRowTitle} numberOfLines={1}>
                               {f.name} · {f.sessionCount} 个对话
                             </Text>
-                            <Text style={styles.pickerRowSub} numberOfLines={1}>
+                            <Text style={styles.pickerRowSub} numberOfLines={1} ellipsizeMode="middle">
                               {f.path}
                             </Text>
                           </Pressable>
@@ -1641,8 +2366,15 @@ export function NewChatComposer({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 initialValue={title}
                 resetRevision={titleRev}
+                onFocus={() => handleComposerFieldFocus("title")}
+                onBlur={() => handleComposerFieldBlur("title")}
                 onChangeText={(text) => {
                   userTouchedDraftRef.current = true;
+                  bumpComposeDraftEditEpoch();
+                  liveActiveFieldsRef.current = {
+                    ...liveActiveFieldsRef.current,
+                    title: text,
+                  };
                   setTitle(text);
                   setRequestId(createClientRequestId("new"));
                   scheduleDraftSave(buildCurrentDraft({ title: text }));
@@ -1662,9 +2394,16 @@ export function NewChatComposer({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 initialValue={prompt}
                 resetRevision={promptRev}
+                onFocus={() => handleComposerFieldFocus("prompt")}
+                onBlur={() => handleComposerFieldBlur("prompt")}
                 onSelectionActiveChange={setIsInputSelecting}
                 onChangeText={(text) => {
                   userTouchedDraftRef.current = true;
+                  bumpComposeDraftEditEpoch();
+                  liveActiveFieldsRef.current = {
+                    ...liveActiveFieldsRef.current,
+                    prompt: text,
+                  };
                   setPrompt(text);
                   setRequestId(createClientRequestId("new"));
                   scheduleDraftSave(buildCurrentDraft({ prompt: text }));
@@ -1672,18 +2411,19 @@ export function NewChatComposer({
               />
             </View>
 
-            {/* Model selector */}
-            <View style={styles.section}>
+            {/* Model selector trigger (overlay sheet renders at viewport level so bottom scroll never clips it) */}
+            <View testID="vsc-new-model-section" style={styles.section}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <Text style={styles.label}>模型（已过滤受限模型）</Text>
                 {selectedModel && selectedModel.thinkingLevels.length === 0 ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="查看思考档位说明"
+                    accessibilityState={{ expanded: showThinkingInfo }}
                     testID="vsc-new-thinking-info-toggle"
                     style={{
-                      minHeight: 28,
-                      paddingHorizontal: 8,
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: 10,
                       borderRadius: 999,
                       borderWidth: 1,
                       borderColor: theme.colors.border,
@@ -1692,10 +2432,13 @@ export function NewChatComposer({
                       alignItems: "center",
                       gap: 4,
                     }}
-                    onPress={() => setShowThinkingInfo((v) => !v)}
+                    onPress={() => {
+                      if (keyboardVisible) Keyboard.dismiss();
+                      overlay.toggle("thinkingInfo");
+                    }}
                   >
-                    <Icon name="Info" size={13} color={theme.colors.foregroundMuted} />
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                       思考档位
                     </Text>
                   </Pressable>
@@ -1704,15 +2447,20 @@ export function NewChatComposer({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="展开或收起模型列表"
+                accessibilityState={{ expanded: modelPickerOpen }}
                 testID="vsc-new-model-toggle"
                 style={styles.selectedBox}
                 onPress={() => {
-                  setModelPickerOpen((v) => {
-                    if (!v && keyboardVisible) {
-                      Keyboard.dismiss();
-                    }
-                    return !v;
-                  });
+                  if (modelPickerOpen) {
+                    closeModelPicker();
+                    return;
+                  }
+                  if (focusedFieldIdRef.current !== null) {
+                    focusedFieldIdRef.current = null;
+                    setFocusedFieldId(null);
+                  }
+                  if (keyboardVisible) Keyboard.dismiss();
+                  overlay.open("modelPicker");
                 }}
               >
                 <View style={{ flex: 1, minWidth: 0 }}>
@@ -1727,63 +2475,14 @@ export function NewChatComposer({
                   ) : null}
                 </View>
                 <Icon
-                  name={modelPickerOpen ? "ChevronDown" : "ChevronRight"}
+                  name={modelPickerOpen ? "ChevronUp" : "ChevronDown"}
                   size={18}
                   color={theme.colors.foregroundMuted}
                 />
               </Pressable>
-
-              {modelPickerOpen ? (
-                <View style={{ gap: 8 }} testID="vsc-new-model-list">
-                  <ImeSafeTextInput
-                    accessibilityLabel="搜索可用模型"
-                    testID="vsc-new-model-search"
-                    style={styles.input}
-                    placeholder="搜索模型 ID 或名称…"
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    initialValue={modelQuery}
-                    resetRevision={modelQueryRev}
-                    onFocus={onInputFocus}
-                    onChangeText={setModelQuery}
-                  />
-                  {selectedModel && selectedModel.thinkingLevels.length === 0 ? (
-                    <Text style={styles.hint} testID="vsc-new-thinking-unavailable-picker">
-                      当前模型未通过 VS Code Agent Host 暴露可调思考档位，将按模型默认配置运行（不代表模型本身不支持推理）。
-                    </Text>
-                  ) : null}
-                  <ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
-                    <View style={styles.pickerList}>
-                      {filteredModels.map((m) => {
-                        const selected = m.id === modelId;
-                        return (
-                          <Pressable
-                            key={m.id}
-                            accessibilityRole="button"
-                            accessibilityState={{ selected }}
-                            style={[styles.pickerRow, selected ? styles.pickerRowSelected : null]}
-                            onPress={() => handleSelectModel(m)}
-                          >
-                            <Text style={styles.pickerRowTitle} numberOfLines={1}>
-                              {m.id}
-                              {m.isDefault ? " ★默认" : ""}
-                            </Text>
-                            <Text style={styles.hint} numberOfLines={1}>
-                              {m.name}
-                              {m.policyState === "enabled" ? " · 已启用" : ""}
-                              {m.thinkingLevels.length > 0
-                                ? ` · thinking: ${m.thinkingLevels.join("/")}`
-                                : ""}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </ScrollView>
-                </View>
-              ) : null}
             </View>
 
-            {/* Thinking level selector (unavailable note shown ONLY on demand via info icon) */}
+            {/* Thinking level selector (unavailable note renders in viewport overlay sheet via info icon) */}
             {selectedModel && selectedModel.thinkingLevels.length > 0 ? (
               <View style={styles.section} testID="vsc-new-thinking-section">
                 <Text style={styles.label}>思考强度（Thinking Level）</Text>
@@ -1794,8 +2493,25 @@ export function NewChatComposer({
                     testID="vsc-thinking-default"
                     style={[styles.chip, thinking === null ? styles.chipActive : null]}
                     onPress={() => {
+                      dismissTransientOverlays();
                       userTouchedDraftRef.current = true;
                       userTouchedThinkingRef.current = true;
+                      bumpComposeDraftEditEpoch();
+                      liveActiveFieldsRef.current = {
+                        ...liveActiveFieldsRef.current,
+                        thinking: null,
+                      };
+                      const thinkPref = recordExplicitThinkingSelection(selectedModel.id, null);
+                      if (thinkPref) {
+                        void Promise.resolve(
+                          saveUiState({
+                            thinkingForModel: thinkPref.thinkingForModel,
+                            ...(thinkPref.updatedLastSelection
+                              ? { lastComposerSelection: thinkPref.updatedLastSelection }
+                              : {}),
+                          }),
+                        ).catch(() => {});
+                      }
                       setThinking(null);
                       setRequestId(createClientRequestId("new"));
                       scheduleDraftSave(buildCurrentDraft({ thinking: null }));
@@ -1815,8 +2531,25 @@ export function NewChatComposer({
                         testID={`vsc-thinking-${lvl}`}
                         style={[styles.chip, active ? styles.chipActive : null]}
                         onPress={() => {
+                          dismissTransientOverlays();
                           userTouchedDraftRef.current = true;
                           userTouchedThinkingRef.current = true;
+                          bumpComposeDraftEditEpoch();
+                          liveActiveFieldsRef.current = {
+                            ...liveActiveFieldsRef.current,
+                            thinking: lvl,
+                          };
+                          const thinkPref = recordExplicitThinkingSelection(selectedModel.id, lvl);
+                          if (thinkPref) {
+                            void Promise.resolve(
+                              saveUiState({
+                                thinkingForModel: thinkPref.thinkingForModel,
+                                ...(thinkPref.updatedLastSelection
+                                  ? { lastComposerSelection: thinkPref.updatedLastSelection }
+                                  : {}),
+                              }),
+                            ).catch(() => {});
+                          }
                           setThinking(lvl);
                           setRequestId(createClientRequestId("new"));
                           scheduleDraftSave(buildCurrentDraft({ thinking: lvl }));
@@ -1830,13 +2563,6 @@ export function NewChatComposer({
                   })}
                 </View>
               </View>
-            ) : selectedModel && showThinkingInfo ? (
-              <View style={styles.section} testID="vsc-new-thinking-unavailable">
-                <Text style={styles.label}>思考强度（Thinking Level）</Text>
-                <Text style={styles.hint}>
-                  当前模型未通过 VS Code Agent Host 暴露可调思考档位，将按模型默认配置运行（不代表模型本身不支持推理）。
-                </Text>
-              </View>
             ) : null}
 
             {validationError ? (
@@ -1844,16 +2570,260 @@ export function NewChatComposer({
                 <Text style={styles.errorText}>{validationError}</Text>
               </View>
             ) : null}
-          </View>
+          </>
         )}
+        </View>
       </ScrollView>
-      {step === "edit" && !isWaitingForInitialData && !hostDisconnected ? (
-        <View
+
+      {hasVisibleBackdrop ? (
+        <DismissBackdrop
+          visible
+          onDismiss={dismissTransientOverlays}
+          testID="vsc-new-dismiss-backdrop"
+          accessibilityLabel="收起模型选择或思考档位说明"
+          zIndex={20}
+          backgroundColor="rgba(0,0,0,0.28)"
+        />
+      ) : null}
+
+      <View
+        pointerEvents="box-none"
+        style={[
+          styles.overlaySheetAnchor,
+          { bottom: newChatSheetBottomOffset },
+        ]}
+        testID="vsc-new-overlay-sheet"
+      >
+        <AnimatedCollapsiblePanel
+          open={modelPickerOpen}
+          estimatedHeight={Math.min(modelPickerMetrics.maxSheetHeight, 260)}
+          maxAnimatedHeight={modelPickerMetrics.maxAnimatedHeight}
+          slideOffsetPx={8}
+          disabled={isInputSelecting}
+          testID="vsc-new-model-motion"
+        >
+          <View
+            style={[
+              styles.modelPickerSheet,
+              newChatCompactChrome ? { paddingVertical: 6, paddingHorizontal: 10, gap: 6 } : null,
+              { maxHeight: modelPickerMetrics.maxSheetHeight },
+            ]}
+            testID="vsc-new-model-list"
+          >
+            {!newChatCompactChrome ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                <Text style={styles.label} numberOfLines={1}>
+                  {`选择模型（共 ${filteredModels.length} 项${isModelListScrollable ? " · 可滑动" : ""}）`}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起模型列表"
+                  testID="vsc-new-model-close"
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    minWidth: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  onPress={closeModelPicker}
+                >
+                  <Text style={styles.secondaryBtnText}>收起</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                flexShrink: 0,
+              }}
+            >
+              <ImeSafeTextInput
+                accessibilityLabel="搜索可用模型"
+                testID="vsc-new-model-search"
+                style={[styles.input, { flex: 1, minWidth: 0 }]}
+                placeholder={
+                  newChatCompactChrome
+                    ? `搜索模型（共 ${filteredModels.length} 项）…`
+                    : "搜索模型 ID 或名称…"
+                }
+                placeholderTextColor={theme.colors.foregroundMuted}
+                initialValue={modelQuery}
+                resetRevision={modelQueryRev}
+                onFocus={() => {
+                  modelSearchFocusedRef.current = true;
+                  setModelSearchFocused(true);
+                  onInputFocus();
+                }}
+                onBlur={() => {
+                  modelSearchFocusedRef.current = false;
+                  setModelSearchFocused(false);
+                }}
+                onChangeText={setModelQuery}
+              />
+              {newChatCompactChrome ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起模型列表"
+                  testID="vsc-new-model-close"
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    minWidth: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                  onPress={closeModelPicker}
+                >
+                  <Text style={styles.secondaryBtnText}>收起</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            {showThinkingNoteInPicker ? (
+              <Text style={[styles.hint, { flexShrink: 0 }]} testID="vsc-new-thinking-unavailable-picker">
+                当前模型未通过 VS Code Agent Host 暴露可调思考档位，将按模型默认配置运行（不代表模型本身不支持推理）。
+              </Text>
+            ) : null}
+            <ScrollView
+              testID="vsc-new-model-scroll"
+              style={{
+                height: modelPickerMetrics.listHeight,
+                maxHeight: modelPickerMetrics.maxListHeight,
+                flexShrink: 1,
+              }}
+              contentContainerStyle={{ paddingBottom: 6 }}
+              scrollEnabled
+              nestedScrollEnabled
+              persistentScrollbar
+              showsVerticalScrollIndicator
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+            >
+              <View style={styles.pickerList}>
+                {filteredModels.length === 0 ? (
+                  <View
+                    style={[styles.pickerRow, newChatCompactChrome ? { paddingVertical: 6 } : null]}
+                    testID="vsc-new-model-empty"
+                  >
+                    <Text style={styles.hint}>无匹配模型，请清除关键词重试。</Text>
+                  </View>
+                ) : (
+                  filteredModels.map((m) => {
+                    const selected = m.id === modelId;
+                    return (
+                      <Pressable
+                        key={m.id}
+                        testID={`vsc-new-model-opt-${m.id}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        style={[
+                          styles.pickerRow,
+                          {
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          },
+                          newChatCompactChrome ? { paddingVertical: 6 } : null,
+                          selected ? styles.pickerRowSelected : null,
+                        ]}
+                        onPress={() => handleSelectModel(m)}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={styles.pickerRowTitle} numberOfLines={1}>
+                            {m.id}
+                            {m.isDefault ? " ★默认" : ""}
+                          </Text>
+                          <Text style={styles.hint} numberOfLines={1}>
+                            {m.name}
+                            {m.policyState === "enabled" ? " · 已启用" : ""}
+                            {m.thinkingLevels.length > 0
+                              ? ` · thinking: ${m.thinkingLevels.join("/")}`
+                              : ""}
+                          </Text>
+                        </View>
+                        {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                      </Pressable>
+                    );
+                  })
+                )}
+              </View>
+            </ScrollView>
+          </View>
+        </AnimatedCollapsiblePanel>
+
+        {selectedModel && showThinkingInfo ? (
+          <View style={styles.thinkingInfoSheet} testID="vsc-new-thinking-unavailable">
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <Text style={styles.label}>思考强度（Thinking Level）</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭思考档位说明"
+                testID="vsc-new-thinking-info-close"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  minWidth: MIN_TOUCH_TARGET,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                onPress={() => overlay.close("thinkingInfo")}
+              >
+                <Text style={styles.secondaryBtnText}>收起</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.hint}>
+              当前模型未通过 VS Code Agent Host 暴露可调思考档位，将按模型默认配置运行（不代表模型本身不支持推理）。
+            </Text>
+          </View>
+        ) : null}
+      </View>
+      </View>
+      {isEditFormMounted && !hideFooterForCompactModelSearch ? (
+        <Pressable
+          accessible={false}
+          disabled={!hasVisibleBackdrop}
+          onPress={dismissTransientOverlays}
           testID="vsc-new-footer-bar"
           style={{
             paddingHorizontal: compact ? 12 : 18,
             paddingTop: 8,
-            paddingBottom: keyboardVisible ? 8 : compact ? 20 : 12,
+            paddingBottom: resolveBottomSafeAreaPadding({
+              compact,
+              keyboardActive: keyboardVisible,
+              hostBottomInset: bottomInset,
+              fallbackCompact: safeWindowHeight >= 800 ? 34 : 18,
+            }),
             borderTopWidth: 1,
             borderTopColor: theme.colors.border,
             backgroundColor: theme.colors.surface0,
@@ -1893,13 +2863,13 @@ export function NewChatComposer({
               justifyContent: "center",
             }}
             onPress={() => {
-              flushPendingComposeDraft();
-              Keyboard.dismiss();
+              dismissTransientOverlays();
+              handleDismissComposeKeyboard();
             }}
           >
             <Icon name="ChevronDown" size={18} color={theme.colors.foregroundMuted} />
           </Pressable>
-        </View>
+        </Pressable>
       ) : null}
     </KeyboardAvoidingView>
     </View>

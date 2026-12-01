@@ -36,6 +36,9 @@ import {
   readComposeDraft,
   readComposeDraftEntry,
   readConfig,
+  readUiState,
+  readUiStateWithStatus,
+  updateUiState,
   writeChatDraft,
   writeComposeDraft,
   type ChatDraftRecord,
@@ -53,11 +56,13 @@ import {
   getComposeDraftRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
+  getUiStateRpc,
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
+  saveUiStateRpc,
   sendFollowUpRpc,
   stopChatRpc,
   type ChatSummary,
@@ -69,6 +74,7 @@ import {
   type ModelOption,
   type PendingMessageOrigin,
   type PlanReviewInfo,
+  type SendReceipt,
   type SessionDetail,
   type SessionSummary,
   type SessionUsage,
@@ -76,10 +82,13 @@ import {
   type ToolConfirmOption,
   type Turn,
 } from "../shared/contracts";
+import { deriveSubmissionIds, hashPendingMessageText } from "../shared/formatters";
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
   computeNextWatchdogDelayMs,
+  countSameFolderActiveSessions,
+  emitFailureAckChange,
   evaluateDetailHealth,
   evaluateSummaryHealth,
   getAgyRunsDir,
@@ -92,6 +101,8 @@ import {
   resolveSafeAgyRunDir,
   scanRecentAgyRuns,
   scheduleTurnWatchdog,
+  stripClaimedAgyFromCachedSessionHealth,
+  syncAcknowledgedFailureInHealthCache,
   type HealthEvalOptions,
   type HealthNotifyDiagnostic,
   type TurnWatchdogOptions,
@@ -108,8 +119,109 @@ interface DedupeEntry<T> {
   promise?: Promise<T>;
 }
 
+interface SendDedupeEntry extends DedupeEntry<RpcOutput<typeof sendFollowUpRpc>> {
+  sessionUri: string;
+  resolvedSessionUri?: string | null;
+  requestedChatUri: string | null;
+  chatUri: string | null;
+  isDefaultChat?: boolean;
+  mode: "send" | "steer" | "queue";
+  promptHash: string;
+  replacePendingKey: string | null;
+  clientTurnId: string;
+  clientPendingId: string;
+  uncertain?: {
+    turnId: string;
+    pendingId: string;
+    mode: "turn" | "steering" | "queued";
+    message: string;
+    replacePending?: RpcInput<typeof sendFollowUpRpc>["replacePending"];
+  };
+}
+
+function buildReplacePendingKey(
+  rp: RpcInput<typeof sendFollowUpRpc>["replacePending"],
+): string | null {
+  if (!rp) return null;
+  return `${rp.kind}:${rp.id.trim()}:${rp.expectedTextHash.trim().toLowerCase()}`;
+}
+
+function isMatchingSendDedupeEntry(
+  existing: SendDedupeEntry,
+  req: {
+    sessionUri: string;
+    requestedChatUri: string | null;
+    mode: "send" | "steer" | "queue";
+    promptHash: string;
+    replacePendingKey: string | null;
+    explicitTurnId: string | null;
+    explicitPendingId: string | null;
+  },
+): boolean {
+  const sessionMatches =
+    existing.sessionUri === req.sessionUri ||
+    (Boolean(existing.resolvedSessionUri) && existing.resolvedSessionUri === req.sessionUri) ||
+    (Boolean(existing.value?.resource) && existing.value!.resource === req.sessionUri);
+  if (!sessionMatches) return false;
+
+  const chatMatches =
+    req.requestedChatUri === null
+      ? existing.requestedChatUri === null || existing.isDefaultChat === true
+      : existing.chatUri !== null
+        ? existing.chatUri === req.requestedChatUri
+        : existing.requestedChatUri === req.requestedChatUri;
+  if (!chatMatches) return false;
+
+  if (existing.mode !== req.mode) return false;
+  if (existing.promptHash !== req.promptHash) return false;
+  if (req.replacePendingKey !== null && existing.replacePendingKey !== req.replacePendingKey) {
+    return false;
+  }
+  if (req.explicitTurnId && existing.clientTurnId !== req.explicitTurnId) return false;
+  if (req.explicitPendingId && existing.clientPendingId !== req.explicitPendingId) return false;
+  return true;
+}
+
+function tagDefiniteSendError(err: unknown): unknown {
+  if (err instanceof BridgeError) {
+    if (err.code === "SEND_ACCEPTANCE_UNCERTAIN") return err;
+    const rawDetails =
+      err.details && typeof err.details === "object" && !Array.isArray(err.details)
+        ? (err.details as Record<string, unknown>)
+        : {};
+    const sendPhase =
+      typeof rawDetails.sendPhase === "string" && rawDetails.sendPhase.trim()
+        ? rawDetails.sendPhase.trim().toLowerCase()
+        : err.code === "ACTION_REJECTED"
+          ? "rejected"
+          : "pre_dispatch";
+    err.details = {
+      ...rawDetails,
+      sendPhase,
+      ...(sendPhase === "pre_dispatch" ? { dispatched: false } : {}),
+    };
+    if (sendPhase === "rejected") {
+      if (!/\[ACTION_REJECTED\]/i.test(err.message)) {
+        err.message = `${err.message} [ACTION_REJECTED]`;
+      }
+    } else if (sendPhase === "pre_dispatch") {
+      if (!/\[PRE_DISPATCH(?::[A-Z0-9_-]+)?\]/i.test(err.message)) {
+        const safeCode = (err.code || "BRIDGE_ERROR").replace(/[^A-Za-z0-9_-]/g, "_").toUpperCase();
+        err.message = `${err.message} [PRE_DISPATCH:${safeCode}]`;
+      }
+    }
+    return err;
+  }
+  if (err instanceof Error && (err as { sendPhase?: unknown }).sendPhase === "pre_dispatch") {
+    if (!/\[PRE_DISPATCH(?::[A-Z0-9_-]+)?\]/i.test(err.message)) {
+      err.message = `${err.message} [PRE_DISPATCH:ERROR]`;
+    }
+  }
+  return err;
+}
+
 const createDedupe = new Map<string, DedupeEntry<RpcOutput<typeof createChatRpc>>>();
-const sendDedupe = new Map<string, DedupeEntry<RpcOutput<typeof sendFollowUpRpc>>>();
+const sendDedupe = new Map<string, SendDedupeEntry>();
 const editPendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof editPendingMessageRpc>>>();
 const removePendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof removePendingMessageRpc>>>();
 const answerDedupe = new Map<string, DedupeEntry<RpcOutput<typeof answerInputRpc>>>();
@@ -124,6 +236,27 @@ interface DraftWriteMeta {
 
 let lastComposeDraftWriteMeta: DraftWriteMeta | null = null;
 const lastChatDraftWriteMeta = new Map<string, DraftWriteMeta>();
+const MAX_CHAT_DRAFT_WRITE_META_ENTRIES = 256;
+
+function recordLastChatDraftWriteMeta(key: string, meta: DraftWriteMeta): void {
+  lastChatDraftWriteMeta.delete(key);
+  lastChatDraftWriteMeta.set(key, meta);
+  while (lastChatDraftWriteMeta.size > MAX_CHAT_DRAFT_WRITE_META_ENTRIES) {
+    const oldest = lastChatDraftWriteMeta.keys().next().value;
+    if (oldest === undefined) break;
+    lastChatDraftWriteMeta.delete(oldest);
+  }
+}
+
+function safeTruncateText(raw: string, maxUnits: number): string {
+  if (raw.length <= maxUnits) return raw;
+  let end = maxUnits;
+  const lastCode = raw.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return raw.slice(0, Math.max(0, end));
+}
 
 function pruneDedupe<T>(map: Map<string, DedupeEntry<T>>, nowMs = Date.now()): void {
   for (const [key, entry] of map.entries()) {
@@ -168,7 +301,7 @@ function normalizeQuestionKind(raw: unknown, hasOptions: boolean): InputQuestion
 function formatToolInputPreview(raw: unknown): string | null {
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    return trimmed ? trimmed.slice(0, 4000) : null;
+    return trimmed ? safeTruncateText(trimmed, 4000) : null;
   }
   if (raw && typeof raw === "object") {
     const rec = raw as Record<string, unknown>;
@@ -177,7 +310,7 @@ function formatToolInputPreview(raw: unknown): string | null {
     }
     try {
       const text = JSON.stringify(raw, null, 2);
-      return text.slice(0, 4000);
+      return safeTruncateText(text, 4000);
     } catch {
       return null;
     }
@@ -359,7 +492,7 @@ export function describeInputNeeded(
     const headline = reqTitle || reqMessage?.split("\n")[0] || questions[0]?.message || planReview?.title || "需要回答问题";
     const id =
       (typeof req.id === "string" && req.id) ||
-      `chatInput:${chatUri || ""}:${requestId || headline.slice(0, 24)}`;
+      `chatInput:${chatUri || ""}:${requestId || safeTruncateText(headline, 24)}`;
     return {
       id,
       kind: "chatInput",
@@ -533,7 +666,13 @@ export function mapSessionSummariesWithClaims(
   const claims = collectListExactAgyClaims(bases, agyRuns, nowMs);
   return bases.map((base) => {
     const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, base.resource);
-    const health = evaluateSummaryHealth(base, { agyRuns, nowMs, excludedAgyRunIds });
+    const sameFolderActiveSessionCount = countSameFolderActiveSessions(bases, base);
+    const health = evaluateSummaryHealth(base, {
+      agyRuns,
+      nowMs,
+      excludedAgyRunIds,
+      sameFolderActiveSessionCount,
+    });
     return health ? { ...base, health } : base;
   });
 }
@@ -547,11 +686,33 @@ export function reconcileListWeakAgyMatches(
   if (claims.size === 0) return sessions;
   let changed = false;
   const reconciled = sessions.map((s) => {
-    if (s.health?.agyRun?.matchConfidence !== "weak") return s;
+    const attached = s.health?.agyRun;
+    if (!attached) return s;
+    const isReconcilable =
+      attached.matchConfidence === "weak" || attached.matchReason === "background_work_dir";
+    if (!isReconcilable) return s;
     const excluded = getExcludedAgyRunIdsFromClaims(claims, s.resource);
-    if (!excluded.has(s.health.agyRun.runId)) return s;
+    const isClaimedElsewhere =
+      excluded.has(attached.runId) ||
+      Boolean(attached.parentRunId && excluded.has(attached.parentRunId));
+    if (!isClaimedElsewhere) return s;
     changed = true;
-    const nextHealth = evaluateSummaryHealth(s, { agyRuns, nowMs, excludedAgyRunIds: excluded });
+    stripClaimedAgyFromCachedSessionHealth(s.resource, attached.runId);
+    if (
+      attached.matchConfidence === "weak" &&
+      s.health &&
+      s.health.state !== "healthy" &&
+      s.health.state !== "delegated_running"
+    ) {
+      return { ...s, health: { ...s.health, agyRun: null } };
+    }
+    const sameFolderActiveSessionCount = countSameFolderActiveSessions(sessions, s);
+    const nextHealth = evaluateSummaryHealth(s, {
+      agyRuns,
+      nowMs,
+      excludedAgyRunIds: excluded,
+      sameFolderActiveSessionCount,
+    });
     if (nextHealth) return { ...s, health: nextHealth };
     const { health: _drop, ...withoutHealth } = s;
     return withoutHealth;
@@ -623,6 +784,7 @@ export function mapSessionDetail(
     workspaceless: detail.workspaceless,
     model: detail.model ?? null,
     modifiedAt: detail.modifiedAt ?? null,
+    sessionModifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
     createdAt: detail.createdAt ?? null,
     chats: (detail.chats || []).map((c) => mapChatSummary(c, defaultChat)),
     activeClients: detail.activeClients || [],
@@ -669,7 +831,12 @@ export function isHostUnavailableError(err: unknown): boolean {
       err.code === "CONNECT_ERROR" ||
       err.code === "ENOENT" ||
       err.code === "ECONNREFUSED" ||
-      err.code === "CONNECTION_CLOSED"
+      err.code === "CONNECTION_CLOSED" ||
+      err.code === "HANDSHAKE_CLOSED" ||
+      err.code === "HANDSHAKE_ERROR" ||
+      err.code === "RPC_TIMEOUT" ||
+      err.code === "ECONNRESET" ||
+      err.code === "EPIPE"
     );
   }
   return false;
@@ -678,6 +845,58 @@ export function isHostUnavailableError(err: unknown): boolean {
 export function safeErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+export function computePeerSessionHealthContext(
+  rawSessions: readonly SerializedSessionSummary[] | undefined,
+  target: { resource: string; folder?: string | null; workspaceless?: boolean },
+  nowMs = Date.now(),
+  healthOpts?: HealthEvalOptions,
+): {
+  agyRuns: ReturnType<typeof scanRecentAgyRuns>;
+  excludedAgyRunIds: Set<string>;
+  sameFolderActiveSessionCount: number;
+} {
+  const bases = Array.isArray(rawSessions) ? rawSessions.map(buildBaseSessionSummary) : [];
+  const agyRuns =
+    healthOpts?.agyRuns ??
+    scanRecentAgyRuns(nowMs, 12, {
+      runsDir: healthOpts?.agyRunsDir,
+      heartbeatStallMs: healthOpts?.agyHeartbeatStallMs,
+      idleStallMs: healthOpts?.agyIdleStallMs,
+      checkPid: healthOpts?.agyCheckPid,
+    });
+  const claims =
+    bases.length > 0
+      ? collectListExactAgyClaims(bases, agyRuns, nowMs, {
+          runsDir: healthOpts?.agyRunsDir,
+          agentHostDbPath: healthOpts?.agentHostDbPath,
+        })
+      : new Map<string, Set<string>>();
+  const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, target.resource);
+  if (healthOpts?.excludedAgyRunIds) {
+    for (const id of healthOpts.excludedAgyRunIds) {
+      excludedAgyRunIds.add(id);
+    }
+  }
+  const sameFolderActiveSessionCount =
+    healthOpts?.sameFolderActiveSessionCount ??
+    (bases.length > 0
+      ? countSameFolderActiveSessions(
+          bases,
+          {
+            resource: target.resource,
+            folder: target.folder || "(workspaceless)",
+            workspaceless: Boolean(target.workspaceless),
+          },
+          nowMs,
+        )
+      : 1);
+  return {
+    agyRuns,
+    excludedAgyRunIds,
+    sameFolderActiveSessionCount,
+  };
 }
 
 export async function runOneShotWatchdogCheck(
@@ -695,9 +914,23 @@ export async function runOneShotWatchdogCheck(
     chat: chatUri ?? undefined,
     endpointOptions,
   });
+  const peerCtx = computePeerSessionHealthContext(
+    res.sessions,
+    {
+      resource: res.detail.resource,
+      folder: res.detail.folder,
+      workspaceless: res.detail.workspaceless,
+    },
+    nowMs,
+    healthOpts,
+  );
   const evalOpts: HealthEvalOptions = {
     ...healthOpts,
     nowMs,
+    agyRuns: peerCtx.agyRuns,
+    allowDirectDiskLookup: healthOpts?.allowDirectDiskLookup ?? true,
+    excludedAgyRunIds: peerCtx.excludedAgyRunIds,
+    sameFolderActiveSessionCount: peerCtx.sameFolderActiveSessionCount,
   };
   const detail = mapSessionDetail(res.detail, null, evalOpts);
   const health = detail.health ?? evaluateDetailHealth(detail, evalOpts);
@@ -787,8 +1020,8 @@ export async function handleListSessions(
     let mapped = mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs);
     if (!res.fallback) {
       const hasLiveAgy = agyRuns.some((r) => r.alive);
-      let probed = 0;
-      for (let i = 0; i < mapped.length && probed < 6; i += 1) {
+      const probeTargets: Array<{ idx: number; session: SessionSummary }> = [];
+      for (let i = 0; i < mapped.length && probeTargets.length < 6; i += 1) {
         const s = mapped[i];
         if (s.statusKey !== "running") continue;
         const needsProbe =
@@ -797,28 +1030,40 @@ export async function handleListSessions(
           s.health?.agyRun?.matchConfidence === "weak" ||
           (hasLiveAgy && s.health?.agyRun?.matchConfidence !== "exact");
         if (!needsProbe) continue;
-        probed += 1;
-        try {
-          const detailRes = await fetchSessionDetail(s.resource, {
-            turns: 1,
-            chat: s.defaultChat ?? undefined,
-            endpointOptions,
-          });
+        probeTargets.push({ idx: i, session: s });
+      }
+      if (probeTargets.length > 0) {
+        const fetched = await Promise.all(
+          probeTargets.map(async (target) => {
+            try {
+              const detailRes = await fetchSessionDetail(target.session.resource, {
+                turns: 1,
+                chat: target.session.defaultChat ?? undefined,
+                endpointOptions,
+              });
+              return { target, detailRes };
+            } catch {
+              return { target, detailRes: null };
+            }
+          }),
+        );
+        for (const { target: { idx, session: s }, detailRes } of fetched) {
+          if (!detailRes) continue;
           const claims = collectListExactAgyClaims(mapped, agyRuns, nowMs);
           const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, s.resource);
+          const sameFolderActiveSessionCount = countSameFolderActiveSessions(mapped, s);
           const evaluated =
             mapSessionDetail(detailRes.detail, null, {
               nowMs,
               agyRuns,
               allowDirectDiskLookup: true,
               excludedAgyRunIds,
+              sameFolderActiveSessionCount,
             }).health ?? null;
-          mapped[i] = {
+          mapped[idx] = {
             ...s,
             health: evaluated && (evaluated.state !== "healthy" || evaluated.agyRun) ? evaluated : null,
           };
-        } catch {
-          // Best-effort probe; keep summary health if detail probe fails
         }
       }
       mapped = reconcileListWeakAgyMatches(mapped, agyRuns, nowMs);
@@ -861,11 +1106,108 @@ export async function handleGetSessionDetail(
     chat: input.chatUri ?? undefined,
     endpointOptions,
   });
+  const nowMs = Date.now();
+  const peerCtx = computePeerSessionHealthContext(
+    res.sessions,
+    {
+      resource: res.detail.resource,
+      folder: res.detail.folder,
+      workspaceless: res.detail.workspaceless,
+    },
+    nowMs,
+  );
+  const mappedDetail = mapSessionDetail(res.detail, null, {
+    nowMs,
+    agyRuns: peerCtx.agyRuns,
+    allowDirectDiskLookup: true,
+    excludedAgyRunIds: peerCtx.excludedAgyRunIds,
+    sameFolderActiveSessionCount: peerCtx.sameFolderActiveSessionCount,
+  });
+
+  let sendReceipt: SendReceipt | undefined;
+  const checkReqId = typeof input.checkSendRequestId === "string" ? input.checkSendRequestId.trim() : "";
+  if (checkReqId) {
+    pruneDedupe(sendDedupe, nowMs);
+    const entry = sendDedupe.get(checkReqId);
+    const derived = deriveSubmissionIds(checkReqId);
+    const candidateTurnId = entry?.value?.turnId || entry?.uncertain?.turnId || derived.turnId;
+    const candidatePendingId = entry?.value?.pendingId || entry?.uncertain?.pendingId || derived.pendingId;
+    const matchedTurn = mappedDetail.turns.find((t) => t.id === candidateTurnId);
+    const matchedPending = (mappedDetail.pendingMessages ?? []).find((p) => p.id === candidatePendingId);
+
+    const requestedChatUri =
+      typeof input.chatUri === "string" && input.chatUri.trim() ? input.chatUri.trim() : null;
+    const resolvedDetailChatUri = mappedDetail.chatUri || requestedChatUri;
+    const entryChatUri = entry?.value?.chatUri || entry?.chatUri || null;
+    const sessionMismatch = Boolean(
+      entry &&
+        entry.sessionUri !== input.sessionUri &&
+        entry.sessionUri !== mappedDetail.resource &&
+        (!entry.resolvedSessionUri ||
+          (entry.resolvedSessionUri !== input.sessionUri && entry.resolvedSessionUri !== mappedDetail.resource)),
+    );
+    const chatMismatch = Boolean(
+      entry &&
+        (resolvedDetailChatUri
+          ? entryChatUri
+            ? entryChatUri !== resolvedDetailChatUri
+            : Boolean(mappedDetail.defaultChat && resolvedDetailChatUri !== mappedDetail.defaultChat)
+          : entry.requestedChatUri !== null && entry.isDefaultChat !== true),
+    );
+    const receiptScope = {
+      requestId: checkReqId,
+      sessionUri: mappedDetail.resource,
+      chatUri: resolvedDetailChatUri,
+    };
+
+    if (sessionMismatch || chatMismatch) {
+      sendReceipt = { status: "not_found", ...receiptScope };
+    } else if (entry?.value) {
+      sendReceipt = {
+        status: "accepted",
+        ...receiptScope,
+        mode: entry.value.mode,
+        turnId: entry.value.turnId,
+        pendingId: entry.value.pendingId ?? null,
+        ...(entry.value.replacedPending ? { replacedPending: entry.value.replacedPending } : {}),
+      };
+    } else if (matchedTurn) {
+      sendReceipt = {
+        status: "accepted",
+        ...receiptScope,
+        mode: "turn",
+        turnId: matchedTurn.id,
+        pendingId: null,
+      };
+    } else if (matchedPending) {
+      sendReceipt = {
+        status: "accepted",
+        ...receiptScope,
+        mode: matchedPending.kind,
+        turnId: "",
+        pendingId: matchedPending.id,
+      };
+    } else if (entry?.promise) {
+      sendReceipt = { status: "in_flight", ...receiptScope };
+    } else if (entry?.uncertain) {
+      sendReceipt = {
+        status: "uncertain",
+        ...receiptScope,
+        mode: entry.uncertain.mode,
+        turnId: entry.uncertain.turnId,
+        pendingId: entry.uncertain.pendingId,
+      };
+    } else {
+      sendReceipt = { status: "not_found", ...receiptScope };
+    }
+  }
+
   return {
-    detail: mapSessionDetail(res.detail),
+    detail: mappedDetail,
     fallback: res.fallback,
     versionWarning: res.versionWarning,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
+    ...(sendReceipt ? { sendReceipt } : {}),
   };
 }
 
@@ -914,8 +1256,13 @@ export async function handleGetComposeOptions(
   endpointOptions?: Record<string, unknown>,
 ): Promise<RpcOutput<typeof getComposeOptionsRpc>> {
   const cfg = readConfig();
+  const uiState = readUiState();
   const blockedModels = getBlockedModels(cfg);
   const provider = input.provider || cfg.provider || "copilotcli";
+  const defaultModelConfigured = Boolean(
+    (typeof cfg.defaultModel === "string" && cfg.defaultModel.trim()) ||
+      (process.env.VSC_DEFAULT_MODEL && process.env.VSC_DEFAULT_MODEL.trim()),
+  );
   const defaultModel = cfg.defaultModel ?? DEFAULT_MODEL_ID;
   const rawDefaultThinking =
     typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
@@ -935,8 +1282,11 @@ export async function handleGetComposeOptions(
           hostError: ctx.versionCheck.reason || "Unsupported VS Code agent host protocol version",
           provider,
           defaultModel,
+          defaultModelConfigured,
           defaultThinking: null,
           blockedModels,
+          lastComposerSelection: uiState.lastComposerSelection,
+          thinkingByModel: uiState.thinkingByModel,
           models: [],
           folders: [],
         };
@@ -967,7 +1317,9 @@ export async function handleGetComposeOptions(
             });
           } else {
             existing.sessionCount += 1;
-            if (Date.parse(s.modifiedAt || "") > Date.parse(existing.lastModified || "")) {
+            const prevMs = Date.parse(existing.lastModified || "");
+            const nextMs = Date.parse(s.modifiedAt || "");
+            if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) {
               existing.lastModified = s.modifiedAt ?? null;
             }
           }
@@ -982,8 +1334,11 @@ export async function handleGetComposeOptions(
         hostError: null,
         provider,
         defaultModel,
+        defaultModelConfigured,
         defaultThinking,
         blockedModels,
+        lastComposerSelection: uiState.lastComposerSelection,
+        thinkingByModel: uiState.thinkingByModel,
         models,
         folders,
       };
@@ -997,8 +1352,11 @@ export async function handleGetComposeOptions(
         hostError: safeErrorMessage(err),
         provider,
         defaultModel,
+        defaultModelConfigured,
         defaultThinking: null,
         blockedModels,
+        lastComposerSelection: uiState.lastComposerSelection,
+        thinkingByModel: uiState.thinkingByModel,
         models: [],
         folders: [],
       };
@@ -1070,6 +1428,54 @@ export async function handleCreateChat(
   }
 }
 
+async function executeReplacePending(
+  sessionUri: string,
+  chatUri: string | undefined,
+  rp: NonNullable<RpcInput<typeof sendFollowUpRpc>["replacePending"]>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<NonNullable<RpcOutput<typeof sendFollowUpRpc>["replacedPending"]>> {
+  try {
+    const rmRes = await removeBridgePendingMessage(sessionUri, {
+      id: rp.id,
+      kind: rp.kind,
+      expectedTextHash: rp.expectedTextHash.trim().toLowerCase(),
+      chat: chatUri,
+      endpointOptions,
+    });
+    const rmStatus =
+      rmRes.status === "already_consumed"
+        ? "already_consumed"
+        : rmRes.status === "content_mismatch"
+          ? "content_mismatch"
+          : rmRes.removed
+            ? "removed"
+            : "remove_failed";
+    const rmMessage =
+      rmStatus === "already_consumed"
+        ? "原排队项已被执行，请注意重复。"
+        : rmStatus === "content_mismatch"
+          ? "原排队项内容已变化，未自动移除，请检查队列。"
+          : rmStatus === "removed"
+            ? "已自动移除原排队项，避免重复执行。"
+            : "新消息已发送，但自动移除原排队项失败，请检查队列避免重复。";
+    return {
+      id: rp.id,
+      kind: rp.kind,
+      removed: rmStatus === "removed",
+      status: rmStatus,
+      message: rmMessage,
+    };
+  } catch {
+    return {
+      id: rp.id,
+      kind: rp.kind,
+      removed: false,
+      status: "remove_failed",
+      message: "新消息已发送，但自动移除原排队项失败，请检查队列避免重复。",
+    };
+  }
+}
+
 export async function handleSendFollowUp(
   input: RpcInput<typeof sendFollowUpRpc>,
   endpointOptions?: Record<string, unknown>,
@@ -1077,8 +1483,44 @@ export async function handleSendFollowUp(
   const nowMs = Date.now();
   pruneDedupe(sendDedupe, nowMs);
 
+  const requestedChatUri =
+    typeof input.chatUri === "string" && input.chatUri.trim() ? input.chatUri.trim() : null;
+  const effectiveMode: "send" | "steer" | "queue" = input.mode ?? "send";
+  const promptHash = hashPendingMessageText(input.prompt.trim());
+  const replacePendingKey = buildReplacePendingKey(input.replacePending);
+  const derivedIds = deriveSubmissionIds(input.requestId);
+  const explicitTurnId = input.clientTurnId?.trim() || null;
+  const explicitPendingId = input.clientPendingId?.trim() || null;
+  const effectiveTurnId = explicitTurnId || derivedIds.turnId;
+  const effectivePendingId = explicitPendingId || derivedIds.pendingId;
+
   const existing = sendDedupe.get(input.requestId);
   if (existing) {
+    if (
+      !isMatchingSendDedupeEntry(existing, {
+        sessionUri: input.sessionUri,
+        requestedChatUri,
+        mode: effectiveMode,
+        promptHash,
+        replacePendingKey,
+        explicitTurnId,
+        explicitPendingId,
+      })
+    ) {
+      throw tagDefiniteSendError(
+        new BridgeError(
+          "请求 ID 冲突：该 requestId 已用于其他对话或不同提交内容，请勿复用（未向当前对话发送）。",
+          {
+            code: "REQUEST_ID_CONFLICT",
+            details: {
+              sendPhase: "pre_dispatch",
+              dispatched: false,
+              requestId: input.requestId,
+            },
+          },
+        ),
+      );
+    }
     if (existing.value) {
       return { ...existing.value, deduplicated: true };
     }
@@ -1086,8 +1528,83 @@ export async function handleSendFollowUp(
       const resolved = await existing.promise;
       return { ...resolved, deduplicated: true };
     }
+    if (existing.uncertain) {
+      // Never blindly re-dispatch an already-transmitted uncertain requestId:
+      // check read-only detail on the exact original target first in case the host finished recording it.
+      try {
+        const probeChat = existing.chatUri || existing.requestedChatUri || undefined;
+        const probe = await fetchSessionDetail(existing.sessionUri, {
+          turns: 5,
+          chat: probeChat,
+          endpointOptions,
+        });
+        const probeSessionMatches =
+          probe.detail.resource === existing.sessionUri ||
+          probe.detail.resource === input.sessionUri ||
+          (Boolean(existing.resolvedSessionUri) && probe.detail.resource === existing.resolvedSessionUri);
+        const probeChatMatches =
+          !existing.chatUri ||
+          !probe.detail.chatUri ||
+          probe.detail.chatUri === existing.chatUri;
+        const matchedTurn = probeSessionMatches && probeChatMatches
+          ? probe.detail.turns.find((t) => t.id === existing.uncertain!.turnId)
+          : undefined;
+        const matchedPending = probeSessionMatches && probeChatMatches
+          ? (probe.detail.pendingMessages ?? []).find((p) => p.id === existing.uncertain!.pendingId)
+          : undefined;
+        if (matchedTurn || matchedPending) {
+          const resolvedChat = probe.detail.chatUri || probeChat || "";
+          const pendingReplacement = existing.uncertain.replacePending ?? input.replacePending;
+          const replacedPending = pendingReplacement
+            ? await executeReplacePending(
+                probe.detail.resource,
+                resolvedChat || undefined,
+                pendingReplacement,
+                endpointOptions,
+              )
+            : undefined;
+          const reconciledVal: RpcOutput<typeof sendFollowUpRpc> = {
+            resource: probe.detail.resource,
+            chatUri: resolvedChat,
+            turnId: matchedTurn ? matchedTurn.id : "",
+            pendingId: matchedPending ? matchedPending.id : null,
+            mode: matchedTurn ? "turn" : matchedPending!.kind,
+            title: probe.detail.title || "",
+            model: probe.detail.model || input.model || DEFAULT_MODEL_ID,
+            thinking: input.thinking ?? null,
+            deduplicated: true,
+            reconciled: true,
+            ...(replacedPending ? { replacedPending } : {}),
+          };
+          sendDedupe.set(input.requestId, {
+            createdAtMs: Date.now(),
+            sessionUri: existing.sessionUri,
+            resolvedSessionUri: probe.detail.resource,
+            requestedChatUri: existing.requestedChatUri,
+            chatUri: resolvedChat || existing.chatUri,
+            isDefaultChat:
+              existing.isDefaultChat ??
+              Boolean(probe.detail.defaultChat && resolvedChat && resolvedChat === probe.detail.defaultChat),
+            mode: existing.mode,
+            promptHash: existing.promptHash,
+            replacePendingKey: existing.replacePendingKey,
+            clientTurnId: existing.clientTurnId,
+            clientPendingId: existing.clientPendingId,
+            value: reconciledVal,
+          });
+          return reconciledVal;
+        }
+      } catch {
+        // Keep uncertain state
+      }
+      throw new BridgeError(existing.uncertain.message, {
+        code: "SEND_ACCEPTANCE_UNCERTAIN",
+        details: { sendPhase: "post_dispatch", dispatched: true },
+      });
+    }
   }
 
+  let sentIsDefaultChat: boolean | undefined;
   const run = (async (): Promise<RpcOutput<typeof sendFollowUpRpc>> => {
     const sent = await sendBridgeFollowUp(input.sessionUri, {
       prompt: input.prompt,
@@ -1099,10 +1616,27 @@ export async function handleSendFollowUp(
           : input.thinking && input.thinking.trim()
             ? input.thinking.trim()
             : null,
-      mode: input.mode ?? "send",
+      mode: effectiveMode,
+      turnId: effectiveTurnId,
+      pendingId: effectivePendingId,
       endpointOptions,
     });
+    sentIsDefaultChat = sent.isDefaultChat;
     armPhoneWatchdog(sent.resource, sent.chatUri, endpointOptions);
+
+    // Server-coordinated post-send replacement of an edited queued/steering item:
+    // Executes right after the new message is accepted by VS Code using hash-checked
+    // removal, so even if the phone disconnects, backgrounds, or switches chats while
+    // sending, the superseded original item is still reliably cleaned up.
+    const replacedPending = input.replacePending
+      ? await executeReplacePending(
+          input.sessionUri,
+          sent.chatUri,
+          input.replacePending,
+          endpointOptions,
+        )
+      : undefined;
+
     return {
       resource: sent.resource,
       chatUri: sent.chatUri,
@@ -1113,17 +1647,85 @@ export async function handleSendFollowUp(
       model: sent.model,
       thinking: sent.thinking,
       deduplicated: false,
+      ...(sent.reconciled ? { reconciled: true } : {}),
+      ...(replacedPending ? { replacedPending } : {}),
     };
   })();
 
-  sendDedupe.set(input.requestId, { createdAtMs: nowMs, promise: run });
+  sendDedupe.set(input.requestId, {
+    createdAtMs: nowMs,
+    sessionUri: input.sessionUri,
+    requestedChatUri,
+    chatUri: requestedChatUri,
+    mode: effectiveMode,
+    promptHash,
+    replacePendingKey,
+    clientTurnId: effectiveTurnId,
+    clientPendingId: effectivePendingId,
+    promise: run,
+  });
   try {
     const value = await run;
-    sendDedupe.set(input.requestId, { createdAtMs: Date.now(), value });
+    sendDedupe.set(input.requestId, {
+      createdAtMs: Date.now(),
+      sessionUri: input.sessionUri,
+      resolvedSessionUri: value.resource,
+      requestedChatUri,
+      chatUri: value.chatUri || requestedChatUri,
+      isDefaultChat: sentIsDefaultChat,
+      mode: effectiveMode,
+      promptHash,
+      replacePendingKey,
+      clientTurnId: effectiveTurnId,
+      clientPendingId: effectivePendingId,
+      value,
+    });
     return value;
   } catch (err) {
-    sendDedupe.delete(input.requestId);
-    throw err;
+    if (err instanceof BridgeError && err.code === "SEND_ACCEPTANCE_UNCERTAIN") {
+      const details = (err.details && typeof err.details === "object" ? err.details : {}) as Record<
+        string,
+        unknown
+      >;
+      const uncertainMode =
+        details.mode === "steering" || details.mode === "queued" ? details.mode : "turn";
+      const uncertainChatUri =
+        (typeof details.chatUri === "string" && details.chatUri.trim()
+          ? details.chatUri.trim()
+          : null) || requestedChatUri;
+      const uncertainSessionUri =
+        typeof details.sessionUri === "string" && details.sessionUri.trim()
+          ? details.sessionUri.trim()
+          : input.sessionUri;
+      sendDedupe.set(input.requestId, {
+        createdAtMs: Date.now(),
+        sessionUri: input.sessionUri,
+        resolvedSessionUri: uncertainSessionUri,
+        requestedChatUri,
+        chatUri: uncertainChatUri,
+        isDefaultChat: typeof details.isDefaultChat === "boolean" ? details.isDefaultChat : undefined,
+        mode: effectiveMode,
+        promptHash,
+        replacePendingKey,
+        clientTurnId: effectiveTurnId,
+        clientPendingId: effectivePendingId,
+        uncertain: {
+          turnId: typeof details.turnId === "string" && details.turnId ? details.turnId : effectiveTurnId,
+          pendingId:
+            typeof details.pendingId === "string" && details.pendingId
+              ? details.pendingId
+              : effectivePendingId,
+          mode: uncertainMode,
+          message: err.message,
+          ...(input.replacePending ? { replacePending: input.replacePending } : {}),
+        },
+      });
+      throw err;
+    }
+    if (sendDedupe.get(input.requestId)?.promise === run) {
+      sendDedupe.delete(input.requestId);
+    }
+    throw tagDefiniteSendError(err);
   }
 }
 
@@ -2044,7 +2646,7 @@ export async function handleSaveChatDraft(
         updatedAt: storedUpdatedAt,
       };
       writeChatDraft(key, retainedRecord);
-      lastChatDraftWriteMeta.set(key, {
+      recordLastChatDraftWriteMeta(key, {
         ms: storedMs,
         revision: storedRev,
         clientId: incomingClientId,
@@ -2066,7 +2668,7 @@ export async function handleSaveChatDraft(
       updatedAt: storedUpdatedAt,
       clientId: incomingClientId ?? undefined,
     });
-    lastChatDraftWriteMeta.set(key, {
+    recordLastChatDraftWriteMeta(key, {
       ms: storedMs,
       revision: storedRev,
       clientId: incomingClientId,
@@ -2116,7 +2718,7 @@ export async function handleSaveChatDraft(
 
   // Persist to disk FIRST; advance in-memory metadata ONLY if write succeeds.
   writeChatDraft(key, toStore);
-  lastChatDraftWriteMeta.set(key, {
+  recordLastChatDraftWriteMeta(key, {
     ms: storedMs,
     revision: storedRev,
     clientId: incomingClientId,
@@ -2130,4 +2732,56 @@ export async function handleSaveChatDraft(
     currentUpdatedAt: storedUpdatedAt,
     currentDraft: normalizeChatDraftRecord(key, toStore),
   };
+}
+
+export async function handleGetUiState(
+  input: RpcInput<typeof getUiStateRpc>,
+): Promise<RpcOutput<typeof getUiStateRpc>> {
+  const { ok, state, error } = readUiStateWithStatus();
+  const key = input?.sessionKey?.trim() || "";
+  const readingPosition =
+    key && Object.hasOwn(state.readingPositions, key) ? state.readingPositions[key] : null;
+  return {
+    ok,
+    state,
+    ...(key ? { readingPosition } : {}),
+    ...(error ? { error } : {}),
+  };
+}
+
+export async function handleSaveUiState(
+  input: RpcInput<typeof saveUiStateRpc>,
+): Promise<RpcOutput<typeof saveUiStateRpc>> {
+  try {
+    updateUiState({
+      ...(input.lastComposerSelection !== undefined
+        ? { lastComposerSelection: input.lastComposerSelection }
+        : {}),
+      ...(input.thinkingForModel !== undefined ? { thinkingForModel: input.thinkingForModel } : {}),
+      ...(input.readingPosition !== undefined ? { readingPosition: input.readingPosition } : {}),
+      ...(input.acknowledgedFailure !== undefined
+        ? { acknowledgedFailure: input.acknowledgedFailure }
+        : {}),
+    });
+    if (input.acknowledgedFailure !== undefined) {
+      const sessionUri = input.acknowledgedFailure.sessionUri.trim();
+      const chatUri = input.acknowledgedFailure.chatUri?.trim() || null;
+      syncAcknowledgedFailureInHealthCache(
+        sessionUri,
+        input.acknowledgedFailure.record,
+        chatUri,
+      );
+      emitFailureAckChange({
+        sessionUri,
+        chatUri,
+        record: input.acknowledgedFailure.record,
+      });
+    }
+    return { saved: true, error: null };
+  } catch (err) {
+    return {
+      saved: false,
+      error: safeErrorMessage(err),
+    };
+  }
 }

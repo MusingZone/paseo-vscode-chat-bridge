@@ -62,8 +62,9 @@ export function statusDisplayLabel(key: StatusKey): string {
 export function formatRelativeTimeZh(isoString: string | null | undefined, nowMs = Date.now()): string {
   if (!isoString) return "";
   const ts = Date.parse(isoString);
-  if (!Number.isFinite(ts)) return "";
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  const safeNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (!Number.isFinite(ts) || !Number.isFinite(safeNow)) return "";
+  const diffSec = Math.max(0, Math.floor((safeNow - ts) / 1000));
   if (diffSec < 60) return "刚刚";
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return `${mins}分钟前`;
@@ -98,6 +99,9 @@ export function formatClockHm(isoString: string | null | undefined): string {
 export function toolStatusDisplay(status: string): { symbol: string; label: string; tone: "active" | "warn" | "error" | "ok" } {
   switch (status) {
     case "running":
+    case "streaming":
+    case "in-progress":
+    case "executing":
       return { symbol: "…", label: "运行中", tone: "active" };
     case "pending-confirmation":
     case "pending-result-confirmation":
@@ -152,12 +156,85 @@ function stripTrailingPrefix(text: string, prefixes: readonly string[]): string 
   return text;
 }
 
+function findFencedCodeSpans(text: string): Array<[number, number]> {
+  if (!text.includes("```") && !text.includes("~~~")) return [];
+  const spans: Array<[number, number]> = [];
+  let lineStart = 0;
+  let openChar = "";
+  let openLen = 0;
+  let fenceStart = -1;
+
+  while (lineStart < text.length) {
+    let lineEnd = text.indexOf("\n", lineStart);
+    const nextLineStart = lineEnd === -1 ? text.length : lineEnd + 1;
+    if (lineEnd === -1) lineEnd = text.length;
+
+    let i = lineStart;
+    let spaces = 0;
+    while (i < lineEnd && text.charCodeAt(i) === 0x20 && spaces < 4) {
+      i += 1;
+      spaces += 1;
+    }
+
+    if (spaces <= 3 && i < lineEnd) {
+      const ch = text[i];
+      if (!openChar && (ch === "`" || ch === "~")) {
+        let count = 0;
+        while (i + count < lineEnd && text[i + count] === ch) count += 1;
+        if (count >= 3 && count <= 20) {
+          let validInfo = true;
+          if (ch === "`") {
+            for (let k = i + count; k < lineEnd; k += 1) {
+              if (text[k] === "`") {
+                validInfo = false;
+                break;
+              }
+            }
+          }
+          if (validInfo) {
+            openChar = ch;
+            openLen = count;
+            fenceStart = lineStart;
+          }
+        }
+      } else if (openChar && ch === openChar) {
+        let count = 0;
+        while (i + count < lineEnd && text[i + count] === openChar) count += 1;
+        if (count >= openLen) {
+          let onlyWs = true;
+          for (let k = i + count; k < lineEnd; k += 1) {
+            const c = text.charCodeAt(k);
+            if (c !== 0x20 && c !== 0x09 && c !== 0x0d) {
+              onlyWs = false;
+              break;
+            }
+          }
+          if (onlyWs) {
+            spans.push([fenceStart, nextLineStart]);
+            openChar = "";
+            openLen = 0;
+            fenceStart = -1;
+          }
+        }
+      }
+    }
+
+    lineStart = nextLineStart;
+  }
+
+  if (openChar && fenceStart >= 0) {
+    spans.push([fenceStart, text.length]);
+  }
+  return spans;
+}
+
 /**
  * Single-pass chronological indexOf parser for inline reasoning markers
  * (`【思考】...【/思考】` and `[思考]...[/思考]`).
  *
  * - Closed marker pairs are always extracted into `reasoningParts` and stripped
- *   from `reply` without duplication or loss.
+ *   from `reply` without duplication or loss (skipping markers inside Markdown
+ *   fenced code blocks).
  * - While a turn is actively running (`hideUnclosed: true`, `holdPartialOpen: true`),
  *   an unclosed opening marker routes the streaming text into `reasoningParts`
  *   (trimming any half-streamed closing tag) and hides it from `reply`; partial
@@ -166,7 +243,8 @@ function stripTrailingPrefix(text: string, prefixes: readonly string[]): string 
  *   an unclosed reasoning block is still placed in `reasoningParts` rather than
  *   leaking raw tags into `reply`.
  * - For completed turns (`hideUnclosed: false`), malformed unclosed markers are
- *   kept intact in `reply` so valid completed prose is never hidden or lost.
+ *   kept intact in `reply` without preventing extraction of subsequent valid
+ *   closed reasoning blocks.
  */
 function parseInlineReasoning(
   text: string,
@@ -174,10 +252,14 @@ function parseInlineReasoning(
 ): ParsedInlineReasoning {
   if (!text) return { reply: "", reasoningParts: [] };
 
+  const fenceSpans = findFencedCodeSpans(text);
+  let fenceIdx = 0;
+
   const replyChunks: string[] = [];
   const reasoningParts: string[] = [];
   let pos = 0;
   let endedInUnclosedReasoning = false;
+  let endedInsideFence = false;
 
   while (pos < text.length) {
     let bestIdx = -1;
@@ -192,7 +274,27 @@ function parseInlineReasoning(
 
     if (bestIdx === -1 || !bestMarker) {
       replyChunks.push(text.slice(pos));
+      if (fenceSpans.length > 0 && fenceSpans[fenceSpans.length - 1][1] === text.length) {
+        const lastSpan = fenceSpans[fenceSpans.length - 1];
+        if (lastSpan[0] >= pos || lastSpan[1] > pos) {
+          // Check if the final fence was unclosed (no closing delimiter at end)
+          endedInsideFence = lastSpan[1] === text.length && !text.slice(lastSpan[0]).trimEnd().endsWith("```") && !text.slice(lastSpan[0]).trimEnd().endsWith("~~~");
+        }
+      }
       break;
+    }
+
+    while (fenceIdx < fenceSpans.length && fenceSpans[fenceIdx][1] <= bestIdx) {
+      fenceIdx += 1;
+    }
+    if (fenceIdx < fenceSpans.length && bestIdx >= fenceSpans[fenceIdx][0] && bestIdx < fenceSpans[fenceIdx][1]) {
+      const spanEnd = fenceSpans[fenceIdx][1];
+      replyChunks.push(text.slice(pos, spanEnd));
+      pos = spanEnd;
+      if (spanEnd === text.length) {
+        endedInsideFence = true;
+      }
+      continue;
     }
 
     if (bestIdx > pos) {
@@ -220,13 +322,15 @@ function parseInlineReasoning(
       break;
     }
 
-    // Completed turn with malformed unclosed marker — preserve verbatim in reply
-    replyChunks.push(text.slice(bestIdx));
-    break;
+    // Completed turn with malformed unclosed marker — preserve the opening tag
+    // verbatim in reply and keep scanning so any subsequent valid closed block
+    // is still extracted cleanly.
+    replyChunks.push(bestMarker.open);
+    pos = contentStart;
   }
 
   let reply = replyChunks.join("");
-  if (opts.holdPartialOpen && !endedInUnclosedReasoning) {
+  if (opts.holdPartialOpen && !endedInUnclosedReasoning && !endedInsideFence) {
     reply = stripTrailingPrefix(reply, STREAMING_OPEN_PREFIXES);
   }
 
@@ -234,15 +338,10 @@ function parseInlineReasoning(
 }
 
 /**
- * Reasoning text extracted from the turn, combining dedicated reasoningParts
- * (sent via chat/reasoning or responsePart kind:reasoning) with any inline
- * thinking markers detected in the reply text (for models that stream thinking
- * through chat/delta — including actively streaming unclosed markers).
- *
- * Uses single-pass indexOf scanning (zero regex) to avoid catastrophic
- * backtracking on large inputs.
+ * Single-pass extraction of both visible reply text and collapsible reasoning text
+ * so callers rendering both avoid scanning `assistantParts` twice.
  */
-export function getTurnReasoningText(turn: Turn): string {
+export function getTurnDisplayParts(turn: Turn): { reply: string; reasoning: string } {
   const fromReasoningParts = (turn.reasoningParts || [])
     .map((p) => p.replace(/\r\n/g, "\n").trim())
     .filter(Boolean)
@@ -257,11 +356,27 @@ export function getTurnReasoningText(turn: Turn): string {
   });
   const inlineReasoning = parsed.reasoningParts.join("\n\n");
 
-  if (fromReasoningParts && inlineReasoning) {
-    if (fromReasoningParts === inlineReasoning) return fromReasoningParts;
-    return fromReasoningParts + "\n\n" + inlineReasoning;
-  }
-  return fromReasoningParts || inlineReasoning || "";
+  const reasoning =
+    fromReasoningParts && inlineReasoning
+      ? fromReasoningParts === inlineReasoning
+        ? fromReasoningParts
+        : `${fromReasoningParts}\n\n${inlineReasoning}`
+      : fromReasoningParts || inlineReasoning || "";
+
+  return { reply: parsed.reply, reasoning };
+}
+
+/**
+ * Reasoning text extracted from the turn, combining dedicated reasoningParts
+ * (sent via chat/reasoning or responsePart kind:reasoning) with any inline
+ * thinking markers detected in the reply text (for models that stream thinking
+ * through chat/delta — including actively streaming unclosed markers).
+ *
+ * Uses single-pass indexOf scanning (zero regex) to avoid catastrophic
+ * backtracking on large inputs.
+ */
+export function getTurnReasoningText(turn: Turn): string {
+  return getTurnDisplayParts(turn).reasoning;
 }
 
 /**
@@ -274,13 +389,7 @@ export function getTurnReasoningText(turn: Turn): string {
  * tokens begin arriving (a major root cause of violent scroll jumping on mobile).
  */
 export function getTurnReplyText(turn: Turn): string {
-  const replySource = getTurnReplySource(turn);
-  const isRunning = turn.state === "running";
-  const hideUnclosed = isRunning || turn.state === "cancelled" || turn.state === "error";
-  return parseInlineReasoning(replySource, {
-    hideUnclosed,
-    holdPartialOpen: isRunning,
-  }).reply;
+  return getTurnDisplayParts(turn).reply;
 }
 
 export function formatTokenCount(n: number | null | undefined): string {
@@ -292,7 +401,7 @@ export function formatTokenCount(n: number | null | undefined): string {
 }
 
 export function formatCredits(credits: number | null | undefined): string {
-  if (typeof credits !== "number" || !Number.isFinite(credits)) return "";
+  if (typeof credits !== "number" || !Number.isFinite(credits) || credits < 0) return "";
   if (credits === 0) return "0 credits";
   if (credits < 0.1) return `${credits.toFixed(2)} credits`;
   return `${credits.toFixed(1)} credits`;
@@ -301,23 +410,23 @@ export function formatCredits(credits: number | null | undefined): string {
 export function formatTurnUsageLine(usage: TurnUsage | null | undefined): string {
   if (!usage) return "";
   const parts: string[] = [];
-  if (typeof usage.credits === "number") {
-    parts.push(formatCredits(usage.credits));
-  } else if (typeof usage.cost === "number" && usage.cost > 0) {
+  const creditsStr = formatCredits(usage.credits);
+  if (creditsStr) {
+    parts.push(creditsStr);
+  } else if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost > 0) {
     parts.push(`${usage.cost}x`);
   }
-  const hasIn = typeof usage.inputTokens === "number";
-  const hasOut = typeof usage.outputTokens === "number";
-  if (hasIn || hasOut) {
-    const inStr = hasIn ? formatTokenCount(usage.inputTokens) : "?";
-    const outStr = hasOut ? formatTokenCount(usage.outputTokens) : "?";
-    const cacheStr =
-      typeof usage.cacheReadTokens === "number" && usage.cacheReadTokens > 0
-        ? ` (缓存 ${formatTokenCount(usage.cacheReadTokens)})`
+  const inStr = formatTokenCount(usage.inputTokens);
+  const outStr = formatTokenCount(usage.outputTokens);
+  if (inStr || outStr) {
+    const cacheCount =
+      typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens > 0
+        ? formatTokenCount(usage.cacheReadTokens)
         : "";
-    parts.push(`输入 ${inStr} / 输出 ${outStr}${cacheStr}`);
+    const cacheStr = cacheCount ? ` (缓存 ${cacheCount})` : "";
+    parts.push(`输入 ${inStr || "?"} / 输出 ${outStr || "?"}${cacheStr}`);
   }
-  if (typeof usage.durationMs === "number" && usage.durationMs >= 500) {
+  if (typeof usage.durationMs === "number" && Number.isFinite(usage.durationMs) && usage.durationMs >= 500) {
     parts.push(`${(usage.durationMs / 1000).toFixed(1)}s`);
   }
   return parts.join(" · ");
@@ -326,12 +435,15 @@ export function formatTurnUsageLine(usage: TurnUsage | null | undefined): string
 export function formatSessionUsageLine(usage: SessionUsage | null | undefined): string {
   if (!usage) return "";
   const parts: string[] = [];
-  if (typeof usage.totalCredits === "number") {
-    parts.push(`本会话 ${formatCredits(usage.totalCredits)}`);
+  const creditsStr = formatCredits(usage.totalCredits);
+  if (creditsStr) {
+    parts.push(`本会话 ${creditsStr}`);
   }
-  if (typeof usage.totalInputTokens === "number" || typeof usage.totalOutputTokens === "number") {
-    const inStr = formatTokenCount(usage.totalInputTokens ?? 0);
-    const outStr = formatTokenCount(usage.totalOutputTokens ?? 0);
+  const hasIn = typeof usage.totalInputTokens === "number" && Number.isFinite(usage.totalInputTokens) && usage.totalInputTokens >= 0;
+  const hasOut = typeof usage.totalOutputTokens === "number" && Number.isFinite(usage.totalOutputTokens) && usage.totalOutputTokens >= 0;
+  if (hasIn || hasOut) {
+    const inStr = formatTokenCount(hasIn ? usage.totalInputTokens : 0);
+    const outStr = formatTokenCount(hasOut ? usage.totalOutputTokens : 0);
     parts.push(`累计 ${inStr}/${outStr} tok`);
   }
   return parts.join(" · ");
@@ -438,7 +550,12 @@ export function filterSessionSummaries(
 }
 
 export function normalizePathForMatch(p: string): string {
-  return p.replace(/[\\/]+$/g, "").replace(/\\/g, "/").toLowerCase();
+  const normalized = p.replace(/\\/g, "/");
+  const stripped = normalized.replace(/\/+$/g, "");
+  if (!stripped && normalized.startsWith("/")) {
+    return "/";
+  }
+  return stripped.toLowerCase();
 }
 
 export function isPolicyBlockedModelId(
@@ -486,12 +603,22 @@ function encodeUtf8Bytes(str: string): Uint8Array {
   const out: number[] = [];
   for (let i = 0; i < str.length; i += 1) {
     let cp = str.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
-        i += 1;
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i += 1;
+        } else {
+          // Unpaired high surrogate -> U+FFFD (matches Node UTF-8 encoding)
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
       }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      // Unpaired low surrogate -> U+FFFD (matches Node UTF-8 encoding)
+      cp = 0xfffd;
     }
     if (cp <= 0x7f) {
       out.push(cp);
@@ -591,4 +718,420 @@ export function hashPendingMessageText(text: string): string {
   return [h0, h1, h2, h3, h4, h5, h6, h7]
     .map((n) => n.toString(16).padStart(8, "0"))
     .join("");
+}
+
+type GraphemeSegmenterLike = {
+  segment(input: string): Iterable<{ segment: string; index: number }>;
+};
+
+let cachedGraphemeSegmenter: GraphemeSegmenterLike | null | undefined;
+
+function getGraphemeSegmenter(): GraphemeSegmenterLike | null {
+  if (cachedGraphemeSegmenter !== undefined) return cachedGraphemeSegmenter;
+  try {
+    const intlObj = globalThis.Intl as unknown as {
+      Segmenter?: new (
+        locales?: string | string[],
+        options?: { granularity?: "grapheme" | "word" | "sentence" },
+      ) => GraphemeSegmenterLike;
+    };
+    cachedGraphemeSegmenter =
+      typeof intlObj?.Segmenter === "function"
+        ? new intlObj.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+  } catch {
+    cachedGraphemeSegmenter = null;
+  }
+  return cachedGraphemeSegmenter;
+}
+
+function isCombiningOrExtendCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) || // Combining Diacritical Marks
+    (cp >= 0x1ab0 && cp <= 0x1aff) || // Combining Diacritical Marks Extended
+    (cp >= 0x1dc0 && cp <= 0x1dff) || // Combining Diacritical Marks Supplement
+    (cp >= 0x20d0 && cp <= 0x20ff) || // Combining Diacritical Marks for Symbols
+    (cp >= 0xfe00 && cp <= 0xfe0f) || // Variation Selectors
+    (cp >= 0xfe20 && cp <= 0xfe2f) || // Combining Half Marks
+    (cp >= 0x1f3fb && cp <= 0x1f3ff) || // Emoji Skin-Tone Modifiers
+    cp === 0x20e3 || // Combining Enclosing Keycap
+    (cp >= 0xe0020 && cp <= 0xe007f) // Tag characters (subdivision flags)
+  );
+}
+
+function isRegionalIndicatorCodePoint(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+/**
+ * Fallback grapheme-cluster end-index scanner for runtimes without `Intl.Segmenter`.
+ * Preserves surrogate pairs, combining marks, variation selectors, skin-tone modifiers,
+ * regional-indicator flag pairs, and ZWJ sequences.
+ */
+function scanGraphemeBoundaryFallback(text: string, maxGraphemes: number): { endIdx: number; count: number } {
+  const len = text.length;
+  let i = 0;
+  let count = 0;
+  while (i < len && count < maxGraphemes) {
+    const cp = text.codePointAt(i)!;
+    let nextIdx = i + (cp > 0xffff ? 2 : 1);
+    if (isRegionalIndicatorCodePoint(cp) && nextIdx < len) {
+      const nextCp = text.codePointAt(nextIdx)!;
+      if (isRegionalIndicatorCodePoint(nextCp)) {
+        nextIdx += nextCp > 0xffff ? 2 : 1;
+      }
+    }
+    while (nextIdx < len) {
+      const extCp = text.codePointAt(nextIdx)!;
+      if (extCp === 0x200d) {
+        // Zero-Width Joiner binds the following code point into the same cluster
+        nextIdx += 1;
+        if (nextIdx < len) {
+          const joinedCp = text.codePointAt(nextIdx)!;
+          nextIdx += joinedCp > 0xffff ? 2 : 1;
+        }
+        continue;
+      }
+      if (isCombiningOrExtendCodePoint(extCp)) {
+        nextIdx += extCp > 0xffff ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    i = nextIdx;
+    count += 1;
+  }
+  return { endIdx: i, count };
+}
+
+/**
+ * Counts user-perceived grapheme clusters in `text` (flags, ZWJ emoji, combining
+ * diacritics, and surrogate pairs each count as 1 cluster).
+ */
+export function countGraphemes(text: string): number {
+  if (text.length === 0) return 0;
+  const seg = getGraphemeSegmenter();
+  if (seg) {
+    let count = 0;
+    for (const _item of seg.segment(text)) {
+      count += 1;
+    }
+    return count;
+  }
+  return scanGraphemeBoundaryFallback(text, text.length).count;
+}
+
+/**
+ * Fast check whether `text` has strictly more than `limit` grapheme clusters.
+ * Short-circuits in O(1) whenever `text.length <= limit` (every grapheme uses >= 1 UTF-16 unit).
+ */
+export function hasMoreGraphemesThan(text: string, limit: number): boolean {
+  if (limit < 0) return text.length > 0;
+  if (text.length <= limit) return false;
+  const seg = getGraphemeSegmenter();
+  if (seg) {
+    let count = 0;
+    for (const _item of seg.segment(text)) {
+      count += 1;
+      if (count > limit) return true;
+    }
+    return false;
+  }
+  const { endIdx } = scanGraphemeBoundaryFallback(text, limit);
+  return endIdx < text.length;
+}
+
+/**
+ * Truncates `text` to at most `maxGraphemes` Unicode grapheme clusters without ever
+ * splitting UTF-16 surrogate pairs, regional indicator flags (`🇨🇳`), ZWJ sequences
+ * (`👨‍👩‍👧‍👦`), or combining marks (`é`). O(1) fast path when `text.length <= maxGraphemes`.
+ */
+export function sliceGraphemes(text: string, maxGraphemes: number): string {
+  if (maxGraphemes <= 0 || text.length === 0) return "";
+  if (text.length <= maxGraphemes) return text;
+  const seg = getGraphemeSegmenter();
+  if (seg) {
+    let count = 0;
+    let endIdx = 0;
+    for (const item of seg.segment(text)) {
+      if (count >= maxGraphemes) break;
+      endIdx = item.index + item.segment.length;
+      count += 1;
+    }
+    return endIdx >= text.length ? text : text.slice(0, endIdx);
+  }
+  const { endIdx } = scanGraphemeBoundaryFallback(text, maxGraphemes);
+  return endIdx >= text.length ? text : text.slice(0, endIdx);
+}
+
+/**
+ * Truncates `text` safely by Unicode grapheme clusters, appending `ellipsis` ONLY when
+ * actual truncation occurred (never appending a spurious ellipsis when `graphemes <= maxGraphemes`).
+ */
+export function truncateGraphemes(text: string, maxGraphemes: number, ellipsis = "…"): string {
+  const sliced = sliceGraphemes(text, maxGraphemes);
+  return sliced.length < text.length ? `${sliced}${ellipsis}` : text;
+}
+
+/**
+ * Backward-compatible alias: truncates `text` safely at grapheme-cluster boundaries
+ * (strictly stronger than code-point slicing; never splits surrogate pairs, flags, ZWJ, or combining marks).
+ */
+export function sliceCodePoints(text: string, maxCodePoints: number): string {
+  return sliceGraphemes(text, maxCodePoints);
+}
+
+/**
+ * Backward-compatible alias: truncates `text` safely by grapheme clusters, appending
+ * `ellipsis` only when truncated.
+ */
+export function truncateCodePoints(text: string, maxCodePoints: number, ellipsis = "…"): string {
+  return truncateGraphemes(text, maxCodePoints, ellipsis);
+}
+
+export const DEFAULT_BOUNDED_MAP_MAX = 256;
+
+/**
+ * Sets/refreshes `key` at the newest LRU position in `map` and evicts the oldest
+ * entries exceeding `maxEntries` (skipping entries for which `canEvict` returns false).
+ * Invokes `onEvict` and returns the list of evicted keys so callers can keep sibling
+ * maps synchronized atomically.
+ */
+export function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries = DEFAULT_BOUNDED_MAP_MAX,
+  canEvict?: (key: K, value: V) => boolean,
+  onEvict?: (key: K, value: V) => void,
+): K[] {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  if (map.size <= maxEntries) return [];
+  const evicted: K[] = [];
+  for (const [candidateKey, candidateVal] of map.entries()) {
+    if (map.size <= maxEntries) break;
+    if (candidateKey === key) continue;
+    if (canEvict && !canEvict(candidateKey, candidateVal)) continue;
+    map.delete(candidateKey);
+    evicted.push(candidateKey);
+    onEvict?.(candidateKey, candidateVal);
+  }
+  return evicted;
+}
+
+function formatDeterministicUuidFromSha256Hex(hex64: string): string {
+  const h = hex64.slice(0, 32).toLowerCase();
+  const variantNibble = ((parseInt(h[16] || "0", 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variantNibble}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/**
+ * Deterministically derives valid RFC-4122 UUIDs (`turnId` and `pendingId`) from a
+ * client `requestId` using pure-JS UTF-8 SHA-256 (zero Node.js dependencies).
+ * Lets both the mobile client and bridge server reconcile an accepted turn or
+ * queued message by exact ID across WebSocket drops, RPC timeouts, or daemon restarts
+ * without guessing from prompt text or latest turn order.
+ */
+export function deriveSubmissionIds(requestId: string): { turnId: string; pendingId: string } {
+  const key = requestId.trim() || "default-send";
+  return {
+    turnId: formatDeterministicUuidFromSha256Hex(hashPendingMessageText(`vsc-submit-turn:${key}`)),
+    pendingId: formatDeterministicUuidFromSha256Hex(hashPendingMessageText(`vsc-submit-pending:${key}`)),
+  };
+}
+
+const DEFINITE_PRE_DISPATCH_ERROR_CODES = new Set([
+  "REQUEST_ID_CONFLICT",
+  "ACTION_REJECTED",
+  "TURN_IN_PROGRESS",
+  "INVALID_ARGS",
+  "EMPTY_PROMPT",
+  "PROMPT_REQUIRED",
+  "FILE_NOT_FOUND",
+  "NO_RUNNING_HOST",
+  "CONNECT_TIMEOUT",
+  "CONNECT_ERROR",
+  "ENOENT",
+  "ECONNREFUSED",
+  "HANDSHAKE_CLOSED",
+  "HANDSHAKE_REJECTED",
+  "HANDSHAKE_ERROR",
+  "PROTOCOL_VERSION_DRIFT",
+  "VERSION_UNSUPPORTED",
+  "REF_REQUIRED",
+  "REF_NOT_FOUND",
+  "REF_AMBIGUOUS",
+  "AMBIGUOUS_REF",
+  "SESSION_NOT_FOUND",
+  "SESSION_GONE",
+  "CHAT_NOT_FOUND",
+  "CHAT_AMBIGUOUS",
+  "NO_DEFAULT_CHAT",
+  "MODEL_REQUIRED",
+  "MODEL_FORBIDDEN",
+  "MODEL_BLOCKED",
+  "MODEL_NOT_ALLOWED",
+  "MODEL_UNAVAILABLE",
+  "THINKING_UNSUPPORTED",
+  "CWD_NOT_FOUND",
+  "CWD_NOT_DIR",
+  "PENDING_EDIT_UNSUPPORTED",
+  "INVALID_RUN_ID",
+  "INVALID_SNAPSHOT",
+  "DRAFT_STORAGE_ERROR",
+]);
+
+const PRE_DISPATCH_AHP_RPC_METHODS = new Set([
+  "initialize",
+  "listSessions",
+  "subscribe",
+]);
+
+const TRANSPORT_UNCERTAIN_ERROR_CODES = new Set([
+  "SEND_ACCEPTANCE_UNCERTAIN",
+  "ACTION_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "RPC_TIMEOUT",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "EPIPE",
+  "ABORT_ERR",
+  "ERR_NETWORK",
+]);
+
+const DEFINITIVE_PRE_DISPATCH_SEND_PATTERNS: readonly RegExp[] = [
+  /^AHP request "(?:initialize|listSessions|subscribe)" timed out\b/i,
+  /\bRefused:\s+a turn is currently running\b/i,
+  /\bAction rejected by VS Code host\b/i,
+  /\bVS Code agent host is not running\b/i,
+  /\bTimed out connecting to VS Code agent host\b/i,
+  /\bFailed to connect to VS Code agent host\b/i,
+  /\bConnection closed before WebSocket handshake\b/i,
+  /\bWebSocket upgrade (?:failed|response headers too large)\b/i,
+  /\bInvalid Sec-WebSocket-Accept\b/i,
+  /\bRefused write command:/i,
+  /\bRefused model\b/i,
+  /\bis not available on the VS Code agent host\b/i,
+  /\bThinking level\b.*\bis not offered\b/i,
+  /\bhas no thinking levels\b/i,
+  /\bNo model specified\b/i,
+  /\bNo chat found inside session\b/i,
+  /\bNo VS Code chat matched\b/i,
+  /\bInvalid send mode\b/i,
+  /\bblocked by policy\b/i,
+  /请求 ID 冲突/,
+];
+
+const CLIENT_TRANSPORT_UNCERTAIN_PATTERNS: readonly RegExp[] = [
+  /\brpc\s+request\b[^\r\n]*\btimed?\s*out\b/i,
+  /\bplugin\s+rpc\b[^\r\n]*\btimed?\s*out\b/i,
+  /\brequest\s+timed?\s*out\b/i,
+  /\btimed?\s*out\s+waiting\s+for\s+(?:action|response|reply|ack)/i,
+  /\bwebsocket\s+(?:closed|disconnected|dropped|error)\b/i,
+  /\bconnection\s+(?:to\s+vs\s+code\s+agent\s+host\s+)?(?:closed|lost|reset|dropped|aborted)\b/i,
+  /\b(?:disconnected\s+from|client\s+disconnected|daemon\s+disconnected)\b/i,
+  /\bnetwork\s+(?:error|failed|request\s+failed|lost|disconnected)\b/i,
+  /\bfetch\s+failed\b/i,
+  /\bsocket\s+(?:hang\s*up|closed|ended|reset)\b/i,
+  /\b(?:econnreset|epipe|etimedout)\b/i,
+];
+
+function extractBracketErrorCode(msg: string): string {
+  const matches = msg.match(/\[([A-Z][A-Z0-9_-]{1,48})\]/g);
+  if (!matches || matches.length === 0) return "";
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const inner = matches[i].slice(1, -1).toUpperCase();
+    if (inner === "SEND_ACCEPTANCE_UNCERTAIN" || DEFINITE_PRE_DISPATCH_ERROR_CODES.has(inner) || /^AHP_-?\d+$/.test(inner)) {
+      return inner;
+    }
+  }
+  return "";
+}
+
+/**
+ * Classifies whether a `vsc.chat.send` failure represents genuinely uncertain delivery
+ * (after action dispatch or client-to-daemon RPC transport interruption) versus a definite
+ * pre-dispatch connection/validation/host-rejection failure.
+ *
+ * Uses authoritative dispatch-phase provenance (`details.sendPhase`, `details.dispatched`,
+ * `[PRE_DISPATCH:...]`, `[SEND_ACCEPTANCE_UNCERTAIN]`) and structured error codes rather than
+ * broad message substrings. Ambiguous failures must NEVER trigger automatic resends.
+ */
+export function isUncertainFollowUpSendError(err: unknown): boolean {
+  const rec = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const details =
+    rec?.details && typeof rec.details === "object" && !Array.isArray(rec.details)
+      ? (rec.details as Record<string, unknown>)
+      : null;
+  const rawCode = typeof rec?.code === "string" ? rec.code.trim().toUpperCase() : "";
+  const sendPhase =
+    typeof details?.sendPhase === "string"
+      ? details.sendPhase.trim().toLowerCase()
+      : typeof rec?.sendPhase === "string"
+        ? rec.sendPhase.trim().toLowerCase()
+        : "";
+  const dispatched = typeof details?.dispatched === "boolean" ? details.dispatched : undefined;
+  const detailPhase = typeof details?.phase === "string" ? details.phase.trim().toLowerCase() : "";
+  const rpcMethod = typeof details?.method === "string" ? details.method.trim() : "";
+  const errName = err instanceof Error ? err.name : typeof rec?.name === "string" ? rec.name : "";
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+
+  // 1. Authoritative dispatch-phase provenance (structured object OR wire-serialized tag)
+  if (sendPhase === "pre_dispatch" || sendPhase === "rejected" || detailPhase === "connect" || dispatched === false) {
+    return false;
+  }
+  if (/\[PRE_DISPATCH(?::[A-Z0-9_-]+)?\]/i.test(msg)) {
+    return false;
+  }
+  if (rawCode === "ACTION_REJECTED" || /\[ACTION_REJECTED\]/i.test(msg)) {
+    return false;
+  }
+  if (
+    rawCode === "SEND_ACCEPTANCE_UNCERTAIN" ||
+    sendPhase === "post_dispatch" ||
+    dispatched === true ||
+    /\[SEND_ACCEPTANCE_UNCERTAIN\]/i.test(msg)
+  ) {
+    return true;
+  }
+
+  // 2. Authoritative structured error codes (object `.code` or wire `[CODE]`)
+  const bracketCode = extractBracketErrorCode(msg);
+  const effectiveCode = rawCode || bracketCode;
+  if (effectiveCode) {
+    if (effectiveCode === "SEND_ACCEPTANCE_UNCERTAIN" || effectiveCode === "ACTION_TIMEOUT") {
+      return true;
+    }
+    if (DEFINITE_PRE_DISPATCH_ERROR_CODES.has(effectiveCode) || /^AHP_-?\d+$/.test(effectiveCode)) {
+      return false;
+    }
+    if (effectiveCode === "RPC_TIMEOUT" || effectiveCode === "CONNECTION_CLOSED") {
+      if (rpcMethod && PRE_DISPATCH_AHP_RPC_METHODS.has(rpcMethod)) {
+        return false;
+      }
+      if (/^AHP request "(?:initialize|listSessions|subscribe)" timed out\b/i.test(msg)) {
+        return false;
+      }
+      return true;
+    }
+    // Any other structured domain/validation error code is definite unless explicitly a transport code.
+    if (!TRANSPORT_UNCERTAIN_ERROR_CODES.has(effectiveCode)) {
+      return false;
+    }
+  }
+
+  // 3. Fallback for wire-serialized / client-SDK plain `Error` objects without `.code`
+  for (const re of DEFINITIVE_PRE_DISPATCH_SEND_PATTERNS) {
+    if (re.test(msg)) return false;
+  }
+  if (errName === "AbortError" || errName === "TimeoutError") {
+    return true;
+  }
+  for (const re of CLIENT_TRANSPORT_UNCERTAIN_PATTERNS) {
+    if (re.test(msg)) return true;
+  }
+  return false;
 }

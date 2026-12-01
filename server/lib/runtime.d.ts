@@ -122,6 +122,49 @@ export interface ChatDraftRecord {
 export type StoredChatDraftEntry = (ChatDraftRecord & { _tombstone?: false }) | DraftTombstoneRecord;
 export type StoredComposeDraftEntry = (ComposeDraftRecord & { _tombstone?: false }) | DraftTombstoneRecord;
 
+export interface ReadingPositionRecord {
+  mode: 'bottom' | 'offset';
+  offsetY: number;
+  contentHeight: number;
+  layoutHeight: number;
+  headerCollapsed?: boolean;
+  maxTurns?: number;
+  outputSig?: string;
+  updatedAt: string;
+}
+
+export interface ComposerSelectionPreferenceRecord {
+  model: string;
+  thinking: string | null;
+  updatedAt: string;
+}
+
+export interface AcknowledgedFailureRecord {
+  failureKey: string;
+  summaryModifiedAt?: string | null;
+  chatModifiedAt?: string | null;
+  acknowledgedAt: string;
+}
+
+export interface UiStateRecord {
+  version: 1;
+  lastComposerSelection: ComposerSelectionPreferenceRecord | null;
+  thinkingByModel: Record<string, string | null>;
+  readingPositions: Record<string, ReadingPositionRecord>;
+  acknowledgedFailures?: Record<string, AcknowledgedFailureRecord>;
+}
+
+export interface UiStatePatch {
+  lastComposerSelection?: ComposerSelectionPreferenceRecord | null;
+  thinkingForModel?: { model: string; thinking: string | null };
+  readingPosition?: { key: string; position: ReadingPositionRecord | null };
+  acknowledgedFailure?: {
+    sessionUri: string;
+    chatUri?: string | null;
+    record: AcknowledgedFailureRecord | null;
+  };
+}
+
 export function readConfig(): BridgeConfig;
 export function writeConfig(config: BridgeConfig): void;
 export function getBlockedModels(cfg?: BridgeConfig): string[];
@@ -131,6 +174,10 @@ export function getConfigPath(): string;
 export function getStateDir(): string;
 export function getDraftPath(): string;
 export function getChatDraftsPath(): string;
+export function getUiStatePath(): string;
+export function readUiState(): UiStateRecord;
+export function readUiStateWithStatus(): { ok: boolean; state: UiStateRecord; error: string | null };
+export function updateUiState(patch: UiStatePatch): UiStateRecord;
 export function readComposeDraftEntry(): StoredComposeDraftEntry | null;
 export function readComposeDraft(): ComposeDraftRecord | null;
 export function writeComposeDraft(draft: ComposeDraftRecord | null, clearMeta?: DraftClearMeta | null): void;

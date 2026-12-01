@@ -13,21 +13,22 @@ This project follows [Semantic Versioning](https://semver.org/):
 ## Pre-release checklist
 
 1. Bump `"version"` in `package.json` (for example `npm version patch --no-git-tag-version`) and update `CLIENT_VERSION` in `server/lib/protocol.mjs` if protocol client version reporting changed.
-2. Verify `paseo-plugin.json` `requirements.paseo` matches the minimum Paseo version required.
+2. Verify `paseo-plugin.json` (`requirements.paseo`, `media` relative `.png` paths) and `OVERVIEW.md` / `OVERVIEW.zh-CN.md` (plain factual sentence case, no em dashes, no install commands or badges).
 3. Add a dated section in `CHANGELOG.md` summarizing user-visible additions, changes, and fixes, plus the comparison link at the bottom.
 4. Refresh screenshots if UI components changed, and inspect each PNG visually:
    ```bash
    npm run screenshots
    ```
-5. Run the full verification suite (plus local denylist scan if `.privacy-denylist` is configured):
+5. Run the full verification suite and verify tarball contents (zero leaked files, all declared `media` PNGs included):
    ```bash
    npm test
+   npm pack --dry-run --ignore-scripts
    ```
 6. When releasing after a VS Code update, run the read-only live protocol contract check against a running VS Code window:
    ```bash
    npm run contract
    ```
-7. Review `git status` and `git diff` carefully to ensure no untracked/generated files or personal state are included, then stage explicitly, commit, tag, and publish:
+7. Review `git status` and `git diff` carefully to ensure no untracked/generated files or personal state are included, then stage explicitly, commit, tag, and publish (using the maintainer's personal GitHub account; cut a prerelease only when explicitly requested):
    ```bash
    git status
    git add -p
@@ -42,3 +43,22 @@ This project follows [Semantic Versioning](https://semver.org/):
    paseo plugin update vscode-chat-bridge --check
    paseo plugin update vscode-chat-bridge --ref vX.Y.Z
    ```
+
+## Public distribution channels
+
+### 1. Direct GitHub install (active)
+Users can install straight from GitHub without a build step:
+```bash
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref vX.Y.Z
+```
+
+### 2. Official Paseo Plugin Registry (`plugins.paseo.sh` / `github.com/getpaseo/plugins`)
+When ready for wider community discovery, submit the plugin via a submission issue on [`getpaseo/plugins`](https://github.com/getpaseo/plugins/issues/new) (see [Paseo Plugin Publishing docs](https://paseo.sh/docs/plugins/publishing)). Verified requirements:
+- Public GitHub repository URL or public npm package URL (`repository` field present in `package.json`).
+- Valid `paseo-plugin.json` with relative PNG interface screenshots in `media` (the first image is the directory thumbnail) and clean `OVERVIEW.md` (plus optional `OVERVIEW.zh-CN.md`).
+- Zero runtime `dependencies` in `package.json` (this plugin has only `devDependencies`, so no `npm-shrinkwrap.json` is needed).
+- Note that the registry pins an immutable commit SHA (or npm version), so `paseo-plugin.json`, `OVERVIEW.md`, and `images/*.png` must be committed and pushed before submission or version-update requests.
+
+### 3. Optional npm publishing (`paseo-vscode-chat-bridge`)
+If publishing to npm for `npm:paseo-vscode-chat-bridge` installs or `npx`/global `vsc` CLI usage, verify `npm pack --dry-run --ignore-scripts` includes `paseo-plugin.json`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `images/*.png`, `index.*`, `client/`, `server/`, `shared/`, and `cli/vsc.mjs` before running `npm publish`.

@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { defaultUserDataDir } from './protocol.mjs';
@@ -431,6 +432,135 @@ function extractSessionId(uri) {
   if (typeof uri !== 'string') return '';
   const idx = uri.lastIndexOf('/');
   return idx >= 0 ? uri.slice(idx + 1) : uri;
+}
+
+const SESSION_ID_TOKEN_RE = /^[a-z0-9][a-z0-9._-]{5,80}$/i;
+let cachedSyncSqlite = undefined;
+let sessionIdentityAliasCache = {
+  dbPath: '',
+  sig: '',
+  map: new Map(),
+};
+
+function getSyncSqliteModule() {
+  if (cachedSyncSqlite !== undefined) return cachedSyncSqlite;
+  try {
+    let mod =
+      typeof process.getBuiltinModule === 'function'
+        ? process.getBuiltinModule('node:sqlite')
+        : null;
+    if (!mod) {
+      const metaUrl = typeof import.meta?.url === 'string' && import.meta.url ? import.meta.url : null;
+      const req = createRequire(metaUrl || path.join(process.cwd(), 'package.json'));
+      mod = req('node:sqlite');
+    }
+    cachedSyncSqlite = mod?.DatabaseSync ? mod : null;
+  } catch {
+    cachedSyncSqlite = null;
+  }
+  return cachedSyncSqlite;
+}
+
+function computeSqliteDbSignature(dbPath) {
+  try {
+    const st = fs.statSync(dbPath);
+    if (!st.isFile()) return null;
+    let walPart = '0:0';
+    try {
+      const wst = fs.statSync(`${dbPath}-wal`);
+      if (wst.isFile()) {
+        walPart = `${wst.mtimeMs}:${wst.size}`;
+      }
+    } catch {
+      // No WAL file present
+    }
+    return `${st.mtimeMs}:${st.size}:${walPart}`;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSessionIdentityAliasCache() {
+  cachedSyncSqlite = undefined;
+  sessionIdentityAliasCache = {
+    dbPath: '',
+    sig: '',
+    map: new Map(),
+  };
+}
+
+/**
+ * Synchronously resolve all lowercase identity UUID/token aliases belonging to a
+ * VS Code session URI (`ahp-session:/<ahpUuid>`, `copilotcli:/<ahpUuid>`, or chat URI)
+ * from `agent-host.db` (`chats_v2.owner_session_uri`, `chat_uri`, and
+ * `provider_data.sdkSessionId`) in strictly `{ readOnly: true }` mode.
+ *
+ * Results are cached by `(dbPath, dbMtime:size, walMtime:size)` so list scans
+ * touch SQLite at most once per DB write. Always includes the URI's own ID first
+ * and degrades gracefully when `agent-host.db` or `node:sqlite` is unavailable.
+ */
+export function lookupSessionIdentityAliasesSync(sessionUri, { dbPath = defaultAgentHostDbPath() } = {}) {
+  const primary = extractSessionId(sessionUri).trim().toLowerCase();
+  const baseIds = primary && SESSION_ID_TOKEN_RE.test(primary) ? [primary] : [];
+  if (!primary || !dbPath) return baseIds;
+
+  const sig = computeSqliteDbSignature(dbPath);
+  if (!sig) return baseIds;
+
+  if (sessionIdentityAliasCache.dbPath !== dbPath || sessionIdentityAliasCache.sig !== sig) {
+    sessionIdentityAliasCache = {
+      dbPath,
+      sig,
+      map: new Map(),
+    };
+  }
+
+  const cacheKey = `${sessionUri.trim().toLowerCase()}|${primary}`;
+  const hit = sessionIdentityAliasCache.map.get(cacheKey);
+  if (hit) return hit;
+
+  const sqlite = getSyncSqliteModule();
+  if (!sqlite?.DatabaseSync) return baseIds;
+
+  const seen = new Set(baseIds);
+  const addToken = (raw) => {
+    if (typeof raw !== 'string') return;
+    const tok = extractSessionId(raw).trim().toLowerCase();
+    if (tok && SESSION_ID_TOKEN_RE.test(tok)) {
+      seen.add(tok);
+    }
+  };
+
+  try {
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const stmt = db.prepare(
+        'SELECT chat_uri, owner_session_uri, provider_data FROM chats_v2 WHERE (owner_session_uri LIKE ? OR chat_uri LIKE ? OR chat_uri = ?) AND tombstoned = 0 ORDER BY chat_order ASC'
+      );
+      const rows = stmt.all(`%/${primary}`, `%/${primary}`, sessionUri);
+      for (const row of rows) {
+        addToken(row.owner_session_uri);
+        addToken(row.chat_uri);
+        const parsed = parseChatRow(row);
+        if (parsed.sdkSessionId) addToken(parsed.sdkSessionId);
+        if (typeof parsed.providerData?.sessionId === 'string') {
+          addToken(parsed.providerData.sessionId);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    return baseIds;
+  }
+
+  const resolved = [...seen];
+  if (sessionIdentityAliasCache.map.size >= 512) {
+    const oldestKey = sessionIdentityAliasCache.map.keys().next().value;
+    if (oldestKey !== undefined) sessionIdentityAliasCache.map.delete(oldestKey);
+  }
+  sessionIdentityAliasCache.map.set(cacheKey, resolved);
+  return resolved;
 }
 
 /**

@@ -1,9 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useSubscription } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AppState, FlatList, Pressable, ScrollView, Text, View } from "react-native";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
+  saveUiStateRpc,
   sessionsWatchSub,
   type SessionSummary,
   type SessionsWatchEvent,
@@ -17,7 +18,21 @@ import {
   type SessionFilterMode,
 } from "../shared/formatters";
 import { hasMemoryChatDraft } from "./chat-draft-store";
+import {
+  applyAckPatchToSessions,
+  applyInputResolvedPatchToSessions,
+  doesClientFailureKeyMatch,
+  emitClientListSync,
+  extractSessionDefaultChatModifiedAt,
+  getCachedListSnapshot,
+  resetCachedListSnapshotForTests,
+  setCachedListSnapshot,
+  subscribeClientListSync,
+  type CachedListSnapshot,
+  type ClientLocalAckOverride,
+} from "./chat-list-sync";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
 
 export interface ChatListProps {
@@ -38,20 +53,7 @@ export interface ChatListProps {
   onOpenNewChat: () => void;
 }
 
-interface SnapshotState {
-  sessions: SessionSummary[];
-  totalCount: number;
-  codeVersion: string | null;
-  protocolVersion: string | null;
-  fallback: boolean;
-  versionWarning: string | null;
-  updatedAt: string | null;
-  disconnectedReason: string | null;
-  reconnecting: boolean;
-  retryAttempt: number | null;
-  retryMaxAttempts: number | null;
-  receivedOnce: boolean;
-}
+type SnapshotState = CachedListSnapshot;
 
 const INITIAL_STATE: SnapshotState = {
   sessions: [],
@@ -68,23 +70,35 @@ const INITIAL_STATE: SnapshotState = {
   receivedOnce: false,
 };
 
+export function resetChatListCacheForTests(): void {
+  resetCachedListSnapshotForTests();
+}
+
 function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
   return (
     a.resource === b.resource &&
     a.title === b.title &&
     a.status === b.status &&
     a.statusKey === b.statusKey &&
+    a.statusLabel === b.statusLabel &&
+    a.active === b.active &&
     a.modifiedAt === b.modifiedAt &&
     a.model === b.model &&
     a.chatCount === b.chatCount &&
     a.folder === b.folder &&
+    a.folderName === b.folderName &&
     a.workspaceless === b.workspaceless &&
     (a.health?.state ?? "") === (b.health?.state ?? "") &&
     (a.health?.label ?? "") === (b.health?.label ?? "") &&
+    (a.health?.failureKey ?? "") === (b.health?.failureKey ?? "") &&
+    Boolean(a.health?.acknowledged) === Boolean(b.health?.acknowledged) &&
     (a.health?.agyRun?.runId ?? "") === (b.health?.agyRun?.runId ?? "") &&
     Boolean(a.health?.agyRun?.alive) === Boolean(b.health?.agyRun?.alive) &&
     (a.health?.agyRun?.status ?? "") === (b.health?.agyRun?.status ?? "") &&
     (a.health?.agyRun?.healthState ?? "") === (b.health?.agyRun?.healthState ?? "") &&
+    (a.health?.agyRun?.conversationId ?? "") === (b.health?.agyRun?.conversationId ?? "") &&
+    (a.health?.agyRun?.conversationState ?? "") === (b.health?.agyRun?.conversationState ?? "") &&
+    (a.health?.agyRun?.activeStage ?? "") === (b.health?.agyRun?.activeStage ?? "") &&
     (a.health?.agyRun?.steps ?? null) === (b.health?.agyRun?.steps ?? null) &&
     (a.health?.agyRun?.toolSteps ?? null) === (b.health?.agyRun?.toolSteps ?? null)
   );
@@ -118,9 +132,11 @@ interface SessionRowProps {
   selected: boolean;
   emphasized?: boolean;
   hasChatDraft: boolean;
+  locallyAcknowledged?: boolean;
   theme: PluginTheme;
   compact: boolean;
   onSelect: (session: SessionSummary) => void;
+  onAcknowledgeFailure?: (session: SessionSummary, failureKey: string) => void;
 }
 
 const SessionRow = memo(function SessionRow({
@@ -128,16 +144,30 @@ const SessionRow = memo(function SessionRow({
   selected,
   emphasized,
   hasChatDraft,
+  locallyAcknowledged,
   theme,
   compact,
   onSelect,
+  onAcknowledgeFailure,
 }: SessionRowProps) {
-  const toneColor = statusColor(item.statusKey, theme);
+  const health = item.health;
+  const isFailureAcknowledged = Boolean(
+    health?.state === "interrupted" &&
+      (locallyAcknowledged !== undefined ? locallyAcknowledged : health.acknowledged),
+  );
+  const isUnacknowledgedInterrupted = health?.state === "interrupted" && !isFailureAcknowledged;
+  const toneColor =
+    item.statusKey === "error" && isFailureAcknowledged
+      ? theme.colors.foregroundMuted
+      : statusColor(item.statusKey, theme);
+  const statusText =
+    item.statusKey === "error" && isFailureAcknowledged
+      ? "异常（已阅）"
+      : statusDisplayLabel(item.statusKey);
   const ago = formatRelativeTimeZh(item.modifiedAt);
   const shortId = shortIdFromUri(item.resource);
-  const health = item.health;
   const healthTone =
-    health?.state === "interrupted"
+    isUnacknowledgedInterrupted
       ? theme.colors.statusDanger
       : health?.state === "stalled" || health?.state === "stalled_client_tool"
         ? theme.colors.statusWarning
@@ -152,16 +182,20 @@ const SessionRow = memo(function SessionRow({
 
   const cardBorder = selected
     ? theme.colors.accent
-    : health?.state === "interrupted"
+    : isUnacknowledgedInterrupted
       ? theme.colors.statusDanger
       : item.statusKey === "input" || health?.state === "stalled" || health?.state === "stalled_client_tool"
         ? theme.colors.statusWarning
         : theme.colors.border;
 
-  return (
+  const canQuickAck = Boolean(
+    isUnacknowledgedInterrupted && health?.failureKey && onAcknowledgeFailure,
+  );
+
+  const rowCard = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${item.title}，${statusDisplayLabel(item.statusKey)}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityLabel={`${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
       accessibilityState={{ selected }}
       testID={`vsc-session-row-${shortId}`}
       onPress={() => onSelect(item)}
@@ -224,7 +258,7 @@ const SessionRow = memo(function SessionRow({
         >
           <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: toneColor }} />
           <Text style={{ fontSize: 12, fontWeight: "600", color: toneColor }}>
-            {statusDisplayLabel(item.statusKey)}
+            {statusText}
           </Text>
         </View>
 
@@ -245,6 +279,9 @@ const SessionRow = memo(function SessionRow({
           >
             <Text style={{ fontSize: 11, fontWeight: "700", color: healthTone }}>
               {health?.label}
+              {health?.state === "delegated_running" && health?.agyRun?.activeStage
+                ? ` · 阶段 ${health.agyRun.activeStage}`
+                : ""}
             </Text>
           </View>
         ) : null}
@@ -276,7 +313,10 @@ const SessionRow = memo(function SessionRow({
           }}
         >
           <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+          <Text
+            style={{ color: theme.colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}
+            numberOfLines={1}
+          >
             {item.workspaceless ? "无工作区" : (item.folderName || item.folder)}
           </Text>
         </View>
@@ -292,6 +332,41 @@ const SessionRow = memo(function SessionRow({
         </Text>
       </View>
     </Pressable>
+  );
+
+  if (!canQuickAck) {
+    return rowCard;
+  }
+
+  return (
+    <View style={{ gap: 4 }}>
+      {rowCard}
+      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`已知晓「${item.title}」的历史错误并消除红标`}
+          testID={`vsc-session-ack-${shortId}`}
+          onPress={() => onAcknowledgeFailure!(item, health!.failureKey!)}
+          style={{
+            minHeight: 36,
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+          }}
+        >
+          <Icon name="Check" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+            已知晓 · 消除红标
+          </Text>
+        </Pressable>
+      </View>
+    </View>
   );
 });
 
@@ -312,7 +387,31 @@ export function ChatList({
   onSelectSession,
   onOpenNewChat,
 }: ChatListProps) {
-  const [state, setState] = useState<SnapshotState>(INITIAL_STATE);
+  const toast = useToast();
+  const [state, setState] = useState<SnapshotState>(() => {
+    const cached = getCachedListSnapshot();
+    return cached && cached.receivedOnce && cached.sessions.length > 0
+      ? {
+          ...cached,
+          disconnectedReason: null,
+          reconnecting: false,
+          retryAttempt: null,
+          retryMaxAttempts: null,
+        }
+      : INITIAL_STATE;
+  });
+  const [isWarmCachePendingLive, setIsWarmCachePendingLive] = useState<boolean>(() => {
+    const cached = getCachedListSnapshot();
+    return Boolean(cached && cached.receivedOnce && cached.sessions.length > 0);
+  });
+  const [localAckBySession, setLocalAckBySession] = useState<
+    Record<string, ClientLocalAckOverride>
+  >({});
+  const saveUiState = useRpc(saveUiStateRpc);
+  const saveUiStateRef = useRef(saveUiState);
+  useLayoutEffect(() => {
+    saveUiStateRef.current = saveUiState;
+  }, [saveUiState]);
   const [localQuery, setLocalQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
@@ -330,8 +429,85 @@ export function ChatList({
     setSearchResetRev((n) => n + 1);
   }, [setQuery]);
 
+  const requestGuard = useLatestRequestGuard(refreshNonce);
+
+  useEffect(() => {
+    if (state.receivedOnce && state.disconnectedReason === null && !state.reconnecting) {
+      setCachedListSnapshot(state);
+    }
+  }, [state]);
+
+  useEffect(() => {
+    return subscribeClientListSync((ev) => {
+      if (!requestGuard.isMounted()) return;
+      if (ev.kind === "ack_failure") {
+        setLocalAckBySession((prev) => {
+          const existing = prev[ev.sessionUri];
+          if (
+            existing &&
+            existing.failureKey === ev.failureKey &&
+            existing.acknowledged === ev.acknowledged &&
+            (existing.summaryModifiedAt ?? null) === (ev.summaryModifiedAt ?? null) &&
+            (existing.chatModifiedAt ?? null) === (ev.chatModifiedAt ?? null)
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [ev.sessionUri]: {
+              failureKey: ev.failureKey,
+              summaryModifiedAt: ev.summaryModifiedAt ?? null,
+              chatModifiedAt: ev.chatModifiedAt ?? null,
+              acknowledged: ev.acknowledged,
+            },
+          };
+        });
+        setState((prev) => {
+          const nextSessions = applyAckPatchToSessions(prev.sessions, ev);
+          return nextSessions === prev.sessions ? prev : { ...prev, sessions: nextSessions };
+        });
+      } else if (ev.kind === "input_resolved") {
+        setState((prev) => {
+          const nextSessions = applyInputResolvedPatchToSessions(prev.sessions, ev.sessionUri);
+          return nextSessions === prev.sessions ? prev : { ...prev, sessions: nextSessions };
+        });
+      }
+    });
+  }, [requestGuard]);
+
   const handleEvent = useCallback((event: SessionsWatchEvent) => {
+    if (!requestGuard.isMounted()) return;
+    setIsWarmCachePendingLive(false);
     if (event.type === "snapshot") {
+      setLocalAckBySession((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        const byUri = new Map(event.sessions.map((s) => [s.resource, s]));
+        let changed = false;
+        const next: Record<string, ClientLocalAckOverride> = {};
+        for (const uri of keys) {
+          const entry = prev[uri];
+          const row = byUri.get(uri);
+          if (
+            !row ||
+            row.health?.state !== "interrupted" ||
+            !doesClientFailureKeyMatch(
+              {
+                failureKey: row.health.failureKey,
+                summaryModifiedAt: row.modifiedAt ?? null,
+                chatModifiedAt: extractSessionDefaultChatModifiedAt(row),
+              },
+              entry,
+            ) ||
+            Boolean(row.health.acknowledged) === entry.acknowledged
+          ) {
+            changed = true;
+            continue;
+          }
+          next[uri] = entry;
+        }
+        return changed ? next : prev;
+      });
       setState((prev) => {
         const nextSessions = mergeStableSessions(prev.sessions, event.sessions);
         if (
@@ -371,26 +547,47 @@ export function ChatList({
         receivedOnce: true,
       }));
     }
-  }, []);
+  }, [requestGuard]);
 
-  const subInput = useMemo(() => ({ nonce: refreshNonce }), [refreshNonce]);
+  const safeRefreshNonce =
+    typeof refreshNonce === "number" && Number.isFinite(refreshNonce) && refreshNonce >= 0
+      ? Math.floor(refreshNonce)
+      : 0;
+  const subInput = useMemo(() => ({ nonce: safeRefreshNonce }), [safeRefreshNonce]);
   const subscription = useSubscription(sessionsWatchSub, subInput, handleEvent);
 
   const flatListRef = useRef<FlatList<SessionSummary>>(null);
   const [focusedInputUri, setFocusedInputUri] = useState<string | null>(null);
   const pendingFocusOnInputRef = useRef(true);
   const searchFocusedRef = useRef(false);
+  useEffect(() => {
+    if (typeof Keyboard?.addListener !== "function") return;
+    const onHide = () => {
+      if (!requestGuard.isMounted()) return;
+      searchFocusedRef.current = false;
+    };
+    const subs = [
+      ...(Platform.OS === "ios" ? [Keyboard.addListener("keyboardWillHide", onHide)] : []),
+      Keyboard.addListener("keyboardDidHide", onHide),
+    ];
+    return () => {
+      for (const sub of subs) {
+        sub?.remove?.();
+      }
+    };
+  }, [requestGuard]);
   const queryRef = useRef(query);
-  queryRef.current = query;
   const listScrollOffsetYRef = useRef(0);
   const lastAutoScrolledInputKeyRef = useRef<string | null>(null);
 
-  const needsResumeRetryRef = useRef(false);
-  needsResumeRetryRef.current = Boolean(
-    state.disconnectedReason || state.fallback || subscription.status === "error",
+  const needsResumeRetry = Boolean(
+    state.disconnectedReason ||
+      state.fallback ||
+      subscription.status === "error" ||
+      subscription.status === "closed",
   );
+  const needsResumeRetryRef = useRef(needsResumeRetry);
   const onRequestRefreshRef = useRef(onRequestRefresh);
-  onRequestRefreshRef.current = onRequestRefresh;
 
   const activeCount = useMemo(
     () => state.sessions.filter((s) => s.active).length,
@@ -408,10 +605,16 @@ export function ChatList({
   const latestInputKey = latestInputSession
     ? `${latestInputSession.resource}:${latestInputSession.modifiedAt || ""}:${latestInputSession.status}`
     : null;
-  const latestInputUriRef = useRef<string | null>(null);
-  latestInputUriRef.current = latestInputSession?.resource ?? null;
-  const latestInputKeyRef = useRef<string | null>(null);
-  latestInputKeyRef.current = latestInputKey;
+  const latestInputUriRef = useRef<string | null>(latestInputSession?.resource ?? null);
+  const latestInputKeyRef = useRef<string | null>(latestInputKey);
+
+  useLayoutEffect(() => {
+    queryRef.current = query;
+    needsResumeRetryRef.current = needsResumeRetry;
+    onRequestRefreshRef.current = onRequestRefresh;
+    latestInputUriRef.current = latestInputSession?.resource ?? null;
+    latestInputKeyRef.current = latestInputKey;
+  }, [query, needsResumeRetry, onRequestRefresh, latestInputSession, latestInputKey]);
 
   const tryAutoScrollToTopForInput = useCallback((key: string | null) => {
     if (!key) return;
@@ -453,6 +656,7 @@ export function ChatList({
     if (typeof AppState?.addEventListener !== "function") return;
     let prev = AppState.currentState ?? "active";
     const sub = AppState.addEventListener("change", (next) => {
+      if (!requestGuard.isMounted()) return;
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed) {
@@ -470,7 +674,7 @@ export function ChatList({
     return () => {
       sub?.remove?.();
     };
-  }, [tryAutoScrollToTopForInput]);
+  }, [tryAutoScrollToTopForInput, requestGuard]);
 
   const workspaceHasChats = useMemo(() => {
     if (!workspaceDirectory) return false;
@@ -541,6 +745,7 @@ export function ChatList({
       liveText: {
         color: theme.colors.foregroundMuted,
         fontSize: 12,
+        flexShrink: 1,
       },
       headerActions: {
         flexDirection: "row" as const,
@@ -712,6 +917,7 @@ export function ChatList({
         color: theme.colors.foreground,
         fontSize: 14,
         fontWeight: "600" as const,
+        flexShrink: 1,
       },
       bannerBody: {
         color: theme.colors.foregroundMuted,
@@ -777,6 +983,12 @@ export function ChatList({
           : "VS Code 未连接（点刷新重连）",
       };
     }
+    if (isWarmCachePendingLive && state.sessions.length > 0) {
+      return {
+        color: theme.colors.accent,
+        label: `同步最新状态中… · ${state.totalCount} 个对话`,
+      };
+    }
     if (subscription.status === "connecting" && !state.receivedOnce) {
       return { color: theme.colors.foregroundMuted, label: "正在连接…" };
     }
@@ -802,32 +1014,120 @@ export function ChatList({
     state.receivedOnce,
     state.fallback,
     state.totalCount,
+    state.sessions.length,
+    isWarmCachePendingLive,
     theme,
   ]);
 
+  const handleAcknowledgeFailureRow = useCallback(
+    (session: SessionSummary, failureKey: string) => {
+      if (!failureKey) return;
+      const defaultChat =
+        session.chats.find((c) => c.isDefault) ??
+        (session.chats.length === 1 ? session.chats[0] : undefined);
+      const summaryModifiedAt = session.modifiedAt ?? null;
+      const chatModifiedAt = defaultChat?.modifiedAt ?? null;
+      emitClientListSync({
+        kind: "ack_failure",
+        sessionUri: session.resource,
+        failureKey,
+        summaryModifiedAt,
+        chatModifiedAt,
+        acknowledged: true,
+      });
+      void Promise.resolve(
+        saveUiStateRef.current({
+          acknowledgedFailure: {
+            sessionUri: session.resource,
+            record: {
+              failureKey,
+              summaryModifiedAt,
+              chatModifiedAt,
+              acknowledgedAt: new Date().toISOString(),
+            },
+          },
+        }),
+      )
+        .then((res) => {
+          if (!requestGuard.isMounted()) return;
+          if (res && res.saved === false) {
+            emitClientListSync({
+              kind: "ack_failure",
+              sessionUri: session.resource,
+              failureKey,
+              summaryModifiedAt,
+              chatModifiedAt,
+              acknowledged: false,
+              rollback: true,
+            });
+            toast.error(res.error || "保存确认状态失败");
+          } else {
+            onRequestRefreshRef.current();
+          }
+        })
+        .catch(() => {
+          if (!requestGuard.isMounted()) return;
+          emitClientListSync({
+            kind: "ack_failure",
+            sessionUri: session.resource,
+            failureKey,
+            summaryModifiedAt,
+            chatModifiedAt,
+            acknowledged: false,
+            rollback: true,
+          });
+          toast.error("保存确认状态失败");
+        });
+    },
+    [requestGuard, toast],
+  );
+
   const handleSelectSessionRow = useCallback(
     (session: SessionSummary) => {
-      if (focusedInputUri === session.resource) {
-        setFocusedInputUri(null);
-      }
+      setFocusedInputUri((prev) => (prev === session.resource ? null : prev));
       onSelectSession(session);
     },
-    [focusedInputUri, onSelectSession],
+    [onSelectSession],
   );
 
   const renderItem = useCallback(
-    ({ item }: { item: SessionSummary }) => (
-      <SessionRow
-        item={item}
-        selected={item.resource === selectedSessionUri}
-        emphasized={item.resource === focusedInputUri}
-        hasChatDraft={hasMemoryChatDraft(item.resource)}
-        theme={theme}
-        compact={compact}
-        onSelect={handleSelectSessionRow}
-      />
-    ),
-    [selectedSessionUri, focusedInputUri, theme, compact, handleSelectSessionRow],
+    ({ item }: { item: SessionSummary }) => {
+      const localAckEntry = localAckBySession[item.resource];
+      const locallyAcknowledged =
+        localAckEntry &&
+        doesClientFailureKeyMatch(
+          {
+            failureKey: item.health?.failureKey,
+            summaryModifiedAt: item.modifiedAt ?? null,
+            chatModifiedAt: extractSessionDefaultChatModifiedAt(item),
+          },
+          localAckEntry,
+        )
+          ? localAckEntry.acknowledged
+          : undefined;
+      return (
+        <SessionRow
+          item={item}
+          selected={item.resource === selectedSessionUri}
+          emphasized={item.resource === focusedInputUri}
+          hasChatDraft={hasMemoryChatDraft(item.resource)}
+          locallyAcknowledged={locallyAcknowledged}
+          theme={theme}
+          compact={compact}
+          onSelect={handleSelectSessionRow}
+          onAcknowledgeFailure={handleAcknowledgeFailureRow}
+        />
+      );
+    },
+    [
+      selectedSessionUri,
+      focusedInputUri,
+      localAckBySession,
+      theme,
+      compact,
+      handleSelectSessionRow,
+      handleAcknowledgeFailureRow,
+    ],
   );
 
   const keyExtractor = useCallback((item: SessionSummary) => item.resource, []);
@@ -841,7 +1141,9 @@ export function ChatList({
       <View style={styles.header}>
         <View style={styles.topRow}>
           <View style={styles.titleBlock}>
-            <Text style={styles.heading}>VS Code 对话</Text>
+            <Text style={styles.heading} accessibilityRole="header">
+              VS Code 对话
+            </Text>
             <View style={styles.liveRow}>
               <View style={[styles.liveDot, { backgroundColor: liveBadge.color }]} />
               <Text style={styles.liveText} numberOfLines={1}>
@@ -906,6 +1208,7 @@ export function ChatList({
 
         <ScrollView
           horizontal
+          keyboardShouldPersistTaps="handled"
           showsHorizontalScrollIndicator={false}
           style={styles.chipsScroll}
           contentContainerStyle={styles.chipsContent}
@@ -969,7 +1272,7 @@ export function ChatList({
       </View>
 
       {latestInputSession ? (
-        <View style={styles.pinnedInputBanner} testID="vsc-needs-input-banner">
+        <View style={styles.pinnedInputBanner} testID="vsc-needs-input-banner" accessibilityRole="alert">
           <View style={styles.pinnedInputTop}>
             <View style={styles.pinnedInputTitleRow}>
               <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
@@ -1044,7 +1347,7 @@ export function ChatList({
       ) : null}
 
       {subError ? (
-        <View style={styles.bannerError} testID="vsc-list-error">
+        <View style={styles.bannerError} testID="vsc-list-error" accessibilityRole="alert">
           <Text style={styles.bannerTitle}>连接订阅失败</Text>
           <Text style={styles.bannerBody}>{subError}</Text>
           <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
@@ -1075,53 +1378,74 @@ export function ChatList({
       ) : null}
 
       {isLoading ? (
-        <View style={styles.centerState} testID="vsc-list-loading">
-          <Icon name="RefreshCw" size={28} color={theme.colors.foregroundMuted} />
-          <Text style={styles.centerTitle}>正在连接 VS Code…</Text>
-          <Text style={styles.centerBody}>正在通过本机 Agent Host 管道读取对话列表。</Text>
-        </View>
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ flexGrow: 1 }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
+          <View style={styles.centerState} testID="vsc-list-loading">
+            <Icon name="RefreshCw" size={28} color={theme.colors.foregroundMuted} />
+            <Text style={styles.centerTitle}>正在连接 VS Code…</Text>
+            <Text style={styles.centerBody}>正在通过本机 Agent Host 管道读取对话列表。</Text>
+          </View>
+        </ScrollView>
       ) : isDisconnected ? (
-        <View style={styles.centerState} testID="vsc-list-disconnected">
-          <Icon name="WifiOff" size={30} color={theme.colors.statusWarning} />
-          <Text style={styles.centerTitle}>
-            {state.reconnecting ? "VS Code 未连接 · 正在自动重连…" : "VS Code 未运行或未连接"}
-          </Text>
-          <Text style={styles.centerBody}>
-            {state.disconnectedReason || "请先在电脑端打开 VS Code，然后点击下方重试。"}
-            {state.reconnecting && state.retryAttempt && state.retryMaxAttempts
-              ? `\n正在退避重连（第 ${state.retryAttempt}/${state.retryMaxAttempts} 次），也可手动立即重试。`
-              : !state.reconnecting
-                ? "\n自动重连已暂停，请在电脑端启动 VS Code 后点击重新连接。"
-                : ""}
-          </Text>
-          <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
-            <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
-            <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
-          </Pressable>
-        </View>
-      ) : filteredSessions.length === 0 ? (
-        <View style={styles.centerState} testID="vsc-list-empty">
-          <Icon name="MessageSquareCode" size={28} color={theme.colors.foregroundMuted} />
-          <Text style={styles.centerTitle}>没有匹配的对话</Text>
-          <Text style={styles.centerBody}>
-            {query || filter !== "all" || onlyWorkspaceFolder
-              ? "尝试清空搜索词或切换筛选条件。"
-              : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
-          </Text>
-          {query || filter !== "all" || onlyWorkspaceFolder ? (
-            <Pressable
-              accessibilityRole="button"
-              style={styles.secondaryBtn}
-              onPress={() => {
-                clearSearch();
-                setFilter("all");
-                setOnlyWorkspaceFolder(false);
-              }}
-            >
-              <Text style={styles.secondaryBtnText}>清除筛选</Text>
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ flexGrow: 1 }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
+          <View style={styles.centerState} testID="vsc-list-disconnected">
+            <Icon name="WifiOff" size={30} color={theme.colors.statusWarning} />
+            <Text style={styles.centerTitle}>
+              {state.reconnecting ? "VS Code 未连接 · 正在自动重连…" : "VS Code 未运行或未连接"}
+            </Text>
+            <Text style={styles.centerBody}>
+              {state.disconnectedReason || "请先在电脑端打开 VS Code，然后点击下方重试。"}
+              {state.reconnecting && state.retryAttempt && state.retryMaxAttempts
+                ? `\n正在退避重连（第 ${state.retryAttempt}/${state.retryMaxAttempts} 次），也可手动立即重试。`
+                : !state.reconnecting
+                  ? "\n自动重连已暂停，请在电脑端启动 VS Code 后点击重新连接。"
+                  : ""}
+            </Text>
+            <Pressable accessibilityRole="button" style={styles.secondaryBtn} onPress={onRequestRefresh}>
+              <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+              <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
             </Pressable>
-          ) : null}
-        </View>
+          </View>
+        </ScrollView>
+      ) : subError && state.sessions.length === 0 ? null : filteredSessions.length === 0 ? (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ flexGrow: 1 }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
+          <View style={styles.centerState} testID="vsc-list-empty">
+            <Icon name="MessageSquareCode" size={28} color={theme.colors.foregroundMuted} />
+            <Text style={styles.centerTitle}>没有匹配的对话</Text>
+            <Text style={styles.centerBody}>
+              {query || filter !== "all" || onlyWorkspaceFolder
+                ? "尝试清空搜索词或切换筛选条件。"
+                : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
+            </Text>
+            {query || filter !== "all" || onlyWorkspaceFolder ? (
+              <Pressable
+                accessibilityRole="button"
+                style={styles.secondaryBtn}
+                onPress={() => {
+                  clearSearch();
+                  setFilter("all");
+                  setOnlyWorkspaceFolder(false);
+                }}
+              >
+                <Text style={styles.secondaryBtnText}>清除筛选</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </ScrollView>
       ) : (
         <FlatList
           ref={flatListRef}

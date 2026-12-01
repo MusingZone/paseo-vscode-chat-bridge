@@ -45,6 +45,10 @@ export function getChatDraftsPath() {
   return path.join(getStateDir(), 'chat-drafts.json');
 }
 
+export function getUiStatePath() {
+  return path.join(getStateDir(), 'ui-state.json');
+}
+
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -80,7 +84,7 @@ function readJsonObjectStrict(filePath, label) {
   return { exists: true, data: parsed };
 }
 
-function writeJsonAtomic(filePath, data) {
+function writeJsonAtomic(filePath, data, errorCode = 'DRAFT_STORAGE_ERROR', label = 'draft storage') {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -93,8 +97,8 @@ function writeJsonAtomic(filePath, data) {
       // ignore temp cleanup failure
     }
     throw new BridgeError(
-      `Failed to persist draft storage (${err?.code || err?.message || 'write error'}).`,
-      { code: 'DRAFT_STORAGE_ERROR' },
+      `Failed to persist ${label} (${err?.code || err?.message || 'write error'}).`,
+      { code: errorCode },
     );
   }
 }
@@ -238,6 +242,348 @@ export function writeConfig(config) {
   const tmp = `${p}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, p);
+}
+
+const MAX_UI_STATE_READING_POSITIONS = 200;
+const MAX_UI_STATE_THINKING_MODELS = 32;
+const MAX_UI_STATE_ACKNOWLEDGED_FAILURES = 200;
+
+let uiStateFileCache = null;
+
+function cloneUiStateRecord(state) {
+  return {
+    version: 1,
+    lastComposerSelection: state.lastComposerSelection ? { ...state.lastComposerSelection } : null,
+    thinkingByModel: { ...state.thinkingByModel },
+    readingPositions: Object.fromEntries(
+      Object.entries(state.readingPositions).map(([k, v]) => [k, { ...v }]),
+    ),
+    acknowledgedFailures: Object.fromEntries(
+      Object.entries(state.acknowledgedFailures || {}).map(([k, v]) => [k, { ...v }]),
+    ),
+  };
+}
+
+function normalizeAcknowledgedFailure(raw) {
+  if (!isPlainObject(raw)) return null;
+  const failureKey = typeof raw.failureKey === 'string' ? raw.failureKey.trim() : '';
+  if (!failureKey || failureKey.length > 256) return null;
+  const summaryModifiedAt =
+    typeof raw.summaryModifiedAt === 'string' && raw.summaryModifiedAt.trim()
+      ? raw.summaryModifiedAt.trim().slice(0, 64)
+      : null;
+  const chatModifiedAt =
+    typeof raw.chatModifiedAt === 'string' && raw.chatModifiedAt.trim()
+      ? raw.chatModifiedAt.trim().slice(0, 64)
+      : null;
+  const acknowledgedAt =
+    typeof raw.acknowledgedAt === 'string' && raw.acknowledgedAt.trim()
+      ? raw.acknowledgedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return {
+    failureKey,
+    ...(summaryModifiedAt !== null ? { summaryModifiedAt } : {}),
+    ...(chatModifiedAt !== null ? { chatModifiedAt } : {}),
+    acknowledgedAt,
+  };
+}
+
+function normalizeComposerSelection(raw) {
+  if (!isPlainObject(raw)) return null;
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  if (!model || model.length > 256) return null;
+  const thinking =
+    typeof raw.thinking === 'string' && raw.thinking.trim()
+      ? raw.thinking.trim().toLowerCase().slice(0, 64)
+      : null;
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return { model, thinking, updatedAt };
+}
+
+function normalizeReadingPosition(raw) {
+  if (!isPlainObject(raw)) return null;
+  const mode = raw.mode === 'bottom' || raw.mode === 'offset' ? raw.mode : null;
+  if (!mode) return null;
+  const offsetY =
+    typeof raw.offsetY === 'number' && Number.isFinite(raw.offsetY) && raw.offsetY >= 0
+      ? Math.round(raw.offsetY)
+      : 0;
+  const contentHeight =
+    typeof raw.contentHeight === 'number' && Number.isFinite(raw.contentHeight) && raw.contentHeight >= 0
+      ? Math.round(raw.contentHeight)
+      : 0;
+  const layoutHeight =
+    typeof raw.layoutHeight === 'number' && Number.isFinite(raw.layoutHeight) && raw.layoutHeight >= 0
+      ? Math.round(raw.layoutHeight)
+      : 0;
+  const headerCollapsed = typeof raw.headerCollapsed === 'boolean' ? raw.headerCollapsed : undefined;
+  const maxTurns =
+    typeof raw.maxTurns === 'number' && Number.isInteger(raw.maxTurns) && raw.maxTurns > 0 && raw.maxTurns <= 50
+      ? raw.maxTurns
+      : undefined;
+  const outputSig =
+    typeof raw.outputSig === 'string' && raw.outputSig.length <= 256 ? raw.outputSig : undefined;
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return {
+    mode,
+    offsetY,
+    contentHeight,
+    layoutHeight,
+    ...(headerCollapsed !== undefined ? { headerCollapsed } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    ...(outputSig !== undefined ? { outputSig } : {}),
+    updatedAt,
+  };
+}
+
+function normalizeUiStateRecord(raw) {
+  const base = {
+    version: 1,
+    lastComposerSelection: null,
+    thinkingByModel: {},
+    readingPositions: {},
+    acknowledgedFailures: {},
+  };
+  if (!isPlainObject(raw)) return base;
+  base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
+  if (isPlainObject(raw.thinkingByModel)) {
+    const entries = Object.entries(raw.thinkingByModel).filter(
+      ([k]) => Boolean(k) && k.length <= 256 && !FORBIDDEN_OBJECT_KEYS.has(k),
+    );
+    const trimmed = entries.slice(-MAX_UI_STATE_THINKING_MODELS);
+    for (const [k, v] of trimmed) {
+      base.thinkingByModel[k] =
+        typeof v === 'string' && v.trim() ? v.trim().toLowerCase().slice(0, 64) : null;
+    }
+  }
+  if (isPlainObject(raw.readingPositions)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.readingPositions)) {
+      if (!k || k.length > 512 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const norm = normalizeReadingPosition(v);
+      if (norm) valid.push([k, norm]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_READING_POSITIONS);
+    for (const [k, norm] of trimmed) {
+      base.readingPositions[k] = norm;
+    }
+  }
+  if (isPlainObject(raw.acknowledgedFailures)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.acknowledgedFailures)) {
+      if (!k || k.length > 1025 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const norm = normalizeAcknowledgedFailure(v);
+      if (norm) valid.push([k, norm]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_ACKNOWLEDGED_FAILURES);
+    for (const [k, norm] of trimmed) {
+      base.acknowledgedFailures[k] = norm;
+    }
+  }
+  return base;
+}
+
+export function readUiState() {
+  const res = readUiStateWithStatus();
+  return res.state;
+}
+
+export function readUiStateWithStatus() {
+  const p = getUiStatePath();
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      uiStateFileCache = null;
+      return { ok: true, state: normalizeUiStateRecord(null), error: null };
+    }
+    uiStateFileCache = null;
+    return {
+      ok: false,
+      state: normalizeUiStateRecord(null),
+      error: `Failed to read ui-state.json (${err?.code || err?.message || 'I/O error'}).`,
+    };
+  }
+  if (
+    uiStateFileCache &&
+    uiStateFileCache.path === p &&
+    uiStateFileCache.mtimeMs === st.mtimeMs &&
+    uiStateFileCache.size === st.size
+  ) {
+    return {
+      ok: uiStateFileCache.ok,
+      state: cloneUiStateRecord(uiStateFileCache.state),
+      error: uiStateFileCache.error,
+    };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(p, 'utf8');
+  } catch (err) {
+    uiStateFileCache = null;
+    if (err && err.code === 'ENOENT') {
+      return { ok: true, state: normalizeUiStateRecord(null), error: null };
+    }
+    return {
+      ok: false,
+      state: normalizeUiStateRecord(null),
+      error: `Failed to read ui-state.json (${err?.code || err?.message || 'I/O error'}).`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) {
+      const empty = normalizeUiStateRecord(null);
+      uiStateFileCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, ok: false, state: empty, error: 'ui-state.json has invalid structure.' };
+      return {
+        ok: false,
+        state: cloneUiStateRecord(empty),
+        error: 'ui-state.json has invalid structure.',
+      };
+    }
+    const norm = normalizeUiStateRecord(parsed);
+    uiStateFileCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, ok: true, state: norm, error: null };
+    return { ok: true, state: cloneUiStateRecord(norm), error: null };
+  } catch {
+    const empty = normalizeUiStateRecord(null);
+    uiStateFileCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, ok: false, state: empty, error: 'ui-state.json is corrupted (invalid JSON).' };
+    return {
+      ok: false,
+      state: cloneUiStateRecord(empty),
+      error: 'ui-state.json is corrupted (invalid JSON).',
+    };
+  }
+}
+
+export function updateUiState(patch) {
+  const p = getUiStatePath();
+  uiStateFileCache = null;
+  // Fail closed on corrupted or unreadable ui-state.json so routine writes
+  // never silently clobber persisted reading positions, acknowledgements, or preferences.
+  const readRes = readUiStateWithStatus();
+  if (!readRes.ok) {
+    throw new BridgeError(
+      `${readRes.error || 'Failed to read ui-state.json.'} Refusing to overwrite existing UI state.`,
+      { code: 'UI_STATE_STORAGE_ERROR' },
+    );
+  }
+  const current = readRes.state;
+  const next = {
+    version: 1,
+    lastComposerSelection: current.lastComposerSelection,
+    thinkingByModel: { ...current.thinkingByModel },
+    readingPositions: { ...current.readingPositions },
+    acknowledgedFailures: { ...(current.acknowledgedFailures || {}) },
+  };
+  if (isPlainObject(patch)) {
+    if (patch.lastComposerSelection !== undefined) {
+      const normSel =
+        patch.lastComposerSelection === null
+          ? null
+          : normalizeComposerSelection(patch.lastComposerSelection);
+      next.lastComposerSelection = normSel;
+      if (normSel && !FORBIDDEN_OBJECT_KEYS.has(normSel.model)) {
+        delete next.thinkingByModel[normSel.model];
+        next.thinkingByModel[normSel.model] = normSel.thinking;
+        const keys = Object.keys(next.thinkingByModel);
+        if (keys.length > MAX_UI_STATE_THINKING_MODELS) {
+          for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_THINKING_MODELS)) {
+            delete next.thinkingByModel[drop];
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.thinkingForModel)) {
+      const mKey =
+        typeof patch.thinkingForModel.model === 'string'
+          ? patch.thinkingForModel.model.trim()
+          : '';
+      if (mKey && mKey.length <= 256 && !FORBIDDEN_OBJECT_KEYS.has(mKey)) {
+        const tVal =
+          typeof patch.thinkingForModel.thinking === 'string' && patch.thinkingForModel.thinking.trim()
+            ? patch.thinkingForModel.thinking.trim().toLowerCase().slice(0, 64)
+            : null;
+        delete next.thinkingByModel[mKey];
+        next.thinkingByModel[mKey] = tVal;
+        const keys = Object.keys(next.thinkingByModel);
+        if (keys.length > MAX_UI_STATE_THINKING_MODELS) {
+          for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_THINKING_MODELS)) {
+            delete next.thinkingByModel[drop];
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.readingPosition)) {
+      const rKey =
+        typeof patch.readingPosition.key === 'string' ? patch.readingPosition.key.trim() : '';
+      if (rKey && rKey.length <= 512 && !FORBIDDEN_OBJECT_KEYS.has(rKey)) {
+        if (patch.readingPosition.position === null) {
+          delete next.readingPositions[rKey];
+        } else {
+          const norm = normalizeReadingPosition(patch.readingPosition.position);
+          if (norm) {
+            delete next.readingPositions[rKey];
+            next.readingPositions[rKey] = norm;
+            const keys = Object.keys(next.readingPositions);
+            if (keys.length > MAX_UI_STATE_READING_POSITIONS) {
+              for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_READING_POSITIONS)) {
+                delete next.readingPositions[drop];
+              }
+            }
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.acknowledgedFailure)) {
+      const sKey =
+        typeof patch.acknowledgedFailure.sessionUri === 'string'
+          ? patch.acknowledgedFailure.sessionUri.trim()
+          : '';
+      const cKey =
+        typeof patch.acknowledgedFailure.chatUri === 'string'
+          ? patch.acknowledgedFailure.chatUri.trim()
+          : '';
+      const ackKey = cKey ? `${sKey}\u0000${cKey}` : sKey;
+      if (
+        sKey &&
+        sKey.length <= 512 &&
+        ackKey.length <= 1025 &&
+        !FORBIDDEN_OBJECT_KEYS.has(sKey) &&
+        !FORBIDDEN_OBJECT_KEYS.has(ackKey)
+      ) {
+        if (patch.acknowledgedFailure.record === null) {
+          delete next.acknowledgedFailures[ackKey];
+        } else {
+          const norm = normalizeAcknowledgedFailure(patch.acknowledgedFailure.record);
+          if (norm) {
+            delete next.acknowledgedFailures[ackKey];
+            next.acknowledgedFailures[ackKey] = norm;
+            const keys = Object.keys(next.acknowledgedFailures);
+            if (keys.length > MAX_UI_STATE_ACKNOWLEDGED_FAILURES) {
+              for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_ACKNOWLEDGED_FAILURES)) {
+                delete next.acknowledgedFailures[drop];
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  writeJsonAtomic(p, next, 'UI_STATE_STORAGE_ERROR', 'UI state storage');
+  try {
+    const st = fs.statSync(p);
+    uiStateFileCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, ok: true, state: cloneUiStateRecord(next), error: null };
+  } catch {
+    uiStateFileCache = null;
+  }
+  return next;
 }
 
 export function readLastLs() {

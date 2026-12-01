@@ -8,8 +8,29 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveDevPaths } from "../tools/dev-toolchain.mjs";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, "..");
+const DEV_PATHS = resolveDevPaths();
+const LOCAL_RESOLVE_PARENT_URL = fs.existsSync(DEV_PATHS.nodeModulesDir)
+  ? pathToFileURL(path.join(path.dirname(DEV_PATHS.nodeModulesDir), "__mock_env_resolve__.mjs")).href
+  : "";
+const COMPILED_DIR_URL_PREFIX = (() => {
+  const href = pathToFileURL(DEV_PATHS.compiledDir).href;
+  return href.endsWith("/") ? href : `${href}/`;
+})();
+const IS_WIN32 = process.platform === "win32";
+const COMPILED_DIR_URL_PREFIX_LOWER = COMPILED_DIR_URL_PREFIX.toLowerCase();
+
+function isCompiledModuleUrl(url) {
+  if (!url.endsWith(".js")) return false;
+  if (url.includes("/tests/.compiled/")) return true;
+  if (!COMPILED_DIR_URL_PREFIX) return false;
+  return IS_WIN32
+    ? url.toLowerCase().startsWith(COMPILED_DIR_URL_PREFIX_LOWER)
+    : url.startsWith(COMPILED_DIR_URL_PREFIX);
+}
 const STUB_RN_URL = pathToFileURL(path.join(TESTS_DIR, "__stub_react_native__.mjs")).href;
 const STUB_CLIENT_URL = pathToFileURL(path.join(TESTS_DIR, "__stub_paseo_client__.mjs")).href;
 const STUB_UI_URL = pathToFileURL(path.join(TESTS_DIR, "__stub_paseo_ui__.mjs")).href;
@@ -25,7 +46,7 @@ const STUBS = new Map([
           measureInWindow(cb) {
             const h = globalThis.__VSC_TEST_HARNESS__ || {};
             if (typeof h.onMeasureInWindow === "function") {
-              const rect = h.onMeasureInWindow({ testID: props.testID });
+              const rect = h.onMeasureInWindow({ testID: props.testID }, cb);
               if (rect && typeof cb === "function") {
                 cb(rect.x ?? 0, rect.y ?? 0, rect.width ?? 390, rect.height ?? 740);
               }
@@ -47,19 +68,307 @@ const STUBS = new Map([
       export const Text = make("Text");
       export const Pressable = make("Pressable");
       export const ScrollView = React.forwardRef((props, ref) => {
-        useImperativeHandle(ref, () => ({
-          scrollToEnd(opts) {
-            const h = globalThis.__VSC_TEST_HARNESS__ || {};
-            if (h.onScrollToEnd) h.onScrollToEnd({ testID: props.testID, opts });
-          },
-          scrollTo(opts) {
-            const h = globalThis.__VSC_TEST_HARNESS__ || {};
-            if (h.onScrollTo) h.onScrollTo({ testID: props.testID, opts });
-          },
-        }), [props.testID]);
+        useImperativeHandle(ref, () => {
+          const h = globalThis.__VSC_TEST_HARNESS__ || {};
+          if (h.disableScrollRef) return {};
+          return {
+            scrollToEnd(opts) {
+              const cur = globalThis.__VSC_TEST_HARNESS__ || {};
+              if (cur.onScrollToEnd) cur.onScrollToEnd({ testID: props.testID, opts });
+            },
+            scrollTo(opts) {
+              const cur = globalThis.__VSC_TEST_HARNESS__ || {};
+              if (cur.onScrollTo) cur.onScrollTo({ testID: props.testID, opts });
+            },
+          };
+        }, [props.testID]);
         return React.createElement("ScrollView", props, props.children);
       });
-      export const TextInput = make("TextInput");
+      export const TextInput = React.forwardRef((props, ref) => {
+        useImperativeHandle(ref, () => ({
+          focus() {
+            const h = globalThis.__VSC_TEST_HARNESS__ || {};
+            if (typeof h.onInputFocus === "function") h.onInputFocus({ testID: props.testID });
+          },
+          blur() {
+            const h = globalThis.__VSC_TEST_HARNESS__ || {};
+            if (typeof h.onInputBlur === "function") h.onInputBlur({ testID: props.testID });
+          },
+          clear() {
+            const h = globalThis.__VSC_TEST_HARNESS__ || {};
+            if (typeof h.onInputClear === "function") h.onInputClear({ testID: props.testID });
+          },
+          setSelection(start, end) {
+            const h = globalThis.__VSC_TEST_HARNESS__ || {};
+            if (typeof h.onSetSelection === "function") {
+              h.onSetSelection({ testID: props.testID, start, end });
+            }
+          },
+        }), [props.testID]);
+        return React.createElement("TextInput", props, props.children);
+      });
+
+      const activeAnimations = new Set();
+      class AnimatedNode {
+        __isAnimatedNode = true;
+        __getValue() { return 0; }
+        _subscribe() { return () => {}; }
+      }
+      class AnimatedInterpolation extends AnimatedNode {
+        constructor(parent, config) {
+          super();
+          this._parent = parent;
+          this._config = config || {};
+        }
+        __getValue() {
+          const v = Number(this._parent.__getValue());
+          const inR = Array.isArray(this._config.inputRange) ? this._config.inputRange : [0, 1];
+          const outR = Array.isArray(this._config.outputRange) ? this._config.outputRange : [0, 1];
+          if (inR.length === 0 || outR.length === 0) return v;
+          const clamp = (this._config.extrapolate || "extend") === "clamp";
+          if (v <= inR[0]) {
+            if (clamp || inR.length < 2) return outR[0];
+          }
+          const last = inR.length - 1;
+          if (v >= inR[last]) {
+            if (clamp || inR.length < 2) return outR[Math.min(last, outR.length - 1)];
+          }
+          let idx = 0;
+          while (idx < inR.length - 2 && v > inR[idx + 1]) idx += 1;
+          const x0 = inR[idx];
+          const x1 = inR[idx + 1] ?? x0;
+          const y0 = outR[idx] ?? outR[0];
+          const y1 = outR[idx + 1] ?? y0;
+          const span = x1 - x0;
+          const t = span === 0 ? 0 : (v - x0) / span;
+          return y0 + (y1 - y0) * t;
+        }
+        _subscribe(fn) {
+          return this._parent._subscribe(() => fn(this.__getValue()));
+        }
+      }
+      class AnimatedValue extends AnimatedNode {
+        constructor(initial = 0) {
+          super();
+          this._value = Number(initial);
+          this._listeners = new Set();
+          this._namedListeners = new Map();
+          this._nextListenerId = 1;
+          this._activeAnim = null;
+        }
+        __getValue() {
+          return this._value;
+        }
+        _subscribe(fn) {
+          this._listeners.add(fn);
+          return () => this._listeners.delete(fn);
+        }
+        addListener(cb) {
+          const id = String(this._nextListenerId++);
+          if (typeof cb === "function") {
+            const wrapped = (val) => cb({ value: val });
+            this._namedListeners.set(id, wrapped);
+            this._listeners.add(wrapped);
+          }
+          return id;
+        }
+        removeListener(id) {
+          const fn = this._namedListeners.get(String(id));
+          if (fn) {
+            this._namedListeners.delete(String(id));
+            this._listeners.delete(fn);
+          }
+        }
+        removeAllListeners() {
+          for (const fn of this._namedListeners.values()) {
+            this._listeners.delete(fn);
+          }
+          this._namedListeners.clear();
+        }
+        _notify() {
+          for (const fn of [...this._listeners]) fn(this._value);
+        }
+        _setFrameValue(next) {
+          const n = Number(next);
+          if (this._value === n) return;
+          this._value = n;
+          this._notify();
+        }
+        setValue(next) {
+          if (this._activeAnim) {
+            this._activeAnim.stop();
+          }
+          this._setFrameValue(next);
+        }
+        stopAnimation(cb) {
+          if (this._activeAnim) {
+            this._activeAnim.stop();
+          }
+          if (typeof cb === "function") cb(this._value);
+        }
+        interpolate(config) {
+          return new AnimatedInterpolation(this, config);
+        }
+      }
+      function collectAnimatedNodes(input, out = new Set()) {
+        if (!input || typeof input !== "object") return out;
+        if (input.__isAnimatedNode) {
+          out.add(input);
+          return out;
+        }
+        if (Array.isArray(input)) {
+          for (const item of input) collectAnimatedNodes(item, out);
+          return out;
+        }
+        for (const val of Object.values(input)) collectAnimatedNodes(val, out);
+        return out;
+      }
+      function resolveAnimatedStyle(input) {
+        if (!input || typeof input !== "object") return input;
+        if (input.__isAnimatedNode) return input.__getValue();
+        if (Array.isArray(input)) return input.map((item) => resolveAnimatedStyle(item));
+        const resolved = {};
+        for (const [k, v] of Object.entries(input)) {
+          resolved[k] = resolveAnimatedStyle(v);
+        }
+        return resolved;
+      }
+      const AnimatedView = React.forwardRef((props, ref) => {
+        const [, forceTick] = React.useState(0);
+        React.useEffect(() => {
+          const nodes = [...collectAnimatedNodes(props.style)];
+          if (nodes.length === 0) return undefined;
+          const unsubs = nodes.map((n) => n._subscribe(() => forceTick((c) => c + 1)));
+          return () => {
+            for (const u of unsubs) u();
+          };
+        }, [props.style]);
+        const resolvedStyle = resolveAnimatedStyle(props.style);
+        return React.createElement(View, { ...props, style: resolvedStyle, ref }, props.children);
+      });
+      function createTimingAnimation(val, config = {}) {
+        let entry = null;
+        return {
+          start(cb) {
+            if (val._activeAnim) {
+              val._activeAnim.stop();
+            }
+            const toValue = Number(config.toValue ?? 0);
+            const duration = Math.max(0, Number(config.duration ?? 180));
+            const easing = typeof config.easing === "function" ? config.easing : (t) => t;
+            if (duration <= 0) {
+              val._setFrameValue(toValue);
+              if (typeof cb === "function") cb({ finished: true });
+              return;
+            }
+            const currentEntry = {
+              val,
+              fromValue: val.__getValue(),
+              toValue,
+              duration,
+              elapsed: 0,
+              easing,
+              cb,
+              done: false,
+              stop() {
+                if (currentEntry.done) return;
+                currentEntry.done = true;
+                activeAnimations.delete(currentEntry);
+                if (val._activeAnim === currentEntry) val._activeAnim = null;
+                if (typeof cb === "function") cb({ finished: false });
+              },
+            };
+            entry = currentEntry;
+            val._activeAnim = currentEntry;
+            activeAnimations.add(currentEntry);
+          },
+          stop() {
+            if (entry) entry.stop();
+          },
+        };
+      }
+      export const Easing = {
+        linear: (t) => t,
+        ease: (t) => t * (2 - t),
+        quad: (t) => t * t,
+        cubic: (t) => t * t * t,
+        out: (fn) => (t) => 1 - fn(1 - t),
+        in: (fn) => (t) => fn(t),
+        inOut: (fn) => (t) => (t < 0.5 ? fn(t * 2) / 2 : 1 - fn((1 - t) * 2) / 2),
+        bezier: () => (t) => t,
+      };
+      export const Animated = {
+        Value: AnimatedValue,
+        View: AnimatedView,
+        timing: createTimingAnimation,
+        parallel(anims) {
+          let stopped = false;
+          return {
+            start(cb) {
+              if (!Array.isArray(anims) || anims.length === 0) {
+                if (typeof cb === "function") cb({ finished: true });
+                return;
+              }
+              let remaining = anims.length;
+              let allFinished = true;
+              for (const anim of anims) {
+                anim.start((res) => {
+                  if (!res?.finished) allFinished = false;
+                  remaining -= 1;
+                  if (remaining === 0 && typeof cb === "function") {
+                    cb({ finished: !stopped && allFinished });
+                  }
+                });
+              }
+            },
+            stop() {
+              stopped = true;
+              if (Array.isArray(anims)) {
+                for (const anim of anims) anim.stop();
+              }
+            },
+          };
+        },
+      };
+      globalThis.__VSC_ADVANCE_ANIMATIONS__ = (deltaMs = 16) => {
+        const step = Math.max(0, Number(deltaMs) || 0);
+        for (const entry of [...activeAnimations]) {
+          if (entry.done) continue;
+          entry.elapsed = Math.min(entry.duration, entry.elapsed + step);
+          if (entry.elapsed >= entry.duration) {
+            entry.done = true;
+            activeAnimations.delete(entry);
+            if (entry.val._activeAnim === entry) entry.val._activeAnim = null;
+            entry.val._setFrameValue(entry.toValue);
+            if (typeof entry.cb === "function") entry.cb({ finished: true });
+          } else {
+            const rawT = entry.elapsed / entry.duration;
+            const eased = entry.easing(Math.max(0, Math.min(1, rawT)));
+            entry.val._setFrameValue(entry.fromValue + (entry.toValue - entry.fromValue) * eased);
+          }
+        }
+      };
+      globalThis.__VSC_GET_ACTIVE_ANIMATION_COUNT__ = () => activeAnimations.size;
+      globalThis.__VSC_RESET_ANIMATIONS__ = () => {
+        for (const entry of [...activeAnimations]) entry.stop();
+        activeAnimations.clear();
+      };
+
+      let reduceMotionState = false;
+      const reduceMotionListeners = new Set();
+      export const AccessibilityInfo = {
+        async isReduceMotionEnabled() {
+          return reduceMotionState;
+        },
+        addEventListener(type, fn) {
+          if (type === "reduceMotionChanged") reduceMotionListeners.add(fn);
+          return { remove: () => reduceMotionListeners.delete(fn) };
+        },
+      };
+      globalThis.__VSC_SET_REDUCE_MOTION__ = (next) => {
+        reduceMotionState = Boolean(next);
+        for (const fn of [...reduceMotionListeners]) fn(reduceMotionState);
+      };
       export const FlatList = React.forwardRef(({ data = [], renderItem, keyExtractor, ListHeaderComponent, ListEmptyComponent, ...rest }, ref) => {
         useImperativeHandle(ref, () => ({
           scrollToOffset(opts) {
@@ -79,7 +388,21 @@ const STUBS = new Map([
         return React.createElement("FlatList", rest, ListHeaderComponent || null, items && items.length ? items : (ListEmptyComponent || null));
       });
       export const StyleSheet = { create: (s) => s };
-      export const Platform = { OS: "ios", select: (obj) => obj.ios ?? obj.default };
+      export const Platform = { OS: "ios", select: (obj) => obj[Platform.OS] ?? obj.default };
+      export const Dimensions = {
+        get(dim = "window") {
+          const h = globalThis.__VSC_TEST_HARNESS__ || {};
+          const w = typeof h.windowWidth === "number" ? h.windowWidth : 390;
+          const ht = typeof h.windowHeight === "number" ? h.windowHeight : 844;
+          return { width: w, height: ht, scale: 3, fontScale: 1 };
+        },
+        addEventListener() {
+          return { remove: () => {} };
+        },
+      };
+      export function useWindowDimensions() {
+        return Dimensions.get("window");
+      }
       const appStateListeners = new Set();
       export const AppState = {
         currentState: "active",
@@ -216,6 +539,14 @@ registerHooks({
     if (specifier === "react-native") return { url: STUB_RN_URL, shortCircuit: true };
     if (specifier === "@getpaseo/plugin/client") return { url: STUB_CLIENT_URL, shortCircuit: true };
     if (specifier === "@getpaseo/plugin/client/ui") return { url: STUB_UI_URL, shortCircuit: true };
+    if (specifier.startsWith("#bridge/")) {
+      const subPath = specifier.slice("#bridge/".length);
+      const targetRel = /\.[cm]?js$/i.test(subPath) ? subPath : `${subPath}.mjs`;
+      return {
+        url: pathToFileURL(path.join(REPO_ROOT, "server", "lib", targetRel)).href,
+        shortCircuit: true,
+      };
+    }
 
     if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.(?:[cm]?js|json|node)$/i.test(specifier)) {
       try {
@@ -224,7 +555,21 @@ registerHooks({
         return nextResolve(specifier, context);
       }
     }
-    return nextResolve(specifier, context);
+
+    try {
+      return nextResolve(specifier, context);
+    } catch (err) {
+      const isBarePackage =
+        !specifier.startsWith(".") &&
+        !specifier.startsWith("#") &&
+        !specifier.startsWith("node:") &&
+        !specifier.startsWith("file:") &&
+        !path.isAbsolute(specifier);
+      if (isBarePackage && LOCAL_RESOLVE_PARENT_URL) {
+        return nextResolve(specifier, { ...context, parentURL: LOCAL_RESOLVE_PARENT_URL });
+      }
+      throw err;
+    }
   },
   load(url, context, nextLoad) {
     if (STUBS.has(url)) {
@@ -234,7 +579,7 @@ registerHooks({
         source: STUBS.get(url),
       };
     }
-    if (url.includes("/tests/.compiled/") && url.endsWith(".js")) {
+    if (isCompiledModuleUrl(url)) {
       return {
         format: "module",
         shortCircuit: true,

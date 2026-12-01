@@ -2,8 +2,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Keyboard, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
   answerInputRpc,
   confirmToolRpc,
@@ -13,8 +13,15 @@ import {
   type QuestionDraftState,
   type ToolConfirmOption,
 } from "../shared/contracts";
+import {
+  countGraphemes,
+  hasMoreGraphemesThan,
+  sliceGraphemes,
+  truncateGraphemes,
+} from "../shared/formatters";
 import { ImeSafeTextInput } from "./ime-text-input";
 import { MarkdownView } from "./markdown-view";
+import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 export interface InputRequestPanelProps {
@@ -25,8 +32,20 @@ export interface InputRequestPanelProps {
   items: InputNeededItem[];
   fallback: boolean;
   savedInputDrafts?: Record<string, Record<string, QuestionDraftState>>;
-  onInputDraftChange?: (requestId: string, drafts: Record<string, QuestionDraftState> | null) => void;
+  /** Parent-synced answer-input focus state so footer dismiss-keyboard clears card header immediately. */
+  isAnswerInputFocused?: boolean;
+  /** Controlled by parent `useExclusiveOverlay` so cancel-confirm participates in mutual exclusion & BackHandler. */
+  confirmingCancelItemId?: string | null;
+  onConfirmingCancelChange?: (itemId: string, open: boolean) => void;
+  onDismissFloatingOverlays?: () => void;
+  onInputDraftChange?: (
+    requestId: string,
+    drafts: Record<string, QuestionDraftState> | null,
+    targetSessionUri?: string,
+  ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
+  onInputFocus?: () => void;
+  onInputBlur?: () => void;
   onResolved: () => void;
 }
 
@@ -89,20 +108,36 @@ interface ChatInputCardProps {
   fallbackChatUri: string | null;
   item: InputNeededItem;
   savedDraftForRequest?: Record<string, QuestionDraftState>;
-  onDraftChange?: (requestId: string, drafts: Record<string, QuestionDraftState> | null) => void;
+  isAnswerInputFocused?: boolean;
+  confirmingCancelControlled?: boolean;
+  onConfirmingCancelChange?: (itemId: string, open: boolean) => void;
+  onDismissFloatingOverlays?: () => void;
+  onDraftChange?: (
+    requestId: string,
+    drafts: Record<string, QuestionDraftState> | null,
+    targetSessionUri?: string,
+  ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
+  onInputFocus?: () => void;
+  onInputBlur?: () => void;
   onResolved: () => void;
 }
 
-function ChatInputCard({
+const ChatInputCard = memo(function ChatInputCard({
   theme,
   compact,
   sessionUri,
   fallbackChatUri,
   item,
   savedDraftForRequest,
+  isAnswerInputFocused,
+  confirmingCancelControlled,
+  onConfirmingCancelChange,
+  onDismissFloatingOverlays,
   onDraftChange,
   onInputSelectionActiveChange,
+  onInputFocus,
+  onInputBlur,
   onResolved,
 }: ChatInputCardProps) {
   const toast = useToast();
@@ -113,6 +148,7 @@ function ChatInputCard({
     () => (hasQuestions ? (item.questions ?? []) : []),
     [hasQuestions, item.questions],
   );
+  const cancelOverlayId = item.requestId || item.id;
 
   const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>(() => {
     const init: Record<string, QuestionDraft> = {};
@@ -122,36 +158,130 @@ function ChatInputCard({
     return init;
   });
   const draftsRef = useRef<Record<string, QuestionDraft>>(drafts);
-  draftsRef.current = drafts;
   const [inputResetRev, setInputResetRev] = useState(0);
   const [freeformRevs, setFreeformRevs] = useState<Record<string, number>>({});
-  const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [localConfirmingCancel, setLocalConfirmingCancel] = useState(false);
+  const isCancelControlled =
+    typeof confirmingCancelControlled === "boolean" && typeof onConfirmingCancelChange === "function";
+  const confirmingCancel = isCancelControlled ? confirmingCancelControlled : localConfirmingCancel;
+  const setConfirmingCancel = useCallback(
+    (next: boolean) => {
+      if (isCancelControlled) {
+        onConfirmingCancelChange?.(cancelOverlayId, next);
+      } else {
+        setLocalConfirmingCancel(next);
+      }
+    },
+    [isCancelControlled, onConfirmingCancelChange, cancelOverlayId],
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<"accept" | "decline" | "cancel" | null>(null);
+  const [submittedDecisionKey, setSubmittedDecisionKey] = useState<string | null>(null);
+  // Track the exact focused field ID rather than a single boolean so out-of-order
+  // `Q1.onBlur` arriving after `Q2.onFocus` can NEVER clear focus prematurely.
+  const [focusedFieldId, setFocusedFieldId] = useState<string | null>(null);
+
+  const itemKey = `${sessionUri}:${item.id}:${item.requestId || ""}`;
+  const requestGuard = useLatestRequestGuard(itemKey);
 
   const decisionRequestIdsRef = useRef(new Map<string, string>());
-  const inFlightRef = useRef(false);
   const userTouchedRef = useRef(false);
+  const focusedFieldIdRef = useRef<string | null>(null);
+  const onInputFocusRef = useRef(onInputFocus);
+  const onInputBlurRef = useRef(onInputBlur);
+  const onInputSelectionActiveChangeRef = useRef(onInputSelectionActiveChange);
+  const onDismissFloatingOverlaysRef = useRef(onDismissFloatingOverlays);
+  const setConfirmingCancelRef = useRef(setConfirmingCancel);
+  const onDraftChangeRef = useRef(onDraftChange);
+  const onResolvedRef = useRef(onResolved);
 
-  // Re-initialize drafts when the underlying AHP inputRequest changes
-  const itemKey = `${item.id}:${item.requestId || ""}`;
-  const prevItemKeyRef = useRef(itemKey);
+  useLayoutEffect(() => {
+    draftsRef.current = drafts;
+    onInputFocusRef.current = onInputFocus;
+    onInputBlurRef.current = onInputBlur;
+    onInputSelectionActiveChangeRef.current = onInputSelectionActiveChange;
+    onDismissFloatingOverlaysRef.current = onDismissFloatingOverlays;
+    setConfirmingCancelRef.current = setConfirmingCancel;
+    onDraftChangeRef.current = onDraftChange;
+    onResolvedRef.current = onResolved;
+  }, [
+    drafts,
+    onInputFocus,
+    onInputBlur,
+    onInputSelectionActiveChange,
+    onDismissFloatingOverlays,
+    setConfirmingCancel,
+    onDraftChange,
+    onResolved,
+  ]);
+
+  const cardInputFocused =
+    focusedFieldId !== null && (isAnswerInputFocused !== false);
+
   useEffect(() => {
-    if (prevItemKeyRef.current === itemKey) return;
-    prevItemKeyRef.current = itemKey;
-    userTouchedRef.current = false;
-    const init: Record<string, QuestionDraft> = {};
-    for (const q of questions) {
-      init[q.id] = defaultDraftForQuestion(q, savedDraftForRequest?.[q.id]);
+    return () => {
+      if (focusedFieldIdRef.current !== null) {
+        focusedFieldIdRef.current = null;
+        onInputBlurRef.current?.();
+      }
+      onInputSelectionActiveChangeRef.current?.(false);
+      setConfirmingCancelRef.current(false);
+    };
+  }, []);
+
+  // Sync card focus off whenever parent clears answer-input focus (e.g. tapping
+  // footer `vsc-footer-dismiss-keyboard` or session/chat switch).
+  useEffect(() => {
+    if (isAnswerInputFocused === false && focusedFieldIdRef.current !== null) {
+      focusedFieldIdRef.current = null;
+      setFocusedFieldId(null);
     }
-    setDrafts(init);
-    setFreeformRevs({});
-    setInputResetRev((n) => n + 1);
-    setConfirmingCancel(false);
-    setErrorMsg(null);
-    decisionRequestIdsRef.current.clear();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemKey]);
+  }, [isAnswerInputFocused]);
+
+  // Listen to native Keyboard hide events directly as well so Android/iOS system
+  // keyboard dismissal (which often skips TextInput.onBlur) NEVER leaves the card
+  // header stuck showing "收起键盘".
+  useEffect(() => {
+    if (typeof Keyboard?.addListener !== "function") return;
+    const onHide = () => {
+      if (!requestGuard.isMounted()) return;
+      if (focusedFieldIdRef.current !== null) {
+        focusedFieldIdRef.current = null;
+        setFocusedFieldId(null);
+        onInputBlurRef.current?.();
+      }
+    };
+    const subs = [
+      ...(Platform.OS === "ios" ? [Keyboard.addListener("keyboardWillHide", onHide)] : []),
+      Keyboard.addListener("keyboardDidHide", onHide),
+    ];
+    return () => {
+      for (const sub of subs) {
+        sub?.remove?.();
+      }
+    };
+  }, [requestGuard]);
+
+  const handleFieldFocus = useCallback((fieldId: string) => {
+    focusedFieldIdRef.current = fieldId;
+    setFocusedFieldId(fieldId);
+    onInputFocusRef.current?.();
+  }, []);
+
+  const handleFieldBlur = useCallback((fieldId: string) => {
+    // Ignore stale blur from an earlier field when focus already moved to another field.
+    if (focusedFieldIdRef.current !== fieldId) return;
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+    onInputBlurRef.current?.();
+  }, []);
+
+  const handleDismissCardKeyboard = useCallback(() => {
+    focusedFieldIdRef.current = null;
+    setFocusedFieldId(null);
+    onInputBlurRef.current?.();
+    Keyboard.dismiss();
+  }, []);
 
   // Hydrate late-arriving persisted draft if user hasn't typed yet
   useEffect(() => {
@@ -174,6 +304,7 @@ function ChatInputCard({
       }
     }
     if (changed) {
+      draftsRef.current = init;
       setDrafts(init);
       setInputResetRev((n) => n + 1);
     }
@@ -182,6 +313,11 @@ function ChatInputCard({
 
   const updateDraft = (qid: string, updater: (prev: QuestionDraft) => QuestionDraft) => {
     userTouchedRef.current = true;
+    if (confirmingCancel) {
+      setConfirmingCancel(false);
+    }
+    onDismissFloatingOverlaysRef.current?.();
+    setSubmittedDecisionKey(null);
     setErrorMsg(null);
     const prev = draftsRef.current;
     const base = prev[qid] ?? { selectedMany: [], freeform: "", text: "" };
@@ -189,68 +325,138 @@ function ChatInputCard({
     draftsRef.current = updated;
     setDrafts(updated);
     if (item.requestId && onDraftChange) {
-      onDraftChange(item.requestId, toPersistedQuestionDrafts(updated));
+      onDraftChange(item.requestId, toPersistedQuestionDrafts(updated), sessionUri);
     }
+  };
+
+  type AnswerSubmitSnapshot = {
+    targetSessionUri: string;
+    targetChatUri: string | null;
+    targetRequestId: string;
+    decisionKey: string;
   };
 
   const submitMutation = useMutation({
     mutationFn: (payload: {
+      token: RequestToken<string, AnswerSubmitSnapshot>;
       requestId: string;
+      decisionKey: string;
+      targetRequestId: string;
       response: "accept" | "decline" | "cancel";
       answers?: Record<string, QuestionAnswerInput>;
     }) => {
-      const inputReqId = item.requestId;
-      if (!inputReqId) {
+      const snap = payload.token.snapshot;
+      if (!snap.targetRequestId) {
         throw new Error("缺少问题请求 ID，请刷新对话后重试。");
       }
       return answerInput({
         requestId: payload.requestId,
-        sessionUri,
-        chatUri: item.chatUri ?? fallbackChatUri,
-        inputRequestId: inputReqId,
+        sessionUri: snap.targetSessionUri,
+        chatUri: snap.targetChatUri,
+        inputRequestId: snap.targetRequestId,
         response: payload.response,
         answers: payload.answers,
       });
     },
-    onSuccess: (res) => {
-      setConfirmingCancel(false);
-      setErrorMsg(null);
-      if (item.requestId && onDraftChange) {
-        onDraftChange(item.requestId, null);
+    onSuccess: (res, payload) => {
+      const snap = payload.token.snapshot;
+      // ALWAYS clear the answered request's persisted input draft under its exact
+      // originating `targetSessionUri` — even after unmount or cross-session switch —
+      // without ever reading or touching another session's React state.
+      if (snap.targetRequestId && onDraftChangeRef.current) {
+        onDraftChangeRef.current(snap.targetRequestId, null, snap.targetSessionUri);
       }
+      if (!requestGuard.isScopeCurrent(payload.token)) return;
+      setConfirmingCancel(false);
+      setSubmittedDecisionKey(payload.decisionKey);
+      setErrorMsg(null);
       toast.show(res.deduplicated ? "已提交（去重保护）" : res.message, { variant: "success" });
-      onResolved();
+      onResolvedRef.current();
     },
-    onError: (err) => {
+    onError: (err, payload) => {
+      if (!requestGuard.isLatest(payload.token)) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
       toast.error(msg);
     },
-    onSettled: () => {
-      inFlightRef.current = false;
+    onSettled: (_data, _err, payload) => {
+      requestGuard.release(payload.token);
+      if (!requestGuard.isLatest(payload.token)) return;
       setPendingAction(null);
     },
   });
+
+  const submitResetRef = useRef(submitMutation.reset);
+  useLayoutEffect(() => {
+    submitResetRef.current = submitMutation.reset;
+  }, [submitMutation.reset]);
+
+  // Re-initialize drafts & reset mutation observer when the underlying AHP inputRequest changes
+  const prevItemKeyRef = useRef(itemKey);
+  useEffect(() => {
+    if (prevItemKeyRef.current === itemKey) return;
+    prevItemKeyRef.current = itemKey;
+    userTouchedRef.current = false;
+    const init: Record<string, QuestionDraft> = {};
+    for (const q of questions) {
+      init[q.id] = defaultDraftForQuestion(q, savedDraftForRequest?.[q.id]);
+    }
+    draftsRef.current = init;
+    setDrafts(init);
+    setFreeformRevs({});
+    setInputResetRev((n) => n + 1);
+    setConfirmingCancelRef.current(false);
+    setSubmittedDecisionKey(null);
+    setPendingAction(null);
+    setErrorMsg(null);
+    submitResetRef.current();
+    if (focusedFieldIdRef.current !== null) {
+      focusedFieldIdRef.current = null;
+      setFocusedFieldId(null);
+      onInputBlurRef.current?.();
+    }
+    decisionRequestIdsRef.current.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemKey]);
 
   const submitDecision = (
     response: "accept" | "decline" | "cancel",
     answers?: Record<string, QuestionAnswerInput>,
   ) => {
-    if (inFlightRef.current || submitMutation.isPending) return;
-    inFlightRef.current = true;
+    const decisionKey = `${response}:${JSON.stringify(answers ?? null)}`;
+    if (requestGuard.isLocked("submit") || submitMutation.isPending || submittedDecisionKey === decisionKey) {
+      return;
+    }
     setPendingAction(response);
     setErrorMsg(null);
-    const decisionKey = `${response}:${JSON.stringify(answers ?? null)}`;
     let reqId = decisionRequestIdsRef.current.get(decisionKey);
     if (!reqId) {
       reqId = createClientRequestId("ans");
       decisionRequestIdsRef.current.set(decisionKey, reqId);
     }
-    submitMutation.mutate({ requestId: reqId, response, answers });
+    const targetRequestId = item.requestId || "";
+    const token = requestGuard.begin<AnswerSubmitSnapshot>(
+      "submit",
+      {
+        targetSessionUri: sessionUri,
+        targetChatUri: item.chatUri ?? fallbackChatUri,
+        targetRequestId,
+        decisionKey,
+      },
+      { lock: true },
+    );
+    submitMutation.mutate({
+      token,
+      requestId: reqId,
+      decisionKey,
+      targetRequestId,
+      response,
+      answers,
+    });
   };
 
   const handleSubmit = () => {
-    if (inFlightRef.current || submitMutation.isPending) return;
+    if (requestGuard.isLocked("submit") || submitMutation.isPending) return;
     if (!hasQuestions) {
       submitDecision("accept");
       return;
@@ -259,7 +465,7 @@ function ChatInputCard({
     let submittedCount = 0;
 
     for (const q of questions) {
-      const d = drafts[q.id] ?? { selectedMany: [], freeform: "", text: "" };
+      const d = draftsRef.current[q.id] ?? { selectedMany: [], freeform: "", text: "" };
       const required = q.required === true || (questions.length === 1 && q.required !== false);
 
       if (q.kind === "single-select") {
@@ -404,6 +610,8 @@ function ChatInputCard({
         color: theme.colors.foregroundMuted,
         fontFamily: MONO_FONT,
         fontSize: 11,
+        flexShrink: 1,
+        maxWidth: "45%" as const,
       },
       mutedText: {
         color: theme.colors.foregroundMuted,
@@ -419,6 +627,7 @@ function ChatInputCard({
         fontSize: 14,
         fontWeight: "700" as const,
         lineHeight: 20,
+        flexShrink: 1,
       },
       qDescWrap: {
         paddingHorizontal: 10,
@@ -625,9 +834,33 @@ function ChatInputCard({
             {item.title || item.planReview?.title || (hasQuestions ? "待回答问题" : "待确认请求")}
           </Text>
         </View>
-        <View style={styles.badge}>
-          <Text style={styles.badgeText}>需输入</Text>
-        </View>
+        {hasQuestions && cardInputFocused ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="收起键盘"
+            testID="vsc-input-dismiss-keyboard"
+            style={{
+              minHeight: MIN_TOUCH_TARGET,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+            }}
+            onPress={handleDismissCardKeyboard}
+          >
+            <Icon name="ChevronDown" size={14} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>收起键盘</Text>
+          </Pressable>
+        ) : (
+          <View style={styles.badge}>
+            <Text style={styles.badgeText}>需输入</Text>
+          </View>
+        )}
       </View>
 
       {showTopMessage ? (
@@ -658,7 +891,7 @@ function ChatInputCard({
           <View style={styles.planHeader}>
             <Text style={styles.qTitle}>{item.planReview.title || "待审阅方案"}</Text>
             {item.planReview.planUri ? (
-              <Text style={styles.planUriText} numberOfLines={1}>
+              <Text style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
                 {item.planReview.planUri}
               </Text>
             ) : null}
@@ -737,7 +970,7 @@ function ChatInputCard({
                       testID={`vsc-q-opt-${q.id}-${oIdx}`}
                       style={[styles.optionCard, selected ? styles.optionCardSelected : null]}
                       onPress={() => {
-                        if ((drafts[q.id]?.freeform ?? "").length > 0) {
+                        if ((draftsRef.current[q.id]?.freeform ?? "").length > 0) {
                           setFreeformRevs((r) => ({ ...r, [q.id]: (r[q.id] ?? 0) + 1 }));
                         }
                         updateDraft(q.id, (prev) => ({
@@ -770,6 +1003,8 @@ function ChatInputCard({
                     placeholderTextColor={theme.colors.foregroundMuted}
                     initialValue={d.freeform}
                     resetRevision={inputResetRev + (freeformRevs[q.id] ?? 0)}
+                    onFocus={() => handleFieldFocus(`single:${q.id}`)}
+                    onBlur={() => handleFieldBlur(`single:${q.id}`)}
                     onSelectionActiveChange={onInputSelectionActiveChange}
                     onChangeText={(text) =>
                       updateDraft(q.id, (prev) => ({
@@ -826,6 +1061,8 @@ function ChatInputCard({
                     placeholderTextColor={theme.colors.foregroundMuted}
                     initialValue={d.freeform}
                     resetRevision={inputResetRev}
+                    onFocus={() => handleFieldFocus(`multi:${q.id}`)}
+                    onBlur={() => handleFieldBlur(`multi:${q.id}`)}
                     onSelectionActiveChange={onInputSelectionActiveChange}
                     onChangeText={(text) =>
                       updateDraft(q.id, (prev) => ({
@@ -877,6 +1114,8 @@ function ChatInputCard({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 initialValue={d.text}
                 resetRevision={inputResetRev}
+                onFocus={() => handleFieldFocus(`text:${q.id}`)}
+                onBlur={() => handleFieldBlur(`text:${q.id}`)}
                 onSelectionActiveChange={onInputSelectionActiveChange}
                 onChangeText={(text) => updateDraft(q.id, (prev) => ({ ...prev, text }))}
               />
@@ -886,7 +1125,7 @@ function ChatInputCard({
       })}
 
       {errorMsg ? (
-        <View style={styles.errorBox} testID="vsc-input-error">
+        <View style={styles.errorBox} testID="vsc-input-error" accessibilityRole="alert">
           <Text style={styles.errorText}>{errorMsg}</Text>
         </View>
       ) : null}
@@ -898,12 +1137,21 @@ function ChatInputCard({
             <Pressable
               accessibilityRole="button"
               testID={`vsc-input-cancel-yes-${item.requestId || item.id}`}
-              disabled={submitMutation.isPending}
-              style={[styles.dangerBtn, submitMutation.isPending ? styles.btnDisabled : null]}
+              disabled={submitMutation.isPending || submittedDecisionKey === "cancel:null"}
+              style={[
+                styles.dangerBtn,
+                submitMutation.isPending || submittedDecisionKey === "cancel:null"
+                  ? styles.btnDisabled
+                  : null,
+              ]}
               onPress={() => submitDecision("cancel")}
             >
               <Text style={styles.primaryBtnText}>
-                {pendingAction === "cancel" ? "正在取消…" : "确认取消"}
+                {pendingAction === "cancel"
+                  ? "正在取消…"
+                  : submittedDecisionKey === "cancel:null"
+                    ? "已提交"
+                    : "确认取消"}
               </Text>
             </Pressable>
             <Pressable
@@ -921,29 +1169,48 @@ function ChatInputCard({
           <Pressable
             accessibilityRole="button"
             testID={`vsc-input-submit-${item.requestId || item.id}`}
-            disabled={submitMutation.isPending}
-            style={[styles.primaryBtn, submitMutation.isPending ? styles.btnDisabled : null]}
+            disabled={
+              submitMutation.isPending ||
+              Boolean(submittedDecisionKey?.startsWith("accept:"))
+            }
+            style={[
+              styles.primaryBtn,
+              submitMutation.isPending || submittedDecisionKey?.startsWith("accept:")
+                ? styles.btnDisabled
+                : null,
+            ]}
             onPress={handleSubmit}
           >
             <Icon name={hasQuestions ? "Send" : "Check"} size={15} color={theme.colors.accentForeground} />
             <Text style={styles.primaryBtnText}>
               {pendingAction === "accept"
                 ? "正在提交…"
-                : hasQuestions
-                  ? "提交回答"
-                  : "确认 / 同意"}
+                : submittedDecisionKey?.startsWith("accept:")
+                  ? "已提交"
+                  : hasQuestions
+                    ? "提交回答"
+                    : "确认 / 同意"}
             </Text>
           </Pressable>
           {!hasQuestions ? (
             <Pressable
               accessibilityRole="button"
               testID={`vsc-input-decline-${item.requestId || item.id}`}
-              disabled={submitMutation.isPending}
-              style={[styles.secondaryBtn, submitMutation.isPending ? styles.btnDisabled : null]}
+              disabled={submitMutation.isPending || submittedDecisionKey === "decline:null"}
+              style={[
+                styles.secondaryBtn,
+                submitMutation.isPending || submittedDecisionKey === "decline:null"
+                  ? styles.btnDisabled
+                  : null,
+              ]}
               onPress={() => submitDecision("decline")}
             >
               <Text style={styles.secondaryBtnText}>
-                {pendingAction === "decline" ? "正在拒绝…" : "拒绝"}
+                {pendingAction === "decline"
+                  ? "正在拒绝…"
+                  : submittedDecisionKey === "decline:null"
+                    ? "已提交"
+                    : "拒绝"}
               </Text>
             </Pressable>
           ) : null}
@@ -951,7 +1218,10 @@ function ChatInputCard({
             accessibilityRole="button"
             testID={`vsc-input-cancel-${item.requestId || item.id}`}
             disabled={submitMutation.isPending}
-            style={styles.secondaryBtn}
+            style={[
+              styles.secondaryBtn,
+              submitMutation.isPending ? styles.btnDisabled : null,
+            ]}
             onPress={() => setConfirmingCancel(true)}
           >
             <Text style={styles.secondaryBtnText}>取消</Text>
@@ -960,7 +1230,7 @@ function ChatInputCard({
       )}
     </View>
   );
-}
+});
 
 interface ToolConfirmCardProps {
   theme: PluginTheme;
@@ -971,7 +1241,7 @@ interface ToolConfirmCardProps {
   onResolved: () => void;
 }
 
-function ToolConfirmCard({
+const ToolConfirmCard = memo(function ToolConfirmCard({
   theme,
   compact,
   sessionUri,
@@ -984,68 +1254,118 @@ function ToolConfirmCard({
   const [expandedInput, setExpandedInput] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingActionKey, setPendingActionKey] = useState<string | null>(null);
+  const [submittedDecisionKey, setSubmittedDecisionKey] = useState<string | null>(null);
 
+  const toolKey = `${sessionUri}:${item.id}:${item.toolCallId || ""}`;
+  const requestGuard = useLatestRequestGuard(toolKey);
   const decisionRequestIdsRef = useRef(new Map<string, string>());
-  const inFlightRef = useRef(false);
+  const onResolvedRef = useRef(onResolved);
 
-  const toolKey = `${item.id}:${item.toolCallId || ""}`;
+  type ToolConfirmSnapshot = {
+    targetSessionUri: string;
+    targetChatUri: string | null;
+    turnId: string;
+    toolCallId: string;
+    isResultConfirmation?: boolean;
+    decisionKey: string;
+  };
+
+  const confirmMutation = useMutation({
+    mutationFn: (payload: {
+      token: RequestToken<string, ToolConfirmSnapshot>;
+      requestId: string;
+      decisionKey: string;
+      approved: boolean;
+      selectedOptionId?: string | null;
+    }) => {
+      const snap = payload.token.snapshot;
+      if (!snap.toolCallId || !snap.turnId) {
+        throw new Error("缺少工具调用标识（turnId / toolCallId），请刷新后重试。");
+      }
+      return confirmTool({
+        requestId: payload.requestId,
+        sessionUri: snap.targetSessionUri,
+        chatUri: snap.targetChatUri,
+        turnId: snap.turnId,
+        toolCallId: snap.toolCallId,
+        approved: payload.approved,
+        isResultConfirmation: snap.isResultConfirmation,
+        selectedOptionId: payload.selectedOptionId ?? null,
+      });
+    },
+    onSuccess: (res, payload) => {
+      if (!requestGuard.isScopeCurrent(payload.token)) return;
+      setSubmittedDecisionKey(payload.decisionKey);
+      setErrorMsg(null);
+      toast.show(res.deduplicated ? "已提交（去重保护）" : res.message, { variant: "success" });
+      onResolvedRef.current();
+    },
+    onError: (err, payload) => {
+      if (!requestGuard.isLatest(payload.token)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      toast.error(msg);
+    },
+    onSettled: (_data, _err, payload) => {
+      requestGuard.release(payload.token);
+      if (!requestGuard.isLatest(payload.token)) return;
+      setPendingActionKey(null);
+    },
+  });
+
+  const confirmResetRef = useRef(confirmMutation.reset);
+  useLayoutEffect(() => {
+    onResolvedRef.current = onResolved;
+    confirmResetRef.current = confirmMutation.reset;
+  }, [onResolved, confirmMutation.reset]);
+
   const prevToolKeyRef = useRef(toolKey);
   useEffect(() => {
     if (prevToolKeyRef.current === toolKey) return;
     prevToolKeyRef.current = toolKey;
     setExpandedInput(false);
+    setSubmittedDecisionKey(null);
+    setPendingActionKey(null);
     setErrorMsg(null);
+    confirmResetRef.current();
     decisionRequestIdsRef.current.clear();
   }, [toolKey]);
 
-  const confirmMutation = useMutation({
-    mutationFn: (payload: {
-      requestId: string;
-      approved: boolean;
-      selectedOptionId?: string | null;
-    }) => {
-      if (!item.toolCallId || !item.turnId) {
-        throw new Error("缺少工具调用标识（turnId / toolCallId），请刷新后重试。");
-      }
-      return confirmTool({
-        requestId: payload.requestId,
-        sessionUri,
-        chatUri: item.chatUri ?? fallbackChatUri,
-        turnId: item.turnId,
-        toolCallId: item.toolCallId,
-        approved: payload.approved,
-        isResultConfirmation: item.isResultConfirmation,
-        selectedOptionId: payload.selectedOptionId ?? null,
-      });
-    },
-    onSuccess: (res) => {
-      setErrorMsg(null);
-      toast.show(res.deduplicated ? "已提交（去重保护）" : res.message, { variant: "success" });
-      onResolved();
-    },
-    onError: (err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorMsg(msg);
-      toast.error(msg);
-    },
-    onSettled: () => {
-      inFlightRef.current = false;
-      setPendingActionKey(null);
-    },
-  });
-
   const triggerConfirm = (actionKey: string, approved: boolean, selectedOptionId?: string | null) => {
-    if (inFlightRef.current || confirmMutation.isPending) return;
-    inFlightRef.current = true;
+    const decisionKey = `${approved ? "approve" : "deny"}:${selectedOptionId ?? ""}`;
+    if (
+      requestGuard.isLocked("confirm") ||
+      confirmMutation.isPending ||
+      submittedDecisionKey === decisionKey
+    ) {
+      return;
+    }
     setPendingActionKey(actionKey);
     setErrorMsg(null);
-    const decisionKey = `${approved ? "approve" : "deny"}:${selectedOptionId ?? ""}`;
     let reqId = decisionRequestIdsRef.current.get(decisionKey);
     if (!reqId) {
       reqId = createClientRequestId("tool");
       decisionRequestIdsRef.current.set(decisionKey, reqId);
     }
-    confirmMutation.mutate({ requestId: reqId, approved, selectedOptionId });
+    const token = requestGuard.begin<ToolConfirmSnapshot>(
+      "confirm",
+      {
+        targetSessionUri: sessionUri,
+        targetChatUri: item.chatUri ?? fallbackChatUri,
+        turnId: item.turnId || "",
+        toolCallId: item.toolCallId || "",
+        isResultConfirmation: item.isResultConfirmation,
+        decisionKey,
+      },
+      { lock: true },
+    );
+    confirmMutation.mutate({
+      token,
+      requestId: reqId,
+      decisionKey,
+      approved,
+      selectedOptionId,
+    });
   };
 
   const styles = useMemo(
@@ -1075,12 +1395,15 @@ function ToolConfirmCard({
         color: theme.colors.foreground,
         fontSize: 15,
         fontWeight: "700" as const,
+        flexShrink: 1,
       },
       toolTag: {
         paddingHorizontal: 8,
         paddingVertical: 3,
         borderRadius: 6,
         backgroundColor: theme.colors.surface2,
+        flexShrink: 1,
+        maxWidth: "45%" as const,
       },
       toolTagText: {
         color: theme.colors.foregroundMuted,
@@ -1181,6 +1504,8 @@ function ToolConfirmCard({
       },
       optionBtn: {
         minHeight: MIN_TOUCH_TARGET,
+        maxWidth: "100%" as const,
+        flexShrink: 1,
         paddingHorizontal: 14,
         paddingVertical: 8,
         borderRadius: 10,
@@ -1219,17 +1544,30 @@ function ToolConfirmCard({
   );
 
   const rawInput = item.toolInput || "";
+  const TOOL_INPUT_EXPANDED_CAP = 16_384;
   const inputLines = rawInput ? rawInput.split("\n") : [];
-  const inputIsLong = inputLines.length > 6 || rawInput.length > 320;
+  const inputIsLong = inputLines.length > 6 || hasMoreGraphemesThan(rawInput, 320);
+  const expandedSliced =
+    expandedInput && rawInput.length > TOOL_INPUT_EXPANDED_CAP
+      ? sliceGraphemes(rawInput, TOOL_INPUT_EXPANDED_CAP)
+      : rawInput;
+  const expandedTruncated = expandedInput && expandedSliced.length < rawInput.length;
+  const collapsedInputBase = inputLines.length > 5 ? inputLines.slice(0, 5).join("\n") : rawInput;
   const shownInput =
     inputIsLong && !expandedInput
-      ? inputLines.slice(0, 5).join("\n").slice(0, 300) + "…"
-      : rawInput;
+      ? inputLines.length > 5
+        ? `${sliceGraphemes(collapsedInputBase, 300)}…`
+        : truncateGraphemes(rawInput, 300)
+      : expandedTruncated
+        ? `${expandedSliced}\n…（已截断，完整参数共 ${countGraphemes(rawInput).toLocaleString()} 字符）`
+        : rawInput;
 
   const customOptions = item.toolOptions ?? [];
   const hasExplicitDenyOption = customOptions.some(isDenyOption);
   const firstApproveIdx = customOptions.findIndex((o) => !isDenyOption(o));
   const heading = item.confirmationTitle || item.invocationMessage || item.toolDisplayName || item.label;
+  const isToolDecisionSubmitted = (approved: boolean, optId?: string | null) =>
+    submittedDecisionKey === `${approved ? "approve" : "deny"}:${optId ?? ""}`;
 
   return (
     <View style={styles.card} testID={`vsc-tool-confirm-card-${item.toolCallId || item.id}`}>
@@ -1242,7 +1580,9 @@ function ToolConfirmCard({
         </View>
         {item.toolName ? (
           <View style={styles.toolTag}>
-            <Text style={styles.toolTagText}>{item.toolName}</Text>
+            <Text style={styles.toolTagText} numberOfLines={1}>
+              {item.toolName}
+            </Text>
           </View>
         ) : null}
       </View>
@@ -1288,12 +1628,26 @@ function ToolConfirmCard({
 
       {rawInput ? (
         <View style={styles.codeBox}>
-          <Text selectable style={styles.codeText}>
-            {shownInput}
-          </Text>
+          {expandedInput ? (
+            <ScrollView
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: 260 }}
+              testID={`vsc-tool-input-scroll-${item.toolCallId || item.id}`}
+            >
+              <Text selectable style={styles.codeText}>
+                {shownInput}
+              </Text>
+            </ScrollView>
+          ) : (
+            <Text selectable style={styles.codeText}>
+              {shownInput}
+            </Text>
+          )}
           {inputIsLong ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ expanded: expandedInput }}
               style={styles.expandBtn}
               onPress={() => setExpandedInput((v) => !v)}
             >
@@ -1304,7 +1658,7 @@ function ToolConfirmCard({
       ) : null}
 
       {errorMsg ? (
-        <View style={styles.errorBox}>
+        <View style={styles.errorBox} accessibilityRole="alert">
           <Text style={styles.errorText}>{errorMsg}</Text>
         </View>
       ) : null}
@@ -1316,15 +1670,17 @@ function ToolConfirmCard({
               const deny = isDenyOption(opt);
               const isPrimary = !deny && idx === firstApproveIdx;
               const optActionKey = `opt:${opt.id}`;
+              const optSubmitted = isToolDecisionSubmitted(!deny, opt.id);
+              const optDisabled = confirmMutation.isPending || optSubmitted;
               return (
                 <Pressable
                   key={opt.id}
                   accessibilityRole="button"
                   testID={`vsc-tool-opt-${item.toolCallId || item.id}-${opt.id}`}
-                  disabled={confirmMutation.isPending}
+                  disabled={optDisabled}
                   style={[
                     deny ? styles.denyBtn : isPrimary ? styles.approveBtn : styles.optionBtn,
-                    confirmMutation.isPending ? styles.btnDisabled : null,
+                    optDisabled ? styles.btnDisabled : null,
                   ]}
                   onPress={() => triggerConfirm(optActionKey, !deny, opt.id)}
                 >
@@ -1338,7 +1694,11 @@ function ToolConfirmCard({
                             : styles.optionBtnText
                       }
                     >
-                      {pendingActionKey === optActionKey ? "提交中…" : opt.label}
+                      {pendingActionKey === optActionKey
+                        ? "提交中…"
+                        : optSubmitted
+                          ? "已提交"
+                          : opt.label}
                     </Text>
                     {opt.description ? (
                       <Text
@@ -1359,12 +1719,21 @@ function ToolConfirmCard({
               <Pressable
                 accessibilityRole="button"
                 testID={`vsc-tool-deny-${item.toolCallId || item.id}`}
-                disabled={confirmMutation.isPending}
-                style={[styles.denyBtn, confirmMutation.isPending ? styles.btnDisabled : null]}
+                disabled={confirmMutation.isPending || isToolDecisionSubmitted(false)}
+                style={[
+                  styles.denyBtn,
+                  confirmMutation.isPending || isToolDecisionSubmitted(false) ? styles.btnDisabled : null,
+                ]}
                 onPress={() => triggerConfirm("deny", false)}
               >
                 <Icon name="X" size={15} color={theme.colors.statusDanger} />
-                <Text style={styles.denyText}>{pendingActionKey === "deny" ? "提交中…" : "拒绝"}</Text>
+                <Text style={styles.denyText}>
+                  {pendingActionKey === "deny"
+                    ? "提交中…"
+                    : isToolDecisionSubmitted(false)
+                      ? "已提交"
+                      : "拒绝"}
+                </Text>
               </Pressable>
             ) : null}
           </>
@@ -1373,37 +1742,51 @@ function ToolConfirmCard({
             <Pressable
               accessibilityRole="button"
               testID={`vsc-tool-approve-${item.toolCallId || item.id}`}
-              disabled={confirmMutation.isPending}
-              style={[styles.approveBtn, confirmMutation.isPending ? styles.btnDisabled : null]}
+              disabled={confirmMutation.isPending || isToolDecisionSubmitted(true)}
+              style={[
+                styles.approveBtn,
+                confirmMutation.isPending || isToolDecisionSubmitted(true) ? styles.btnDisabled : null,
+              ]}
               onPress={() => triggerConfirm("approve", true)}
             >
               <Icon name="Check" size={16} color={theme.colors.accentForeground} />
               <Text style={styles.approveText}>
                 {pendingActionKey === "approve"
                   ? "提交中…"
-                  : item.isResultConfirmation
-                    ? "允许结果"
-                    : "允许执行"}
+                  : isToolDecisionSubmitted(true)
+                    ? "已提交"
+                    : item.isResultConfirmation
+                      ? "允许结果"
+                      : "允许执行"}
               </Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
               testID={`vsc-tool-deny-${item.toolCallId || item.id}`}
-              disabled={confirmMutation.isPending}
-              style={[styles.denyBtn, confirmMutation.isPending ? styles.btnDisabled : null]}
+              disabled={confirmMutation.isPending || isToolDecisionSubmitted(false)}
+              style={[
+                styles.denyBtn,
+                confirmMutation.isPending || isToolDecisionSubmitted(false) ? styles.btnDisabled : null,
+              ]}
               onPress={() => triggerConfirm("deny", false)}
             >
               <Icon name="X" size={15} color={theme.colors.statusDanger} />
-              <Text style={styles.denyText}>{pendingActionKey === "deny" ? "提交中…" : "拒绝"}</Text>
+              <Text style={styles.denyText}>
+                {pendingActionKey === "deny"
+                  ? "提交中…"
+                  : isToolDecisionSubmitted(false)
+                    ? "已提交"
+                    : "拒绝"}
+              </Text>
             </Pressable>
           </>
         )}
       </View>
     </View>
   );
-}
+});
 
-export function InputRequestPanel({
+export const InputRequestPanel = memo(function InputRequestPanel({
   theme,
   compact,
   sessionUri,
@@ -1411,8 +1794,14 @@ export function InputRequestPanel({
   items,
   fallback,
   savedInputDrafts,
+  isAnswerInputFocused,
+  confirmingCancelItemId,
+  onConfirmingCancelChange,
+  onDismissFloatingOverlays,
   onInputDraftChange,
   onInputSelectionActiveChange,
+  onInputFocus,
+  onInputBlur,
   onResolved,
 }: InputRequestPanelProps) {
   const styles = useMemo(
@@ -1434,6 +1823,8 @@ export function InputRequestPanel({
         gap: 8,
       },
       pcOnlyTitle: {
+        flex: 1,
+        minWidth: 0,
         color: theme.colors.foreground,
         fontSize: 14,
         fontWeight: "700" as const,
@@ -1457,7 +1848,7 @@ export function InputRequestPanel({
           <Text style={styles.pcOnlyTitle}>当前处于只读降级模式，暂无法在手机提交回答/确认</Text>
         </View>
         {items.map((item, idx) => (
-          <Text key={`${item.id}-${idx}`} style={styles.pcOnlyText}>
+          <Text key={`${sessionUri}:${item.id}-${idx}`} style={styles.pcOnlyText}>
             • {item.label}
           </Text>
         ))}
@@ -1469,17 +1860,26 @@ export function InputRequestPanel({
     <View style={styles.wrap} testID="vsc-detail-input-needed">
       {items.map((item) => {
         if (item.kind === "chatInput" && item.requestId) {
+          const itemCancelKey = item.requestId || item.id;
           return (
             <ChatInputCard
-              key={item.id}
+              key={`${sessionUri}:${item.id}:${item.requestId}`}
               theme={theme}
               compact={compact}
               sessionUri={sessionUri}
               fallbackChatUri={chatUri}
               item={item}
               savedDraftForRequest={savedInputDrafts?.[item.requestId]}
+              isAnswerInputFocused={isAnswerInputFocused}
+              confirmingCancelControlled={
+                onConfirmingCancelChange ? confirmingCancelItemId === itemCancelKey : undefined
+              }
+              onConfirmingCancelChange={onConfirmingCancelChange}
+              onDismissFloatingOverlays={onDismissFloatingOverlays}
               onDraftChange={onInputDraftChange}
               onInputSelectionActiveChange={onInputSelectionActiveChange}
+              onInputFocus={onInputFocus}
+              onInputBlur={onInputBlur}
               onResolved={onResolved}
             />
           );
@@ -1487,7 +1887,7 @@ export function InputRequestPanel({
         if (item.kind === "toolConfirmation" && item.toolCallId && item.turnId) {
           return (
             <ToolConfirmCard
-              key={item.id}
+              key={`${sessionUri}:${item.id}:${item.toolCallId}`}
               theme={theme}
               compact={compact}
               sessionUri={sessionUri}
@@ -1498,7 +1898,7 @@ export function InputRequestPanel({
           );
         }
         return (
-          <View key={item.id} style={styles.pcOnlyCard}>
+          <View key={`${sessionUri}:${item.id}`} style={styles.pcOnlyCard}>
             <View style={styles.pcOnlyHeader}>
               <Icon name="AlertTriangle" size={18} color={theme.colors.statusWarning} />
               <Text style={styles.pcOnlyTitle}>需要电脑端 VS Code 处理</Text>
@@ -1509,4 +1909,4 @@ export function InputRequestPanel({
       })}
     </View>
   );
-}
+});
