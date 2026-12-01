@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Fixed
+- **macOS symlinked-path entry detection (`tools/dev-toolchain.mjs`):** Canonicalize `process.argv[1]` and `import.meta.url` with `fs.realpathSync.native` when checking direct CLI invocation so `tools/dev-toolchain.mjs` runs reliably under symlinked directories such as macOS `/var/folders` -> `/private/var/folders`.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
@@ -35,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/50e5bb5...v0.2.0
 [0.1.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/commit/50e5bb5f015a98840aee69662bde01af1f2bd7a2

@@ -835,10 +835,18 @@ function main() {
   process.exit(1);
 }
 
-const isDirectEntry =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+export function isDirectEntryInvocation(argv1, moduleUrl = import.meta.url) {
+  if (!argv1) return false;
+  const canonical = (p) => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  return canonical(argv1) === canonical(fileURLToPath(moduleUrl));
+}
 
-if (isDirectEntry) {
+if (isDirectEntryInvocation(process.argv[1], import.meta.url)) {
   main();
 }

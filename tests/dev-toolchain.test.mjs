@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { buildTestPluginArgs, resolveDevPaths } from "../tools/dev-toolchain.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildTestPluginArgs, isDirectEntryInvocation, resolveDevPaths } from "../tools/dev-toolchain.mjs";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, "..");
@@ -573,5 +573,32 @@ test("workspace tsdk tsserver shim resolves local-cache types, hover, definition
   } finally {
     srv.close();
     fs.rmSync(extDir, { recursive: true, force: true });
+  }
+});
+
+test("isDirectEntryInvocation matches canonicalized and symlinked entry paths", () => {
+  const realEntry = path.join(REPO_ROOT, "tools", "dev-toolchain.mjs");
+  const entryUrl = pathToFileURL(realEntry).href;
+  assert.equal(isDirectEntryInvocation("", entryUrl), false);
+  assert.equal(isDirectEntryInvocation(undefined, entryUrl), false);
+  assert.equal(isDirectEntryInvocation(realEntry, entryUrl), true);
+  assert.equal(isDirectEntryInvocation(path.join(REPO_ROOT, "tools", ".", "dev-toolchain.mjs"), entryUrl), true);
+  assert.equal(isDirectEntryInvocation(path.join(REPO_ROOT, "package.json"), entryUrl), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-vsc-entry-link-"));
+  try {
+    const linkDir = path.join(tmpDir, "link-tools");
+    try {
+      fs.symlinkSync(path.join(REPO_ROOT, "tools"), linkDir, process.platform === "win32" ? "junction" : "dir");
+    } catch (err) {
+      if (err && (err.code === "EPERM" || err.code === "EACCES")) {
+        return;
+      }
+      throw err;
+    }
+    const viaLink = path.join(linkDir, "dev-toolchain.mjs");
+    assert.equal(isDirectEntryInvocation(viaLink, entryUrl), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
