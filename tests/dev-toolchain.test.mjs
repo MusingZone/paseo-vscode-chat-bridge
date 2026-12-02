@@ -605,7 +605,8 @@ test("isDirectEntryInvocation matches canonicalized and symlinked entry paths", 
 
 test("tools/vscode-bg-host.ps1 Finding #4 regression: lazy Code.exe resolution, narrow access-denied fallback, and structured status/stop JSON", { skip: process.platform !== "win32" }, () => {
   const scriptPath = path.join(REPO_ROOT, "tools", "vscode-bg-host.ps1");
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-vsc-bghost-test-"));
+  // Long-path form: CI runners report TEMP as an 8.3 short path (RUNNER~1) that PowerShell expands.
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "paseo-vsc-bghost-test-")));
   const udd = path.join(tmpDir, "udd");
   const stateDir = path.join(tmpDir, "state");
   const fakeCode = path.join(tmpDir, "Code.exe");
