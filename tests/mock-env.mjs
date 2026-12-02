@@ -67,6 +67,17 @@ const STUBS = new Map([
       };
       export const Text = make("Text");
       export const Pressable = make("Pressable");
+      export const Image = make("Image");
+      export const Linking = {
+        async openURL(url) {
+          const h = globalThis.__VSC_TEST_HARNESS__ || {};
+          if (typeof h.onRnLinkingOpenUrl === "function") await h.onRnLinkingOpenUrl(url);
+          else if (typeof h.onOpenUrl === "function") await h.onOpenUrl(url);
+        },
+        async canOpenURL() {
+          return true;
+        },
+      };
       export const ScrollView = React.forwardRef((props, ref) => {
         useImperativeHandle(ref, () => {
           const h = globalThis.__VSC_TEST_HARNESS__ || {};
@@ -502,12 +513,96 @@ const STUBS = new Map([
         const ws = h.workspaces ? h.workspaces[workspaceId] : null;
         return ws ? selector(ws) : null;
       }
+      export function useWorkspaces(query = {}) {
+        const h = getHarness();
+        const snapshots = Array.isArray(h.workspaceSnapshots) ? h.workspaceSnapshots : [];
+        const hostsFilter = Array.isArray(query?.hosts) ? query.hosts : null;
+        const filtered = snapshots.filter((ws) => {
+          if (!ws) return false;
+          if (hostsFilter && !hostsFilter.includes(ws.hostId)) return false;
+          if (typeof query?.where === "function" && !query.where(ws)) return false;
+          return true;
+        });
+        return filtered.map((ws) => ws.ref || {
+          kind: "workspace",
+          key: String(ws.hostId || "") + ":" + String(ws.id || ""),
+          hostId: String(ws.hostId || ""),
+          id: String(ws.id || ""),
+        });
+      }
+      export function usePaseo() {
+        const h = getHarness();
+        return h.paseo || null;
+      }
+      export async function openExternalUrl(url) {
+        const h = getHarness();
+        if (typeof h.onOpenExternalUrl === "function") await h.onOpenExternalUrl(url);
+        else if (typeof h.onOpenUrl === "function") await h.onOpenUrl(url);
+      }
+      function lookupNested(obj, key) {
+        let cur = obj;
+        for (const part of String(key).split(".")) {
+          if (!cur || typeof cur !== "object") return undefined;
+          cur = cur[part];
+        }
+        return typeof cur === "string" ? cur : undefined;
+      }
+      function interpolate(template, options) {
+        if (!options || typeof options !== "object") return template;
+        return String(template).replace(/\\{\\{\\s*([^},\\s]+)\\s*\\}\\}/g, (_, name) =>
+          options[name] !== undefined && options[name] !== null ? String(options[name]) : ""
+        );
+      }
+      function resolveLocaleKey(resources, locale) {
+        if (resources[locale]) return locale;
+        const base = String(locale || "en").split("-")[0];
+        if (resources[base]) return base;
+        return "en";
+      }
+      export function defineTranslations(definition) {
+        const resources = definition?.resources || { en: {} };
+        return {
+          resources,
+          message(key, options) {
+            return Object.freeze({ __pluginMessage: true, resources, key, options });
+          },
+        };
+      }
+      export function resolveStubPluginText(text, localeOverride) {
+        if (typeof text === "string") return text;
+        if (text && typeof text === "object" && text.__pluginMessage) {
+          const h = getHarness();
+          const locale = localeOverride || h.locale || "zh";
+          const lang = resolveLocaleKey(text.resources, locale);
+          const raw =
+            lookupNested(text.resources[lang], text.key) ??
+            lookupNested(text.resources.en, text.key) ??
+            text.key;
+          return interpolate(raw, text.options);
+        }
+        return String(text ?? "");
+      }
+      export function useTranslation(messages) {
+        const h = getHarness();
+        const locale = h.locale || "zh";
+        const lang = resolveLocaleKey(messages.resources, locale);
+        return {
+          locale,
+          t(key, options) {
+            const raw =
+              lookupNested(messages.resources[lang], key) ??
+              lookupNested(messages.resources.en, key) ??
+              key;
+            return interpolate(raw, options);
+          },
+        };
+      }
     `,
   ],
   [
     STUB_UI_URL,
     `
-      import React from "react";
+      import React, { useImperativeHandle, useRef, useState } from "react";
       const make = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
       export const Icon = (props) => React.createElement("Icon", props);
       export const Markdown = ({ children }) => React.createElement("HostMarkdown", { markdown: children }, children);
@@ -515,6 +610,35 @@ const STUBS = new Map([
       export const TextInput = make("TextInput");
       export const Loading = () => React.createElement("Loading");
       export const SidebarRow = (props) => React.createElement("SidebarRow", props);
+      export const ExternalLink = ({ href, children, onError, ...rest }) =>
+        React.createElement("ExternalLink", { href, onError, ...rest }, children);
+      export const SettingsSection = ({ title, info, trailing, children, testID }) =>
+        React.createElement("SettingsSection", { title, info, trailing, testID }, children);
+      export const SettingsCard = ({ children, testID }) =>
+        React.createElement("SettingsCard", { testID }, children);
+      export const SettingsRow = ({ label, hint, error, children, testID }) =>
+        React.createElement("SettingsRow", { label, hint, error, testID }, children);
+      export const SettingsSwitch = (props) => React.createElement("SettingsSwitch", props);
+      export const SettingsSelect = (props) => React.createElement("SettingsSelect", props);
+      export const SettingsInput = React.forwardRef((props, ref) => {
+        const textRef = useRef(props.initialValue ?? "");
+        const [, forceRender] = useState(0);
+        useImperativeHandle(ref, () => ({
+          focus() {},
+          blur() {},
+          getText() { return textRef.current; },
+          replaceText(next) { textRef.current = String(next ?? ""); forceRender((n) => n + 1); },
+        }), []);
+        return React.createElement("SettingsInput", {
+          ...props,
+          currentText: textRef.current,
+          onChangeText(next) {
+            textRef.current = String(next ?? "");
+            props.onChangeText?.(next);
+          },
+        });
+      });
+      export const SettingsAction = (props) => React.createElement("SettingsAction", props);
       export const Modal = Object.assign(
         ({ open, title, children, onOpenChange }) => open ? React.createElement("Modal", { title, onOpenChange }, children) : null,
         { Content: ({ children, ...rest }) => React.createElement("ModalContent", rest, children) }

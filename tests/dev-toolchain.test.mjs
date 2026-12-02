@@ -602,3 +602,294 @@ test("isDirectEntryInvocation matches canonicalized and symlinked entry paths", 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("tools/vscode-bg-host.ps1 Finding #4 regression: lazy Code.exe resolution, narrow access-denied fallback, and structured status/stop JSON", { skip: process.platform !== "win32" }, () => {
+  const scriptPath = path.join(REPO_ROOT, "tools", "vscode-bg-host.ps1");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-vsc-bghost-test-"));
+  const udd = path.join(tmpDir, "udd");
+  const stateDir = path.join(tmpDir, "state");
+  const fakeCode = path.join(tmpDir, "Code.exe");
+  fs.mkdirSync(udd, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(fakeCode, "stub", "utf8");
+
+  try {
+    // 1. status and stop succeed with valid structured JSON WITHOUT resolving Code.exe
+    for (const action of ["status", "stop"]) {
+      const res = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          scriptPath,
+          "-Action",
+          action,
+          "-UserDataDir",
+          udd,
+          "-StateDir",
+          stateDir,
+          "-Json",
+        ],
+        { encoding: "utf8", windowsHide: true },
+      );
+      assert.equal(res.status, 0, `${action} failed: ${res.stdout}\n${res.stderr}`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.action, action);
+      assert.equal(parsed.codeRunning, false);
+      assert.equal(typeof parsed.currentDesktop, "string");
+      assert.ok(parsed.currentDesktop.length > 0, `${action} should report currentDesktop`);
+      if (action === "stop") {
+        assert.equal(parsed.result, "not_running");
+      }
+    }
+
+    // 1b. Read-only default-profile status -Json never resolves Code.exe and always emits valid structured JSON
+    //     even if Program Files / AppData / CIM are ACL-restricted in a sandbox.
+    const defaultStatus = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        "-Action",
+        "status",
+        "-StateDir",
+        stateDir,
+        "-Json",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
+    const parsedDefaultStatus = JSON.parse(defaultStatus.stdout);
+    assert.equal(parsedDefaultStatus.action, "status");
+    assert.equal(typeof parsedDefaultStatus.ok, "boolean");
+    assert.equal(typeof parsedDefaultStatus.currentDesktop, "string");
+    assert.notEqual(parsedDefaultStatus.errorCode, "CODE_EXE_ACCESS_DENIED");
+    assert.notEqual(parsedDefaultStatus.errorCode, "CODE_EXE_NOT_FOUND");
+
+    // 1c. stop with an existing bg-host.json MUST fail closed and preserve bg-host.json whenever
+    //     endpointAccessDenied, elevationMismatch, or restricted process visibility (cimFallbackUsed) occurs.
+    const preservedStateDir = path.join(tmpDir, "state-preserved");
+    fs.mkdirSync(preservedStateDir, { recursive: true });
+    const preservedStateFile = path.join(preservedStateDir, "bg-host.json");
+    const sentinelStateText =
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          mainPid: 999999,
+          pidCreateTime: "2026-12-01T00:00:00.0000000Z",
+          anchorHwnd: 123456,
+          anchorWorkspaceDir: path.join(preservedStateDir, "bg-anchor-workspace"),
+          userDataDir: udd,
+          startedAt: "2026-12-01T00:00:00.0000000Z",
+        },
+        null,
+        2,
+      ) + "\n";
+    fs.writeFileSync(preservedStateFile, sentinelStateText, "utf8");
+
+    if (parsedDefaultStatus.endpointAccessDenied || parsedDefaultStatus.elevationMismatch || !parsedDefaultStatus.ok) {
+      const defaultStop = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          scriptPath,
+          "-Action",
+          "stop",
+          "-StateDir",
+          preservedStateDir,
+          "-Json",
+        ],
+        { encoding: "utf8", windowsHide: true },
+      );
+      assert.notEqual(defaultStop.status, 0, `stop must exit non-zero when access/elevation is blocked: ${defaultStop.stdout}`);
+      const parsedDefaultStop = JSON.parse(defaultStop.stdout);
+      assert.equal(parsedDefaultStop.ok, false);
+      assert.ok(parsedDefaultStop.errorCode && parsedDefaultStop.errorCode !== "CODE_EXE_ACCESS_DENIED");
+      assert.equal(fs.existsSync(preservedStateFile), true, "stop MUST preserve bg-host.json on access/elevation block");
+      assert.equal(fs.readFileSync(preservedStateFile, "utf8"), sentinelStateText);
+    }
+
+    // Isolated UDD stop with existing bg-host.json: when CIM is denied (sandbox), stop MUST fail closed
+    // with PROCESS_VISIBILITY_RESTRICTED and preserve bg-host.json.
+    const customStop = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        "-Action",
+        "stop",
+        "-UserDataDir",
+        udd,
+        "-StateDir",
+        preservedStateDir,
+        "-Json",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
+    const parsedCustomStop = JSON.parse(customStop.stdout);
+    if (parsedCustomStop.cimFallbackUsed) {
+      assert.notEqual(customStop.status, 0);
+      assert.equal(parsedCustomStop.ok, false);
+      assert.equal(parsedCustomStop.errorCode, "PROCESS_VISIBILITY_RESTRICTED");
+      assert.equal(fs.existsSync(preservedStateFile), true, "stop MUST preserve bg-host.json when cimFallbackUsed=true");
+      assert.equal(fs.readFileSync(preservedStateFile, "utf8"), sentinelStateText);
+    } else {
+      assert.equal(customStop.status, 0);
+      assert.equal(parsedCustomStop.ok, true);
+      assert.equal(parsedCustomStop.result, "not_running");
+    }
+
+    // 2. ensure with an explicit missing -CodeExe returns valid structured failure JSON (not empty stdout)
+    const missingExe = path.join(tmpDir, "NonExistentCode.exe");
+    const ensureMissing = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        "-Action",
+        "ensure",
+        "-CodeExe",
+        missingExe,
+        "-UserDataDir",
+        udd,
+        "-StateDir",
+        stateDir,
+        "-Json",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
+    assert.notEqual(ensureMissing.status, 0);
+    const parsedMissing = JSON.parse(ensureMissing.stdout);
+    assert.equal(parsedMissing.ok, false);
+    assert.equal(parsedMissing.errorCode, "CODE_EXE_NOT_FOUND");
+    assert.match(parsedMissing.error, /not found/i);
+
+    // 3. Dot-sourced unit tests: denied first candidate skips to valid second candidate,
+    //    all-denied surfaces CODE_EXE_ACCESS_DENIED, and unrelated exceptions propagate narrowly.
+    const psTestFile = path.join(tmpDir, "run-resolve-tests.ps1");
+    fs.writeFileSync(
+      psTestFile,
+      [
+        "Set-StrictMode -Version Latest",
+        "$ErrorActionPreference = 'Stop'",
+        `$scriptPath = '${scriptPath.replace(/'/g, "''")}'`,
+        `$fakeCode = '${fakeCode.replace(/'/g, "''")}'`,
+        "",
+        "# AST syntax verification",
+        "$tokens = $null; $errs = $null",
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errs)",
+        "if ($errs.Count -gt 0) { throw ('AST errors: ' + ($errs | Out-String)) }",
+        "",
+        ". $scriptPath",
+        "",
+        "# 3a. Denied first candidate (UnauthorizedAccessException) falls through to valid second candidate",
+        "$probed = New-Object System.Collections.Generic.List[string]",
+        "$probe1 = {",
+        "  param([string]$p)",
+        "  $probed.Add($p)",
+        "  if ($p -eq 'C:\\Restricted\\Code.exe') { throw (New-Object System.UnauthorizedAccessException('Access is denied')) }",
+        "  return (Test-Path -LiteralPath $p -PathType Leaf)",
+        "}",
+        "$resolved = Resolve-CodeExecutable -CandidatePaths @('C:\\Restricted\\Code.exe', $fakeCode) -PathProbe $probe1",
+        "if ($resolved -ne $fakeCode) { throw \"Expected $fakeCode, got $resolved\" }",
+        "if ($probed.Count -ne 2) { throw \"Expected 2 probes, got $($probed.Count)\" }",
+        "",
+        "# 3b. All candidates denied surfaces clear CODE_EXE_ACCESS_DENIED",
+        "$probeAllDenied = { param([string]$p) throw (New-Object System.UnauthorizedAccessException('Access is denied')) }",
+        "$gotDenied = $false",
+        "try {",
+        "  [void](Resolve-CodeExecutable -CandidatePaths @('C:\\RestrictedA\\Code.exe', 'C:\\RestrictedB\\Code.exe') -PathProbe $probeAllDenied)",
+        "} catch {",
+        "  if ($_.Exception.Data['BgHostErrorCode'] -eq 'CODE_EXE_ACCESS_DENIED' -and $_.Exception.Message -match 'RestrictedA' -and $_.Exception.Message -match 'RestrictedB') { $gotDenied = $true }",
+        "}",
+        "if (-not $gotDenied) { throw 'Expected CODE_EXE_ACCESS_DENIED naming denied candidates' }",
+        "",
+        "# 3c. Narrow error handling: unrelated exceptions (e.g. ArgumentException) are NOT swallowed",
+        "$probeBug = { param([string]$p) throw (New-Object System.ArgumentException('synthetic bug')) }",
+        "$propagated = $false",
+        "try {",
+        "  [void](Resolve-CodeExecutable -CandidatePaths @('C:\\Any\\Code.exe', $fakeCode) -PathProbe $probeBug)",
+        "} catch {",
+        "  if ($_.Exception -is [System.ArgumentException]) { $propagated = $true }",
+        "}",
+        "if (-not $propagated) { throw 'Expected non-access ArgumentException to propagate rather than be swallowed' }",
+        "",
+        "# 3d. Real filesystem denied candidate (Program Files in sandbox) + valid second candidate",
+        "$pfCand = Join-Path $env:ProgramFiles 'Microsoft VS Code\\Code.exe'",
+        "$pfProbe = Test-PathAccessSafe -LiteralPath $pfCand -PathType Leaf",
+        "if ($pfProbe.accessDenied) {",
+        "  $realFallback = Resolve-CodeExecutable -CandidatePaths @($pfCand, $fakeCode)",
+        "  if ($realFallback -ne $fakeCode) { throw \"Expected real fallback $fakeCode, got $realFallback\" }",
+        "}",
+        "",
+        "# 3e. Get-StopBlockDecision fail-closed matrix (preserves bg-host.json under access-denied, CIM-fallback, elevation, and cross-desktop conditions)",
+        "$fakeState = [pscustomobject]@{ mainPid = 32052; anchorHwnd = 4444 }",
+        "$statePresent = [ordered]@{ state = $fakeState; accessDenied = $false; error = '' }",
+        "$stateMissing = [ordered]@{ state = $null; accessDenied = $false; error = '' }",
+        "$stateDenied  = [ordered]@{ state = $null; accessDenied = $true; error = 'denied state' }",
+        "$baseStatus = {",
+        "  return [ordered]@{",
+        "    ok = $true; codeRunning = $false; mainPid = 0; currentDesktop = 'Default';",
+        "    elevationMismatch = $false; elevationError = ''; cimFallbackUsed = $false;",
+        "    endpointAccessDenied = $false; stateAccessDenied = $false; anchorAlive = $false;",
+        "    totalWindowCount = 0",
+        "  }",
+        "}",
+        "$s1 = & $baseStatus; $s1.ok = $false; $s1.endpointAccessDenied = $true; $s1.result = 'endpoint_access_denied'; $s1.errorCode = 'ENDPOINT_ACCESS_DENIED'; $s1.error = 'denied ep'",
+        "$b1 = Get-StopBlockDecision -Status $s1 -StateInfo $statePresent",
+        "if (-not $b1 -or $b1.errorCode -ne 'ENDPOINT_ACCESS_DENIED') { throw 'Expected ENDPOINT_ACCESS_DENIED when endpointAccessDenied=true with state' }",
+        "$b1b = Get-StopBlockDecision -Status $s1 -StateInfo $stateMissing",
+        "if (-not $b1b -or $b1b.errorCode -ne 'ENDPOINT_ACCESS_DENIED') { throw 'Expected ENDPOINT_ACCESS_DENIED even without state' }",
+        "$s2 = & $baseStatus; $s2.ok = $false; $s2.stateAccessDenied = $true",
+        "$b2 = Get-StopBlockDecision -Status $s2 -StateInfo $stateDenied",
+        "if (-not $b2 -or $b2.errorCode -ne 'STATE_ACCESS_DENIED') { throw 'Expected STATE_ACCESS_DENIED' }",
+        "$s3 = & $baseStatus; $s3.elevationMismatch = $true; $s3.elevationError = 'elev mismatch'",
+        "$b3 = Get-StopBlockDecision -Status $s3 -StateInfo $statePresent",
+        "if (-not $b3 -or $b3.errorCode -ne 'ELEVATION_MISMATCH') { throw 'Expected ELEVATION_MISMATCH' }",
+        "$s4 = & $baseStatus; $s4.cimFallbackUsed = $true",
+        "$b4 = Get-StopBlockDecision -Status $s4 -StateInfo $statePresent",
+        "if (-not $b4 -or $b4.errorCode -ne 'PROCESS_VISIBILITY_RESTRICTED') { throw 'Expected PROCESS_VISIBILITY_RESTRICTED when cimFallbackUsed=true with state' }",
+        "$b4NoState = Get-StopBlockDecision -Status $s4 -StateInfo $stateMissing",
+        "if ($null -ne $b4NoState) { throw 'Expected stop with no state file to allow not_running even when cimFallbackUsed=true' }",
+        "$s5 = & $baseStatus; $s5.codeRunning = $true; $s5.mainPid = 32052; $s5.currentDesktop = 'exebox-12345'; $s5.totalWindowCount = 0",
+        "$b5 = Get-StopBlockDecision -Status $s5 -StateInfo $statePresent",
+        "if (-not $b5 -or $b5.errorCode -ne 'DESKTOP_ISOLATION_MISMATCH') { throw 'Expected DESKTOP_ISOLATION_MISMATCH on non-Default desktop with 0 observable windows' }",
+        "$s6 = & $baseStatus; $s6.currentDesktop = 'exebox-12345'",
+        "$b6 = Get-StopBlockDecision -Status $s6 -StateInfo $statePresent -StatePidAliveUnobservable $true",
+        "if (-not $b6 -or $b6.errorCode -ne 'DESKTOP_ISOLATION_MISMATCH') { throw 'Expected DESKTOP_ISOLATION_MISMATCH when recorded PID is alive but unobservable' }",
+        "$s7 = & $baseStatus; $s7.codeRunning = $true; $s7.anchorAlive = $true; $s7.currentDesktop = 'exebox-12345'; $s7.totalWindowCount = 1",
+        "$b7 = Get-StopBlockDecision -Status $s7 -StateInfo $statePresent",
+        "if ($null -ne $b7) { throw 'Expected verified same-desktop anchorAlive=true to be stoppable' }",
+        "$s8 = & $baseStatus; $s8.currentDesktop = 'Default'; $s8.codeRunning = $false",
+        "$b8 = Get-StopBlockDecision -Status $s8 -StateInfo $statePresent",
+        "if ($null -ne $b8) { throw 'Expected genuinely stale state on Default with codeRunning=false to be cleanable' }",
+        "Write-Output 'BG_HOST_FINDING4_OK'",
+      ].join("\r\n"),
+      "utf8",
+    );
+
+    const psRes = spawnSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psTestFile],
+      { encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(psRes.status, 0, `PS resolve tests failed:\n${psRes.stdout}\n${psRes.stderr}`);
+    assert.match(psRes.stdout, /BG_HOST_FINDING4_OK/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

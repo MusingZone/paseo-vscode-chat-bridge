@@ -963,6 +963,14 @@ function clonePendingOrigin(
   };
 }
 
+export function isDraftThinkingExplicit(
+  entry: { thinking?: string | null; thinkingExplicit?: boolean } | null | undefined,
+): boolean {
+  if (!entry) return false;
+  if (typeof entry.thinkingExplicit === "boolean") return entry.thinkingExplicit;
+  return typeof entry.thinking === "string" && entry.thinking.trim().length > 0;
+}
+
 function preservedEditEqual(a: PreservedQueueEdit, b: PreservedQueueEdit): boolean {
   return (
     a.id === b.id &&
@@ -970,6 +978,7 @@ function preservedEditEqual(a: PreservedQueueEdit, b: PreservedQueueEdit): boole
     a.text === b.text &&
     (a.model ?? null) === (b.model ?? null) &&
     (a.thinking ?? null) === (b.thinking ?? null) &&
+    isDraftThinkingExplicit(a) === isDraftThinkingExplicit(b) &&
     (a.originalTextHash ?? null) === (b.originalTextHash ?? null)
   );
 }
@@ -991,6 +1000,7 @@ type ChatSnapshotPayloadLike = {
   prompt: string;
   model: string | null;
   thinking: string | null;
+  thinkingExplicit?: boolean;
   mode?: "send" | "steer" | "queue";
   sourcePending?: PendingMessageOrigin | null;
   inputDrafts?: Record<string, Record<string, QuestionDraftState>>;
@@ -1002,6 +1012,7 @@ function chatSnapshotPayloadEqual(a: ChatSnapshotPayloadLike, b: ChatSnapshotPay
     (a.prompt ?? "") === (b.prompt ?? "") &&
     (a.model ?? null) === (b.model ?? null) &&
     (a.thinking ?? null) === (b.thinking ?? null) &&
+    isDraftThinkingExplicit(a) === isDraftThinkingExplicit(b) &&
     (a.mode ?? undefined) === (b.mode ?? undefined) &&
     pendingOriginEqual(a.sourcePending, b.sourcePending) &&
     preservedEditsListEqual(a.preservedEdits, b.preservedEdits) &&
@@ -1082,6 +1093,7 @@ export function createChatDraftSnapshot(
     prompt: source.prompt,
     model: source.model ?? null,
     thinking: source.thinking ?? null,
+    ...(isDraftThinkingExplicit(source) ? { thinkingExplicit: true } : {}),
     ...(source.mode ? { mode: source.mode } : {}),
     ...(clonedOrigin ? { sourcePending: clonedOrigin } : {}),
     ...(clonedInputs ? { inputDrafts: clonedInputs } : {}),
@@ -1130,6 +1142,7 @@ export function mergeConflictingChatDraftsLosslessly(
     prompt: string;
     model: string | null;
     thinking: string | null;
+    thinkingExplicit?: boolean;
     mode?: "send" | "steer" | "queue";
     sourcePending?: PendingMessageOrigin | null;
     inputDrafts: Record<string, Record<string, QuestionDraftState>>;
@@ -1142,6 +1155,7 @@ export function mergeConflictingChatDraftsLosslessly(
   prompt: string;
   model: string | null;
   thinking: string | null;
+  thinkingExplicit?: boolean;
   mode?: "send" | "steer" | "queue";
   sourcePending?: PendingMessageOrigin | null;
   inputDrafts: Record<string, Record<string, QuestionDraftState>>;
@@ -1196,6 +1210,7 @@ export function mergeConflictingChatDraftsLosslessly(
     prompt: local.prompt,
     model: local.model,
     thinking: local.thinking,
+    ...(isDraftThinkingExplicit(local) ? { thinkingExplicit: true } : {}),
     ...(local.mode ? { mode: local.mode } : {}),
     ...(localOrigin ? { sourcePending: localOrigin } : {}),
     inputDrafts: cloneInputDrafts(local.inputDrafts) ?? {},

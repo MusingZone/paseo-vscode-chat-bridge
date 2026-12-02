@@ -10,6 +10,29 @@ import { useLatestRequestGuard } from "./request-guard";
 export const IOS_COMPACT_KEYBOARD_FALLBACK_OFFSET = 112;
 
 /**
+ * Determines whether mobile soft-keyboard layout adaptations (collapsing headers,
+ * swapping action rows above the keyboard, shrinking bottom safe-area padding)
+ * should activate.
+ *
+ * On native iOS/Android, focusing an input opens a virtual keyboard so focus acts
+ * as an early signal alongside `Keyboard` show/hide events. On web/desktop
+ * (`Platform.OS === "web"`), focusing a `<textarea>` or `<input>` does NOT raise
+ * a soft keyboard; treating focus as soft-keyboard state shifts inputs downward
+ * mid-click and unmounts submit/queue buttons on blur before `onPress` fires.
+ */
+export function resolveSoftKeyboardActive(opts: {
+  keyboardVisible: boolean;
+  inputFocused: boolean;
+  platform?: string;
+}): boolean {
+  const os = opts.platform ?? Platform.OS;
+  if (os === "web") {
+    return opts.keyboardVisible;
+  }
+  return opts.keyboardVisible || opts.inputFocused;
+}
+
+/**
  * Resolves bottom footer padding dynamically using host-supplied safe-area insets when
  * available, collapsing to compact 8px while the soft keyboard is visible, and falling
  * back cleanly on older Paseo hosts that do not pass `layout.safeAreaInsets`.

@@ -1153,16 +1153,22 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
     const isWeb = Platform.OS === "web";
 
     const effectiveStyle = useMemo(() => {
-      if (!multiline) return style;
+      if (!multiline) {
+        return isWeb ? [{ userSelect: "text" as const }, style] : style;
+      }
       // Never apply `overflow: "hidden"` onto `<TextInput>` itself:
-      // - On web, `<textarea>` must retain native wheel/drag scrolling once capped at `maxHeight`.
+      // - On web, `<textarea>` must retain native wheel/drag scrolling once capped at `maxHeight`,
+      //   and explicitly assert `userSelect: "text"` so ancestor RNW/GestureHandler containers
+      //   cannot block caret placement or mouse text selection.
       // - On native iOS/Android, bounds clipping and outer flex/margin layout are applied on the
       //   outer wrapper `<View>` so flex rows/margins size accurately without double margins.
       const cleanStyle = isWeb
         ? stripOverflowFromStyle(style)
         : stripKeysFromStyle(style, NATIVE_INNER_STRIP_KEYS);
       if (isWeb) {
-        return webAutoGrowHeight !== null ? [cleanStyle, { height: webAutoGrowHeight }] : cleanStyle;
+        return webAutoGrowHeight !== null
+          ? [{ userSelect: "text" as const }, cleanStyle, { height: webAutoGrowHeight }]
+          : [{ userSelect: "text" as const }, cleanStyle];
       }
       return cleanStyle;
     }, [multiline, style, isWeb, webAutoGrowHeight]);

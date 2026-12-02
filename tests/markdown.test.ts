@@ -5,6 +5,7 @@ import type { Turn } from "../shared/contracts";
 import {
   DEFAULT_BOUNDED_MAP_MAX,
   countGraphemes,
+  formatFileSizeShort,
   formatRelativeTimeZh,
   formatSessionUsageLine,
   formatTurnUsageLine,
@@ -17,10 +18,19 @@ import {
   setBoundedMapEntry,
   sliceCodePoints,
   sliceGraphemes,
+  summarizeToolCallsZh,
   toolStatusDisplay,
   truncateCodePoints,
   truncateGraphemes,
 } from "../shared/formatters";
+import {
+  extractFileLinksFromMarkdown,
+  extractPromptFileLinks,
+  inferToolCallFileTarget,
+  parseFileLinkTarget,
+  parsePromptFileLinkSegments,
+  splitMarkdownIntoInteractiveBlocks,
+} from "../shared/file-links";
 import { resolveBottomSafeAreaPadding } from "../client/keyboard-layout";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
 
@@ -732,4 +742,570 @@ test("Rework2 M5 & Proactive: Grapheme-cluster helpers preserve flags/ZWJ/combin
     resolveBottomSafeAreaPadding({ compact: false, keyboardActive: false, hostBottomInset: null }),
     12,
   );
+});
+
+test("shared/file-links parses file:// URLs, Windows/POSIX/relative/home paths, line ranges, spaces/Unicode, and rejects unsafe schemes or non-file tokens", () => {
+  // 1. Windows file:// URL with percent-encoded drive colon, spaces, Chinese characters, and #L range
+  const winFileUrl = parseFileLinkTarget(
+    "file:///c%3A/My%20Docs/%E7%AC%94%E8%AE%B0%20%E6%96%87%E6%A1%A3.md#L12-L24",
+    { explicitLink: true },
+  );
+  assert.ok(winFileUrl);
+  assert.equal(winFileUrl.path.toLowerCase(), "c:\\my docs\\笔记 文档.md");
+  assert.equal(winFileUrl.lineStart, 12);
+  assert.equal(winFileUrl.lineEnd, 24);
+
+  // 2. file://localhost POSIX path with :line:col suffix
+  const posixUrl = parseFileLinkTarget("file://localhost/tmp/workspace/app.ts:42:8", { explicitLink: true });
+  assert.ok(posixUrl);
+  assert.equal(posixUrl.path, "/tmp/workspace/app.ts");
+  assert.equal(posixUrl.lineStart, 42);
+  assert.equal(posixUrl.lineEnd, null);
+
+  // 3. Windows backslash path with (line) suffix
+  const winBackslash = parseFileLinkTarget("C:\\Work\\repo\\src\\main.tsx(55)", { explicitLink: true });
+  assert.ok(winBackslash);
+  assert.equal(winBackslash.path, "C:\\Work\\repo\\src\\main.tsx");
+  assert.equal(winBackslash.lineStart, 55);
+
+  // 4. Relative path with :start-end and home-relative path
+  const relPath = parseFileLinkTarget("docs/ARCHITECTURE.md:10-25", { explicitLink: true });
+  assert.ok(relPath);
+  assert.equal(relPath.path, "docs/ARCHITECTURE.md");
+  assert.equal(relPath.lineStart, 10);
+  assert.equal(relPath.lineEnd, 25);
+
+  const homePath = parseFileLinkTarget("~/notes/todo.md#L5", { explicitLink: true });
+  assert.ok(homePath);
+  assert.equal(homePath.path, "~/notes/todo.md");
+  assert.equal(homePath.lineStart, 5);
+
+  // 5. Reject unsafe schemes, external http(s), versions, and bare domains
+  for (const bad of [
+    "javascript:alert(1)",
+    "java&#x73;cript:alert(1)",
+    "java&#115;cript:alert(1)",
+    "javascript&colon;alert(1)",
+    "javascript\\:alert(1)/a.md",
+    "vbscript:msgbox(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "&#x6a;avascript:alert(1)",
+    "mailto:user@example.com",
+    "https://github.com/MusingZone/paseo-vscode-chat-bridge/blob/main/README.md",
+    "http://localhost:3000/index.html",
+    "/",
+    "C:/",
+    "~",
+    "../..",
+  ]) {
+    assert.equal(parseFileLinkTarget(bad, { explicitLink: true }), null, `must reject non-local target: ${bad}`);
+  }
+  for (const nonFile of ["v0.2.1", "1.2.3", "github.com", "example.net"]) {
+    assert.equal(parseFileLinkTarget(nonFile, { explicitLink: false }), null, `bare token should not match: ${nonFile}`);
+  }
+
+  // 6. Linear O(n) latency & Hermes stack safety on adversarial slash / HR / bare-path inputs
+  const t0 = performance.now();
+  const slashRun = "/".repeat(50_000) + "a";
+  const parsedSlash = parseFileLinkTarget(slashRun, { explicitLink: false });
+  assert.ok(parsedSlash === null || parsedSlash.path.endsWith("a"));
+  const longHr = splitMarkdownIntoInteractiveBlocks("- ".repeat(5000));
+  assert.ok(longHr.blocks.length >= 1);
+  const manyBare = splitMarkdownIntoInteractiveBlocks("file:///tmp/a.md ".repeat(2000));
+  assert.ok(manyBare.fileRefs.length === 1);
+  assert.ok(performance.now() - t0 < 1000, `file-links parser took too long: ${performance.now() - t0}ms`);
+});
+
+test("splitMarkdownIntoInteractiveBlocks extracts code blocks, inline/reference/bare file links, table chips, and neutralizes unsafe links", () => {
+  const md = [
+    "请检查 [ARCHITECTURE.md](docs/ARCHITECTURE.md#L10-L25) 以及 `server/file-preview.ts:42`。",
+    "同时参考 [指南][g1] 和 [官网](https://paseo.sh) 与 [危险](javascript:alert(1))。",
+    "",
+    "| 文件 | 说明 |",
+    "| --- | --- |",
+    "| [README.md](file:///C:/repo/README.md#L3) | 项目说明 |",
+    "",
+    "```ts",
+    "const ignoredInFence = 'docs/should-not-become-chip.md';",
+    "```",
+    "",
+    "[g1]: file:///C:/repo/notes/%E6%8C%87%E5%8D%97.md#L8",
+  ].join("\n");
+
+  const split = splitMarkdownIntoInteractiveBlocks(md);
+  assert.equal(split.hasCodeBlocks, true);
+  assert.equal(split.hasInteractiveInlineLinks, true);
+
+  // Code block extracted cleanly with language and verbatim body
+  const codeBlock = split.blocks.find((b) => b.kind === "code");
+  assert.ok(codeBlock && codeBlock.kind === "code");
+  assert.equal(codeBlock.language, "ts");
+  assert.match(codeBlock.code, /ignoredInFence/);
+
+  // Table block preserved as markdown for native GFM rendering, AND its file ref captured in fileRefs
+  const tableMdBlock = split.blocks.find((b) => b.kind === "markdown" && b.markdown.includes("| 文件 | 说明 |"));
+  assert.ok(tableMdBlock, "GFM table must remain a host Markdown block");
+
+  // Deduplicated fileRefs contains inline link, inline code path, reference link, table link, and EXCLUDES code fence!
+  const paths = split.fileRefs.map((r) => r.path);
+  assert.ok(paths.includes("docs/ARCHITECTURE.md"));
+  assert.ok(paths.includes("server/file-preview.ts"));
+  assert.ok(paths.includes("C:\\repo\\notes\\指南.md"));
+  assert.ok(paths.includes("C:\\repo\\README.md"));
+  assert.ok(!paths.some((p) => p.includes("should-not-become-chip")));
+
+  // Rich segments preserve external https link and neutralize javascript: link
+  const richSegs = split.blocks
+    .filter((b) => b.kind === "rich")
+    .flatMap((b) => b.lines.flatMap((l) => l.segments));
+  assert.ok(richSegs.some((s) => s.kind === "external-link" && s.url === "https://paseo.sh"));
+  assert.ok(richSegs.some((s) => s.kind === "file-link" && s.ref.path === "docs/ARCHITECTURE.md"));
+  assert.ok(
+    !richSegs.some((s) => s.kind === "external-link" && s.url.toLowerCase().includes("javascript:")),
+    "unsafe javascript: link must never become clickable external-link",
+  );
+
+  // extractFileLinksFromMarkdown matches split.fileRefs without code fence leakage
+  const extracted = extractFileLinksFromMarkdown(md);
+  assert.equal(extracted.length, split.fileRefs.length);
+
+  // inferToolCallFileTarget + summarizeToolCallsZh + formatFileSizeShort
+  const explicitTarget = inferToolCallFileTarget({
+    name: "read_file",
+    arg: "docs/ARCHITECTURE.md",
+    filePath: "docs/ARCHITECTURE.md",
+    lineStart: 10,
+    lineEnd: 20,
+  });
+  assert.ok(explicitTarget);
+  assert.equal(explicitTarget.path, "docs/ARCHITECTURE.md");
+  assert.equal(explicitTarget.lineStart, 10);
+  assert.equal(explicitTarget.lineEnd, 20);
+
+  const fallbackTarget = inferToolCallFileTarget({
+    name: "edit_file",
+    arg: "server/file-preview.ts:55",
+  });
+  assert.ok(fallbackTarget);
+  assert.equal(fallbackTarget.path, "server/file-preview.ts");
+  assert.equal(fallbackTarget.lineStart, 55);
+
+  assert.equal(
+    inferToolCallFileTarget({
+      name: "run_in_terminal",
+      arg: "npm test",
+    }),
+    null,
+  );
+
+  assert.equal(
+    summarizeToolCallsZh([
+      { name: "read_file" },
+      { name: "view_file" },
+      { name: "replace_string_in_file" },
+      { name: "run_in_terminal" },
+      { name: "grep_search" },
+    ]),
+    "读取 2 · 编辑 1 · 命令 1 · 搜索 1",
+  );
+  assert.equal(formatFileSizeShort(512), "512 B");
+  assert.equal(formatFileSizeShort(2048), "2.0 KB");
+  assert.equal(formatFileSizeShort(2 * 1024 * 1024), "2.00 MB");
+});
+
+test("shared/file-links Fix Round 1: unencoded-space file:// links, slash commands, bare file:// roots, image alt escape neutralization, and bold/strike/italic file mentions", () => {
+  // 1. Unencoded spaces in file:// links (e.g. cloud-sync paths with spaces & hyphens & Program Files (x86)) and reference definitions
+  const mdSpaces = [
+    "请看 [JOURNAL.md](file:///C:/Work/Cloud Sync - Corp/Documents/repo/JOURNAL.md#L10-L20) 与 [App](file:///C:/Program Files (x86)/Tool/readme.md)。",
+    "以及引用 [指南][od1]。",
+    "",
+    "[od1]: file:///C:/Work/Cloud Sync - Corp/Documents/repo/GUIDE.md#L5",
+  ].join("\n");
+  const splitSpaces = splitMarkdownIntoInteractiveBlocks(mdSpaces);
+  assert.equal(splitSpaces.fileRefs.length, 3);
+  assert.equal(
+    splitSpaces.fileRefs[0].path,
+    "C:\\Work\\Cloud Sync - Corp\\Documents\\repo\\JOURNAL.md",
+  );
+  assert.equal(splitSpaces.fileRefs[0].lineStart, 10);
+  assert.equal(splitSpaces.fileRefs[0].lineEnd, 20);
+  assert.equal(splitSpaces.fileRefs[1].path, "C:\\Program Files (x86)\\Tool\\readme.md");
+  assert.equal(
+    splitSpaces.fileRefs[2].path,
+    "C:\\Work\\Cloud Sync - Corp\\Documents\\repo\\GUIDE.md",
+  );
+  assert.equal(splitSpaces.fileRefs[2].lineStart, 5);
+  const spaceRichSegs = splitSpaces.blocks
+    .filter((b) => b.kind === "rich")
+    .flatMap((b) => b.lines.flatMap((l) => l.segments));
+  assert.ok(
+    !spaceRichSegs.some((s) => s.kind === "text" && (s.text.includes("[JOURNAL.md](") || s.text.includes("Cloud Sync - Corp"))),
+    "must not leave raw broken markdown link syntax around unencoded spaces",
+  );
+  assert.ok(
+    spaceRichSegs.some((s) => s.kind === "file-link" && s.label === "JOURNAL.md"),
+    "file link label must stay JOURNAL.md (not truncated prefix)",
+  );
+
+  // 2. Slash commands, directory mentions, and bare file:// roots MUST NOT become file links
+  for (const bareRoot of ["file:///", "file:///C:/", "file:///C:", "file://localhost/", "file://localhost/C:/", "/plan"]) {
+    assert.equal(parseFileLinkTarget(bareRoot, { explicitLink: true }), null, `explicit link must reject: ${bareRoot}`);
+  }
+  const slashAndDirs = [
+    "命令：`/plan`、`/goal`、`/switch-workspace`、`/name args`、`/open README.md`。",
+    "目录：`~/Documents`、`~/.copilot`、`C:\\Work\\Cloud Sync - Corp`、`/etc/nginx`。",
+    "保留合法文件：`~/notes/todo.md` 与 `C:\\Work\\Cloud Sync - Corp\\repo\\JOURNAL.md`。",
+  ].join("\n");
+  const splitCmds = splitMarkdownIntoInteractiveBlocks(slashAndDirs);
+  assert.deepEqual(
+    splitCmds.fileRefs.map((r) => r.path),
+    ["~/notes/todo.md", "C:\\Work\\Cloud Sync - Corp\\repo\\JOURNAL.md"],
+  );
+
+  // 3. Escaped `\]`, nested `[...]`, inline code `]`, and nested images MUST remain fully neutralized (zero fileRefs leak)
+  const hostileImages = [
+    "图1：![diagram \\] v1](file:///C:/Work/Cloud Sync - Corp/img-leaked.txt)",
+    "图2：![outer [inner] alt](file:///C:/repo/nested-leaked.txt)",
+    "图3：![`]` code](file:///C:/repo/code-alt-leaked.txt)",
+    "图4：![outer ![inner](file:///C:/repo/a-leaked.txt)](file:///C:/repo/b-leaked.txt)",
+    "图5：![refImg][imgref]",
+    "",
+    "[imgref]: file:///C:/repo/ref-leaked.txt",
+  ].join("\n");
+  const splitImages = splitMarkdownIntoInteractiveBlocks(hostileImages);
+  assert.deepEqual(splitImages.fileRefs, [], "images with escaped/nested alt text must NEVER leak into fileRefs");
+  assert.equal(extractFileLinksFromMarkdown(hostileImages).length, 0);
+
+  // 4. Bold `**...**`, strike `~~...~~`, and italic `*...*` wrapping file links & inline code never leak literal delimiters
+  const formattedMd = [
+    "- **`server/file-preview.ts`**: handles scope checks",
+    "- **[JOURNAL.md](./JOURNAL.md)**: updated with verification",
+    "- **Modified `shared/file-links.ts` and `foo()`**: done",
+    "- ~~`old-file.ts`~~ replaced by *[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)*",
+  ].join("\n");
+  const splitFmt = splitMarkdownIntoInteractiveBlocks(formattedMd);
+  const fmtSegs = splitFmt.blocks
+    .filter((b) => b.kind === "rich")
+    .flatMap((b) => b.lines.flatMap((l) => l.segments));
+  assert.ok(
+    !fmtSegs.some((s) => s.kind === "text" && (s.text.includes("**") || s.text.includes("~~"))),
+    `literal markdown delimiters leaked: ${JSON.stringify(fmtSegs)}`,
+  );
+  assert.ok(
+    fmtSegs.some((s) => s.kind === "file-link" && s.ref.path === "server/file-preview.ts" && s.bold === true),
+    "bold inline-code file link must carry bold: true",
+  );
+  assert.ok(
+    fmtSegs.some((s) => s.kind === "file-link" && s.ref.path === "./JOURNAL.md" && s.bold === true),
+    "bold markdown file link must carry bold: true",
+  );
+  assert.ok(
+    fmtSegs.some((s) => s.kind === "code" && s.text === "foo()" && s.bold === true),
+    "bold non-file inline code must carry bold: true",
+  );
+  assert.ok(
+    fmtSegs.some((s) => s.kind === "file-link" && s.ref.path === "old-file.ts" && s.strike === true),
+    "strikethrough file link must carry strike: true",
+  );
+  assert.ok(
+    fmtSegs.some((s) => s.kind === "file-link" && s.ref.path === "docs/ARCHITECTURE.md" && s.italic === true),
+    "italic file link must carry italic: true",
+  );
+
+  // 5. Worst-case linear O(n) latency on unclosed bold/parens/brackets
+  const t0 = performance.now();
+  const adversarial = "**a ".repeat(4000) + "[b](file:///x ".repeat(2000) + "![c \\] ".repeat(2000);
+  const resAdv = splitMarkdownIntoInteractiveBlocks(adversarial);
+  assert.ok(resAdv.blocks.length >= 1);
+  assert.ok(performance.now() - t0 < 1000, `adversarial inline parse too slow: ${performance.now() - t0}ms`);
+});
+
+test("shared/file-links Finding #2 regression: pushPlain and inline parsers scale linearly up to ~1 MiB on adversarial file://, Windows-drive, and unclosed-angle inputs", () => {
+  // Warm up JIT once on small inputs before measuring scaling
+  splitMarkdownIntoInteractiveBlocks("file:///a ".repeat(500));
+  splitMarkdownIntoInteractiveBlocks("C:\\folder ".repeat(500));
+  splitMarkdownIntoInteractiveBlocks("file:///C:/work/a.ts ".repeat(200));
+  splitMarkdownIntoInteractiveBlocks("C:\\work\\a.ts ".repeat(200));
+  parsePromptFileLinkSegments("file:///a ".repeat(500));
+
+  const measureMs = (fn: () => void): number => {
+    const start = performance.now();
+    fn();
+    return performance.now() - start;
+  };
+
+  // Both verifier-reported adversarial inputs at 20 KB, 80 KB, 200 KB, and ~1 MiB (<= 1_048_576 chars)
+  const cases: Array<{ name: string; build: (bytes: number) => string; expectRefs: number }> = [
+    {
+      name: "repeated bare file:///a",
+      build: (bytes) => "file:///a ".repeat(Math.floor(bytes / 10)),
+      expectRefs: 0,
+    },
+    {
+      name: "repeated bare C:\\folder",
+      build: (bytes) => "C:\\folder ".repeat(Math.floor(bytes / 10)),
+      expectRefs: 0,
+    },
+    {
+      name: "repeated valid file:///C:/work/a.ts",
+      build: (bytes) => "file:///C:/work/a.ts ".repeat(Math.floor(bytes / 21)),
+      expectRefs: 1,
+    },
+    {
+      name: "repeated valid C:\\work\\a.ts",
+      build: (bytes) => "C:\\work\\a.ts ".repeat(Math.floor(bytes / 13)),
+      expectRefs: 1,
+    },
+    {
+      name: "repeated unclosed angle-bracket link dest",
+      build: (bytes) => "[a](<x ".repeat(Math.floor((bytes - 1) / 7)) + ")",
+      expectRefs: 0,
+    },
+    {
+      name: "repeated angle-bracket link dest with trailing >x)",
+      build: (bytes) => "[a](<x ".repeat(Math.floor((bytes - 3) / 7)) + ">x)",
+      expectRefs: 0,
+    },
+    {
+      name: "deeply nested ![...] image openers",
+      build: (bytes) => {
+        const k = Math.floor((bytes - 1) / 3);
+        return "![".repeat(k) + "a" + "]".repeat(k);
+      },
+      expectRefs: 0,
+    },
+    {
+      name: "deeply nested [...][] collapsed ref openers with ref def",
+      build: (bytes) => {
+        const k = Math.floor((bytes - 20) / 4);
+        return "[r]: docs/a.md\n" + "[".repeat(k) + "a" + "][]".repeat(k);
+      },
+      expectRefs: 0,
+    },
+  ];
+
+  for (const c of cases) {
+    const t20 = measureMs(() => {
+      const r = splitMarkdownIntoInteractiveBlocks(c.build(20_000));
+      assert.equal(r.fileRefs.length, c.expectRefs);
+    });
+    const t200 = measureMs(() => {
+      const r = splitMarkdownIntoInteractiveBlocks(c.build(200_000));
+      assert.equal(r.fileRefs.length, c.expectRefs);
+    });
+    const t1m = measureMs(() => {
+      const r = splitMarkdownIntoInteractiveBlocks(c.build(1_000_000));
+      assert.equal(r.fileRefs.length, c.expectRefs);
+    });
+    // Quadratic scaling on 10x input (20 KB -> 200 KB) grows ~100x (~4.3s on 200 KB / ~107s on 1 MiB);
+    // linear scaling grows ~10x. Use generous machine-independent bounds (ratio < 45 and 1 MiB < 4000ms).
+    const ratio10x = t200 / Math.max(t20, 1);
+    assert.ok(
+      t1m < 4000,
+      `${c.name} ~1 MiB exceeded linear safety ceiling: ${t1m.toFixed(1)}ms (20KB=${t20.toFixed(1)}ms, 200KB=${t200.toFixed(1)}ms)`,
+    );
+    assert.ok(
+      ratio10x < 45 || t200 < 80,
+      `${c.name} showed superlinear 10x growth: ratio=${ratio10x.toFixed(1)}x (20KB=${t20.toFixed(1)}ms, 200KB=${t200.toFixed(1)}ms)`,
+    );
+  }
+
+  // Trailing-dot adversarial bare URL must also stay O(n)
+  const dotInput = "file:///C:/work/a.ts" + ".".repeat(200_000);
+  const tDots = measureMs(() => {
+    const r = splitMarkdownIntoInteractiveBlocks(dotInput);
+    assert.equal(r.fileRefs.length, 1);
+    assert.equal(r.fileRefs[0].path, "C:\\work\\a.ts");
+  });
+  assert.ok(tDots < 2000, `trailing punctuation scan too slow: ${tDots.toFixed(1)}ms`);
+
+  // User prompt parser must also stay linear on ~1 MiB repeated paths, nested parens,
+  // repeated angle-bracket links with trailing `>x)`, and repeated unmatched `)`
+  const promptCases: Array<{ name: string; build: (bytes: number) => string }> = [
+    {
+      name: "prompt repeated C:\\folder",
+      build: (bytes) => "C:\\folder ".repeat(Math.floor(bytes / 10)),
+    },
+    {
+      name: "prompt balanced nested parens",
+      build: (bytes) => {
+        const k = Math.floor((bytes - 1) / 2);
+        return "(".repeat(k) + "a" + ")".repeat(k);
+      },
+    },
+    {
+      name: "prompt repeated [a](<x ... >x)",
+      build: (bytes) => "[a](<x ".repeat(Math.floor((bytes - 3) / 7)) + ">x)",
+    },
+    {
+      name: "prompt repeated unmatched )",
+      build: (bytes) => "1) ".repeat(Math.floor(bytes / 3)),
+    },
+  ];
+  for (const pc of promptCases) {
+    const t20 = measureMs(() => {
+      const r = parsePromptFileLinkSegments(pc.build(20_000));
+      assert.equal(r.hasFileLink, false);
+      assert.equal(r.fileRefs.length, 0);
+    });
+    const t200 = measureMs(() => {
+      const r = parsePromptFileLinkSegments(pc.build(200_000));
+      assert.equal(r.hasFileLink, false);
+      assert.equal(r.fileRefs.length, 0);
+    });
+    const t1m = measureMs(() => {
+      const r = parsePromptFileLinkSegments(pc.build(1_000_000));
+      assert.equal(r.hasFileLink, false);
+      assert.equal(r.fileRefs.length, 0);
+    });
+    const ratio10x = t200 / Math.max(t20, 1);
+    assert.ok(
+      t1m < 4000,
+      `${pc.name} ~1 MiB exceeded linear safety ceiling: ${t1m.toFixed(1)}ms (20KB=${t20.toFixed(1)}ms, 200KB=${t200.toFixed(1)}ms)`,
+    );
+    assert.ok(
+      ratio10x < 45 || t200 < 80,
+      `${pc.name} showed superlinear 10x growth: ratio=${ratio10x.toFixed(1)}x (20KB=${t20.toFixed(1)}ms, 200KB=${t200.toFixed(1)}ms)`,
+    );
+  }
+});
+
+test("shared/file-links Finding #3 regression: parsePromptFileLinkSegments supports diverse path formats while preserving text and rejecting unsafe/invalid links", () => {
+  const prompt = [
+    "请检查 `server/file-preview.ts#L10-L25`（引用到追问格式）与 [指南](docs/guide.md#L5-L12)。",
+    "同时看 file:///C:/Work/repo/README.md#L3、C:\\Work\\repo\\src\\main.tsx(55)、/tmp/work/project/app.ts:42、~/notes/todo.md#L8 和 docs/ARCHITECTURE.md#L1-L20。",
+    "中文紧邻路径：请看./client/chat-detail.tsx，以及 文档/说明.md。",
+    "不要误判：https://github.com/MusingZone/paseo-vscode-chat-bridge/blob/main/README.md、[xss](javascript:alert(1))、[ent](java&#x73;cript:alert(1))、data:text/html,hi、vbscript:x、![图](file:///C:/Work/repo/img-leaked.txt)、`/plan`、/goal、~/Documents、C:\\Work\\folder、Node.js、v0.2.1、server/truncated.ts…。",
+    "```ts",
+    "const fenced = 'server/inside-fence-ignored.ts';",
+    "```",
+  ].join("\n");
+
+  const parsed = parsePromptFileLinkSegments(prompt);
+  assert.equal(parsed.hasFileLink, true);
+  const paths = parsed.fileRefs.map((r) => r.path);
+  assert.deepEqual(paths, [
+    "server/file-preview.ts",
+    "docs/guide.md",
+    "C:\\Work\\repo\\README.md",
+    "C:\\Work\\repo\\src\\main.tsx",
+    "/tmp/work/project/app.ts",
+    "~/notes/todo.md",
+    "docs/ARCHITECTURE.md",
+    "./client/chat-detail.tsx",
+    "文档/说明.md",
+  ]);
+  assert.equal(parsed.fileRefs[0].lineStart, 10);
+  assert.equal(parsed.fileRefs[0].lineEnd, 25);
+  assert.equal(parsed.fileRefs[1].lineStart, 5);
+  assert.equal(parsed.fileRefs[1].lineEnd, 12);
+  assert.equal(parsed.fileRefs[2].lineStart, 3);
+  assert.equal(parsed.fileRefs[3].lineStart, 55);
+  assert.equal(parsed.fileRefs[4].lineStart, 42);
+  assert.equal(parsed.fileRefs[5].lineStart, 8);
+  assert.equal(parsed.fileRefs[6].lineStart, 1);
+  assert.equal(parsed.fileRefs[6].lineEnd, 20);
+
+  // Verify unsafe/invalid/fenced/image/HTTP targets are NEVER in fileRefs or file-link segments
+  const linkSegs = parsed.segments.filter((s) => s.kind === "file-link");
+  for (const forbidden of [
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "github.com",
+    "img-leaked",
+    "/plan",
+    "/goal",
+    "Documents",
+    "folder",
+    "Node.js",
+    "v0.2.1",
+    "truncated",
+    "inside-fence-ignored",
+  ]) {
+    assert.ok(
+      !paths.some((p) => p.includes(forbidden)),
+      `forbidden target leaked into prompt fileRefs: ${forbidden}`,
+    );
+    assert.ok(
+      !linkSegs.some((s) => s.ref.path.includes(forbidden) || s.text.includes(forbidden)),
+      `forbidden target became clickable in prompt segments: ${forbidden}`,
+    );
+  }
+
+  // Newlines and fenced code block text remain intact in reconstructed output
+  const rendered = parsed.segments.map((s) => s.text).join("");
+  assert.ok(rendered.includes("const fenced = 'server/inside-fence-ignored.ts';"));
+  assert.ok(rendered.includes("xss"));
+  assert.ok(!rendered.includes("javascript:alert(1)"));
+  assert.equal(extractPromptFileLinks(prompt).length, parsed.fileRefs.length);
+});
+
+test("shared/file-links Round-1 acceptance regressions: unmatched ')' never hangs, non-file [...](...) spans stay verbatim, and valid <...> links still work", () => {
+  // 1. Unmatched ASCII `)` in user prompts must never hang and must preserve exact text + parse neighboring file links
+  for (const plain of ["1) hi", "a) item", ":)", "))))", "1) first\n2) second"]) {
+    const r = parsePromptFileLinkSegments(plain);
+    assert.equal(r.hasFileLink, false, `no file link expected for ${plain}`);
+    assert.equal(r.segments.map((s) => s.text).join(""), plain);
+    assert.deepEqual(extractPromptFileLinks(plain), []);
+  }
+  const numberedPrompt = "1) Check src/app.ts and 2) (docs/guide.md(55)) :)";
+  const numberedParsed = parsePromptFileLinkSegments(numberedPrompt);
+  assert.equal(numberedParsed.hasFileLink, true);
+  assert.deepEqual(
+    numberedParsed.fileRefs.map((r) => ({ path: r.path, lineStart: r.lineStart })),
+    [
+      { path: "src/app.ts", lineStart: null },
+      { path: "docs/guide.md", lineStart: 55 },
+    ],
+  );
+  assert.equal(numberedParsed.segments.map((s) => s.text).join(""), numberedPrompt);
+
+  // 2. Code expressions & non-file Markdown links in user prompts with file links stay 100% verbatim
+  const codeExprPrompt = "Why does handlers[idx](event) crash in src/app.ts?";
+  const codeExprParsed = parsePromptFileLinkSegments(codeExprPrompt);
+  assert.equal(codeExprParsed.hasFileLink, true);
+  assert.deepEqual(codeExprParsed.fileRefs.map((r) => r.path), ["src/app.ts"]);
+  assert.equal(codeExprParsed.segments.map((s) => s.text).join(""), codeExprPrompt);
+
+  const memberExprPrompt = "Why does handlers[idx](event.target) crash in src/app.ts?";
+  const memberExprParsed = parsePromptFileLinkSegments(memberExprPrompt);
+  assert.equal(memberExprParsed.hasFileLink, true);
+  assert.deepEqual(memberExprParsed.fileRefs.map((r) => r.path), ["src/app.ts"]);
+  assert.equal(memberExprParsed.segments.map((s) => s.text).join(""), memberExprPrompt);
+
+  const quotedArgPrompt = 'Call handlers[idx]("src/app.ts") now';
+  const quotedArgParsed = parsePromptFileLinkSegments(quotedArgPrompt);
+  assert.equal(quotedArgParsed.hasFileLink, true);
+  assert.deepEqual(quotedArgParsed.fileRefs.map((r) => r.path), ["src/app.ts"]);
+  assert.equal(quotedArgParsed.segments.map((s) => s.text).join(""), quotedArgPrompt);
+
+  const extLinkPrompt = [
+    "Check [Portal](https://portal.example.com/app/README.md), [Docs][ext], [raw](token), [top](#sec), and src/app.ts.",
+    "",
+    "[ext]: https://docs.example.com/guide",
+  ].join("\n");
+  const extLinkParsed = parsePromptFileLinkSegments(extLinkPrompt);
+  assert.equal(extLinkParsed.hasFileLink, true);
+  assert.deepEqual(extLinkParsed.fileRefs.map((r) => r.path), ["src/app.ts"]);
+  assert.equal(extLinkParsed.segments.map((s) => s.text).join(""), extLinkPrompt);
+
+  // 3. Unsafe schemes inside prompts with file links are still neutralized
+  const unsafePrompt = "Compare [xss](javascript:alert(1)), [ent](java&#x73;cript:alert(1)), and src/app.ts";
+  const unsafeParsed = parsePromptFileLinkSegments(unsafePrompt);
+  assert.deepEqual(unsafeParsed.fileRefs.map((r) => r.path), ["src/app.ts"]);
+  const unsafeRendered = unsafeParsed.segments.map((s) => s.text).join("");
+  assert.ok(unsafeRendered.includes("xss") && unsafeRendered.includes("ent"));
+  assert.ok(!unsafeRendered.includes("javascript:") && !unsafeRendered.includes("&#x73;"));
+
+  // 4. Valid angle-bracketed file links still parse cleanly in both Markdown and user prompts
+  const angleMd = "Open [My Doc](<C:/Work/My Guide.md#L12>) please.";
+  const angleMdRes = splitMarkdownIntoInteractiveBlocks(angleMd);
+  assert.equal(angleMdRes.fileRefs.length, 1);
+  assert.equal(angleMdRes.fileRefs[0].path, "C:/Work/My Guide.md");
+  assert.equal(angleMdRes.fileRefs[0].lineStart, 12);
+  const anglePromptRes = parsePromptFileLinkSegments(angleMd);
+  assert.equal(anglePromptRes.fileRefs.length, 1);
+  assert.equal(anglePromptRes.fileRefs[0].path, "C:/Work/My Guide.md");
+  assert.equal(anglePromptRes.fileRefs[0].lineStart, 12);
 });

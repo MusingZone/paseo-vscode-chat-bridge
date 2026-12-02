@@ -247,6 +247,8 @@ export function writeConfig(config) {
 const MAX_UI_STATE_READING_POSITIONS = 200;
 const MAX_UI_STATE_THINKING_MODELS = 32;
 const MAX_UI_STATE_ACKNOWLEDGED_FAILURES = 200;
+const MAX_UI_STATE_READ_OVERRIDES = 400;
+const MAX_UI_STATE_SESSION_ALIASES = 200;
 
 let uiStateFileCache = null;
 
@@ -261,7 +263,147 @@ function cloneUiStateRecord(state) {
     acknowledgedFailures: Object.fromEntries(
       Object.entries(state.acknowledgedFailures || {}).map(([k, v]) => [k, { ...v }]),
     ),
+    readStateOverrides: Object.fromEntries(
+      Object.entries(state.readStateOverrides || {}).map(([k, v]) => [k, { ...v }]),
+    ),
+    sessionAliases: Object.fromEntries(
+      Object.entries(state.sessionAliases || {}).map(([k, v]) => [k, { ...v }]),
+    ),
   };
+}
+
+function normalizeReadStateOverride(raw) {
+  if (!isPlainObject(raw) || typeof raw.isRead !== 'boolean') return null;
+  const hostModifiedAt =
+    typeof raw.hostModifiedAt === 'string' && raw.hostModifiedAt.trim()
+      ? raw.hostModifiedAt.trim().slice(0, 64)
+      : null;
+  const hostAcked = typeof raw.hostAcked === 'boolean' ? raw.hostAcked : undefined;
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return {
+    isRead: raw.isRead,
+    ...(hostModifiedAt !== null ? { hostModifiedAt } : {}),
+    ...(hostAcked !== undefined ? { hostAcked } : {}),
+    updatedAt,
+  };
+}
+
+const inFlightReadMutationsBySession = new Map();
+const latestReadMutationSeqBySession = new Map();
+
+export function nextReadMutationSeq(sessionUri) {
+  const key = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  if (!key) return 0;
+  const next = (latestReadMutationSeqBySession.get(key) || 0) + 1;
+  if (latestReadMutationSeqBySession.size >= 512 && !latestReadMutationSeqBySession.has(key)) {
+    const oldest = latestReadMutationSeqBySession.keys().next().value;
+    if (oldest !== undefined) latestReadMutationSeqBySession.delete(oldest);
+  }
+  latestReadMutationSeqBySession.set(key, next);
+  return next;
+}
+
+export function getLatestReadMutationSeq(sessionUri) {
+  const key = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  if (!key) return 0;
+  return latestReadMutationSeqBySession.get(key) || 0;
+}
+
+export function beginInFlightReadMutation(sessionUri, targetIsRead, mutationId) {
+  const key = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  const id = typeof mutationId === 'string' && mutationId ? mutationId : `${Date.now()}-${Math.random()}`;
+  if (!key) return () => {};
+  let bucket = inFlightReadMutationsBySession.get(key);
+  if (!bucket) {
+    bucket = new Map();
+    inFlightReadMutationsBySession.set(key, bucket);
+  }
+  bucket.set(id, { targetIsRead: Boolean(targetIsRead), seq: nextReadMutationSeq(key) });
+  return () => {
+    const cur = inFlightReadMutationsBySession.get(key);
+    if (!cur) return;
+    cur.delete(id);
+    if (cur.size === 0) {
+      inFlightReadMutationsBySession.delete(key);
+    }
+  };
+}
+
+export function getInFlightReadMutation(sessionUri) {
+  const key = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  if (!key) return null;
+  const bucket = inFlightReadMutationsBySession.get(key);
+  if (!bucket || bucket.size === 0) return null;
+  let newest = null;
+  for (const [mutationId, entry] of bucket.entries()) {
+    if (!newest || entry.seq >= newest.seq) {
+      newest = { mutationId, targetIsRead: entry.targetIsRead, seq: entry.seq };
+    }
+  }
+  return newest;
+}
+
+export function clearInFlightReadMutationsForTests() {
+  inFlightReadMutationsBySession.clear();
+  latestReadMutationSeqBySession.clear();
+}
+
+/**
+ * Reconciles persisted `readStateOverrides[sessionUri]` when an authoritative live
+ * VS Code host change (`SessionIsReadChanged` or post-ack `listSessions` / `subscribe`
+ * divergence) flips read state without advancing `modifiedAt`.
+ *
+ * Never touches an unacknowledged in-flight local intent, and keeps the latest
+ * host-confirmed `isRead` on disk (`hostAcked: true`) so offline fallback stays accurate.
+ */
+export function reconcileHostReadStateOverride(sessionUri, hostIsRead, hostModifiedAt = null) {
+  const key = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  if (!key || FORBIDDEN_OBJECT_KEYS.has(key)) return false;
+  if (getInFlightReadMutation(key)) return false;
+  const targetRead = Boolean(hostIsRead);
+  try {
+    const readRes = readUiStateWithStatus();
+    if (!readRes.ok) return false;
+    const existing = readRes.state.readStateOverrides?.[key];
+    if (existing && existing.isRead === targetRead && existing.hostAcked === true) {
+      return false;
+    }
+    const modAt =
+      typeof hostModifiedAt === 'string' && hostModifiedAt.trim()
+        ? hostModifiedAt.trim()
+        : existing?.hostModifiedAt || null;
+    updateUiState({
+      readStateOverride: {
+        sessionUri: key,
+        record: {
+          isRead: targetRead,
+          ...(modAt ? { hostModifiedAt: modAt } : {}),
+          hostAcked: true,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeSessionAliasRecord(raw) {
+  if (!isPlainObject(raw)) return null;
+  const alias =
+    typeof raw.alias === 'string'
+      ? raw.alias.replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 40)
+      : '';
+  if (!alias) return null;
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return { alias, updatedAt };
 }
 
 function normalizeAcknowledgedFailure(raw) {
@@ -349,6 +491,8 @@ function normalizeUiStateRecord(raw) {
     thinkingByModel: {},
     readingPositions: {},
     acknowledgedFailures: {},
+    readStateOverrides: {},
+    sessionAliases: {},
   };
   if (!isPlainObject(raw)) return base;
   base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
@@ -384,6 +528,30 @@ function normalizeUiStateRecord(raw) {
     const trimmed = valid.slice(-MAX_UI_STATE_ACKNOWLEDGED_FAILURES);
     for (const [k, norm] of trimmed) {
       base.acknowledgedFailures[k] = norm;
+    }
+  }
+  if (isPlainObject(raw.readStateOverrides)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.readStateOverrides)) {
+      if (!k || k.length > 512 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const norm = normalizeReadStateOverride(v);
+      if (norm) valid.push([k, norm]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_READ_OVERRIDES);
+    for (const [k, norm] of trimmed) {
+      base.readStateOverrides[k] = norm;
+    }
+  }
+  if (isPlainObject(raw.sessionAliases)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.sessionAliases)) {
+      if (!k || k.length > 512 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const norm = normalizeSessionAliasRecord(v);
+      if (norm) valid.push([k, norm]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_SESSION_ALIASES);
+    for (const [k, norm] of trimmed) {
+      base.sessionAliases[k] = norm;
     }
   }
   return base;
@@ -481,6 +649,8 @@ export function updateUiState(patch) {
     thinkingByModel: { ...current.thinkingByModel },
     readingPositions: { ...current.readingPositions },
     acknowledgedFailures: { ...(current.acknowledgedFailures || {}) },
+    readStateOverrides: { ...(current.readStateOverrides || {}) },
+    sessionAliases: { ...(current.sessionAliases || {}) },
   };
   if (isPlainObject(patch)) {
     if (patch.lastComposerSelection !== undefined) {
@@ -570,6 +740,57 @@ export function updateUiState(patch) {
               for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_ACKNOWLEDGED_FAILURES)) {
                 delete next.acknowledgedFailures[drop];
               }
+            }
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.readStateOverride)) {
+      const sKey =
+        typeof patch.readStateOverride.sessionUri === 'string'
+          ? patch.readStateOverride.sessionUri.trim()
+          : '';
+      if (sKey && sKey.length <= 512 && !FORBIDDEN_OBJECT_KEYS.has(sKey)) {
+        if (patch.readStateOverride.record === null) {
+          delete next.readStateOverrides[sKey];
+        } else {
+          const norm = normalizeReadStateOverride(patch.readStateOverride.record);
+          if (norm) {
+            delete next.readStateOverrides[sKey];
+            next.readStateOverrides[sKey] = norm;
+            const keys = Object.keys(next.readStateOverrides);
+            if (keys.length > MAX_UI_STATE_READ_OVERRIDES) {
+              for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_READ_OVERRIDES)) {
+                delete next.readStateOverrides[drop];
+              }
+            }
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.sessionAlias)) {
+      const sKey =
+        typeof patch.sessionAlias.sessionUri === 'string'
+          ? patch.sessionAlias.sessionUri.trim()
+          : '';
+      if (sKey && sKey.length <= 512 && !FORBIDDEN_OBJECT_KEYS.has(sKey)) {
+        const rawAlias = patch.sessionAlias.alias;
+        const cleanAlias =
+          typeof rawAlias === 'string'
+            ? rawAlias.replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 40)
+            : '';
+        if (!cleanAlias) {
+          delete next.sessionAliases[sKey];
+        } else {
+          delete next.sessionAliases[sKey];
+          next.sessionAliases[sKey] = {
+            alias: cleanAlias,
+            updatedAt: new Date().toISOString(),
+          };
+          const keys = Object.keys(next.sessionAliases);
+          if (keys.length > MAX_UI_STATE_SESSION_ALIASES) {
+            for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_SESSION_ALIASES)) {
+              delete next.sessionAliases[drop];
             }
           }
         }
@@ -1111,6 +1332,47 @@ function extractShortSessionId(sessionUri) {
   const idx = trimmed.lastIndexOf('/');
   const raw = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8);
+}
+
+/**
+ * Resolve a privacy-preserving conversation label safe for third-party push relays
+ * (Expo / APNs / FCM): NEVER returns raw VS Code conversation titles, folder paths,
+ * or chat contents. Uses only an explicit user-approved alias from `ui-state.json`
+ * or `config.json` (`sessionAliases`), falling back to `对话 #<shortId8>`.
+ */
+export function resolveSafePushSessionLabel(sessionUri) {
+  const shortId = extractShortSessionId(sessionUri) || 'unknown';
+  const cleanUri = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  let approvedAlias = '';
+  if (cleanUri && !FORBIDDEN_OBJECT_KEYS.has(cleanUri)) {
+    try {
+      const ui = readUiState();
+      const uiAlias = ui?.sessionAliases?.[cleanUri]?.alias;
+      if (typeof uiAlias === 'string' && uiAlias.trim()) {
+        approvedAlias = uiAlias.trim();
+      }
+    } catch {
+      // ignore UI state read failure
+    }
+    if (!approvedAlias) {
+      try {
+        const cfg = readConfig();
+        const cfgAliases = cfg?.sessionAliases;
+        if (isPlainObject(cfgAliases) && typeof cfgAliases[cleanUri] === 'string' && cfgAliases[cleanUri].trim()) {
+          approvedAlias = cfgAliases[cleanUri].trim();
+        }
+      } catch {
+        // ignore config read failure
+      }
+    }
+  }
+  if (approvedAlias) {
+    const safeAlias = approvedAlias.replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 28);
+    if (safeAlias) {
+      return `${safeAlias} (#${shortId})`;
+    }
+  }
+  return `对话 #${shortId}`;
 }
 
 /**

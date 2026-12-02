@@ -10,6 +10,8 @@ import {
   extractAgyRunIdsFromValue,
   extractExplicitLaunchAgyRunIdsFromText,
   extractExplicitLaunchAgyRunIdsFromValue,
+  extractToolDetail,
+  extractToolFileTarget,
   isAgyCapableToolName,
   isAgyLaunchCommand,
   isAgyReadonlyCommand,
@@ -471,6 +473,8 @@ export {
   extractAgyRunIdsFromValue,
   extractExplicitLaunchAgyRunIdsFromText,
   extractExplicitLaunchAgyRunIdsFromValue,
+  extractToolDetail,
+  extractToolFileTarget,
   isAgyCapableToolName,
   isAgyLaunchCommand,
   isAgyReadonlyCommand,
@@ -483,6 +487,29 @@ export {
 /**
  * Normalize an AHP `Turn` or `ActiveTurn` into the display structure used by `vsc show`.
  */
+/**
+ * Truthfully extract the reasoning tier from an AHP turn's `message.model.config`.
+ * Returns `{ thinking: null, thinkingSource: 'host_unexposed' }` when the host
+ * did not expose a tier for that turn (never guesses or fabricates a tier).
+ */
+export function extractTurnThinkingInfo(turn) {
+  const cfg = turn?.message?.model?.config;
+  if (!cfg || typeof cfg !== 'object') {
+    return { thinking: null, thinkingSource: 'host_unexposed' };
+  }
+  const rawTier =
+    (typeof cfg.thinkingLevel === 'string' && cfg.thinkingLevel.trim()) ||
+    (typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort.trim()) ||
+    null;
+  if (!rawTier) {
+    return { thinking: null, thinkingSource: 'host_unexposed' };
+  }
+  const tier = rawTier.trim().toLowerCase();
+  const rawSource = cfg['vscode.modelConfiguration.thinkingLevel.source'];
+  const thinkingSource = rawSource === 'default' ? 'default' : 'explicit';
+  return { thinking: tier, thinkingSource };
+}
+
 export function normalizeAhpTurn(turn, { active = false } = {}) {
   const toolCalls = [];
   const assistantParts = [];
@@ -582,16 +609,31 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
           addRunIdsFrom(tc.result?.content);
         }
       }
+      const invocationText = tc.invocationMessage ? extractStringOrMarkdown(tc.invocationMessage) : '';
+      const pastTenseText = tc.result?.pastTenseMessage ? extractStringOrMarkdown(tc.result.pastTenseMessage) : '';
+      const hasPrimaryToolInput =
+        (typeof tc.toolInput === 'string' && tc.toolInput.trim().length > 0) ||
+        Boolean(tc.toolInput && typeof tc.toolInput === 'object' && !Array.isArray(tc.toolInput));
+      const cmdLineText = typeof tc.commandLine === 'string' ? tc.commandLine.trim() : '';
+      const primaryInput = hasPrimaryToolInput
+        ? tc.toolInput
+        : (cmdLineText ? { command: cmdLineText } : null);
       let arg = '';
-      if (typeof tc.toolInput === 'string' && tc.toolInput.trim()) {
-        arg = summarizeToolArgs(tc.toolInput);
+      if (primaryInput) {
+        arg = summarizeToolArgs(primaryInput);
       }
-      if (!arg && tc.invocationMessage) {
-        arg = summarizeToolArgs(extractStringOrMarkdown(tc.invocationMessage));
+      if (!arg && invocationText) {
+        arg = summarizeToolArgs(invocationText);
       }
       if (!arg && tc.intention) {
         arg = summarizeToolArgs(tc.intention);
       }
+      if (!arg && pastTenseText) {
+        arg = summarizeToolArgs(pastTenseText);
+      }
+      const fallbackMsg = invocationText || tc.intention || pastTenseText || '';
+      const target = extractToolFileTarget(primaryInput, invocationText || pastTenseText || '');
+      const detailText = extractToolDetail(primaryInput, fallbackMsg);
       const rawErr = tc.error?.message || tc.result?.error?.message || (typeof tc.error === 'string' ? tc.error : null);
       const rawStatus = tc.status || 'completed';
       const status = (rawStatus === 'completed' && (tc.success === false || tc.result?.success === false))
@@ -606,6 +648,10 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
         contributorKind: tc.contributor?.kind || null,
         contributorClientId: tc.contributor?.clientId || null,
         errorMessage: rawErr ? String(rawErr) : null,
+        ...(target.filePath ? { filePath: target.filePath } : {}),
+        ...(target.lineStart ? { lineStart: target.lineStart } : {}),
+        ...(target.lineEnd ? { lineEnd: target.lineEnd } : {}),
+        ...(detailText && detailText !== arg ? { detail: detailText } : {}),
       });
       if (tc.status === 'pending-confirmation' || tc.status === 'pending-result-confirmation') {
         const prompt = extractStringOrMarkdown(tc.confirmationTitle || tc.invocationMessage) || name;
@@ -627,6 +673,7 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
   ).replace(/\r\n/g, '\n').trim();
 
   const usage = extractTurnUsage(turn.usage);
+  const thinkingInfo = extractTurnThinkingInfo(turn);
   const agyRunIds = agyRunIdOrder.slice(-8);
 
   return {
@@ -634,6 +681,8 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
     startedAt: turn.startedAt || null,
     userText: String(turn.message?.text || '').replace(/\r\n/g, '\n'),
     model: usage?.model || turn.usage?.model || turn.message?.model?.id || null,
+    thinking: thinkingInfo.thinking,
+    thinkingSource: thinkingInfo.thinkingSource,
     usage,
     toolCalls,
     assistantParts,

@@ -6,12 +6,14 @@ import { AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, Vi
 import {
   saveUiStateRpc,
   sessionsWatchSub,
+  setSessionReadRpc,
   type SessionSummary,
   type SessionsWatchEvent,
 } from "../shared/contracts";
 import {
   filterSessionSummaries,
   formatRelativeTimeZh,
+  isSessionUnread,
   normalizePathForMatch,
   shortIdFromUri,
   statusDisplayLabel,
@@ -21,6 +23,7 @@ import { hasMemoryChatDraft } from "./chat-draft-store";
 import {
   applyAckPatchToSessions,
   applyInputResolvedPatchToSessions,
+  applyReadStatePatchToSessions,
   doesClientFailureKeyMatch,
   emitClientListSync,
   extractSessionDefaultChatModifiedAt,
@@ -32,6 +35,7 @@ import {
   type ClientLocalAckOverride,
 } from "./chat-list-sync";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { useBridgeTranslation } from "./i18n";
 import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
 
@@ -51,6 +55,8 @@ export interface ChatListProps {
   onRequestRefresh: () => void;
   onSelectSession: (session: SessionSummary) => void;
   onOpenNewChat: () => void;
+  onOpenSettings?: () => void;
+  onOpenUsage?: () => void;
 }
 
 type SnapshotState = CachedListSnapshot;
@@ -82,6 +88,7 @@ function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
     a.statusKey === b.statusKey &&
     a.statusLabel === b.statusLabel &&
     a.active === b.active &&
+    a.isRead === b.isRead &&
     a.modifiedAt === b.modifiedAt &&
     a.model === b.model &&
     a.chatCount === b.chatCount &&
@@ -133,10 +140,12 @@ interface SessionRowProps {
   emphasized?: boolean;
   hasChatDraft: boolean;
   locallyAcknowledged?: boolean;
+  locallyIsRead?: boolean;
   theme: PluginTheme;
   compact: boolean;
   onSelect: (session: SessionSummary) => void;
   onAcknowledgeFailure?: (session: SessionSummary, failureKey: string) => void;
+  onToggleReadState?: (session: SessionSummary, nextIsRead: boolean) => void;
 }
 
 const SessionRow = memo(function SessionRow({
@@ -145,12 +154,15 @@ const SessionRow = memo(function SessionRow({
   emphasized,
   hasChatDraft,
   locallyAcknowledged,
+  locallyIsRead,
   theme,
   compact,
   onSelect,
   onAcknowledgeFailure,
+  onToggleReadState,
 }: SessionRowProps) {
   const health = item.health;
+  const isUnread = locallyIsRead !== undefined ? !locallyIsRead : isSessionUnread(item);
   const isFailureAcknowledged = Boolean(
     health?.state === "interrupted" &&
       (locallyAcknowledged !== undefined ? locallyAcknowledged : health.acknowledged),
@@ -191,14 +203,19 @@ const SessionRow = memo(function SessionRow({
   const canQuickAck = Boolean(
     isUnacknowledgedInterrupted && health?.failureKey && onAcknowledgeFailure,
   );
+  const showQuickReadAction = Boolean(onToggleReadState && (isUnread || selected));
 
   const rowCard = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityLabel={`${isUnread ? "未读，" : ""}${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
       accessibilityState={{ selected }}
       testID={`vsc-session-row-${shortId}`}
       onPress={() => onSelect(item)}
+      onLongPress={
+        onToggleReadState ? () => onToggleReadState(item, isUnread ? true : false) : undefined
+      }
+      delayLongPress={420}
       style={{
         minHeight: 72,
         padding: compact ? 12 : 14,
@@ -217,18 +234,32 @@ const SessionRow = memo(function SessionRow({
           gap: 8,
         }}
       >
-        <Text
-          style={{
-            flex: 1,
-            color: theme.colors.foreground,
-            fontSize: 15,
-            fontWeight: "600",
-            lineHeight: 20,
-          }}
-          numberOfLines={2}
-        >
-          {item.title}
-        </Text>
+        <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {isUnread ? (
+            <View
+              testID={`vsc-session-unread-dot-${shortId}`}
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 4,
+                backgroundColor: theme.colors.accent,
+                flexShrink: 0,
+              }}
+            />
+          ) : null}
+          <Text
+            style={{
+              flex: 1,
+              color: theme.colors.foreground,
+              fontSize: 15,
+              fontWeight: isUnread ? "700" : "600",
+              lineHeight: 20,
+            }}
+            numberOfLines={2}
+          >
+            {item.title}
+          </Text>
+        </View>
         {ago ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 2 }}>
             {ago}
@@ -286,6 +317,24 @@ const SessionRow = memo(function SessionRow({
           </View>
         ) : null}
 
+        {isUnread ? (
+          <View
+            testID={`vsc-session-unread-badge-${shortId}`}
+            style={{
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
+              未读
+            </Text>
+          </View>
+        ) : null}
+
         {hasChatDraft ? (
           <View
             testID={`vsc-session-draft-badge-${shortId}`}
@@ -334,37 +383,70 @@ const SessionRow = memo(function SessionRow({
     </Pressable>
   );
 
-  if (!canQuickAck) {
+  if (!canQuickAck && !showQuickReadAction) {
     return rowCard;
   }
 
   return (
     <View style={{ gap: 4 }}>
       {rowCard}
-      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`已知晓「${item.title}」的历史错误并消除红标`}
-          testID={`vsc-session-ack-${shortId}`}
-          onPress={() => onAcknowledgeFailure!(item, health!.failureKey!)}
-          style={{
-            minHeight: 36,
-            paddingHorizontal: 10,
-            paddingVertical: 4,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-          }}
-        >
-          <Icon name="Check" size={13} color={theme.colors.foregroundMuted} />
-          <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-            已知晓 · 消除红标
-          </Text>
-        </Pressable>
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+        {showQuickReadAction ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              isUnread ? `将「${item.title}」标为已读` : `将「${item.title}」标为未读`
+            }
+            testID={`vsc-session-toggle-read-${shortId}`}
+            onPress={() => onToggleReadState!(item, isUnread ? true : false)}
+            style={{
+              minHeight: 38,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            <Icon
+              name={isUnread ? "MailOpen" : "Mail"}
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              {isUnread ? "标为已读" : "标为未读"}
+            </Text>
+          </Pressable>
+        ) : null}
+        {canQuickAck ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`已知晓「${item.title}」的历史错误并消除红标`}
+            testID={`vsc-session-ack-${shortId}`}
+            onPress={() => onAcknowledgeFailure!(item, health!.failureKey!)}
+            style={{
+              minHeight: 38,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            <Icon name="Check" size={13} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              已知晓 · 消除红标
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -386,7 +468,10 @@ export function ChatList({
   onRequestRefresh,
   onSelectSession,
   onOpenNewChat,
+  onOpenSettings,
+  onOpenUsage,
 }: ChatListProps) {
+  const { t } = useBridgeTranslation();
   const toast = useToast();
   const [state, setState] = useState<SnapshotState>(() => {
     const cached = getCachedListSnapshot();
@@ -407,11 +492,19 @@ export function ChatList({
   const [localAckBySession, setLocalAckBySession] = useState<
     Record<string, ClientLocalAckOverride>
   >({});
+  const [localReadBySession, setLocalReadBySession] = useState<
+    Record<string, { isRead: boolean; inFlight: boolean }>
+  >({});
+  const readMutSeqBySessionRef = useRef<Record<string, number>>({});
+  const emittingOwnReadSyncRef = useRef(false);
   const saveUiState = useRpc(saveUiStateRpc);
   const saveUiStateRef = useRef(saveUiState);
+  const setSessionRead = useRpc(setSessionReadRpc);
+  const setSessionReadRef = useRef(setSessionRead);
   useLayoutEffect(() => {
     saveUiStateRef.current = saveUiState;
-  }, [saveUiState]);
+    setSessionReadRef.current = setSessionRead;
+  }, [saveUiState, setSessionRead]);
   const [localQuery, setLocalQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
@@ -466,6 +559,24 @@ export function ChatList({
           const nextSessions = applyAckPatchToSessions(prev.sessions, ev);
           return nextSessions === prev.sessions ? prev : { ...prev, sessions: nextSessions };
         });
+      } else if (ev.kind === "read_state") {
+        if (!emittingOwnReadSyncRef.current && ev.inFlight !== false) {
+          readMutSeqBySessionRef.current[ev.sessionUri] =
+            (readMutSeqBySessionRef.current[ev.sessionUri] ?? 0) + 1;
+        }
+        const nextInFlight = ev.rollback ? false : ev.inFlight !== false;
+        setLocalReadBySession((prev) => {
+          const cur = prev[ev.sessionUri];
+          if (cur && cur.isRead === ev.isRead && cur.inFlight === nextInFlight) return prev;
+          return {
+            ...prev,
+            [ev.sessionUri]: { isRead: ev.isRead, inFlight: nextInFlight },
+          };
+        });
+        setState((prev) => {
+          const nextSessions = applyReadStatePatchToSessions(prev.sessions, ev);
+          return nextSessions === prev.sessions ? prev : { ...prev, sessions: nextSessions };
+        });
       } else if (ev.kind === "input_resolved") {
         setState((prev) => {
           const nextSessions = applyInputResolvedPatchToSessions(prev.sessions, ev.sessionUri);
@@ -501,6 +612,26 @@ export function ChatList({
             ) ||
             Boolean(row.health.acknowledged) === entry.acknowledged
           ) {
+            changed = true;
+            continue;
+          }
+          next[uri] = entry;
+        }
+        return changed ? next : prev;
+      });
+      setLocalReadBySession((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        const byUri = new Map(event.sessions.map((s) => [s.resource, s]));
+        let changed = false;
+        const next: Record<string, { isRead: boolean; inFlight: boolean }> = {};
+        for (const uri of keys) {
+          const entry = prev[uri];
+          const row = byUri.get(uri);
+          // Once a local read mutation has settled (`!entry.inFlight`), any fresh server
+          // snapshot is authoritative (including native VS Code `SessionIsReadChanged`
+          // toggles with unchanged `modifiedAt`), so clear the local override cleanly.
+          if (!row || !entry.inFlight || !isSessionUnread(row) === entry.isRead) {
             changed = true;
             continue;
           }
@@ -589,9 +720,23 @@ export function ChatList({
   const needsResumeRetryRef = useRef(needsResumeRetry);
   const onRequestRefreshRef = useRef(onRequestRefresh);
 
+  const sessionsWithLocalRead = useMemo(() => {
+    const readKeys = Object.keys(localReadBySession);
+    if (readKeys.length === 0) return state.sessions;
+    return state.sessions.map((s) => {
+      const ov = localReadBySession[s.resource];
+      if (ov === undefined || s.isRead === ov.isRead) return s;
+      return { ...s, isRead: ov.isRead };
+    });
+  }, [state.sessions, localReadBySession]);
+
   const activeCount = useMemo(
-    () => state.sessions.filter((s) => s.active).length,
-    [state.sessions],
+    () => sessionsWithLocalRead.filter((s) => s.active).length,
+    [sessionsWithLocalRead],
+  );
+  const unreadCount = useMemo(
+    () => sessionsWithLocalRead.filter((s) => isSessionUnread(s)).length,
+    [sessionsWithLocalRead],
   );
   const inputSessions = useMemo(
     () =>
@@ -685,7 +830,7 @@ export function ChatList({
   // Pin `statusKey === "input"` sessions at the very top of the filtered list
   // while preserving relative recency within both groups.
   const filteredSessions = useMemo(() => {
-    const base = filterSessionSummaries(state.sessions, {
+    const base = filterSessionSummaries(sessionsWithLocalRead, {
       query,
       filter,
       folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
@@ -697,7 +842,7 @@ export function ChatList({
       else rest.push(s);
     }
     return pinnedInput.length > 0 ? [...pinnedInput, ...rest] : base;
-  }, [state.sessions, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
+  }, [sessionsWithLocalRead, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
 
   const styles = useMemo(() => {
     const pad = compact ? 12 : 16;
@@ -1082,6 +1227,116 @@ export function ChatList({
     [requestGuard, toast],
   );
 
+  const handleToggleSessionReadRow = useCallback(
+    (session: SessionSummary, nextIsRead: boolean) => {
+      const targetUri = session.resource;
+      const prevIsRead =
+        localReadBySession[targetUri] !== undefined
+          ? localReadBySession[targetUri].isRead
+          : !isSessionUnread(session);
+      const seq = (readMutSeqBySessionRef.current[targetUri] ?? 0) + 1;
+      readMutSeqBySessionRef.current[targetUri] = seq;
+
+      setLocalReadBySession((prev) => ({
+        ...prev,
+        [targetUri]: { isRead: nextIsRead, inFlight: true },
+      }));
+      emittingOwnReadSyncRef.current = true;
+      try {
+        emitClientListSync({
+          kind: "read_state",
+          sessionUri: targetUri,
+          isRead: nextIsRead,
+          modifiedAt: session.modifiedAt ?? null,
+          inFlight: true,
+        });
+      } finally {
+        emittingOwnReadSyncRef.current = false;
+      }
+
+      void Promise.resolve(
+        setSessionReadRef.current({
+          requestId: `list-read-${seq}-${Date.now()}`,
+          sessionUri: targetUri,
+          isRead: nextIsRead,
+          hostModifiedAt: session.modifiedAt ?? null,
+        }),
+      )
+        .then((res) => {
+          if (!requestGuard.isMounted()) return;
+          if (readMutSeqBySessionRef.current[targetUri] !== seq) return;
+          if (!res || !res.ok) {
+            setLocalReadBySession((prev) => ({
+              ...prev,
+              [targetUri]: { isRead: prevIsRead, inFlight: false },
+            }));
+            emittingOwnReadSyncRef.current = true;
+            try {
+              emitClientListSync({
+                kind: "read_state",
+                sessionUri: targetUri,
+                isRead: prevIsRead,
+                modifiedAt: session.modifiedAt ?? null,
+                inFlight: false,
+                rollback: true,
+              });
+            } finally {
+              emittingOwnReadSyncRef.current = false;
+            }
+            toast.error(res?.error || "保存已读状态失败");
+            return;
+          }
+          setLocalReadBySession((prev) => {
+            const cur = prev[targetUri];
+            if (!cur || !cur.inFlight) return prev;
+            return {
+              ...prev,
+              [targetUri]: { isRead: nextIsRead, inFlight: false },
+            };
+          });
+          emittingOwnReadSyncRef.current = true;
+          try {
+            emitClientListSync({
+              kind: "read_state",
+              sessionUri: targetUri,
+              isRead: nextIsRead,
+              modifiedAt: session.modifiedAt ?? null,
+              inFlight: false,
+            });
+          } finally {
+            emittingOwnReadSyncRef.current = false;
+          }
+          toast.show(nextIsRead ? t("list.markedReadToast") : t("list.markedUnreadToast"), {
+            variant: "info",
+          });
+          onRequestRefreshRef.current();
+        })
+        .catch(() => {
+          if (!requestGuard.isMounted()) return;
+          if (readMutSeqBySessionRef.current[targetUri] !== seq) return;
+          setLocalReadBySession((prev) => ({
+            ...prev,
+            [targetUri]: { isRead: prevIsRead, inFlight: false },
+          }));
+          emittingOwnReadSyncRef.current = true;
+          try {
+            emitClientListSync({
+              kind: "read_state",
+              sessionUri: targetUri,
+              isRead: prevIsRead,
+              modifiedAt: session.modifiedAt ?? null,
+              inFlight: false,
+              rollback: true,
+            });
+          } finally {
+            emittingOwnReadSyncRef.current = false;
+          }
+          toast.error("保存已读状态失败");
+        });
+    },
+    [localReadBySession, requestGuard, t, toast],
+  );
+
   const handleSelectSessionRow = useCallback(
     (session: SessionSummary) => {
       setFocusedInputUri((prev) => (prev === session.resource ? null : prev));
@@ -1112,10 +1367,12 @@ export function ChatList({
           emphasized={item.resource === focusedInputUri}
           hasChatDraft={hasMemoryChatDraft(item.resource)}
           locallyAcknowledged={locallyAcknowledged}
+          locallyIsRead={localReadBySession[item.resource]?.isRead}
           theme={theme}
           compact={compact}
           onSelect={handleSelectSessionRow}
           onAcknowledgeFailure={handleAcknowledgeFailureRow}
+          onToggleReadState={handleToggleSessionReadRow}
         />
       );
     },
@@ -1123,10 +1380,12 @@ export function ChatList({
       selectedSessionUri,
       focusedInputUri,
       localAckBySession,
+      localReadBySession,
       theme,
       compact,
       handleSelectSessionRow,
       handleAcknowledgeFailureRow,
+      handleToggleSessionReadRow,
     ],
   );
 
@@ -1142,7 +1401,7 @@ export function ChatList({
         <View style={styles.topRow}>
           <View style={styles.titleBlock}>
             <Text style={styles.heading} accessibilityRole="header">
-              VS Code 对话
+              {t("app.title")}
             </Text>
             <View style={styles.liveRow}>
               <View style={[styles.liveDot, { backgroundColor: liveBadge.color }]} />
@@ -1152,6 +1411,28 @@ export function ChatList({
             </View>
           </View>
           <View style={styles.headerActions}>
+            {onOpenUsage ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("list.usageA11y")}
+                testID="vsc-list-usage"
+                style={styles.iconBtn}
+                onPress={onOpenUsage}
+              >
+                <Icon name="BarChart3" size={18} color={theme.colors.foreground} />
+              </Pressable>
+            ) : null}
+            {onOpenSettings ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("list.settingsA11y")}
+                testID="vsc-list-settings"
+                style={styles.iconBtn}
+                onPress={onOpenSettings}
+              >
+                <Icon name="SlidersHorizontal" size={18} color={theme.colors.foreground} />
+              </Pressable>
+            ) : null}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="刷新对话列表"
@@ -1233,6 +1514,17 @@ export function ChatList({
           >
             <Text style={[styles.chipText, filter === "active" ? styles.chipTextActive : null]}>
               进行中 ({activeCount})
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: filter === "unread" }}
+            testID="vsc-filter-unread"
+            style={[styles.chip, filter === "unread" ? styles.chipActive : null]}
+            onPress={() => setFilter("unread")}
+          >
+            <Text style={[styles.chipText, filter === "unread" ? styles.chipTextActive : null]}>
+              {t("list.filterUnread", { count: unreadCount })}
             </Text>
           </Pressable>
           <Pressable

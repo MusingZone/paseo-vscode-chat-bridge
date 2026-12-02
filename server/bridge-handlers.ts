@@ -10,6 +10,7 @@ import {
   removeBridgePendingMessage,
   sendBridgeFollowUp,
   serializeSessionSummary,
+  setBridgeSessionRead,
   stopBridgeChat,
   updateBridgePendingMessage,
   type BridgeSessionDetail,
@@ -21,16 +22,21 @@ import {
   BridgeError,
   classifyStatus,
   DEFAULT_MODEL_ID,
+  extractModelDefaultThinking,
+  extractModelThinkingLevels,
+  findHostDefaultEligibleModel,
   isModelEligible,
   normalizeDirKey,
   pathBasenameCrossPlatform,
   ROOT_CHANNEL,
+  validateModelPolicy,
   vscodeUriToFsPath,
   type AhpChatSummary,
   type AhpModelEntry,
 } from "#bridge/protocol";
 import {
   getBlockedModels,
+  getInFlightReadMutation,
   readChatDraft,
   readChatDraftEntry,
   readComposeDraft,
@@ -38,9 +44,12 @@ import {
   readConfig,
   readUiState,
   readUiStateWithStatus,
+  reconcileHostReadStateOverride,
   updateUiState,
   writeChatDraft,
   writeComposeDraft,
+  writeConfig,
+  type BridgeConfig,
   type ChatDraftRecord,
   type ComposeDraftRecord,
   type StoredChatDraftEntry,
@@ -52,6 +61,7 @@ import {
   createChatRpc,
   editPendingMessageRpc,
   getAgyRunProgressRpc,
+  getBridgeSettingsRpc,
   getChatDraftRpc,
   getComposeDraftRpc,
   getComposeOptionsRpc,
@@ -60,11 +70,15 @@ import {
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
+  saveBridgeSettingsRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
+  setSessionReadRpc,
   stopChatRpc,
+  type BridgeSettingsPushStatus,
+  type BridgeSettingsSnapshot,
   type ChatSummary,
   type FolderOption,
   type InputNeededItem,
@@ -79,22 +93,30 @@ import {
   type SessionSummary,
   type SessionUsage,
   type ShellAuthInfo,
+  type ToolCall,
   type ToolConfirmOption,
   type Turn,
 } from "../shared/contracts";
-import { deriveSubmissionIds, hashPendingMessageText } from "../shared/formatters";
+import {
+  computeSessionOngoing,
+  deriveSubmissionIds,
+  hashPendingMessageText,
+  resolveEffectiveSessionReadState,
+} from "../shared/formatters";
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
   computeNextWatchdogDelayMs,
   countSameFolderActiveSessions,
   emitFailureAckChange,
+  emitReadStateChange,
   evaluateDetailHealth,
   evaluateSummaryHealth,
   getAgyRunsDir,
   getExcludedAgyRunIdsFromClaims,
   isValidAgyRunId,
   markUserStoppedSession,
+  notifyFinalTurnCompleteWithDiagnostic,
   notifyHealthTransitionWithDiagnostic,
   notifyInputNeededWithDiagnostic,
   readAgyRunProgressById,
@@ -547,6 +569,8 @@ export function mapChatSummary(chat: AhpChatSummary, defaultChatUri: string | nu
     status: chat.status ?? 0,
     statusKey: st.key,
     statusLabel: st.word,
+    isRead: st.isRead,
+    isArchived: st.isArchived,
     modifiedAt: chat.modifiedAt ?? null,
     isDefault: Boolean(defaultChatUri && chat.resource === defaultChatUri),
     interactivity: typeof chat.interactivity === "string" ? chat.interactivity : null,
@@ -617,9 +641,28 @@ export function computeSessionUsage(turns: readonly Turn[]): SessionUsage | null
   };
 }
 
-function buildBaseSessionSummary(s: SerializedSessionSummary): SessionSummary {
+function buildBaseSessionSummary(
+  s: SerializedSessionSummary,
+  uiState = readUiState(),
+  opts?: { authoritativeHost?: boolean },
+): SessionSummary {
   const st = classifyStatus(s.status);
   const defaultChat = s.defaultChat ?? null;
+  const chats = (s.chats || []).map((c) => mapChatSummary(c, defaultChat));
+  const modifiedAt = s.modifiedAt ?? null;
+  const authoritativeHost = opts?.authoritativeHost === true;
+  const inFlight = getInFlightReadMutation(s.resource);
+  const ov = uiState?.readStateOverrides?.[s.resource] ?? null;
+  const isRead = resolveEffectiveSessionReadState({
+    hostStatusBits: s.status ?? 0,
+    modifiedAt,
+    override: ov,
+    authoritativeHost,
+    inFlightIsRead: inFlight ? inFlight.targetIsRead : null,
+  });
+  if (authoritativeHost && !inFlight && ov && ov.isRead !== isRead) {
+    reconcileHostReadStateOverride(s.resource, isRead, modifiedAt);
+  }
   return {
     resource: s.resource,
     defaultChat,
@@ -628,17 +671,19 @@ function buildBaseSessionSummary(s: SerializedSessionSummary): SessionSummary {
     status: s.status ?? 0,
     statusKey: st.key,
     statusLabel: st.word,
-    active: s.active,
+    active: computeSessionOngoing({ statusKey: st.key, chats }),
+    isRead,
+    isArchived: st.isArchived,
     folder: s.folder || "(workspaceless)",
     folderName: s.folderName ?? null,
     workspaceless: s.workspaceless,
     workingDirectories: s.workingDirectories || [],
     chatCount: s.chatCount,
-    chats: (s.chats || []).map((c) => mapChatSummary(c, defaultChat)),
+    chats,
     model: s.model ?? null,
     external: s.external,
     createdAt: s.createdAt ?? null,
-    modifiedAt: s.modifiedAt ?? null,
+    modifiedAt,
   };
 }
 
@@ -647,22 +692,30 @@ export function mapSessionSummary(
   agyRuns = scanRecentAgyRuns(),
   nowMs?: number,
   excludedAgyRunIds?: ReadonlySet<string>,
+  opts?: { authoritativeHost?: boolean },
 ): SessionSummary {
-  const base = buildBaseSessionSummary(s);
+  const base = buildBaseSessionSummary(s, readUiState(), opts);
   const health = evaluateSummaryHealth(base, {
     agyRuns,
     ...(typeof nowMs === "number" ? { nowMs } : {}),
     ...(excludedAgyRunIds ? { excludedAgyRunIds } : {}),
   });
-  return health ? { ...base, health } : base;
+  const active = computeSessionOngoing({
+    statusKey: base.statusKey,
+    chats: base.chats,
+    health,
+  });
+  return health ? { ...base, active, health } : { ...base, active };
 }
 
 export function mapSessionSummariesWithClaims(
   rawSessions: readonly SerializedSessionSummary[],
   agyRuns = scanRecentAgyRuns(),
   nowMs = Date.now(),
+  opts?: { authoritativeHost?: boolean },
 ): SessionSummary[] {
-  const bases = rawSessions.map(buildBaseSessionSummary);
+  const uiState = readUiState();
+  const bases = rawSessions.map((s) => buildBaseSessionSummary(s, uiState, opts));
   const claims = collectListExactAgyClaims(bases, agyRuns, nowMs);
   return bases.map((base) => {
     const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, base.resource);
@@ -673,7 +726,12 @@ export function mapSessionSummariesWithClaims(
       excludedAgyRunIds,
       sameFolderActiveSessionCount,
     });
-    return health ? { ...base, health } : base;
+    const active = computeSessionOngoing({
+      statusKey: base.statusKey,
+      chats: base.chats,
+      health,
+    });
+    return health ? { ...base, active, health } : { ...base, active };
   });
 }
 
@@ -704,7 +762,13 @@ export function reconcileListWeakAgyMatches(
       s.health.state !== "healthy" &&
       s.health.state !== "delegated_running"
     ) {
-      return { ...s, health: { ...s.health, agyRun: null } };
+      const strippedHealth = { ...s.health, agyRun: null };
+      const active = computeSessionOngoing({
+        statusKey: s.statusKey,
+        chats: s.chats,
+        health: strippedHealth,
+      });
+      return { ...s, active, health: strippedHealth };
     }
     const sameFolderActiveSessionCount = countSameFolderActiveSessions(sessions, s);
     const nextHealth = evaluateSummaryHealth(s, {
@@ -713,11 +777,62 @@ export function reconcileListWeakAgyMatches(
       excludedAgyRunIds: excluded,
       sameFolderActiveSessionCount,
     });
-    if (nextHealth) return { ...s, health: nextHealth };
+    const active = computeSessionOngoing({
+      statusKey: s.statusKey,
+      chats: s.chats,
+      health: nextHealth,
+    });
+    if (nextHealth) return { ...s, active, health: nextHealth };
     const { health: _drop, ...withoutHealth } = s;
-    return withoutHealth;
+    return { ...withoutHealth, active };
   });
   return changed ? reconciled : sessions;
+}
+
+export function mapNormalizedToolCall(tc: {
+  id?: string;
+  name?: string;
+  displayName?: string;
+  arg?: string;
+  status?: string;
+  contributorKind?: string | null;
+  contributorClientId?: string | null;
+  errorMessage?: string | null;
+  filePath?: string | null;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  detail?: string | null;
+}): ToolCall {
+  const arg = tc.arg || "";
+  const filePath =
+    typeof tc.filePath === "string" && tc.filePath.trim() ? tc.filePath.trim() : undefined;
+  const lineStart =
+    typeof tc.lineStart === "number" && Number.isSafeInteger(tc.lineStart) && tc.lineStart > 0
+      ? tc.lineStart
+      : undefined;
+  const lineEnd =
+    lineStart !== undefined &&
+    typeof tc.lineEnd === "number" &&
+    Number.isSafeInteger(tc.lineEnd) &&
+    tc.lineEnd >= lineStart
+      ? tc.lineEnd
+      : undefined;
+  const rawDetail = typeof tc.detail === "string" ? tc.detail.trim() : "";
+  const detail = rawDetail && rawDetail !== arg ? rawDetail : undefined;
+  return {
+    id: tc.id || "",
+    name: tc.name || "tool",
+    displayName: tc.displayName || tc.name || "tool",
+    arg,
+    status: tc.status || "completed",
+    contributorKind: tc.contributorKind ?? null,
+    contributorClientId: tc.contributorClientId ?? null,
+    errorMessage: tc.errorMessage ?? null,
+    ...(filePath ? { filePath } : {}),
+    ...(lineStart !== undefined ? { lineStart } : {}),
+    ...(lineEnd !== undefined ? { lineEnd } : {}),
+    ...(detail ? { detail } : {}),
+  };
 }
 
 export function mapSessionDetail(
@@ -750,17 +865,10 @@ export function mapSessionDetail(
     startedAt: t.startedAt ?? null,
     userText: t.userText || "",
     model: t.model ?? null,
+    thinking: t.thinking ?? null,
+    thinkingSource: t.thinkingSource ?? "host_unexposed",
     usage: t.usage ?? null,
-    toolCalls: (t.toolCalls || []).map((tc) => ({
-      id: tc.id || "",
-      name: tc.name || "tool",
-      displayName: tc.displayName || tc.name || "tool",
-      arg: tc.arg || "",
-      status: tc.status || "completed",
-      contributorKind: tc.contributorKind ?? null,
-      contributorClientId: tc.contributorClientId ?? null,
-      errorMessage: tc.errorMessage ?? null,
-    })),
+    toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
     assistantParts: t.assistantParts || [],
     reasoningParts: t.reasoningParts && t.reasoningParts.length > 0 ? t.reasoningParts : undefined,
     agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
@@ -769,6 +877,23 @@ export function mapSessionDetail(
     errors: t.errors || [],
     state: t.state || "complete",
   }));
+
+  const mappedChats = (detail.chats || []).map((c) => mapChatSummary(c, defaultChat));
+  const uiState = readUiState();
+  const authoritativeHost = (healthEvalOpts?.authoritativeHost ?? true) && detail.source === "ahp";
+  const inFlight = getInFlightReadMutation(detail.resource);
+  const ov = uiState?.readStateOverrides?.[detail.resource] ?? null;
+  const effModAt = detail.sessionModifiedAt ?? detail.modifiedAt ?? null;
+  const isRead = resolveEffectiveSessionReadState({
+    hostStatusBits: detail.status ?? 0,
+    modifiedAt: effModAt,
+    override: ov,
+    authoritativeHost,
+    inFlightIsRead: inFlight ? inFlight.targetIsRead : null,
+  });
+  if (authoritativeHost && !inFlight && ov && ov.isRead !== isRead) {
+    reconcileHostReadStateOverride(detail.resource, isRead, effModAt);
+  }
 
   const mapped: SessionDetail = {
     resource: detail.resource,
@@ -779,14 +904,17 @@ export function mapSessionDetail(
     status: detail.status ?? 0,
     statusKey: st.key,
     statusLabel: st.word,
+    isRead,
     folder,
     folderName,
     workspaceless: detail.workspaceless,
     model: detail.model ?? null,
+    thinking: detail.thinking ?? null,
+    thinkingSource: detail.thinkingSource ?? "host_unexposed",
     modifiedAt: detail.modifiedAt ?? null,
     sessionModifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
     createdAt: detail.createdAt ?? null,
-    chats: (detail.chats || []).map((c) => mapChatSummary(c, defaultChat)),
+    chats: mappedChats,
     activeClients: detail.activeClients || [],
     inputNeeded: (detail.inputNeeded || []).map((item) => describeInputNeeded(item, detail.chatUri ?? null)),
     pendingMessages: detail.pendingMessages || [],
@@ -800,6 +928,21 @@ export function mapSessionDetail(
   };
 
   mapped.health = evaluateDetailHealth(mapped, healthEvalOpts);
+  const isPrimary = !mapped.defaultChat || !mapped.chatUri || mapped.chatUri === mapped.defaultChat;
+  mapped.active = computeSessionOngoing({
+    statusKey: mapped.statusKey,
+    chats: mapped.chats,
+    health: mapped.health,
+    hasPendingInput: mapped.inputNeeded.length > 0,
+    hasBackgroundWork: (mapped.backgroundWork?.length ?? 0) > 0,
+    authoritativePrimaryChat: isPrimary
+      ? {
+          chatUri: mapped.chatUri,
+          hasActiveTurn: mapped.turns.some((t) => t.state === "running"),
+          lastTurnState: mapped.turns.length > 0 ? mapped.turns[mapped.turns.length - 1].state : null,
+        }
+      : null,
+  });
   return mapped;
 }
 
@@ -811,16 +954,14 @@ export function mapEligibleModels(
   const defaultLower = defaultModel ? defaultModel.toLowerCase() : null;
   return models
     .filter((m) => isModelEligible(m, blockedModels))
-    .map((m) => {
-      const levels = m.configSchema?.properties?.thinkingLevel?.enum;
-      return {
-        id: m.id,
-        name: m.name || m.id,
-        policyState: m.policyState ?? null,
-        thinkingLevels: Array.isArray(levels) ? levels.filter((x): x is string => typeof x === "string") : [],
-        isDefault: Boolean(defaultLower && m.id.toLowerCase() === defaultLower),
-      };
-    });
+    .map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      policyState: m.policyState ?? null,
+      thinkingLevels: extractModelThinkingLevels(m),
+      defaultThinking: extractModelDefaultThinking(m),
+      isDefault: Boolean(defaultLower && m.id.toLowerCase() === defaultLower),
+    }));
 }
 
 export function isHostUnavailableError(err: unknown): boolean {
@@ -857,7 +998,11 @@ export function computePeerSessionHealthContext(
   excludedAgyRunIds: Set<string>;
   sameFolderActiveSessionCount: number;
 } {
-  const bases = Array.isArray(rawSessions) ? rawSessions.map(buildBaseSessionSummary) : [];
+  const uiState = readUiState();
+  const authoritativeHost = healthOpts?.authoritativeHost === true;
+  const bases = Array.isArray(rawSessions)
+    ? rawSessions.map((s) => buildBaseSessionSummary(s, uiState, { authoritativeHost }))
+    : [];
   const agyRuns =
     healthOpts?.agyRuns ??
     scanRecentAgyRuns(nowMs, 12, {
@@ -914,6 +1059,7 @@ export async function runOneShotWatchdogCheck(
     chat: chatUri ?? undefined,
     endpointOptions,
   });
+  const authoritativeHost = !res.fallback;
   const peerCtx = computePeerSessionHealthContext(
     res.sessions,
     {
@@ -922,11 +1068,12 @@ export async function runOneShotWatchdogCheck(
       workspaceless: res.detail.workspaceless,
     },
     nowMs,
-    healthOpts,
+    { ...healthOpts, authoritativeHost },
   );
   const evalOpts: HealthEvalOptions = {
     ...healthOpts,
     nowMs,
+    authoritativeHost,
     agyRuns: peerCtx.agyRuns,
     allowDirectDiskLookup: healthOpts?.allowDirectDiskLookup ?? true,
     excludedAgyRunIds: peerCtx.excludedAgyRunIds,
@@ -957,6 +1104,16 @@ export async function runOneShotWatchdogCheck(
     pushed = hRes.pushed;
     queued = hRes.queued;
     decision = hRes.diagnostic.decision;
+  } else if (detail.turns.length > 0 && detail.turns[detail.turns.length - 1].state === "complete") {
+    const cRes = await notifyFinalTurnCompleteWithDiagnostic(detail, {
+      source: "watchdog",
+      nowMs,
+      forceEnable: healthOpts?.watchdogOpts?.notifyOnComplete === true ? true : undefined,
+      onDiagnostic: healthOpts?.onDiagnostic,
+    });
+    pushed = cRes.pushed;
+    queued = cRes.queued;
+    decision = cRes.diagnostic.decision;
   }
 
   const nextDelayMs = computeNextWatchdogDelayMs(detail, health, decision, nowMs, {
@@ -982,7 +1139,16 @@ export function armPhoneWatchdog(
   endpointOptions?: Record<string, unknown>,
   watchdogOpts?: TurnWatchdogOptions,
 ): () => void {
-  if (process.env.VSC_DISABLE_STALL_PUSH === "1") return () => {};
+  if (process.env.VSC_DISABLE_PHONE_PUSH === "1") return () => {};
+  const cfg = readConfig();
+  const stallDisabled = process.env.VSC_DISABLE_STALL_PUSH === "1" || cfg.notifyOnStall === false;
+  const inputDisabled = process.env.VSC_DISABLE_INPUT_PUSH === "1" || cfg.notifyOnStall === false;
+  const completeDisabled =
+    process.env.VSC_DISABLE_COMPLETE_PUSH === "1" ||
+    (watchdogOpts?.notifyOnComplete !== undefined
+      ? !watchdogOpts.notifyOnComplete
+      : cfg.notifyOnComplete !== true);
+  if (stallDisabled && inputDisabled && completeDisabled) return () => {};
   const now = watchdogOpts?.now ?? (() => Date.now());
   return scheduleTurnWatchdog(
     sessionUri,
@@ -1009,7 +1175,7 @@ export async function handleListSessions(
   const updatedAt = new Date().toISOString();
   try {
     const res = await fetchBridgeSessions({
-      active: input.active,
+      active: false,
       cwd: input.cwd,
       all: true,
       updateLastLs: false,
@@ -1017,7 +1183,9 @@ export async function handleListSessions(
     });
     const nowMs = Date.now();
     const agyRuns = scanRecentAgyRuns(nowMs);
-    let mapped = mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs);
+    let mapped = mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs, {
+      authoritativeHost: !res.fallback,
+    });
     if (!res.fallback) {
       const hasLiveAgy = agyRuns.some((r) => r.alive);
       const probeTargets: Array<{ idx: number; session: SessionSummary }> = [];
@@ -1052,21 +1220,43 @@ export async function handleListSessions(
           const claims = collectListExactAgyClaims(mapped, agyRuns, nowMs);
           const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, s.resource);
           const sameFolderActiveSessionCount = countSameFolderActiveSessions(mapped, s);
-          const evaluated =
-            mapSessionDetail(detailRes.detail, null, {
-              nowMs,
-              agyRuns,
-              allowDirectDiskLookup: true,
-              excludedAgyRunIds,
-              sameFolderActiveSessionCount,
-            }).health ?? null;
+          const evaluatedDetail = mapSessionDetail(detailRes.detail, null, {
+            nowMs,
+            authoritativeHost: !detailRes.fallback,
+            agyRuns,
+            allowDirectDiskLookup: true,
+            excludedAgyRunIds,
+            sameFolderActiveSessionCount,
+          });
+          const evaluated = evaluatedDetail.health ?? null;
+          const nextHealth =
+            evaluated && (evaluated.state !== "healthy" || evaluated.agyRun) ? evaluated : null;
+          const nextActive = computeSessionOngoing({
+            statusKey: s.statusKey,
+            chats: s.chats,
+            health: nextHealth,
+            hasPendingInput: evaluatedDetail.inputNeeded.length > 0,
+            hasBackgroundWork: (evaluatedDetail.backgroundWork?.length ?? 0) > 0,
+            authoritativePrimaryChat: {
+              chatUri: evaluatedDetail.chatUri,
+              hasActiveTurn: evaluatedDetail.turns.some((t) => t.state === "running"),
+              lastTurnState:
+                evaluatedDetail.turns.length > 0
+                  ? evaluatedDetail.turns[evaluatedDetail.turns.length - 1].state
+                  : null,
+            },
+          });
           mapped[idx] = {
             ...s,
-            health: evaluated && (evaluated.state !== "healthy" || evaluated.agyRun) ? evaluated : null,
+            active: nextActive,
+            health: nextHealth,
           };
         }
       }
       mapped = reconcileListWeakAgyMatches(mapped, agyRuns, nowMs);
+    }
+    if (input.active) {
+      mapped = mapped.filter((s) => s.active);
     }
     return {
       connected: true,
@@ -1075,7 +1265,7 @@ export async function handleListSessions(
       protocolVersion: res.protocolVersion,
       fallback: res.fallback,
       versionWarning: res.versionWarning,
-      totalCount: res.totalCount,
+      totalCount: input.active ? mapped.length : res.totalCount,
       sessions: mapped,
       updatedAt,
     };
@@ -1107,6 +1297,7 @@ export async function handleGetSessionDetail(
     endpointOptions,
   });
   const nowMs = Date.now();
+  const authoritativeHost = !res.fallback;
   const peerCtx = computePeerSessionHealthContext(
     res.sessions,
     {
@@ -1115,9 +1306,11 @@ export async function handleGetSessionDetail(
       workspaceless: res.detail.workspaceless,
     },
     nowMs,
+    { authoritativeHost },
   );
   const mappedDetail = mapSessionDetail(res.detail, null, {
     nowMs,
+    authoritativeHost,
     agyRuns: peerCtx.agyRuns,
     allowDirectDiskLookup: true,
     excludedAgyRunIds: peerCtx.excludedAgyRunIds,
@@ -1259,11 +1452,11 @@ export async function handleGetComposeOptions(
   const uiState = readUiState();
   const blockedModels = getBlockedModels(cfg);
   const provider = input.provider || cfg.provider || "copilotcli";
-  const defaultModelConfigured = Boolean(
-    (typeof cfg.defaultModel === "string" && cfg.defaultModel.trim()) ||
-      (process.env.VSC_DEFAULT_MODEL && process.env.VSC_DEFAULT_MODEL.trim()),
-  );
-  const defaultModel = cfg.defaultModel ?? DEFAULT_MODEL_ID;
+  const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
+  const configuredDefaultModel =
+    (typeof cfg.defaultModel === "string" && cfg.defaultModel.trim()) || envDefaultModel || null;
+  const defaultModelConfigured = Boolean(configuredDefaultModel);
+  const offlineDefaultModel = configuredDefaultModel ?? DEFAULT_MODEL_ID;
   const rawDefaultThinking =
     typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
       ? cfg.defaultThinking.trim().toLowerCase()
@@ -1281,8 +1474,9 @@ export async function handleGetComposeOptions(
           connected: false,
           hostError: ctx.versionCheck.reason || "Unsupported VS Code agent host protocol version",
           provider,
-          defaultModel,
+          defaultModel: offlineDefaultModel,
           defaultModelConfigured,
+          recommendedDefaultModel: null,
           defaultThinking: null,
           blockedModels,
           lastComposerSelection: uiState.lastComposerSelection,
@@ -1293,12 +1487,19 @@ export async function handleGetComposeOptions(
       }
 
       const rawModels = ctx.client.getProviderModels(provider);
-      const models = mapEligibleModels(rawModels, defaultModel, blockedModels);
-      const defaultModelEntry = models.find((m) => m.id.toLowerCase() === defaultModel.toLowerCase()) ?? null;
+      const recommendedDefaultModel =
+        findHostDefaultEligibleModel(rawModels, blockedModels)?.id ?? null;
+      const effectiveDefaultModel =
+        configuredDefaultModel ?? recommendedDefaultModel ?? DEFAULT_MODEL_ID;
+      const models = mapEligibleModels(rawModels, effectiveDefaultModel, blockedModels);
+      const defaultModelEntry =
+        models.find((m) => m.id.toLowerCase() === effectiveDefaultModel.toLowerCase()) ?? null;
       const defaultThinking =
         defaultModelEntry && rawDefaultThinking && defaultModelEntry.thinkingLevels.includes(rawDefaultThinking)
           ? rawDefaultThinking
           : null;
+      const droppedDefaultThinking =
+        rawDefaultThinking && !defaultThinking ? rawDefaultThinking : null;
 
       const sessions = await ctx.client.listSessions();
       const seen = new Map<string, FolderOption>();
@@ -1333,9 +1534,11 @@ export async function handleGetComposeOptions(
         connected: true,
         hostError: null,
         provider,
-        defaultModel,
+        defaultModel: effectiveDefaultModel,
         defaultModelConfigured,
+        recommendedDefaultModel,
         defaultThinking,
+        droppedDefaultThinking,
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
         thinkingByModel: uiState.thinkingByModel,
@@ -1351,8 +1554,9 @@ export async function handleGetComposeOptions(
         connected: false,
         hostError: safeErrorMessage(err),
         provider,
-        defaultModel,
+        defaultModel: offlineDefaultModel,
         defaultModelConfigured,
+        recommendedDefaultModel: null,
         defaultThinking: null,
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
@@ -2018,6 +2222,7 @@ function normalizePreservedEdits(
       text: item.text,
       ...(item.model !== undefined ? { model: typeof item.model === "string" ? item.model : null } : {}),
       ...(item.thinking !== undefined ? { thinking: typeof item.thinking === "string" ? item.thinking : null } : {}),
+      ...(item.thinkingExplicit === true ? { thinkingExplicit: true } : {}),
       ...(typeof item.originalTextHash === "string" && item.originalTextHash.trim()
         ? { originalTextHash: item.originalTextHash.trim().toLowerCase() }
         : {}),
@@ -2081,6 +2286,7 @@ function normalizeChatConflictSnapshots(
       prompt: typeof rec.prompt === "string" ? rec.prompt : "",
       model: typeof rec.model === "string" ? rec.model : null,
       thinking: typeof rec.thinking === "string" ? rec.thinking : null,
+      ...(rec.thinkingExplicit === true ? { thinkingExplicit: true } : {}),
       mode: rec.mode === "steer" || rec.mode === "queue" || rec.mode === "send" ? rec.mode : undefined,
       ...(sourcePending ? { sourcePending } : {}),
       inputDrafts:
@@ -2137,6 +2343,7 @@ function normalizeChatDraftRecord(
     prompt: typeof raw.prompt === "string" ? raw.prompt : "",
     model: typeof raw.model === "string" ? raw.model : null,
     thinking: typeof raw.thinking === "string" ? raw.thinking : null,
+    ...(raw.thinkingExplicit === true ? { thinkingExplicit: true } : {}),
     mode: raw.mode === "steer" || raw.mode === "queue" || raw.mode === "send" ? raw.mode : undefined,
     ...(sourcePending ? { sourcePending } : {}),
     ...(activePreservedEditId ? { activePreservedEditId } : {}),
@@ -2278,6 +2485,7 @@ function serverChatSnapshotPayloadEqual(a: NormalizedChatSnapshot, b: Normalized
   if (a.prompt !== b.prompt) return false;
   if ((a.model ?? null) !== (b.model ?? null)) return false;
   if ((a.thinking ?? null) !== (b.thinking ?? null)) return false;
+  if (Boolean(a.thinkingExplicit || a.thinking) !== Boolean(b.thinkingExplicit || b.thinking)) return false;
   if ((a.mode ?? undefined) !== (b.mode ?? undefined)) return false;
   const ao = a.sourcePending ?? null;
   const bo = b.sourcePending ?? null;
@@ -2295,6 +2503,8 @@ function serverChatSnapshotPayloadEqual(a: NormalizedChatSnapshot, b: Normalized
       ae[i].text !== be[i].text ||
       (ae[i].model ?? null) !== (be[i].model ?? null) ||
       (ae[i].thinking ?? null) !== (be[i].thinking ?? null) ||
+      Boolean(ae[i].thinkingExplicit || ae[i].thinking) !==
+        Boolean(be[i].thinkingExplicit || be[i].thinking) ||
       (ae[i].originalTextHash ?? null) !== (be[i].originalTextHash ?? null)
     ) {
       return false;
@@ -2705,6 +2915,7 @@ export async function handleSaveChatDraft(
     prompt: draft.prompt,
     model: draft.model,
     thinking: draft.thinking,
+    ...(draft.thinkingExplicit === true ? { thinkingExplicit: true } : {}),
     mode: draft.mode,
     ...(sourcePending ? { sourcePending } : {}),
     ...(activePreservedEditId ? { activePreservedEditId } : {}),
@@ -2762,6 +2973,10 @@ export async function handleSaveUiState(
       ...(input.acknowledgedFailure !== undefined
         ? { acknowledgedFailure: input.acknowledgedFailure }
         : {}),
+      ...(input.readStateOverride !== undefined
+        ? { readStateOverride: input.readStateOverride }
+        : {}),
+      ...(input.sessionAlias !== undefined ? { sessionAlias: input.sessionAlias } : {}),
     });
     if (input.acknowledgedFailure !== undefined) {
       const sessionUri = input.acknowledgedFailure.sessionUri.trim();
@@ -2777,6 +2992,12 @@ export async function handleSaveUiState(
         record: input.acknowledgedFailure.record,
       });
     }
+    if (input.readStateOverride !== undefined) {
+      emitReadStateChange({
+        sessionUri: input.readStateOverride.sessionUri.trim(),
+        isRead: input.readStateOverride.record?.isRead ?? null,
+      });
+    }
     return { saved: true, error: null };
   } catch (err) {
     return {
@@ -2784,4 +3005,317 @@ export async function handleSaveUiState(
       error: safeErrorMessage(err),
     };
   }
+}
+
+export async function handleSetSessionRead(
+  input: RpcInput<typeof setSessionReadRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof setSessionReadRpc>> {
+  try {
+    const res = await setBridgeSessionRead(input.sessionUri, input.isRead, {
+      hostModifiedAt: input.hostModifiedAt ?? null,
+      endpointOptions,
+    });
+    emitReadStateChange({
+      sessionUri: res.resource,
+      isRead: res.isRead,
+      hostSynced: res.hostSynced,
+    });
+    return {
+      ok: true,
+      resource: res.resource,
+      isRead: res.isRead,
+      hostSynced: res.hostSynced,
+      fallbackPersisted: res.fallbackPersisted,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      resource: input.sessionUri.trim(),
+      isRead: input.isRead,
+      hostSynced: false,
+      fallbackPersisted: false,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
+function classifyPushStatus(cfg: BridgeConfig): BridgeSettingsPushStatus {
+  if (process.env.VSC_PUSH_SCRIPT !== undefined) {
+    const envPush = process.env.VSC_PUSH_SCRIPT.trim();
+    if (!envPush || envPush.toLowerCase() === "off" || envPush.toLowerCase() === "none") return "off";
+    if (envPush.toLowerCase() === "auto") return "auto";
+    return "custom";
+  }
+  const raw = typeof cfg.pushScript === "string" ? cfg.pushScript.trim() : "";
+  if (!raw || raw.toLowerCase() === "auto") return "auto";
+  if (raw.toLowerCase() === "off" || raw.toLowerCase() === "none") return "off";
+  return "custom";
+}
+
+function normalizeConfiguredBlockedModels(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function buildSettingsSnapshot(params: {
+  cfg: BridgeConfig;
+  provider: string;
+  connected: boolean;
+  hostError: string | null;
+  rawModels: AhpModelEntry[];
+}): BridgeSettingsSnapshot {
+  const { cfg, provider, connected, hostError, rawModels } = params;
+  const configuredBlocked = normalizeConfiguredBlockedModels(cfg.blockedModels);
+  const effectiveBlocked = getBlockedModels(cfg);
+  const blockedModelsEnvOverride = process.env.VSC_BLOCKED_MODELS !== undefined;
+  const defaultModelEnvOverride = process.env.VSC_DEFAULT_MODEL?.trim() || null;
+  const configuredDefaultModel =
+    typeof cfg.defaultModel === "string" && cfg.defaultModel.trim() ? cfg.defaultModel.trim() : null;
+  const hostDefaultModel = connected
+    ? (findHostDefaultEligibleModel(rawModels, effectiveBlocked)?.id ?? null)
+    : null;
+  const effectiveDefaultModel =
+    configuredDefaultModel || defaultModelEnvOverride || hostDefaultModel || DEFAULT_MODEL_ID;
+  const models = connected ? mapEligibleModels(rawModels, effectiveDefaultModel, effectiveBlocked) : [];
+  const configuredDefaultThinking =
+    typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
+      ? cfg.defaultThinking.trim().toLowerCase()
+      : null;
+
+  return {
+    connected,
+    hostError,
+    provider,
+    defaultModel: configuredDefaultModel,
+    defaultModelEnvOverride,
+    effectiveDefaultModel,
+    hostDefaultModel,
+    defaultThinking: configuredDefaultThinking,
+    blockedModels: configuredBlocked,
+    effectiveBlockedModels: effectiveBlocked,
+    blockedModelsEnvOverride,
+    notifyOnStall: cfg.notifyOnStall !== false,
+    notifyOnComplete: cfg.notifyOnComplete === true,
+    enablePaseoDesktopNotifications: cfg.enablePaseoDesktopNotifications === true,
+    pushStatus: classifyPushStatus(cfg),
+    models,
+  };
+}
+
+async function probeHostCatalogForSettings(
+  provider: string,
+  endpointOptions?: Record<string, unknown>,
+): Promise<{ connected: boolean; hostError: string | null; rawModels: AhpModelEntry[] }> {
+  try {
+    const ctx = await connectWithVersionCheck({
+      requireKnownForWrite: false,
+      initialSubscriptions: [ROOT_CHANNEL],
+      endpointOptions,
+    });
+    try {
+      if (ctx.fallback || !ctx.client) {
+        return {
+          connected: false,
+          hostError: ctx.versionCheck.reason || "Unsupported VS Code agent host protocol version",
+          rawModels: [],
+        };
+      }
+      return {
+        connected: true,
+        hostError: null,
+        rawModels: ctx.client.getProviderModels(provider),
+      };
+    } finally {
+      ctx.client?.close();
+    }
+  } catch (err) {
+    if (isHostUnavailableError(err)) {
+      return {
+        connected: false,
+        hostError: safeErrorMessage(err),
+        rawModels: [],
+      };
+    }
+    throw err;
+  }
+}
+
+export async function handleGetBridgeSettings(
+  input: RpcInput<typeof getBridgeSettingsRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof getBridgeSettingsRpc>> {
+  const cfg = readConfig();
+  const provider = input?.provider?.trim() || cfg.provider || "copilotcli";
+  const catalog = await probeHostCatalogForSettings(provider, endpointOptions);
+  return buildSettingsSnapshot({
+    cfg,
+    provider,
+    connected: catalog.connected,
+    hostError: catalog.hostError,
+    rawModels: catalog.rawModels,
+  });
+}
+
+const KNOWN_OFFLINE_THINKING_TIERS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+export async function handleSaveBridgeSettings(
+  input: RpcInput<typeof saveBridgeSettingsRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof saveBridgeSettingsRpc>> {
+  const existingCfg = readConfig();
+  const nextCfg: BridgeConfig = { ...existingCfg };
+  const provider = input?.provider?.trim() || nextCfg.provider || "copilotcli";
+
+  if (input.blockedModels !== undefined) {
+    const cleaned = normalizeConfiguredBlockedModels(input.blockedModels);
+    if (cleaned.length > 0) {
+      nextCfg.blockedModels = cleaned;
+    } else {
+      delete nextCfg.blockedModels;
+    }
+  }
+
+  const effectiveBlocked = getBlockedModels(nextCfg);
+  const catalog = await probeHostCatalogForSettings(provider, endpointOptions);
+
+  if (input.defaultModel !== undefined) {
+    const trimmed = typeof input.defaultModel === "string" ? input.defaultModel.trim() : "";
+    if (!trimmed) {
+      delete nextCfg.defaultModel;
+    } else {
+      try {
+        const validated = validateModelPolicy(
+          trimmed,
+          catalog.connected ? catalog.rawModels : null,
+          { blockedModels: effectiveBlocked },
+        );
+        nextCfg.defaultModel = validated;
+      } catch (err) {
+        return {
+          saved: false,
+          error: safeErrorMessage(err),
+          settings: null,
+        };
+      }
+    }
+  } else if (nextCfg.defaultModel) {
+    // Re-validate existing defaultModel whenever blockedModels changes so saved settings stay consistent.
+    // Pass the live catalog entry (when connected and present) so display-name (`model.name`) rules are
+    // also checked, without falsely failing unrelated partial updates if the saved model is offline.
+    const matchedCatalogModel = catalog.connected
+      ? (catalog.rawModels.find(
+          (m) => m.id.toLowerCase() === nextCfg.defaultModel!.trim().toLowerCase(),
+        ) ?? null)
+      : null;
+    try {
+      validateModelPolicy(
+        nextCfg.defaultModel,
+        matchedCatalogModel ? [matchedCatalogModel] : null,
+        { blockedModels: effectiveBlocked },
+      );
+    } catch (err) {
+      return {
+        saved: false,
+        error: safeErrorMessage(err),
+        settings: null,
+      };
+    }
+  }
+
+  const targetModelId =
+    nextCfg.defaultModel ||
+    process.env.VSC_DEFAULT_MODEL?.trim() ||
+    (catalog.connected ? findHostDefaultEligibleModel(catalog.rawModels, effectiveBlocked)?.id : null) ||
+    DEFAULT_MODEL_ID;
+  const targetModelEntry = catalog.connected
+    ? (catalog.rawModels.find(
+        (m) => m.id.toLowerCase() === targetModelId.toLowerCase() && isModelEligible(m, effectiveBlocked),
+      ) ?? null)
+    : null;
+  const targetThinkingLevels = extractModelThinkingLevels(targetModelEntry);
+
+  if (input.defaultThinking !== undefined) {
+    const trimmed = typeof input.defaultThinking === "string" ? input.defaultThinking.trim().toLowerCase() : "";
+    if (!trimmed) {
+      delete nextCfg.defaultThinking;
+    } else if (catalog.connected && targetModelEntry) {
+      if (targetThinkingLevels.length === 0) {
+        return {
+          saved: false,
+          error: `Model "${targetModelEntry.id}" does not advertise configurable reasoning tiers on the VS Code host.`,
+          settings: null,
+        };
+      }
+      if (!targetThinkingLevels.includes(trimmed)) {
+        return {
+          saved: false,
+          error: `Reasoning tier "${trimmed}" is not offered by "${targetModelEntry.id}" (choose: ${targetThinkingLevels.join(", ")}).`,
+          settings: null,
+        };
+      }
+      nextCfg.defaultThinking = trimmed;
+    } else if (!KNOWN_OFFLINE_THINKING_TIERS.has(trimmed)) {
+      return {
+        saved: false,
+        error: `Unsupported reasoning tier "${trimmed}" while host is offline (expected: low, medium, high, xhigh, max, or default).`,
+        settings: null,
+      };
+    } else {
+      nextCfg.defaultThinking = trimmed;
+    }
+  } else if (
+    input.defaultModel !== undefined &&
+    nextCfg.defaultThinking &&
+    catalog.connected &&
+    targetModelEntry &&
+    !targetThinkingLevels.includes(nextCfg.defaultThinking.trim().toLowerCase())
+  ) {
+    // Switching default model drops an incompatible previously saved tier cleanly to native default.
+    delete nextCfg.defaultThinking;
+  }
+
+  if (input.notifyOnStall !== undefined) {
+    nextCfg.notifyOnStall = Boolean(input.notifyOnStall);
+  }
+  if (input.notifyOnComplete !== undefined) {
+    nextCfg.notifyOnComplete = Boolean(input.notifyOnComplete);
+  }
+  if (input.enablePaseoDesktopNotifications !== undefined) {
+    nextCfg.enablePaseoDesktopNotifications = Boolean(input.enablePaseoDesktopNotifications);
+  }
+
+  try {
+    writeConfig(nextCfg);
+  } catch (err) {
+    return {
+      saved: false,
+      error: safeErrorMessage(err),
+      settings: null,
+    };
+  }
+
+  return {
+    saved: true,
+    error: null,
+    settings: buildSettingsSnapshot({
+      cfg: nextCfg,
+      provider,
+      connected: catalog.connected,
+      hostError: catalog.hostError,
+      rawModels: catalog.rawModels,
+    }),
+  };
 }

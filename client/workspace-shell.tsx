@@ -32,11 +32,26 @@ import {
 } from "./new-chat-modal";
 import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET } from "./styles";
+import { UsageDashboardView } from "./usage-dashboard";
+
+let pluginSettingsOpener: (() => void) | null = null;
+
+export function setPluginSettingsOpener(opener: (() => void) | null): () => void {
+  const prev = pluginSettingsOpener;
+  pluginSettingsOpener = opener;
+  return () => {
+    if (pluginSettingsOpener === opener) {
+      pluginSettingsOpener = prev;
+    }
+  };
+}
 
 export interface VscodeChatsShellProps {
   theme: PluginTheme;
   compact: boolean;
   bottomInset?: number | null;
+  host?: PluginScreenProps["host"] | null;
+  navigation?: PluginScreenProps["navigation"];
   workspaceDirectory?: string | null;
   initialSessionUri?: string | null;
   /** Distinct navigation token (e.g. notificationId from `params.notif`) so repeated push taps
@@ -47,6 +62,8 @@ export interface VscodeChatsShellProps {
    *  persisted detail/composer state instead of restoring an unrelated old session. */
   forceListNavigation?: boolean;
   openComposeOnMount?: boolean;
+  openUsageOnMount?: boolean;
+  onOpenSettings?: () => void;
 }
 
 function readHostBottomInset(layout: unknown): number | null {
@@ -163,12 +180,17 @@ export function VscodeChatsShell({
   theme,
   compact,
   bottomInset = null,
+  host = null,
+  navigation,
   workspaceDirectory,
   initialSessionUri,
   initialNavigationKey = null,
   forceListNavigation = false,
   openComposeOnMount,
+  openUsageOnMount,
+  onOpenSettings,
 }: VscodeChatsShellProps) {
+  const effectiveOpenSettings = onOpenSettings ?? pluginSettingsOpener ?? undefined;
   const hasExplicitRawInitialSession = typeof initialSessionUri === "string";
   const safeInitialSessionUri = hasExplicitRawInitialSession
     ? sanitizeSessionUriParam(initialSessionUri)
@@ -202,6 +224,11 @@ export function VscodeChatsShell({
         : safeInitialSessionUri
           ? false
           : persistedNavState.newChatOpen,
+  );
+  const [usageOpen, setUsageOpen] = useState<boolean>(() =>
+    shouldForceList || openComposeOnMount || Boolean(safeInitialSessionUri)
+      ? false
+      : Boolean(openUsageOnMount),
   );
   const [hasComposeDraft, setHasComposeDraft] = useState(() => hasMemoryComposeDraft());
   const [listRefreshNonce, setListRefreshNonce] = useState(0);
@@ -324,6 +351,10 @@ export function VscodeChatsShell({
         setNewChatOpen(false);
         return true;
       }
+      if (usageOpen) {
+        setUsageOpen(false);
+        return true;
+      }
       if (compact && selectedSessionUri) {
         setSelectedSessionUri(null);
         return true;
@@ -333,7 +364,7 @@ export function VscodeChatsShell({
     return () => {
       sub?.remove?.();
     };
-  }, [newChatOpen, compact, selectedSessionUri]);
+  }, [newChatOpen, usageOpen, compact, selectedSessionUri]);
 
   const fetchDraft = useRpc(getComposeDraftRpc);
   const initialDraftQuery = useQuery({
@@ -391,6 +422,7 @@ export function VscodeChatsShell({
         setSelectedSessionUri(null);
         setSelectedTitle(undefined);
         setNewChatOpen(false);
+        setUsageOpen(false);
         setForegroundInputPrompt(null);
       }
       return;
@@ -404,6 +436,7 @@ export function VscodeChatsShell({
       if (!openComposeOnMount) {
         setNewChatOpen(false);
       }
+      setUsageOpen(false);
       setForegroundInputPrompt((prev) => (prev?.resource === safeInitialSessionUri ? null : prev));
     }
   }, [safeInitialSessionUri, shouldForceList, effectiveNavKey, openComposeOnMount]);
@@ -608,12 +641,23 @@ export function VscodeChatsShell({
           onDraftPresenceChange={setHasComposeDraft}
           onRegisterBackHandler={registerChildBackHandler}
         />
+      ) : usageOpen ? (
+        <UsageDashboardView
+          theme={theme}
+          compact={compact}
+          bottomInset={bottomInset}
+          workspaceDirectory={workspaceDirectory}
+          onBack={() => setUsageOpen(false)}
+          onRegisterBackHandler={registerChildBackHandler}
+        />
       ) : compact ? (
         selectedSessionUri ? (
           <ChatDetail
             theme={theme}
             compact
             bottomInset={bottomInset}
+            host={host}
+            navigation={navigation}
             sessionUri={selectedSessionUri}
             initialTitle={selectedTitle}
             onBack={() => setSelectedSessionUri(null)}
@@ -638,6 +682,8 @@ export function VscodeChatsShell({
             onRequestRefresh={handleRefreshList}
             onSelectSession={handleSelectSession}
             onOpenNewChat={() => setNewChatOpen(true)}
+            onOpenSettings={effectiveOpenSettings}
+            onOpenUsage={() => setUsageOpen(true)}
           />
         )
       ) : (
@@ -659,6 +705,8 @@ export function VscodeChatsShell({
               onRequestRefresh={handleRefreshList}
               onSelectSession={handleSelectSession}
               onOpenNewChat={() => setNewChatOpen(true)}
+              onOpenSettings={effectiveOpenSettings}
+              onOpenUsage={() => setUsageOpen(true)}
             />
           </View>
           <View style={styles.detailPane}>
@@ -667,6 +715,8 @@ export function VscodeChatsShell({
                 theme={theme}
                 compact={false}
                 bottomInset={bottomInset}
+                host={host}
+                navigation={navigation}
                 sessionUri={selectedSessionUri}
                 initialTitle={selectedTitle}
                 onListRefreshNeeded={handleDetailListSync}
@@ -699,7 +749,7 @@ export function VscodeChatsShell({
   );
 }
 
-export function VscodeChatsScreen({ theme, layout, params }: PluginScreenProps) {
+export function VscodeChatsScreen({ theme, host, layout, navigation, params }: PluginScreenProps) {
   const safeParams = params ?? {};
   const hasExplicitSession = typeof safeParams.session === "string";
   const validSession = hasExplicitSession ? sanitizeSessionUriParam(safeParams.session) : null;
@@ -719,6 +769,8 @@ export function VscodeChatsScreen({ theme, layout, params }: PluginScreenProps) 
       theme={theme}
       compact={layout.compact}
       bottomInset={readHostBottomInset(layout)}
+      host={host}
+      navigation={navigation}
       initialSessionUri={validSession}
       initialNavigationKey={navigationKey}
       forceListNavigation={explicitListNavigation}
@@ -727,13 +779,15 @@ export function VscodeChatsScreen({ theme, layout, params }: PluginScreenProps) 
   );
 }
 
-export function VscodeChatsPanel({ theme, layout, workspaceId }: PluginWorkspacePanelProps) {
+export function VscodeChatsPanel({ theme, host, layout, navigation, workspaceId }: PluginWorkspacePanelProps) {
   const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
   return (
     <VscodeChatsShell
       theme={theme}
       compact={layout.compact}
       bottomInset={readHostBottomInset(layout)}
+      host={host}
+      navigation={navigation}
       workspaceDirectory={workspaceDir}
     />
   );

@@ -7,7 +7,9 @@ export interface BridgeConfig {
   delegatedLauncher?: string | string[];
   provider?: string;
   notifyOnStall?: boolean;
+  notifyOnComplete?: boolean;
   stallMinutes?: number;
+  sessionAliases?: Record<string, string>;
   /**
    * Opt-in (default `false`): also emit Paseo 0.18+ `server.notifications.send`
    * alongside direct Expo pushes so active desktop/web clients receive OS notifications.
@@ -71,6 +73,7 @@ export interface PreservedQueueEditRecord {
   text: string;
   model?: string | null;
   thinking?: string | null;
+  thinkingExplicit?: boolean;
   originalTextHash?: string;
   originalTextPreview?: string;
   savedAt: string;
@@ -82,6 +85,7 @@ export interface PreservedChatDraftSnapshotRecord {
   prompt: string;
   model: string | null;
   thinking: string | null;
+  thinkingExplicit?: boolean;
   mode?: 'send' | 'steer' | 'queue';
   sourcePending?: PendingMessageOriginRecord | null;
   inputDrafts?: Record<string, Record<string, {
@@ -102,6 +106,7 @@ export interface ChatDraftRecord {
   prompt: string;
   model: string | null;
   thinking: string | null;
+  thinkingExplicit?: boolean;
   mode?: 'send' | 'steer' | 'queue';
   sourcePending?: PendingMessageOriginRecord | null;
   activePreservedEditId?: string | null;
@@ -146,12 +151,32 @@ export interface AcknowledgedFailureRecord {
   acknowledgedAt: string;
 }
 
+export interface ReadStateOverrideRecord {
+  isRead: boolean;
+  hostModifiedAt?: string | null;
+  hostAcked?: boolean;
+  updatedAt: string;
+}
+
+export interface InFlightReadMutationInfo {
+  mutationId: string;
+  targetIsRead: boolean;
+  seq: number;
+}
+
+export interface SessionAliasStoredRecord {
+  alias: string;
+  updatedAt: string;
+}
+
 export interface UiStateRecord {
   version: 1;
   lastComposerSelection: ComposerSelectionPreferenceRecord | null;
   thinkingByModel: Record<string, string | null>;
   readingPositions: Record<string, ReadingPositionRecord>;
   acknowledgedFailures?: Record<string, AcknowledgedFailureRecord>;
+  readStateOverrides?: Record<string, ReadStateOverrideRecord>;
+  sessionAliases?: Record<string, SessionAliasStoredRecord>;
 }
 
 export interface UiStatePatch {
@@ -162,6 +187,14 @@ export interface UiStatePatch {
     sessionUri: string;
     chatUri?: string | null;
     record: AcknowledgedFailureRecord | null;
+  };
+  readStateOverride?: {
+    sessionUri: string;
+    record: ReadStateOverrideRecord | null;
+  };
+  sessionAlias?: {
+    sessionUri: string;
+    alias: string | null;
   };
 }
 
@@ -177,6 +210,20 @@ export function getChatDraftsPath(): string;
 export function getUiStatePath(): string;
 export function readUiState(): UiStateRecord;
 export function readUiStateWithStatus(): { ok: boolean; state: UiStateRecord; error: string | null };
+export function beginInFlightReadMutation(
+  sessionUri: string,
+  targetIsRead: boolean,
+  mutationId?: string,
+): () => void;
+export function getInFlightReadMutation(sessionUri: string | null | undefined): InFlightReadMutationInfo | null;
+export function getLatestReadMutationSeq(sessionUri: string | null | undefined): number;
+export function nextReadMutationSeq(sessionUri: string): number;
+export function clearInFlightReadMutationsForTests(): void;
+export function reconcileHostReadStateOverride(
+  sessionUri: string,
+  hostIsRead: boolean,
+  hostModifiedAt?: string | null,
+): boolean;
 export function updateUiState(patch: UiStatePatch): UiStateRecord;
 export function readComposeDraftEntry(): StoredComposeDraftEntry | null;
 export function readComposeDraft(): ComposeDraftRecord | null;
@@ -187,6 +234,12 @@ export function readChatDraftEntry(sessionUri: string): StoredChatDraftEntry | n
 export function readChatDraft(sessionUri: string): ChatDraftRecord | null;
 export function writeChatDraft(sessionUri: string, draft: ChatDraftRecord | null, clearMeta?: DraftClearMeta | null): void;
 export function getCodeVersion(): Promise<{ version: string; commit: string; arch: string } | null>;
+export function locatePaseoCli(): string | null;
+export function runSilent(
+  binPath: string,
+  args: string[],
+  opts?: { timeoutMs?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
+): Promise<{ stdout: string; stderr: string }>;
 export const PASEO_PLUGIN_ID: string;
 export const PASEO_CHATS_SCREEN_ID: string;
 export const MAX_SESSION_URI_CHARS: number;
@@ -247,6 +300,7 @@ export function buildPluginPushData(opts?: {
   screenId?: string;
 }): PluginPushDataPayload;
 export function formatPushStatusLine(title: string, state: string): string;
+export function resolveSafePushSessionLabel(sessionUri: string | null | undefined): string;
 export function buildPushTerminalGuideText(opts?: {
   title?: string;
   state?: string;

@@ -6,6 +6,7 @@ import {
   handleCreateChat,
   handleEditPendingMessage,
   handleGetAgyRunProgress,
+  handleGetBridgeSettings,
   handleGetChatDraft,
   handleGetComposeDraft,
   handleGetComposeOptions,
@@ -14,12 +15,15 @@ import {
   handleListSessions,
   handleReleaseActiveClient,
   handleRemovePendingMessage,
+  handleSaveBridgeSettings,
   handleSaveChatDraft,
   handleSaveComposeDraft,
   handleSaveUiState,
   handleSendFollowUp,
+  handleSetSessionRead,
   handleStopChat,
 } from "./server/bridge-handlers";
+import { handleFilePreview } from "./server/file-preview";
 import {
   clearHealthMonitorState,
   setPaseoPluginNotificationSender,
@@ -31,25 +35,35 @@ import {
   handleSessionsWatch,
 } from "./server/subscriptions";
 import {
+  buildConfiguredBudgetUsageSource,
+  clearUsageDashboardCache,
+  handleGetUsageDashboard,
+} from "./server/usage-dashboard";
+import {
   answerInputRpc,
   chatWatchSub,
   confirmToolRpc,
   createChatRpc,
   editPendingMessageRpc,
+  filePreviewRpc,
   getAgyRunProgressRpc,
+  getBridgeSettingsRpc,
   getChatDraftRpc,
   getComposeDraftRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
   getUiStateRpc,
+  getUsageDashboardRpc,
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
+  saveBridgeSettingsRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
   sessionsWatchSub,
+  setSessionReadRpc,
   stopChatRpc,
 } from "./shared/contracts";
 
@@ -85,6 +99,19 @@ export default function contribute(server: PluginServerContext) {
   server.handle(saveChatDraftRpc, (input) => handleSaveChatDraft(input));
   server.handle(getUiStateRpc, (input) => handleGetUiState(input));
   server.handle(saveUiStateRpc, (input) => handleSaveUiState(input));
+  server.handle(setSessionReadRpc, (input) => handleSetSessionRead(input));
+  server.handle(getBridgeSettingsRpc, (input) => handleGetBridgeSettings(input));
+  server.handle(saveBridgeSettingsRpc, (input) => handleSaveBridgeSettings(input));
+  server.handle(filePreviewRpc, (input) => handleFilePreview(input));
+  server.handle(getUsageDashboardRpc, (input, ctx) =>
+    handleGetUsageDashboard(input, {
+      paseo: ctx?.paseo ?? null,
+    }),
+  );
+
+  if (typeof server.registerUsageSource === "function") {
+    server.registerUsageSource(buildConfiguredBudgetUsageSource());
+  }
 
   server.handle(sessionsWatchSub, (input, ctx) => handleSessionsWatch(input, ctx));
   server.handle(chatWatchSub, (input, ctx) => handleChatWatch(input, ctx));
@@ -94,5 +121,6 @@ export default function contribute(server: PluginServerContext) {
     closeAllActiveSubscriptions();
     clearServerDedupeState();
     clearHealthMonitorState();
+    clearUsageDashboardCache();
   };
 }

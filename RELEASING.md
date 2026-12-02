@@ -36,8 +36,9 @@ This project follows [Semantic Versioning](https://semver.org/):
    git push origin main
    git tag vX.Y.Z
    git push origin vX.Y.Z
-   gh release create vX.Y.Z --title "vX.Y.Z" --notes-from-tag
+   gh release create vX.Y.Z --title "vX.Y.Z" --notes-file release-notes.md
    ```
+   > **Windows PowerShell note:** Never pass Markdown containing backticks via double-quoted `--notes "..."` in PowerShell, because PowerShell interprets `` `b ``, `` `f ``, `` `n ``, `` `r ``, `` `t ``, `` `v ``, and `` `0 `` as control-character escapes and corrupts the published GitHub release body. Always use `--notes-file <utf8-path>` (or `--notes-from-tag` with an annotated tag) and inspect the published release body afterward with `gh release view vX.Y.Z --json body`.
 8. Verify users on Git installs see and can apply the update cleanly:
    ```bash
    paseo plugin update vscode-chat-bridge --check

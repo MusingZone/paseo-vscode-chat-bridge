@@ -4,9 +4,25 @@ dist/
 coverage/
 *.log
 *.tsbuildinfo
+*.tgz
+.tmp/
+tmp/
+*.tmp
+*.bak
+*.orig
+*.swp
 .DS_Store
 Thumbs.db
-# Local private development notes & denylist (never committed)
+# Local private environment, development notes, archives & denylist (never committed)
+.env
+.env.*
+!.env.example
+.vscode/*.local.json
 JOURNAL.md
 HANDOFF.md
 .privacy-denylist
+.local-archive/
+.local-*/
+*.local.md
+*.local.json
+verification/

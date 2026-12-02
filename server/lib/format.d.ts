@@ -9,6 +9,10 @@ export interface NormalizedToolCall {
   contributorKind?: string | null;
   contributorClientId?: string | null;
   errorMessage?: string | null;
+  filePath?: string | null;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  detail?: string | null;
 }
 
 export interface NormalizedTurnUsage {
@@ -22,11 +26,20 @@ export interface NormalizedTurnUsage {
   durationMs: number | null;
 }
 
+export type TurnThinkingSource = 'explicit' | 'default' | 'host_unexposed';
+
+export interface TurnThinkingInfo {
+  thinking: string | null;
+  thinkingSource: TurnThinkingSource;
+}
+
 export interface NormalizedTurn {
   id: string;
   startedAt: string | null;
   userText: string;
   model: string | null;
+  thinking?: string | null;
+  thinkingSource?: TurnThinkingSource;
   usage?: NormalizedTurnUsage | null;
   toolCalls: NormalizedToolCall[];
   assistantParts: string[];
@@ -57,6 +70,7 @@ export function extractExplicitLaunchAgyRunIdsFromText(text: string): string[];
 export function extractExplicitLaunchAgyRunIdsFromValue(raw: unknown): string[];
 export function extractAgyRunIdsFromText(text: string, opts?: ExtractAgyRunIdsOptions): string[];
 export function extractAgyRunIdsFromValue(raw: unknown, opts?: ExtractAgyRunIdsOptions): string[];
+export function extractTurnThinkingInfo(turn: Record<string, unknown> | null | undefined): TurnThinkingInfo;
 export function normalizeAhpTurn(turn: Record<string, unknown>, opts?: { active?: boolean }): NormalizedTurn;
 export function extractTurnUsage(rawUsage: unknown): NormalizedTurnUsage | null;
 export function extractStringOrMarkdown(val: unknown): string;

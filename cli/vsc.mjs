@@ -16,6 +16,7 @@ import {
   cmdModels,
   cmdNew,
   cmdQueue,
+  cmdRead,
   cmdSend,
   cmdShow,
   cmdStop,
@@ -49,6 +50,8 @@ Write
                  approve pending tool call
   deny REF [--reason TEXT]
                  deny pending tool call
+  read REF       mark session as read
+  unread REF     mark session as unread
   stop REF       cancel the running turn
 
 Setup
@@ -74,8 +77,8 @@ Chats that need input or are running come
 first, then the most recently updated.
 The numbers can be used as REF afterwards.
 
-  --active      only running / needs input /
-                error
+  --active      only running / needs input
+  --unread      only unread chats
   --cwd DIR     folder path or name fragment
   -a, --all     no limit (default 15)
   --limit N     show at most N chats
@@ -311,11 +314,21 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: proces
         const { opts } = parseFlags(
           rest,
           new Map([['--cwd', 'cwd'], ['--limit', 'limit']]),
-          new Map([['--active', 'active'], ['-a', 'all'], ['--all', 'all'], ['--json', 'json']])
+          new Map([['--active', 'active'], ['--unread', 'unread'], ['-a', 'all'], ['--all', 'all'], ['--json', 'json']])
         );
         if (opts.help) { io.stdout.write(CMD_HELP.ls + '\n'); return 0; }
         opts.limit = parsePositiveInt(opts.limit, '--limit');
         return await cmdLs(opts, io);
+      }
+
+      case 'read':
+      case 'unread': {
+        const { opts, positional } = parseFlags(rest, new Map(), new Map([['--json', 'json']]));
+        if (opts.help) {
+          io.stdout.write('Usage: vsc read REF [--json]\n       vsc unread REF [--json]\n');
+          return 0;
+        }
+        return await cmdRead(positional.join(' '), { ...opts, unread: cmd === 'unread' }, io);
       }
 
       case 'show': {

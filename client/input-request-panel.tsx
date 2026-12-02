@@ -13,6 +13,7 @@ import {
   type QuestionDraftState,
   type ToolConfirmOption,
 } from "../shared/contracts";
+import { parseFileLinkTarget, type ParsedFileLinkRef } from "../shared/file-links";
 import {
   countGraphemes,
   hasMoreGraphemesThan,
@@ -46,6 +47,7 @@ export interface InputRequestPanelProps {
   onInputSelectionActiveChange?: (active: boolean) => void;
   onInputFocus?: () => void;
   onInputBlur?: () => void;
+  onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
 
@@ -120,6 +122,7 @@ interface ChatInputCardProps {
   onInputSelectionActiveChange?: (active: boolean) => void;
   onInputFocus?: () => void;
   onInputBlur?: () => void;
+  onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
 
@@ -138,6 +141,7 @@ const ChatInputCard = memo(function ChatInputCard({
   onInputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
+  onOpenFileLink,
   onResolved,
 }: ChatInputCardProps) {
   const toast = useToast();
@@ -216,7 +220,9 @@ const ChatInputCard = memo(function ChatInputCard({
   ]);
 
   const cardInputFocused =
-    focusedFieldId !== null && (isAnswerInputFocused !== false);
+    Platform.OS !== "web" &&
+    focusedFieldId !== null &&
+    isAnswerInputFocused !== false;
 
   useEffect(() => {
     return () => {
@@ -871,6 +877,7 @@ const ChatInputCard = memo(function ChatInputCard({
             theme={theme}
             compact={compact}
             testID={`vsc-input-msg-md-${item.requestId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
           />
         </View>
       ) : null}
@@ -882,6 +889,8 @@ const ChatInputCard = memo(function ChatInputCard({
             mode="preview"
             theme={theme}
             compact={compact}
+            testID={`vsc-input-desc-md-${item.requestId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
           />
         </View>
       ) : null}
@@ -890,17 +899,50 @@ const ChatInputCard = memo(function ChatInputCard({
         <View style={styles.descBox} testID={`vsc-input-plan-${item.requestId || item.id}`}>
           <View style={styles.planHeader}>
             <Text style={styles.qTitle}>{item.planReview.title || "待审阅方案"}</Text>
-            {item.planReview.planUri ? (
-              <Text style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
-                {item.planReview.planUri}
-              </Text>
-            ) : null}
+            {item.planReview.planUri ? (() => {
+              const planFileRef = onOpenFileLink
+                ? parseFileLinkTarget(item.planReview.planUri, { explicitLink: true })
+                : null;
+              if (planFileRef && onOpenFileLink) {
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`预览方案文件 ${planFileRef.displayLabel}`}
+                    testID={`vsc-input-plan-uri-${item.requestId || item.id}`}
+                    style={{
+                      minHeight: MIN_TOUCH_TARGET,
+                      justifyContent: "center",
+                      alignSelf: "flex-start",
+                    }}
+                    onPress={() => onOpenFileLink(planFileRef)}
+                  >
+                    <Text
+                      style={[
+                        styles.planUriText,
+                        { color: theme.colors.accent, textDecorationLine: "underline" },
+                      ]}
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                    >
+                      {item.planReview.planUri}
+                    </Text>
+                  </Pressable>
+                );
+              }
+              return (
+                <Text style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
+                  {item.planReview.planUri}
+                </Text>
+              );
+            })() : null}
           </View>
           <MarkdownView
             markdown={item.planReview.content}
             mode="preview"
             theme={theme}
             compact={compact}
+            testID={`vsc-input-plan-md-${item.requestId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
           />
         </View>
       ) : null}
@@ -954,6 +996,7 @@ const ChatInputCard = memo(function ChatInputCard({
                   theme={theme}
                   compact={compact}
                   testID={`vsc-q-desc-md-${q.id}`}
+                  onOpenFileLink={onOpenFileLink}
                 />
               </View>
             ) : null}
@@ -1238,6 +1281,7 @@ interface ToolConfirmCardProps {
   sessionUri: string;
   fallbackChatUri: string | null;
   item: InputNeededItem;
+  onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
 
@@ -1247,6 +1291,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
   sessionUri,
   fallbackChatUri,
   item,
+  onOpenFileLink,
   onResolved,
 }: ToolConfirmCardProps) {
   const toast = useToast();
@@ -1596,6 +1641,8 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
             mode="preview"
             theme={theme}
             compact={compact}
+            testID={`vsc-tool-confirm-msg-md-${item.toolCallId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
           />
         </View>
       ) : null}
@@ -1610,6 +1657,8 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
             mode="preview"
             theme={theme}
             compact={compact}
+            testID={`vsc-tool-confirm-inv-md-${item.toolCallId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
           />
         </View>
       ) : null}
@@ -1622,7 +1671,14 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
 
       {item.disclaimer && item.disclaimer !== item.riskAssessment ? (
         <View style={styles.mdBox} testID={`vsc-tool-disclaimer-${item.toolCallId || item.id}`}>
-          <MarkdownView markdown={item.disclaimer} mode="preview" theme={theme} compact={compact} />
+          <MarkdownView
+            markdown={item.disclaimer}
+            mode="preview"
+            theme={theme}
+            compact={compact}
+            testID={`vsc-tool-disclaimer-md-${item.toolCallId || item.id}`}
+            onOpenFileLink={onOpenFileLink}
+          />
         </View>
       ) : null}
 
@@ -1802,6 +1858,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
   onInputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
+  onOpenFileLink,
   onResolved,
 }: InputRequestPanelProps) {
   const styles = useMemo(
@@ -1880,6 +1937,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               onInputSelectionActiveChange={onInputSelectionActiveChange}
               onInputFocus={onInputFocus}
               onInputBlur={onInputBlur}
+              onOpenFileLink={onOpenFileLink}
               onResolved={onResolved}
             />
           );
@@ -1893,6 +1951,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               sessionUri={sessionUri}
               fallbackChatUri={chatUri}
               item={item}
+              onOpenFileLink={onOpenFileLink}
               onResolved={onResolved}
             />
           );

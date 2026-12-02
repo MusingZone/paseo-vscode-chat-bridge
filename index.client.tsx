@@ -1,8 +1,12 @@
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback } from "react";
+import { bridgeMessages, useBridgeTranslation } from "./client/i18n";
+import { VscodeBridgeSettingsScreen } from "./client/settings-screen";
+import { UsageDashboardPanel, UsageDashboardScreen } from "./client/usage-dashboard";
 import {
   buildNotificationOpenScreenInput,
+  setPluginSettingsOpener,
   VscodeChatsPanel,
   VscodeChatsScreen,
   type PluginNotificationOpenEventLike,
@@ -20,6 +24,7 @@ interface PluginClientContext018 extends PluginClientContext {
 }
 
 function VscodeChatsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { t } = useBridgeTranslation();
   const open = useCallback(() => {
     openScreen({ screenId: "chats" });
   }, [openScreen]);
@@ -27,37 +32,98 @@ function VscodeChatsSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
   return (
     <SidebarRow
       icon="MessageSquareCode"
-      label="VS Code 对话"
+      label={t("app.title")}
       active={currentScreen?.screenId === "chats"}
       onPress={open}
     />
   );
 }
 
+function VscodeUsageSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { t } = useBridgeTranslation();
+  const open = useCallback(() => {
+    openScreen({ screenId: "usage" });
+  }, [openScreen]);
+
+  return (
+    <SidebarRow
+      icon="BarChart3"
+      label={t("app.usageTitle")}
+      active={currentScreen?.screenId === "usage"}
+      onPress={open}
+    />
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({
+  const cleanups: Array<() => void> = [];
+
+  const canOpenSettings =
+    typeof client.addSettingsScreen === "function" && typeof client.openSettings === "function";
+  if (typeof client.addSettingsScreen === "function") {
+    const removeSettings = client.addSettingsScreen({
+      id: "settings",
+      title: bridgeMessages.message("app.settingsTitle"),
+      icon: "SlidersHorizontal",
+      Component: VscodeBridgeSettingsScreen,
+    });
+    if (typeof removeSettings === "function") cleanups.push(removeSettings);
+  }
+
+  const restoreSettingsOpener = setPluginSettingsOpener(
+    canOpenSettings ? () => client.openSettings("settings") : null,
+  );
+  cleanups.push(restoreSettingsOpener);
+
+  const removeScreen = client.addScreen({
     id: "chats",
-    title: "VS Code 对话",
+    title: bridgeMessages.message("app.title"),
     Component: VscodeChatsScreen,
   });
+  if (typeof removeScreen === "function") cleanups.push(removeScreen);
 
-  client.addSidebarHeaderItem({
+  const removeSidebar = client.addSidebarHeaderItem({
     id: "chats",
-    title: "VS Code 对话",
+    title: bridgeMessages.message("app.title"),
     Component: VscodeChatsSidebarItem,
   });
+  if (typeof removeSidebar === "function") cleanups.push(removeSidebar);
 
-  client.addWorkspacePanel({
+  const removePanel = client.addWorkspacePanel({
     id: "chats",
-    title: "VS Code 对话",
+    title: bridgeMessages.message("app.title"),
     icon: "Code2",
     locations: ["workspace", "explorer"],
     Component: VscodeChatsPanel,
   });
+  if (typeof removePanel === "function") cleanups.push(removePanel);
 
-  client.addCommandCenterItem({
+  const removeUsageScreen = client.addScreen({
+    id: "usage",
+    title: bridgeMessages.message("app.usageTitle"),
+    Component: UsageDashboardScreen,
+  });
+  if (typeof removeUsageScreen === "function") cleanups.push(removeUsageScreen);
+
+  const removeUsageSidebar = client.addSidebarHeaderItem({
+    id: "usage",
+    title: bridgeMessages.message("app.usageTitle"),
+    Component: VscodeUsageSidebarItem,
+  });
+  if (typeof removeUsageSidebar === "function") cleanups.push(removeUsageSidebar);
+
+  const removeUsagePanel = client.addWorkspacePanel({
+    id: "usage",
+    title: bridgeMessages.message("app.usageTitle"),
+    icon: "BarChart3",
+    locations: ["workspace", "explorer"],
+    Component: UsageDashboardPanel,
+  });
+  if (typeof removeUsagePanel === "function") cleanups.push(removeUsagePanel);
+
+  const removeOpenCmd = client.addCommandCenterItem({
     id: "open-vscode-chats",
-    title: "打开 VS Code 对话",
+    title: bridgeMessages.message("commands.openChats"),
     icon: "MessageSquareCode",
     keywords: ["vscode", "vsc", "chat", "copilot", "对话"],
     context: "global",
@@ -65,10 +131,11 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: "chats" });
     },
   });
+  if (typeof removeOpenCmd === "function") cleanups.push(removeOpenCmd);
 
-  client.addCommandCenterItem({
+  const removeNewCmd = client.addCommandCenterItem({
     id: "new-vscode-chat",
-    title: "新建 VS Code 对话",
+    title: bridgeMessages.message("commands.newChat"),
     icon: "Plus",
     keywords: ["vscode", "vsc", "new", "新建", "对话"],
     context: "global",
@@ -76,10 +143,11 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: "chats", params: { compose: "1" } });
     },
   });
+  if (typeof removeNewCmd === "function") cleanups.push(removeNewCmd);
 
-  client.addCommandCenterItem({
+  const removePanelCmd = client.addCommandCenterItem({
     id: "open-vscode-chats-panel",
-    title: "在标签页打开 VS Code 对话",
+    title: bridgeMessages.message("commands.openPanel"),
     icon: "Code2",
     keywords: ["vscode", "vsc", "panel", "tab", "对话"],
     context: "workspace",
@@ -87,6 +155,45 @@ export default function contribute(client: PluginClientContext) {
       openPanel("chats");
     },
   });
+  if (typeof removePanelCmd === "function") cleanups.push(removePanelCmd);
+
+  const removeUsageCmd = client.addCommandCenterItem({
+    id: "open-vscode-usage",
+    title: bridgeMessages.message("commands.openUsage"),
+    icon: "BarChart3",
+    keywords: ["vscode", "vsc", "usage", "quota", "allowance", "token", "用量", "额度", "看板"],
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: "usage" });
+    },
+  });
+  if (typeof removeUsageCmd === "function") cleanups.push(removeUsageCmd);
+
+  const removeUsagePanelCmd = client.addCommandCenterItem({
+    id: "open-vscode-usage-panel",
+    title: bridgeMessages.message("commands.openUsagePanel"),
+    icon: "BarChart3",
+    keywords: ["vscode", "vsc", "usage", "quota", "panel", "tab", "用量", "额度", "看板"],
+    context: "workspace",
+    onSelect({ openPanel }) {
+      openPanel("usage");
+    },
+  });
+  if (typeof removeUsagePanelCmd === "function") cleanups.push(removeUsagePanelCmd);
+
+  if (canOpenSettings) {
+    const removeSettingsCmd = client.addCommandCenterItem({
+      id: "open-vscode-settings",
+      title: bridgeMessages.message("commands.openSettings"),
+      icon: "SlidersHorizontal",
+      keywords: ["vscode", "vsc", "settings", "model", "default", "设置", "模型"],
+      context: "global",
+      onSelect({ openSettings }) {
+        openSettings("settings");
+      },
+    });
+    if (typeof removeSettingsCmd === "function") cleanups.push(removeSettingsCmd);
+  }
 
   const client018 = client as PluginClientContext018;
   const removeNotificationOpen =
@@ -95,8 +202,15 @@ export default function contribute(client: PluginClientContext) {
           openScreen(buildNotificationOpenScreenInput(event));
         })
       : null;
+  if (typeof removeNotificationOpen === "function") cleanups.push(removeNotificationOpen);
 
   return () => {
-    removeNotificationOpen?.();
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    }
   };
 }

@@ -10,8 +10,8 @@ disable-model-invocation: false
 
 Two surfaces over the same zero-dependency Node.js bridge library (`server/lib/`), speaking VS Code's local Agent Host Protocol (AHP 1.0–1.2) over its local named pipe or UNIX socket:
 
-1. **Paseo Plugin (`index.client.tsx` + `index.server.ts`)** — interactive mobile and PC UI inside Paseo (shown in the app as **VS Code 对话**):
-   - Open **VS Code 对话** from the Paseo sidebar header, run **打开 VS Code 对话** / **新建 VS Code 对话** from Command Center (`Ctrl+K` / `⌘K`), or add the **VS Code 对话** workspace panel tab.
+1. **Paseo Plugin (`index.client.tsx` + `index.server.ts`)** — interactive mobile and PC UI inside Paseo (shown as **VS Code Chats** / **Usage & Allowance** in English or **VS Code 对话** / **用量与额度** in Chinese via Paseo's native translations):
+   - Open **VS Code Chats** (**VS Code 对话**) or **Usage & Allowance** (**用量与额度**) from the Paseo sidebar header, run **Open VS Code Chats** / **New VS Code Chat** / **Open Usage & Allowance Dashboard** / **VS Code Chat Bridge Settings** (**打开 VS Code 对话** / **新建 VS Code 对话** / **打开用量与额度看板** / **打开 VS Code 对话设置**) from Command Center (`Ctrl+K` / `⌘K`), open **Settings → VS Code Chat Bridge** (**VS Code 对话设置**), or add the **VS Code Chats** (**VS Code 对话**) or **Usage & Allowance** (**用量与额度**) workspace panel tab.
    - Requires desktop VS Code **≥ 1.144** (tested on **1.147**) and Paseo **≥ 0.17.4** (tested on **0.17.4** and **0.18.1**; **≥ 0.18.0** on mobile for push-notification taps to jump directly into the target chat).
 2. **Standalone CLI (`cli/vsc.mjs` / `cli/vsc.cmd`)** — for AI agents, scripts, and terminal sessions:
 
@@ -26,7 +26,8 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 
 | Goal | Command |
 | --- | --- |
-| List VS Code chats (`needs input` and `running` first) | `vsc ls [--active] [--cwd DIR] [--json]` |
+| List VS Code chats (`needs input` and `running` first) | `vsc ls [--active] [--unread] [--cwd DIR] [--json]` |
+| Mark a session as read or unread | `vsc read REF [--json]` / `vsc unread REF [--json]` |
 | Read status, pending prompts, and last `N` turns | `vsc show REF [-n 5] [-v] [--json]` |
 | Stream live events until Ctrl+C | `vsc tail REF [--duration S] [--raw]` |
 | Wait until a turn finishes or requests input | `vsc wait REF [--timeout S] [--push] [--json]` |

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { extractAgyRunIdsFromText } from "#bridge/format";
-import { normalizeDirKey } from "#bridge/protocol";
+import { normalizeDirKey, SessionStatus } from "#bridge/protocol";
 import {
   buildPluginPushData,
   classifyPushDelivery,
@@ -8,6 +8,7 @@ import {
   isHermeticTestRuntime,
   readConfig,
   readUiState,
+  resolveSafePushSessionLabel,
   sendPhonePush,
   type AcknowledgedFailureRecord,
   type PushDeliveryState,
@@ -64,6 +65,7 @@ const MAX_DIAGNOSTIC_HISTORY = 50;
 
 export interface HealthEvalOptions {
   nowMs?: number;
+  authoritativeHost?: boolean;
   stallThresholdMs?: number;
   clientToolStallMs?: number;
   longToolThresholdMs?: number;
@@ -100,7 +102,8 @@ export type HealthReasonCode =
   | "agy_stalled"
   | "agy_process_dead"
   | "agy_finished_chat_stalled"
-  | "waiting_input";
+  | "waiting_input"
+  | "turn_complete";
 
 export type HealthNotifyDecision =
   | "pushed"
@@ -109,6 +112,8 @@ export type HealthNotifyDecision =
   | "suppressed_healthy"
   | "suppressed_waiting_input"
   | "suppressed_not_running"
+  | "suppressed_stage_chat"
+  | "suppressed_intermediate_stage"
   | "suppressed_initial_historical"
   | "suppressed_user_stopped"
   | "suppressed_deduped"
@@ -144,7 +149,7 @@ export type SanitizedPushStatus =
 /** Privacy-safe diagnostic snapshot (never includes title, prompt, reply, reasoning text, tool args, or tokens). */
 export interface HealthNotifyDiagnostic {
   timestamp: string;
-  channel: "health" | "input";
+  channel: "health" | "input" | "complete";
   source: HealthNotifySource;
   sessionIdShort: string;
   healthState: SessionHealth["state"];
@@ -171,6 +176,7 @@ export interface HealthNotifyOptions {
   nowMs?: number;
   maxAttempts?: number;
   retryCooldownMs?: number;
+  forceEnable?: boolean;
   onDiagnostic?: (diag: HealthNotifyDiagnostic) => void;
 }
 
@@ -195,6 +201,7 @@ export interface TurnWatchdogOptions {
   maxChecks?: number;
   maxLifetimeMs?: number;
   maxConsecutiveErrors?: number;
+  notifyOnComplete?: boolean;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
@@ -234,9 +241,16 @@ export interface FailureAckChangeEvent {
   record: AcknowledgedFailureRecord | null;
 }
 
+export interface ReadStateChangeEvent {
+  sessionUri: string;
+  isRead: boolean | null;
+  hostSynced?: boolean;
+}
+
 const sessionProgressMap = new Map<string, TrackedProgress>();
 const cachedHealthBySession = new Map<string, CachedSessionHealthEntry>();
 const failureAckListeners = new Set<(event: FailureAckChangeEvent) => void>();
+const readStateListeners = new Set<(event: ReadStateChangeEvent) => void>();
 
 export function subscribeFailureAckChanges(
   listener: (event: FailureAckChangeEvent) => void,
@@ -249,6 +263,25 @@ export function subscribeFailureAckChanges(
 
 export function emitFailureAckChange(event: FailureAckChangeEvent): void {
   for (const listener of [...failureAckListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // isolate subscriber failures
+    }
+  }
+}
+
+export function subscribeReadStateChanges(
+  listener: (event: ReadStateChangeEvent) => void,
+): () => void {
+  readStateListeners.add(listener);
+  return () => {
+    readStateListeners.delete(listener);
+  };
+}
+
+export function emitReadStateChange(event: ReadStateChangeEvent): void {
+  for (const listener of [...readStateListeners]) {
     try {
       listener(event);
     } catch {
@@ -479,6 +512,18 @@ export function isDetailForPrimaryChat(
   const chatUri = detail.chatUri?.trim() || null;
   if (!defaultChat || !chatUri) return true;
   return chatUri === defaultChat;
+}
+
+export function isDetailStageOrSubagentChat(
+  detail: Pick<SessionDetail, "chatUri" | "defaultChat" | "chats">,
+): boolean {
+  const defaultChat = resolveDetailDefaultChatUri(detail);
+  const chatUri = detail.chatUri?.trim() || null;
+  if (!chatUri) return false;
+  if (defaultChat && chatUri === defaultChat) return false;
+  const matched = detail.chats?.find((c) => c.resource === chatUri);
+  if (!matched || matched.isDefault) return false;
+  return matched.originKind === "tool" || matched.interactivity === "read-only";
 }
 
 function parseTimestampMs(ts?: string | null): number | null {
@@ -1378,7 +1423,12 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       (tc) => isActiveToolStatus(tc.status) && tc.contributorKind !== "client",
     );
     const activeToolSubchat = detail.chats.find(
-      (c) => !c.isDefault && c.originKind === "tool" && c.statusKey === "running",
+      (c) =>
+        !c.isDefault &&
+        !c.isArchived &&
+        ((c.status ?? 0) & SessionStatus.IsArchived) === 0 &&
+        c.originKind === "tool" &&
+        c.statusKey === "running",
     );
 
     // 1b. Exact-matched Antigravity (`agy-run`) run: judge liveness directly from current agy evidence
@@ -2124,7 +2174,7 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
   if (summary.statusKey === "running") {
     const modMs = Date.parse(summary.modifiedAt || "");
     const activeToolSubchat = summary.chats.find(
-      (c) => !c.isDefault && c.originKind === "tool" && c.statusKey === "running",
+      (c) => !c.isDefault && !c.isArchived && c.originKind === "tool" && c.statusKey === "running",
     );
     if (activeToolSubchat) {
       const subModMs = Date.parse(activeToolSubchat.modifiedAt || "");
@@ -2306,7 +2356,7 @@ function recordDiagnostic(diag: HealthNotifyDiagnostic, perCallSink?: (d: Health
 function buildPrivacySafeDiagnostic(
   detail: SessionDetail,
   health: SessionHealth,
-  channel: "health" | "input",
+  channel: "health" | "input" | "complete",
   source: HealthNotifySource,
   decision: HealthNotifyDecision,
   nowMs: number,
@@ -2333,7 +2383,9 @@ function buildPrivacySafeDiagnostic(
   const reasonCode: HealthReasonCode =
     channel === "input"
       ? "waiting_input"
-      : (health.reasonCode as HealthReasonCode | undefined) ||
+      : channel === "complete"
+        ? "turn_complete"
+        : (health.reasonCode as HealthReasonCode | undefined) ||
         (health.state === "stalled_client_tool"
           ? "client_tool_stall"
           : health.state === "stalled"
@@ -2388,7 +2440,7 @@ async function attemptDeliveryTrackedPush(params: {
   dedupeKey: string;
   detail: SessionDetail;
   health: SessionHealth;
-  channel: "health" | "input";
+  channel: "health" | "input" | "complete";
   source: HealthNotifySource;
   stateText: string;
   inputKind?: string | null;
@@ -2462,7 +2514,15 @@ async function attemptDeliveryTrackedPush(params: {
 
   const attemptNum = (prevFail?.attempts ?? 0) + 1;
   const notificationId = `vsc-${crypto.randomUUID()}`;
-  const guideKind = channel === "input" ? (inputKind || "input") : health.state;
+  const guideKind =
+    channel === "input"
+      ? (inputKind || "input")
+      : channel === "complete"
+        ? "done"
+        : health.state;
+  // Privacy boundary: NEVER transmit raw private conversation titles, folder paths,
+  // or prompt/reply prose to third-party push relays (Expo / APNs / FCM).
+  const safePushLabel = resolveSafePushSessionLabel(detail.resource);
   const maybeSendOptInPaseoDesktopNotification = async () => {
     if (!paseoPluginNotificationSender) return;
     const cfg = readConfig();
@@ -2470,7 +2530,7 @@ async function attemptDeliveryTrackedPush(params: {
     try {
       await paseoPluginNotificationSender(
         buildPaseoNativeNotificationInput({
-          title: detail.title || "VS Code 对话",
+          title: safePushLabel,
           stateText,
           sessionUri: detail.resource,
           guideKind,
@@ -2486,10 +2546,10 @@ async function attemptDeliveryTrackedPush(params: {
   runPromise = (async () => {
     try {
       const res = await sendPhonePush({
-        title: detail.title || "VS Code 对话",
+        title: safePushLabel,
         state: stateText,
         prefix: "【VS Code】",
-        cwd: detail.workspaceless ? undefined : detail.folder || undefined,
+        cwd: undefined,
         sessionUri: detail.resource,
         guideKind,
         notificationId,
@@ -2600,8 +2660,11 @@ export async function notifyHealthTransitionWithDiagnostic(
     return { pushed: false, queued: false, diagnostic };
   };
 
-  if (process.env.VSC_DISABLE_STALL_PUSH === "1") {
+  if (process.env.VSC_DISABLE_PHONE_PUSH === "1" || process.env.VSC_DISABLE_STALL_PUSH === "1") {
     return finish("suppressed_disabled");
+  }
+  if (isDetailStageOrSubagentChat(detail)) {
+    return finish("suppressed_stage_chat");
   }
   if (health.state !== "stalled" && health.state !== "stalled_client_tool" && health.state !== "interrupted") {
     return finish("suppressed_healthy");
@@ -2735,8 +2798,11 @@ export async function notifyInputNeededWithDiagnostic(
     return { pushed: false, queued: false, diagnostic };
   };
 
-  if (process.env.VSC_DISABLE_INPUT_PUSH === "1") {
+  if (process.env.VSC_DISABLE_PHONE_PUSH === "1" || process.env.VSC_DISABLE_INPUT_PUSH === "1") {
     return finish("suppressed_disabled");
+  }
+  if (isDetailStageOrSubagentChat(detail)) {
+    return finish("suppressed_stage_chat");
   }
   if (!latestInput || detail.inputNeeded.length === 0) {
     return finish("suppressed_healthy");
@@ -2777,10 +2843,126 @@ export async function notifyInputNeededWithDiagnostic(
 }
 
 /**
+ * Inspects non-archived secondary chats (subagent / stage / peer chats) on a session
+ * to determine whether any live secondary chat is actively running or waiting for user input.
+ * Archived subchats (`isArchived` or `SessionStatus.IsArchived`) are strictly ignored so
+ * stale archived subchats never suppress root-turn completion pushes.
+ */
+export function inspectNonArchivedSubchatActivity(
+  detail: Pick<SessionDetail, "chatUri" | "defaultChat" | "chats">,
+): { hasRunningSubchat: boolean; hasInputSubchat: boolean } {
+  let hasRunningSubchat = false;
+  let hasInputSubchat = false;
+  const primaryUri = detail.chatUri || detail.defaultChat || null;
+  for (const c of detail.chats || []) {
+    if (c.isDefault || (primaryUri && c.resource === primaryUri)) continue;
+    if (c.isArchived || ((c.status ?? 0) & SessionStatus.IsArchived) !== 0) continue;
+    const bits = Number(c.status) || 0;
+    if (
+      c.statusKey === "input" ||
+      (bits & SessionStatus.InputNeeded) === SessionStatus.InputNeeded
+    ) {
+      hasInputSubchat = true;
+    } else if (
+      c.statusKey === "running" ||
+      (bits & SessionStatus.InProgress) !== 0
+    ) {
+      hasRunningSubchat = true;
+    }
+  }
+  return { hasRunningSubchat, hasInputSubchat };
+}
+
+/**
+ * Final-answer-only completion push correlated strictly by `(sessionUri, turnId)`.
+ *
+ * Suppresses intermediate helper/verifier/subagent stage chats (`isDetailStageOrSubagentChat`),
+ * intermediate pre-wakeup turns where `backgroundWork`, a live non-archived subchat, or a
+ * delegated `agy` run is still alive, turns with queued messages still pending, and historical
+ * initial mounts. Completed child stages (`alive === false`) never suppress root completion.
+ */
+export async function notifyFinalTurnCompleteWithDiagnostic(
+  detail: SessionDetail,
+  opts: HealthNotifyOptions = {},
+): Promise<HealthNotifyOutcome> {
+  const source: HealthNotifySource = opts.source ?? "live_transition";
+  const nowMs = opts.nowMs ?? Date.now();
+  const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_PUSH_ATTEMPTS;
+  const retryCooldownMs = opts.retryCooldownMs ?? DEFAULT_PUSH_RETRY_COOLDOWN_MS;
+  const syntheticHealth: SessionHealth = detail.health ?? {
+    state: "healthy",
+    label: "",
+    detail: null,
+    reasonCode: "turn_complete",
+  };
+
+  const finish = (decision: HealthNotifyDecision) => {
+    const diagnostic = buildPrivacySafeDiagnostic(detail, syntheticHealth, "complete", source, decision, nowMs);
+    recordDiagnostic(diagnostic, opts.onDiagnostic);
+    return { pushed: false, queued: false, diagnostic };
+  };
+
+  if (process.env.VSC_DISABLE_PHONE_PUSH === "1" || process.env.VSC_DISABLE_COMPLETE_PUSH === "1") {
+    return finish("suppressed_disabled");
+  }
+  if (isDetailStageOrSubagentChat(detail)) {
+    return finish("suppressed_stage_chat");
+  }
+  if (source === "live_initial") {
+    return finish("suppressed_initial_historical");
+  }
+  const subchatActivity = inspectNonArchivedSubchatActivity(detail);
+  if (detail.statusKey === "input" || detail.inputNeeded.length > 0 || subchatActivity.hasInputSubchat) {
+    return finish("suppressed_waiting_input");
+  }
+  const lastTurn = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : undefined;
+  if (!lastTurn || !lastTurn.id || lastTurn.state !== "complete") {
+    return finish("suppressed_not_running");
+  }
+  const hasAttachedBg = (detail.backgroundWork?.length ?? 0) > 0;
+  const hasQueued = (detail.pendingMessages?.length ?? 0) > 0;
+  const hasLiveDelegation =
+    detail.health?.state === "delegated_running" ||
+    detail.health?.state === "background_waiting" ||
+    Boolean(detail.health?.agyRun?.alive);
+  const isStillRunningSessionWithoutChatList =
+    detail.chats.length === 0 && detail.statusKey === "running";
+  if (
+    hasAttachedBg ||
+    hasQueued ||
+    hasLiveDelegation ||
+    subchatActivity.hasRunningSubchat ||
+    isStillRunningSessionWithoutChatList
+  ) {
+    return finish("suppressed_intermediate_stage");
+  }
+
+  const cfg = readConfig();
+  if (!opts.forceEnable && cfg.notifyOnComplete !== true) {
+    return finish("suppressed_config");
+  }
+
+  const dedupeKey = `${detail.resource}:${lastTurn.id}:complete`;
+  return attemptDeliveryTrackedPush({
+    dedupeKey,
+    detail,
+    health: syntheticHealth,
+    channel: "complete",
+    source,
+    stateText: "已完成回复",
+    nowMs,
+    maxAttempts,
+    retryCooldownMs,
+    onDiagnostic: opts.onDiagnostic,
+  });
+}
+
+/**
  * Compute the next watchdog check delay for an active turn, or `null` when
  * monitoring for this turn should stop (turn ended, waiting for user input,
- * or terminal stall alert delivered/exhausted). Honors configured thresholds
- * beyond 6 minutes and rechecks after progress until the turn finishes.
+ * or terminal stall alert delivered/exhausted when completion notifications are off).
+ * Honors configured thresholds beyond 6 minutes and rechecks after progress
+ * (and across intermediate stages / long turns when completion notifications are enabled).
  */
 export function computeNextWatchdogDelayMs(
   detail: SessionDetail,
@@ -2796,6 +2978,12 @@ export function computeNextWatchdogDelayMs(
   const graceMs = opts.graceMs ?? DEFAULT_WATCHDOG_GRACE_MS;
   const minRecheckMs = opts.minRecheckMs ?? DEFAULT_WATCHDOG_MIN_RECHECK_MS;
   const retryDelayMs = opts.retryDelayMs ?? DEFAULT_PUSH_RETRY_COOLDOWN_MS;
+  const phonePushDisabled = process.env.VSC_DISABLE_PHONE_PUSH === "1";
+  const cfg = readConfig();
+  const completePushEnabled =
+    !phonePushDisabled &&
+    process.env.VSC_DISABLE_COMPLETE_PUSH !== "1" &&
+    (opts.notifyOnComplete !== undefined ? opts.notifyOnComplete : cfg.notifyOnComplete === true);
 
   const lastTurn = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : undefined;
   const hasPendingToolConfirmation = Boolean(
@@ -2803,8 +2991,12 @@ export function computeNextWatchdogDelayMs(
       (tc) => tc.status === "pending-confirmation" || tc.status === "pending-result-confirmation",
     ),
   );
+  const subchatActivity = inspectNonArchivedSubchatActivity(detail);
   const waitingForUser =
-    detail.statusKey === "input" || detail.inputNeeded.length > 0 || hasPendingToolConfirmation;
+    detail.statusKey === "input" ||
+    detail.inputNeeded.length > 0 ||
+    hasPendingToolConfirmation ||
+    subchatActivity.hasInputSubchat;
   const turnExplicitlyEnded =
     Boolean(lastTurn) &&
     (lastTurn!.state === "complete" || lastTurn!.state === "cancelled" || lastTurn!.state === "error");
@@ -2812,10 +3004,20 @@ export function computeNextWatchdogDelayMs(
     !waitingForUser &&
     (lastTurn?.state === "running" || (detail.statusKey === "running" && !turnExplicitlyEnded));
 
-  // Waiting for user input: retry only if the input push itself failed transiently
+  // Waiting for user input: retry if the input push failed transiently, or keep rechecking
+  // calmly when primary turn already completed and only a peer subchat awaits user input
   if (waitingForUser) {
     if (decision === "push_failed" || decision === "suppressed_retry_backoff") {
       return Math.max(minRecheckMs, retryDelayMs);
+    }
+    if (
+      completePushEnabled &&
+      lastTurn?.state === "complete" &&
+      detail.inputNeeded.length === 0 &&
+      !hasPendingToolConfirmation &&
+      subchatActivity.hasInputSubchat
+    ) {
+      return Math.max(minRecheckMs, Math.min(stallMs, 15_000));
     }
     return null;
   }
@@ -2823,16 +3025,32 @@ export function computeNextWatchdogDelayMs(
   // Turn ended (completed, cancelled, errored, or silent Turn #11 death)
   if (!isRunning) {
     if (
-      (health.state === "interrupted" || health.state === "stalled") &&
+      (health.state === "interrupted" ||
+        health.state === "stalled" ||
+        lastTurn?.state === "complete") &&
       (decision === "push_failed" || decision === "suppressed_retry_backoff")
     ) {
       return Math.max(minRecheckMs, retryDelayMs);
     }
+    const hasLiveAgy = Boolean(health.agyRun?.alive);
     if (
       (health.state === "background_waiting" || health.state === "delegated_running") &&
-      (detail.statusKey === "running" || (detail.backgroundWork?.length ?? 0) > 0)
+      (detail.statusKey === "running" ||
+        (detail.backgroundWork?.length ?? 0) > 0 ||
+        hasLiveAgy)
     ) {
-      return Math.max(minRecheckMs, stallMs);
+      return Math.max(minRecheckMs, completePushEnabled ? Math.min(stallMs, 15_000) : stallMs);
+    }
+    if (
+      completePushEnabled &&
+      lastTurn?.state === "complete" &&
+      (decision === "suppressed_intermediate_stage" ||
+        subchatActivity.hasRunningSubchat ||
+        (detail.pendingMessages?.length ?? 0) > 0 ||
+        (detail.backgroundWork?.length ?? 0) > 0 ||
+        hasLiveAgy)
+    ) {
+      return Math.max(minRecheckMs, Math.min(stallMs, 15_000));
     }
     return null;
   }
@@ -2841,6 +3059,9 @@ export function computeNextWatchdogDelayMs(
   if (health.state === "stalled" || health.state === "stalled_client_tool") {
     if (decision === "push_failed" || decision === "suppressed_retry_backoff") {
       return Math.max(minRecheckMs, retryDelayMs);
+    }
+    if (completePushEnabled) {
+      return Math.max(minRecheckMs, stallMs);
     }
     // Delivered, queued by helper, disabled, or retries exhausted -> stop polling
     return null;

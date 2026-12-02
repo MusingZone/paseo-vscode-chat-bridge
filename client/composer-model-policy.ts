@@ -1,161 +1,52 @@
-import type { ComposerSelectionPreference, ModelOption } from "../shared/contracts";
-import { isPolicyBlockedModelId } from "../shared/formatters";
+import type {
+  ComposerSelectionPreference,
+  ModelOption,
+  TurnThinkingSource,
+} from "../shared/contracts";
+import { findHostDefaultEligibleModel, isPolicyBlockedModelId } from "../shared/formatters";
 
 export interface ComposerPreferenceSnapshot {
   lastSelection: ComposerSelectionPreference | null;
   thinkingByModel: Record<string, string | null>;
 }
 
-const MAX_MEMORY_THINKING_MODELS = 32;
-
-let memoryLastSelection: ComposerSelectionPreference | null = null;
-const memoryThinkingByModel = new Map<string, string | null>();
-let memoryHasExplicitLocalSelection = false;
-
-function normalizeModelKey(modelId: string): string {
-  return modelId.trim().toLowerCase();
-}
-
-function lookupThinkingForModel(
-  thinkingByModel: Readonly<Record<string, string | null>> | null | undefined,
-  modelId: string,
-): { found: boolean; value: string | null } {
-  if (!thinkingByModel) return { found: false, value: null };
-  const target = normalizeModelKey(modelId);
-  if (!target) return { found: false, value: null };
-  for (const [k, v] of Object.entries(thinkingByModel)) {
-    if (normalizeModelKey(k) === target) {
-      return { found: true, value: typeof v === "string" && v.trim() ? v.trim().toLowerCase() : null };
-    }
-  }
-  return { found: false, value: null };
-}
-
-/** Pure read-only snapshot (safe to call in render/useState initializers without side effects). */
-export function peekMemoryComposerPreference(): ComposerPreferenceSnapshot {
-  const thinkingObj: Record<string, string | null> = {};
-  for (const [k, v] of memoryThinkingByModel.entries()) {
-    thinkingObj[k] = v;
-  }
-  return {
-    lastSelection: memoryLastSelection ? { ...memoryLastSelection } : null,
-    thinkingByModel: thinkingObj,
-  };
-}
-
 /**
- * Merges server-persisted preferences into module memory without clobbering
- * fresher explicit selections already made in the current app session.
+ * Legacy memory preference helpers kept as safe no-ops for backward API
+ * compatibility with existing exports/tests. Per-send selections are strictly
+ * scoped to the active draft/conversation and NEVER leak across conversations
+ * or mutate New Chat defaults.
  */
-export function hydrateComposerPreferenceFromServer(input: {
+export function peekMemoryComposerPreference(): ComposerPreferenceSnapshot {
+  return { lastSelection: null, thinkingByModel: {} };
+}
+
+export function hydrateComposerPreferenceFromServer(_input: {
   lastSelection?: ComposerSelectionPreference | null;
   thinkingByModel?: Record<string, string | null> | null;
 }): void {
-  if (input.thinkingByModel && typeof input.thinkingByModel === "object") {
-    for (const [k, v] of Object.entries(input.thinkingByModel)) {
-      const trimmedKey = k.trim();
-      if (!trimmedKey) continue;
-      if (memoryThinkingByModel.has(trimmedKey)) continue;
-      memoryThinkingByModel.set(
-        trimmedKey,
-        typeof v === "string" && v.trim() ? v.trim().toLowerCase() : null,
-      );
-    }
-    while (memoryThinkingByModel.size > MAX_MEMORY_THINKING_MODELS) {
-      const oldest = memoryThinkingByModel.keys().next().value;
-      if (oldest === undefined) break;
-      memoryThinkingByModel.delete(oldest);
-    }
-  }
-  if (!memoryHasExplicitLocalSelection && input.lastSelection?.model?.trim()) {
-    const serverTs = Date.parse(input.lastSelection.updatedAt || "") || 0;
-    const memTs = memoryLastSelection ? Date.parse(memoryLastSelection.updatedAt || "") || 0 : -1;
-    if (!memoryLastSelection || serverTs >= memTs) {
-      memoryLastSelection = {
-        model: input.lastSelection.model.trim(),
-        thinking:
-          typeof input.lastSelection.thinking === "string" && input.lastSelection.thinking.trim()
-            ? input.lastSelection.thinking.trim().toLowerCase()
-            : null,
-        updatedAt: input.lastSelection.updatedAt || new Date().toISOString(),
-      };
-    }
-  }
+  // Intentionally no-op: New Chat defaults come from persisted config.json settings
+  // and follow-ups inherit each specific conversation's own last-used model & tier.
 }
 
-/** Records an explicit user model selection from either NewChatComposer or ChatDetail. */
 export function recordExplicitComposerModelSelection(
-  modelId: string,
-  thinking: string | null,
+  _modelId: string,
+  _thinking: string | null,
 ): ComposerSelectionPreference | null {
-  const trimmed = modelId.trim();
-  if (!trimmed) return null;
-  const normalizedThinking =
-    typeof thinking === "string" && thinking.trim() ? thinking.trim().toLowerCase() : null;
-  const pref: ComposerSelectionPreference = {
-    model: trimmed,
-    thinking: normalizedThinking,
-    updatedAt: new Date().toISOString(),
-  };
-  memoryLastSelection = pref;
-  memoryHasExplicitLocalSelection = true;
-  memoryThinkingByModel.delete(trimmed);
-  memoryThinkingByModel.set(trimmed, normalizedThinking);
-  while (memoryThinkingByModel.size > MAX_MEMORY_THINKING_MODELS) {
-    const oldest = memoryThinkingByModel.keys().next().value;
-    if (oldest === undefined) break;
-    memoryThinkingByModel.delete(oldest);
-  }
-  return pref;
+  return null;
 }
 
-/**
- * Records an explicit user thinking-level choice for a specific model (including explicit
- * `null` for model default). Does NOT overwrite `lastSelection.model` when the user only
- * adjusted thinking on an inherited existing-chat model, unless `lastSelection` is unset or
- * already points at the same model.
- */
 export function recordExplicitThinkingSelection(
-  modelId: string,
-  thinking: string | null,
+  _modelId: string,
+  _thinking: string | null,
 ): {
   thinkingForModel: { model: string; thinking: string | null };
   updatedLastSelection: ComposerSelectionPreference | null;
 } | null {
-  const trimmed = modelId.trim();
-  if (!trimmed) return null;
-  const normalizedThinking =
-    typeof thinking === "string" && thinking.trim() ? thinking.trim().toLowerCase() : null;
-  memoryThinkingByModel.delete(trimmed);
-  memoryThinkingByModel.set(trimmed, normalizedThinking);
-  while (memoryThinkingByModel.size > MAX_MEMORY_THINKING_MODELS) {
-    const oldest = memoryThinkingByModel.keys().next().value;
-    if (oldest === undefined) break;
-    memoryThinkingByModel.delete(oldest);
-  }
-  let updatedLastSelection: ComposerSelectionPreference | null = null;
-  if (
-    memoryLastSelection &&
-    normalizeModelKey(memoryLastSelection.model) === normalizeModelKey(trimmed)
-  ) {
-    memoryLastSelection = {
-      model: memoryLastSelection.model,
-      thinking: normalizedThinking,
-      updatedAt: new Date().toISOString(),
-    };
-    memoryHasExplicitLocalSelection = true;
-    updatedLastSelection = memoryLastSelection;
-  }
-  return {
-    thinkingForModel: { model: trimmed, thinking: normalizedThinking },
-    updatedLastSelection,
-  };
+  return null;
 }
 
 export function clearComposerPreferenceMemoryForTests(): void {
-  memoryLastSelection = null;
-  memoryThinkingByModel.clear();
-  memoryHasExplicitLocalSelection = false;
+  // No cross-conversation module memory exists to clear.
 }
 
 function findEligibleModel(
@@ -167,48 +58,44 @@ function findEligibleModel(
   return eligible.find((m) => m.id.toLowerCase() === lower) ?? null;
 }
 
-function resolveValidThinkingForModel(params: {
-  model: ModelOption;
-  explicitThinking: string | null;
-  hasExplicitThinking: boolean;
-  thinkingByModel?: Readonly<Record<string, string | null>> | null;
-  defaultThinking?: string | null;
-}): string | null {
-  const { model, explicitThinking, hasExplicitThinking, thinkingByModel, defaultThinking } = params;
-  if (!Array.isArray(model.thinkingLevels) || model.thinkingLevels.length === 0) {
-    return null;
-  }
-  if (hasExplicitThinking) {
-    if (explicitThinking === null) return null;
-    const norm = explicitThinking.trim().toLowerCase();
-    if (norm && model.thinkingLevels.includes(norm)) return norm;
-  }
-  const remembered = lookupThinkingForModel(thinkingByModel, model.id);
-  if (remembered.found) {
-    if (remembered.value === null) return null;
-    if (model.thinkingLevels.includes(remembered.value)) return remembered.value;
-  }
-  const defThink = defaultThinking?.trim().toLowerCase() ?? null;
-  if (model.isDefault && defThink && model.thinkingLevels.includes(defThink)) {
-    return defThink;
-  }
-  return null;
+function normalizeTier(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed || null;
 }
+
+function classifyUnavailableReason(
+  modelId: string,
+  blockedModels: readonly string[],
+  allModels?: readonly ModelOption[],
+): "blocked" | "unavailable" {
+  const lower = modelId.trim().toLowerCase();
+  const raw = allModels?.find((m) => m.id.toLowerCase() === lower);
+  return isPolicyBlockedModelId(modelId, blockedModels, raw?.name) ? "blocked" : "unavailable";
+}
+
+export type NewChatThinkingStatus =
+  | "explicit"
+  | "native_default"
+  | "model_unsupported"
+  | "configured_tier_dropped";
 
 export interface NewChatModelResolution {
   model: ModelOption | null;
   thinking: string | null;
-  source: "draft" | "last_used" | "configured_default" | "host_default" | "none";
-  /** Non-null when a preferred model (draft or last-used) was unavailable or policy-blocked. */
+  source: "draft" | "configured_default" | "host_default" | "none";
+  /** Non-null when a draft or configured default model was unavailable or policy-blocked. */
   fellBackFrom: string | null;
+  fellBackReason: "blocked" | "unavailable" | null;
+  thinkingStatus: NewChatThinkingStatus;
+  fellBackThinkingFrom: string | null;
 }
 
 /**
- * Pure deterministic model/thinking resolver for NewChatComposer:
- *   1. Restored compose draft model (if eligible & available on host)
- *   2. Last explicitly used valid selection (persisted across chats & relaunches)
- *   3. Machine-configured defaultModel (`config.json` / `VSC_DEFAULT_MODEL`)
- *   4. Host default (`isDefault` -> `policyState === "enabled"` -> first eligible)
+ * Pure deterministic model/thinking resolver for NewChatComposer (ZERO cross-conversation leaks):
+ *   1. Restored unsent New Chat compose draft model/tier (if eligible & available on host)
+ *   2. Persisted configured defaultModel / defaultThinking from plugin settings (`config.json`)
+ *   3. Host default (`isDefault` -> `policyState === "enabled"` -> first eligible) with native default tier
  */
 export function resolveNewChatModelAndThinking(params: {
   draftModel?: string | null;
@@ -216,103 +103,234 @@ export function resolveNewChatModelAndThinking(params: {
   userTouchedThinking?: boolean;
   models: readonly ModelOption[];
   blockedModels?: readonly string[];
-  lastSelection?: ComposerSelectionPreference | null;
-  thinkingByModel?: Readonly<Record<string, string | null>> | null;
   defaultModel?: string | null;
+  defaultModelConfigured?: boolean;
+  recommendedDefaultModel?: string | null;
   defaultThinking?: string | null;
 }): NewChatModelResolution {
   const blocked = params.blockedModels ?? [];
   const eligible = params.models.filter((m) => !isPolicyBlockedModelId(m.id, blocked, m.name));
   if (eligible.length === 0) {
-    return { model: null, thinking: null, source: "none", fellBackFrom: null };
+    return {
+      model: null,
+      thinking: null,
+      source: "none",
+      fellBackFrom: null,
+      fellBackReason: null,
+      thinkingStatus: "native_default",
+      fellBackThinkingFrom: null,
+    };
   }
 
   let fellBackFrom: string | null = null;
+  let fellBackReason: "blocked" | "unavailable" | null = null;
 
+  // 1. Active unsent compose draft selection
   const draftId = params.draftModel?.trim() || "";
   if (draftId) {
     const matchedDraft = findEligibleModel(eligible, draftId);
     if (matchedDraft) {
-      const thinking = resolveValidThinkingForModel({
+      if (matchedDraft.thinkingLevels.length === 0) {
+        return {
+          model: matchedDraft,
+          thinking: null,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: "model_unsupported",
+          fellBackThinkingFrom: normalizeTier(params.draftThinking),
+        };
+      }
+      const draftTier = normalizeTier(params.draftThinking);
+      if (draftTier && matchedDraft.thinkingLevels.includes(draftTier)) {
+        return {
+          model: matchedDraft,
+          thinking: draftTier,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: "explicit",
+          fellBackThinkingFrom: null,
+        };
+      }
+      if (draftTier && !matchedDraft.thinkingLevels.includes(draftTier)) {
+        return {
+          model: matchedDraft,
+          thinking: null,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: "configured_tier_dropped",
+          fellBackThinkingFrom: draftTier,
+        };
+      }
+      return {
         model: matchedDraft,
-        explicitThinking: params.draftThinking ?? null,
-        hasExplicitThinking: Boolean(params.userTouchedThinking || Boolean(params.draftThinking)),
-        thinkingByModel: params.thinkingByModel,
-        defaultThinking: params.defaultThinking,
-      });
-      return { model: matchedDraft, thinking, source: "draft", fellBackFrom: null };
+        thinking: null,
+        source: "draft",
+        fellBackFrom: null,
+        fellBackReason: null,
+        thinkingStatus: "native_default",
+        fellBackThinkingFrom: null,
+      };
     }
     fellBackFrom = draftId;
+    fellBackReason = classifyUnavailableReason(draftId, blocked, params.models);
   }
 
-  const lastId = params.lastSelection?.model?.trim() || "";
-  if (lastId) {
-    const matchedLast = findEligibleModel(eligible, lastId);
-    if (matchedLast) {
-      const thinking = resolveValidThinkingForModel({
-        model: matchedLast,
-        explicitThinking: params.lastSelection?.thinking ?? null,
-        hasExplicitThinking: true,
-        thinkingByModel: params.thinkingByModel,
-        defaultThinking: params.defaultThinking,
-      });
-      return { model: matchedLast, thinking, source: "last_used", fellBackFrom };
-    }
-    if (!fellBackFrom) fellBackFrom = lastId;
-  }
-
+  // 2. Explicit persisted plugin setting (`config.json` / `VSC_DEFAULT_MODEL`)
   const configuredId = params.defaultModel?.trim() || "";
-  if (configuredId) {
+  const isExplicitConfig = params.defaultModelConfigured !== false && Boolean(configuredId);
+  if (isExplicitConfig) {
     const matchedConfigured = findEligibleModel(eligible, configuredId);
     if (matchedConfigured) {
-      const thinking = resolveValidThinkingForModel({
+      const cfgTier = normalizeTier(params.defaultThinking);
+      if (matchedConfigured.thinkingLevels.length === 0) {
+        return {
+          model: matchedConfigured,
+          thinking: null,
+          source: "configured_default",
+          fellBackFrom,
+          fellBackReason,
+          thinkingStatus: "model_unsupported",
+          fellBackThinkingFrom: cfgTier,
+        };
+      }
+      if (cfgTier && matchedConfigured.thinkingLevels.includes(cfgTier)) {
+        return {
+          model: matchedConfigured,
+          thinking: cfgTier,
+          source: "configured_default",
+          fellBackFrom,
+          fellBackReason,
+          thinkingStatus: "explicit",
+          fellBackThinkingFrom: null,
+        };
+      }
+      if (cfgTier) {
+        return {
+          model: matchedConfigured,
+          thinking: null,
+          source: "configured_default",
+          fellBackFrom,
+          fellBackReason,
+          thinkingStatus: "configured_tier_dropped",
+          fellBackThinkingFrom: cfgTier,
+        };
+      }
+      return {
         model: matchedConfigured,
-        explicitThinking: null,
-        hasExplicitThinking: false,
-        thinkingByModel: params.thinkingByModel,
-        defaultThinking: params.defaultThinking,
-      });
-      return { model: matchedConfigured, thinking, source: "configured_default", fellBackFrom };
+        thinking: null,
+        source: "configured_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: "native_default",
+        fellBackThinkingFrom: null,
+      };
+    }
+    if (!fellBackFrom) {
+      fellBackFrom = configuredId;
+      fellBackReason = classifyUnavailableReason(configuredId, blocked, params.models);
     }
   }
 
+  // 3. Host default / first eligible model (prefers un-clobbered host recommendedDefaultModel)
   const hostFallback =
-    eligible.find((m) => m.isDefault) ||
-    eligible.find((m) => m.policyState === "enabled") ||
-    eligible[0] ||
-    null;
+    findEligibleModel(eligible, params.recommendedDefaultModel) ||
+    findHostDefaultEligibleModel(eligible, blocked);
 
   if (!hostFallback) {
-    return { model: null, thinking: null, source: "none", fellBackFrom };
+    return {
+      model: null,
+      thinking: null,
+      source: "none",
+      fellBackFrom,
+      fellBackReason,
+      thinkingStatus: "native_default",
+      fellBackThinkingFrom: null,
+    };
   }
 
-  const thinking = resolveValidThinkingForModel({
+  // When running in Auto (host default) mode with no model fallback, honor an
+  // explicitly configured defaultThinking tier (or truthfully report if dropped).
+  if (!fellBackFrom && !isExplicitConfig) {
+    const cfgTier = normalizeTier(params.defaultThinking);
+    if (hostFallback.thinkingLevels.length === 0) {
+      return {
+        model: hostFallback,
+        thinking: null,
+        source: "host_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: cfgTier ? "configured_tier_dropped" : "model_unsupported",
+        fellBackThinkingFrom: cfgTier,
+      };
+    }
+    if (cfgTier && hostFallback.thinkingLevels.includes(cfgTier)) {
+      return {
+        model: hostFallback,
+        thinking: cfgTier,
+        source: "host_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: "explicit",
+        fellBackThinkingFrom: null,
+      };
+    }
+    if (cfgTier) {
+      return {
+        model: hostFallback,
+        thinking: null,
+        source: "host_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: "configured_tier_dropped",
+        fellBackThinkingFrom: cfgTier,
+      };
+    }
+  }
+
+  return {
     model: hostFallback,
-    explicitThinking: null,
-    hasExplicitThinking: false,
-    thinkingByModel: params.thinkingByModel,
-    defaultThinking: params.defaultThinking,
-  });
-  return { model: hostFallback, thinking, source: "host_default", fellBackFrom };
+    thinking: null,
+    source: "host_default",
+    fellBackFrom,
+    fellBackReason,
+    thinkingStatus: hostFallback.thinkingLevels.length === 0 ? "model_unsupported" : "native_default",
+    fellBackThinkingFrom: null,
+  };
 }
+
+export type FollowUpThinkingStatus =
+  | "user_override"
+  | "inherited_explicit"
+  | "inherited_default"
+  | "host_unexposed"
+  | "tier_unsupported"
+  | "model_unsupported"
+  | "native_default";
 
 export interface FollowUpModelResolution {
   model: ModelOption | null;
   thinking: string | null;
-  source: "draft" | "chat" | "last_used" | "configured_default" | "host_default" | "none";
+  source: "draft" | "chat" | "configured_default" | "host_default" | "none";
   /** Non-null when the draft or existing chat model was unavailable/blocked and we fell back. */
   fellBackFrom: string | null;
+  fellBackReason: "blocked" | "unavailable" | null;
+  /** Truthful explanation of where `thinking` came from (never fabricates host tier). */
+  thinkingStatus: FollowUpThinkingStatus;
+  /** Non-null when the conversation's or draft's previous tier was unsupported by the resolved model. */
+  fellBackThinkingFrom: string | null;
 }
 
 /**
  * Pure deterministic model/thinking resolver for ChatDetail follow-up composer:
- *   1. Explicit per-chat draft / editing-pending model (if eligible & available on host)
- *   2. Existing chat's own `chatModel` (`detail.model`, if eligible & available on host —
- *      NEVER silently changes an existing chat's valid model!)
- *   3. Last explicitly used valid selection (used when chat has no model or its model is
- *      unavailable/blocked on the host)
- *   4. Machine-configured defaultModel (`config.json` / `VSC_DEFAULT_MODEL`)
- *   5. Host default (`isDefault` -> `policyState === "enabled"` -> first eligible)
+ *   1. Intentional per-chat draft / queued-edit selection (if eligible & available on host)
+ *   2. THIS specific conversation's own last-used model (`chatModel`) AND last-used
+ *      reasoning tier (`chatThinking` / `chatThinkingSource`) — NEVER leaks preferences
+ *      from other conversations and NEVER claims a tier was used when the host did not expose one!
+ *   3. Fallback when chat has no model or its inherited model is unavailable/blocked:
+ *      configured default -> host default.
  */
 export function resolveFollowUpModelAndThinking(params: {
   draftModel?: string | null;
@@ -320,104 +338,249 @@ export function resolveFollowUpModelAndThinking(params: {
   userTouchedThinking?: boolean;
   editingPending?: boolean;
   chatModel?: string | null;
+  chatThinking?: string | null;
+  chatThinkingSource?: TurnThinkingSource | null;
   models: readonly ModelOption[];
   blockedModels?: readonly string[];
-  lastSelection?: ComposerSelectionPreference | null;
-  thinkingByModel?: Readonly<Record<string, string | null>> | null;
   defaultModel?: string | null;
+  defaultModelConfigured?: boolean;
+  recommendedDefaultModel?: string | null;
   defaultThinking?: string | null;
 }): FollowUpModelResolution {
   const blocked = params.blockedModels ?? [];
   const eligible = params.models.filter((m) => !isPolicyBlockedModelId(m.id, blocked, m.name));
   if (eligible.length === 0) {
-    return { model: null, thinking: null, source: "none", fellBackFrom: null };
+    return {
+      model: null,
+      thinking: null,
+      source: "none",
+      fellBackFrom: null,
+      fellBackReason: null,
+      thinkingStatus: "native_default",
+      fellBackThinkingFrom: null,
+    };
   }
 
   let fellBackFrom: string | null = null;
+  let fellBackReason: "blocked" | "unavailable" | null = null;
 
   const draftId = params.draftModel?.trim() || "";
+  const chatId = params.chatModel?.trim() || "";
+  const draftTier = normalizeTier(params.draftThinking);
+  const chatTier = normalizeTier(params.chatThinking);
+  const chatTierSource: TurnThinkingSource = params.chatThinkingSource ?? "host_unexposed";
+
+  const resolveInheritedThinkingForChatModel = (
+    model: ModelOption,
+    honorUserTouch: boolean,
+  ): {
+    thinking: string | null;
+    thinkingStatus: FollowUpThinkingStatus;
+    fellBackThinkingFrom: string | null;
+  } => {
+    if (model.thinkingLevels.length === 0) {
+      return {
+        thinking: null,
+        thinkingStatus: "model_unsupported",
+        fellBackThinkingFrom: honorUserTouch ? draftTier : chatTier,
+      };
+    }
+    if (honorUserTouch) {
+      if (draftTier === null) {
+        return {
+          thinking: null,
+          thinkingStatus: "user_override",
+          fellBackThinkingFrom: null,
+        };
+      }
+      if (model.thinkingLevels.includes(draftTier)) {
+        return {
+          thinking: draftTier,
+          thinkingStatus: "user_override",
+          fellBackThinkingFrom: null,
+        };
+      }
+      return {
+        thinking: null,
+        thinkingStatus: "tier_unsupported",
+        fellBackThinkingFrom: draftTier,
+      };
+    }
+    if (chatTier !== null && chatTierSource !== "host_unexposed") {
+      if (model.thinkingLevels.includes(chatTier)) {
+        return {
+          thinking: chatTier,
+          thinkingStatus:
+            chatTierSource === "default" ? "inherited_default" : "inherited_explicit",
+          fellBackThinkingFrom: null,
+        };
+      }
+      return {
+        thinking: null,
+        thinkingStatus: "tier_unsupported",
+        fellBackThinkingFrom: chatTier,
+      };
+    }
+    return {
+      thinking: null,
+      thinkingStatus: "host_unexposed",
+      fellBackThinkingFrom: null,
+    };
+  };
+
+  // 1. Intentional per-chat draft / editing-pending model selection
   if (draftId) {
     const matchedDraft = findEligibleModel(eligible, draftId);
     if (matchedDraft) {
-      const thinking = resolveValidThinkingForModel({
+      const sameAsChat = Boolean(chatId && matchedDraft.id.toLowerCase() === chatId.toLowerCase());
+      const hasExplicitDraftTier = Boolean(
+        params.userTouchedThinking || params.editingPending || draftTier !== null,
+      );
+      if (matchedDraft.thinkingLevels.length === 0) {
+        return {
+          model: matchedDraft,
+          thinking: null,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: "model_unsupported",
+          fellBackThinkingFrom: draftTier,
+        };
+      }
+      if (hasExplicitDraftTier) {
+        if (draftTier === null) {
+          return {
+            model: matchedDraft,
+            thinking: null,
+            source: "draft",
+            fellBackFrom: null,
+            fellBackReason: null,
+            thinkingStatus: "user_override",
+            fellBackThinkingFrom: null,
+          };
+        }
+        if (matchedDraft.thinkingLevels.includes(draftTier)) {
+          return {
+            model: matchedDraft,
+            thinking: draftTier,
+            source: "draft",
+            fellBackFrom: null,
+            fellBackReason: null,
+            thinkingStatus: "user_override",
+            fellBackThinkingFrom: null,
+          };
+        }
+        return {
+          model: matchedDraft,
+          thinking: null,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: "tier_unsupported",
+          fellBackThinkingFrom: draftTier,
+        };
+      }
+      if (sameAsChat) {
+        const inherited = resolveInheritedThinkingForChatModel(matchedDraft, false);
+        return {
+          model: matchedDraft,
+          thinking: inherited.thinking,
+          source: "draft",
+          fellBackFrom: null,
+          fellBackReason: null,
+          thinkingStatus: inherited.thinkingStatus,
+          fellBackThinkingFrom: inherited.fellBackThinkingFrom,
+        };
+      }
+      return {
         model: matchedDraft,
-        explicitThinking: params.draftThinking ?? null,
-        hasExplicitThinking: Boolean(
-          params.userTouchedThinking || params.editingPending || params.draftThinking,
-        ),
-        thinkingByModel: params.editingPending ? null : params.thinkingByModel,
-        defaultThinking: params.editingPending ? null : params.defaultThinking,
-      });
-      return { model: matchedDraft, thinking, source: "draft", fellBackFrom: null };
+        thinking: null,
+        source: "draft",
+        fellBackFrom: null,
+        fellBackReason: null,
+        thinkingStatus: "native_default",
+        fellBackThinkingFrom: null,
+      };
     }
     fellBackFrom = draftId;
+    fellBackReason = classifyUnavailableReason(draftId, blocked, params.models);
   }
 
-  const chatId = params.chatModel?.trim() || "";
+  // 2. Existing conversation's own last-used model AND reasoning tier
   if (chatId) {
     const matchedChat = findEligibleModel(eligible, chatId);
     if (matchedChat) {
-      const thinking = resolveValidThinkingForModel({
+      const honorUserTouch = Boolean(
+        params.userTouchedThinking || params.editingPending || draftTier !== null,
+      );
+      const inherited = resolveInheritedThinkingForChatModel(matchedChat, honorUserTouch);
+      return {
         model: matchedChat,
-        explicitThinking: params.draftThinking ?? null,
-        hasExplicitThinking: Boolean(
-          params.userTouchedThinking || params.editingPending || params.draftThinking,
-        ),
-        thinkingByModel: params.editingPending ? null : params.thinkingByModel,
-        defaultThinking: params.editingPending ? null : params.defaultThinking,
-      });
-      return { model: matchedChat, thinking, source: "chat", fellBackFrom };
+        thinking: inherited.thinking,
+        source: "chat",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: inherited.thinkingStatus,
+        fellBackThinkingFrom: inherited.fellBackThinkingFrom,
+      };
     }
-    if (!fellBackFrom) fellBackFrom = chatId;
+    if (!fellBackFrom) {
+      fellBackFrom = chatId;
+      fellBackReason = classifyUnavailableReason(chatId, blocked, params.models);
+    }
   }
 
-  const lastId = params.lastSelection?.model?.trim() || "";
-  if (lastId) {
-    const matchedLast = findEligibleModel(eligible, lastId);
-    if (matchedLast) {
-      const thinking = resolveValidThinkingForModel({
-        model: matchedLast,
-        explicitThinking: params.lastSelection?.thinking ?? null,
-        hasExplicitThinking: true,
-        thinkingByModel: params.thinkingByModel,
-        defaultThinking: params.defaultThinking,
-      });
-      return { model: matchedLast, thinking, source: "last_used", fellBackFrom };
-    }
-    if (!fellBackFrom) fellBackFrom = lastId;
-  }
-
+  // 3. Fallback when chat has no model or its inherited model is unavailable/blocked:
+  //    configured default -> host default
   const configuredId = params.defaultModel?.trim() || "";
-  if (configuredId) {
+  const isExplicitConfig = params.defaultModelConfigured !== false && Boolean(configuredId);
+  if (isExplicitConfig) {
     const matchedConfigured = findEligibleModel(eligible, configuredId);
     if (matchedConfigured) {
-      const thinking = resolveValidThinkingForModel({
+      const cfgTier = normalizeTier(params.defaultThinking);
+      const validCfgTier =
+        cfgTier && matchedConfigured.thinkingLevels.includes(cfgTier) ? cfgTier : null;
+      return {
         model: matchedConfigured,
-        explicitThinking: null,
-        hasExplicitThinking: false,
-        thinkingByModel: params.thinkingByModel,
-        defaultThinking: params.defaultThinking,
-      });
-      return { model: matchedConfigured, thinking, source: "configured_default", fellBackFrom };
+        thinking: validCfgTier,
+        source: "configured_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus:
+          matchedConfigured.thinkingLevels.length === 0 ? "model_unsupported" : "native_default",
+        fellBackThinkingFrom: null,
+      };
     }
   }
 
   const hostFallback =
-    eligible.find((m) => m.isDefault) ||
-    eligible.find((m) => m.policyState === "enabled") ||
-    eligible[0] ||
-    null;
+    findEligibleModel(eligible, params.recommendedDefaultModel) ||
+    findHostDefaultEligibleModel(eligible, blocked);
 
   if (!hostFallback) {
-    return { model: null, thinking: null, source: "none", fellBackFrom };
+    return {
+      model: null,
+      thinking: null,
+      source: "none",
+      fellBackFrom,
+      fellBackReason,
+      thinkingStatus: "native_default",
+      fellBackThinkingFrom: null,
+    };
   }
 
-  const thinking = resolveValidThinkingForModel({
+  const autoCfgTier = !isExplicitConfig ? normalizeTier(params.defaultThinking) : null;
+  const validAutoCfgTier =
+    autoCfgTier && hostFallback.thinkingLevels.includes(autoCfgTier) ? autoCfgTier : null;
+
+  return {
     model: hostFallback,
-    explicitThinking: null,
-    hasExplicitThinking: false,
-    thinkingByModel: params.thinkingByModel,
-    defaultThinking: params.defaultThinking,
-  });
-  return { model: hostFallback, thinking, source: "host_default", fellBackFrom };
+    thinking: validAutoCfgTier,
+    source: "host_default",
+    fellBackFrom,
+    fellBackReason,
+    thinkingStatus:
+      hostFallback.thinkingLevels.length === 0 ? "model_unsupported" : "native_default",
+    fellBackThinkingFrom: null,
+  };
 }

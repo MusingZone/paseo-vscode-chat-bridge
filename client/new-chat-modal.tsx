@@ -20,19 +20,12 @@ import {
   getComposeDraftRpc,
   getComposeOptionsRpc,
   saveComposeDraftRpc,
-  saveUiStateRpc,
   type ComposeDraft,
   type ModelOption,
   type PreservedComposeDraft,
 } from "../shared/contracts";
 import { isPolicyBlockedModelId } from "../shared/formatters";
-import {
-  hydrateComposerPreferenceFromServer,
-  peekMemoryComposerPreference,
-  recordExplicitComposerModelSelection,
-  recordExplicitThinkingSelection,
-  resolveNewChatModelAndThinking,
-} from "./composer-model-policy";
+import { resolveNewChatModelAndThinking } from "./composer-model-policy";
 import {
   areComposeDraftContentsEquivalent,
   bumpComposeDraftEditEpoch,
@@ -61,7 +54,12 @@ import {
   subscribeMemoryComposeSaveWarning,
   type ComposeDraftSaveWarning,
 } from "./chat-draft-store";
-import { DismissBackdrop, useExclusiveOverlay, type BackPressHandler } from "./dismiss-layer";
+import {
+  DismissBackdrop,
+  OverlayDismissRegion,
+  useExclusiveOverlay,
+  type BackPressHandler,
+} from "./dismiss-layer";
 import {
   computeNewChatPickerChromeHeight,
   computeOverlaySheetBottomOffset,
@@ -69,7 +67,11 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
-import { resolveBottomSafeAreaPadding, useMeasuredKeyboardOffset } from "./keyboard-layout";
+import {
+  resolveBottomSafeAreaPadding,
+  resolveSoftKeyboardActive,
+  useMeasuredKeyboardOffset,
+} from "./keyboard-layout";
 import { AnimatedCollapsiblePanel } from "./mobile-motion";
 import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
@@ -174,7 +176,6 @@ export function NewChatComposer({
   const fetchOptions = useRpc(getComposeOptionsRpc);
   const fetchDraft = useRpc(getComposeDraftRpc);
   const saveDraftRpc = useRpc(saveComposeDraftRpc);
-  const saveUiState = useRpc(saveUiStateRpc);
   const createChat = useRpc(createChatRpc);
 
   const [step, setStep] = useState<"edit" | "confirm">("edit");
@@ -191,6 +192,7 @@ export function NewChatComposer({
     () => memoryComposeDraft?.preservedDrafts ?? [],
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [modelFallbackNotice, setModelFallbackNotice] = useState<string | null>(null);
   const [requestId, setRequestId] = useState<string>(() => createClientRequestId("new"));
   const [initializedForOpen, setInitializedForOpen] = useState(false);
   const [draftHydrated, setDraftHydrated] = useState(() => Boolean(memoryComposeDraft));
@@ -242,6 +244,7 @@ export function NewChatComposer({
   const preservedDraftsRef = useRef(preservedDrafts);
   const userTouchedDraftRef = useRef(false);
   const userTouchedThinkingRef = useRef(false);
+  const blockedHydratedDraftModelRef = useRef<string | null>(null);
   const lastHandledDraftFetchRef = useRef(0);
   const prevOpenRef = useRef(open);
   const prevKeyboardVisibleRef = useRef(keyboardVisible);
@@ -299,7 +302,10 @@ export function NewChatComposer({
     }
   }, []);
 
-  const isKeyboardActive = keyboardVisible || focusedFieldId !== null || modelSearchFocused;
+  const isKeyboardActive = resolveSoftKeyboardActive({
+    keyboardVisible,
+    inputFocused: focusedFieldId !== null || modelSearchFocused,
+  });
   const handleBodyLayout = useCallback((e: LayoutChangeEvent) => {
     const h = e?.nativeEvent?.layout?.height;
     if (typeof h === "number" && Number.isFinite(h) && h > 0) {
@@ -437,9 +443,11 @@ export function NewChatComposer({
       setWorkspaceless(false);
       setModelId("");
       setThinking(null);
+      setModelFallbackNotice(null);
       setInitializedForOpen(false);
       userTouchedDraftRef.current = false;
       userTouchedThinkingRef.current = false;
+      blockedHydratedDraftModelRef.current = null;
       dismissAllOverlays();
       setValidationError(null);
       setRestoredBanner(false);
@@ -553,7 +561,21 @@ export function NewChatComposer({
       setRequestId(createClientRequestId("new"));
       userTouchedDraftRef.current = false;
       userTouchedThinkingRef.current = false;
+      blockedHydratedDraftModelRef.current = null;
       lastHandledDraftFetchRef.current = 0;
+      if (!memoryComposeDraft) {
+        liveActiveFieldsRef.current = {
+          title: "",
+          prompt: "",
+          cwd: "",
+          workspaceless: false,
+          model: "",
+          thinking: null,
+        };
+        setModelId("");
+        setThinking(null);
+        setModelFallbackNotice(null);
+      }
       return;
     }
 
@@ -563,6 +585,8 @@ export function NewChatComposer({
       setIsInputSelecting(false);
       focusedFieldIdRef.current = null;
       setFocusedFieldId(null);
+      setModelFallbackNotice(null);
+      blockedHydratedDraftModelRef.current = null;
       lastHandledDraftFetchRef.current = 0;
       if (memoryComposeDraft) {
         liveActiveFieldsRef.current = {
@@ -587,8 +611,26 @@ export function NewChatComposer({
         setRestoredBanner(isComposeDraftActiveNonEmpty(memoryComposeDraft));
         setDraftHydrated(true);
       } else {
+        liveActiveFieldsRef.current = {
+          title: "",
+          prompt: "",
+          cwd: "",
+          workspaceless: false,
+          model: "",
+          thinking: null,
+        };
         preservedDraftsRef.current = [];
+        setTitle("");
+        setPrompt("");
+        setCwd("");
+        setWorkspaceless(false);
+        setModelId("");
+        setThinking(null);
         setPreservedDrafts([]);
+        setRestoredBanner(false);
+        setTitleRev((n) => n + 1);
+        setPromptRev((n) => n + 1);
+        setCwdRev((n) => n + 1);
         setDraftHydrated(false);
       }
     }
@@ -673,12 +715,22 @@ export function NewChatComposer({
     recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
     memoryComposeDraft = diskDraft;
     const blocked = optionsQuery.data?.blockedModels ?? [];
-    const nextModel =
-      diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)
+    const rawModels = optionsQuery.data?.models ?? [];
+    const diskModelName = diskDraft.model
+      ? (rawModels.find((m) => m.id.toLowerCase() === diskDraft.model.trim().toLowerCase())?.name ?? "")
+      : "";
+    const isDiskModelBlocked = Boolean(
+      diskDraft.model && isPolicyBlockedModelId(diskDraft.model, blocked, diskModelName),
+    );
+    blockedHydratedDraftModelRef.current = isDiskModelBlocked ? diskDraft.model : null;
+    const nextModel = isDiskModelBlocked
+      ? ""
+      : diskDraft.model
         ? diskDraft.model
         : liveActiveFieldsRef.current.model;
-    const nextThinking =
-      diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)
+    const nextThinking = isDiskModelBlocked
+      ? null
+      : diskDraft.model
         ? diskDraft.thinking
         : liveActiveFieldsRef.current.thinking;
     liveActiveFieldsRef.current = {
@@ -695,7 +747,10 @@ export function NewChatComposer({
     setCwd(diskDraft.cwd);
     setWorkspaceless(diskDraft.workspaceless);
     setPreservedDrafts(diskDraft.preservedDrafts ?? []);
-    if (diskDraft.model && !isPolicyBlockedModelId(diskDraft.model, blocked)) {
+    if (isDiskModelBlocked) {
+      setModelId("");
+      setThinking(null);
+    } else if (diskDraft.model) {
       setModelId(diskDraft.model);
       setThinking(diskDraft.thinking);
     }
@@ -719,7 +774,15 @@ export function NewChatComposer({
   // Pre-select defaults once options and draft hydration settle, without clobbering restored draft values
   // or bumping user-input edit epoch.
   useEffect(() => {
-    if (!open || !draftHydrated || initializedForOpen || !optionsQuery.data?.connected) return;
+    if (
+      !open ||
+      !draftHydrated ||
+      initializedForOpen ||
+      optionsQuery.isFetching ||
+      !optionsQuery.data?.connected
+    ) {
+      return;
+    }
     const data = optionsQuery.data;
 
     let nextCwd = cwd;
@@ -740,21 +803,18 @@ export function NewChatComposer({
     }
 
     const blocked = data.blockedModels ?? [];
-    hydrateComposerPreferenceFromServer({
-      lastSelection: data.lastComposerSelection ?? null,
-      thinkingByModel: data.thinkingByModel ?? null,
-    });
-    const pref = peekMemoryComposerPreference();
+    const effectiveDraftModel = modelId || blockedHydratedDraftModelRef.current || "";
+    blockedHydratedDraftModelRef.current = null;
     const resolved = resolveNewChatModelAndThinking({
-      draftModel: modelId,
+      draftModel: effectiveDraftModel,
       draftThinking: thinking,
       userTouchedThinking: userTouchedThinkingRef.current,
       models: data.models,
       blockedModels: blocked,
-      lastSelection: pref.lastSelection,
-      thinkingByModel: pref.thinkingByModel,
       defaultModel: data.defaultModel,
-      defaultThinking: data.defaultThinking,
+      defaultModelConfigured: data.defaultModelConfigured,
+      recommendedDefaultModel: data.recommendedDefaultModel,
+      defaultThinking: data.defaultThinking ?? data.droppedDefaultThinking ?? null,
     });
 
     if (resolved.model) {
@@ -766,9 +826,28 @@ export function NewChatComposer({
         nextThinking = resolved.thinking;
         setThinking(resolved.thinking);
       }
+      if (resolved.fellBackFrom) {
+        const reason =
+          resolved.fellBackReason === "blocked" ? "已被屏蔽规则拦截" : "当前在 VS Code 中不可用";
+        setModelFallbackNotice(
+          `原默认/草稿模型「${resolved.fellBackFrom}」${reason}，已自动回退为 ${resolved.model.id}。`,
+        );
+      } else if (
+        resolved.thinkingStatus === "configured_tier_dropped" &&
+        resolved.fellBackThinkingFrom
+      ) {
+        setModelFallbackNotice(
+          `配置思考档位「${resolved.fellBackThinkingFrom}」不受 ${resolved.model.id} 支持，已按模型原生默认档位执行。`,
+        );
+      } else {
+        setModelFallbackNotice(null);
+      }
     } else if (thinking !== null) {
       nextThinking = null;
       setThinking(null);
+      setModelFallbackNotice(null);
+    } else {
+      setModelFallbackNotice(null);
     }
 
     liveActiveFieldsRef.current = {
@@ -779,7 +858,18 @@ export function NewChatComposer({
       thinking: nextThinking,
     };
     setInitializedForOpen(true);
-  }, [open, draftHydrated, initializedForOpen, optionsQuery.data, preferredFolder, workspaceless, cwd, modelId, thinking]);
+  }, [
+    open,
+    draftHydrated,
+    initializedForOpen,
+    optionsQuery.isFetching,
+    optionsQuery.data,
+    preferredFolder,
+    workspaceless,
+    cwd,
+    modelId,
+    thinking,
+  ]);
 
   useEffect(() => {
     closeOverlay("thinkingInfo");
@@ -888,9 +978,11 @@ export function NewChatComposer({
     setWorkspaceless(false);
     setModelId("");
     setThinking(null);
+    setModelFallbackNotice(null);
     setInitializedForOpen(false);
     userTouchedDraftRef.current = false;
     userTouchedThinkingRef.current = false;
+    blockedHydratedDraftModelRef.current = null;
     setFolderQuery("");
     setModelQuery("");
     setManualFolderMode(false);
@@ -1082,35 +1174,23 @@ export function NewChatComposer({
 
   const handleSelectModel = (model: ModelOption) => {
     userTouchedDraftRef.current = true;
+    blockedHydratedDraftModelRef.current = null;
     bumpComposeDraftEditEpoch();
-    const pref = peekMemoryComposerPreference();
+    setModelFallbackNotice(null);
     let nextThinking: string | null = null;
     if (model.thinkingLevels.length > 0) {
-      const rememberedKey = Object.keys(pref.thinkingByModel).find(
-        (k) => k.toLowerCase() === model.id.toLowerCase(),
-      );
       if (userTouchedThinkingRef.current && thinking && model.thinkingLevels.includes(thinking)) {
         nextThinking = thinking;
-      } else if (rememberedKey !== undefined) {
-        const rem = pref.thinkingByModel[rememberedKey];
-        nextThinking = rem && model.thinkingLevels.includes(rem) ? rem : null;
-      } else if (thinking && model.thinkingLevels.includes(thinking)) {
-        nextThinking = thinking;
-      } else if (!userTouchedThinkingRef.current) {
+      } else if (
+        !userTouchedThinkingRef.current &&
+        model.isDefault &&
+        optionsQuery.data?.defaultModelConfigured
+      ) {
         const defaultThink = optionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
-        if (model.isDefault && defaultThink && model.thinkingLevels.includes(defaultThink)) {
+        if (defaultThink && model.thinkingLevels.includes(defaultThink)) {
           nextThinking = defaultThink;
         }
       }
-    }
-    const savedPref = recordExplicitComposerModelSelection(model.id, nextThinking);
-    if (savedPref) {
-      void Promise.resolve(
-        saveUiState({
-          lastComposerSelection: savedPref,
-          thinkingForModel: { model: model.id, thinking: nextThinking },
-        }),
-      ).catch(() => {});
     }
     liveActiveFieldsRef.current = {
       ...liveActiveFieldsRef.current,
@@ -1170,6 +1250,8 @@ export function NewChatComposer({
       }
       userTouchedDraftRef.current = true;
       userTouchedThinkingRef.current = true;
+      blockedHydratedDraftModelRef.current = null;
+      setModelFallbackNotice(null);
       bumpComposeDraftEditEpoch();
       liveActiveFieldsRef.current = {
         title: snap.title,
@@ -1739,10 +1821,9 @@ export function NewChatComposer({
         keyboardVerticalOffset={keyboardVerticalOffset}
         testID="vsc-new-chat-screen"
       >
-      <Pressable
-        accessible={false}
-        disabled={!hasVisibleBackdrop}
-        onPress={dismissTransientOverlays}
+      <OverlayDismissRegion
+        active={hasVisibleBackdrop}
+        onDismiss={dismissTransientOverlays}
         style={styles.header}
       >
         <Pressable
@@ -1773,7 +1854,7 @@ export function NewChatComposer({
         ) : (
           <View style={{ width: MIN_TOUCH_TARGET }} />
         )}
-      </Pressable>
+      </OverlayDismissRegion>
 
       {discardMode !== null ? (
         <View style={styles.discardBanner} testID="vsc-new-discard-confirm">
@@ -1828,11 +1909,10 @@ export function NewChatComposer({
       ) : null}
 
       {draftQuery.isError || draftSaveWarning ? (
-        <Pressable
-          accessible={false}
-          disabled={!hasVisibleBackdrop}
-          onPress={dismissTransientOverlays}
-          testID="vsc-new-banners-dismiss-area"
+        <OverlayDismissRegion
+          active={hasVisibleBackdrop}
+          onDismiss={dismissTransientOverlays}
+          regionTestID="vsc-new-banners-dismiss-area"
         >
           {draftQuery.isError ? (
             <View
@@ -1975,7 +2055,7 @@ export function NewChatComposer({
               )}
             </View>
           ) : null}
-        </Pressable>
+        </OverlayDismissRegion>
       ) : null}
 
       <View style={styles.bodyContainer} onLayout={handleBodyLayout} testID="vsc-new-body-wrap">
@@ -2106,7 +2186,9 @@ export function NewChatComposer({
                     ? " · Host 未暴露可调思考档位（按模型默认）"
                     : thinking && selectedModel?.thinkingLevels.includes(thinking)
                       ? ` · thinking: ${thinking}`
-                      : " · 模型默认档位"}
+                      : selectedModel?.defaultThinking
+                        ? ` · 模型默认档位 (${selectedModel.defaultThinking})`
+                        : " · 模型默认档位"}
                 </Text>
               </View>
               <View style={styles.summaryRow}>
@@ -2480,6 +2562,11 @@ export function NewChatComposer({
                   color={theme.colors.foregroundMuted}
                 />
               </Pressable>
+              {modelFallbackNotice ? (
+                <Text style={styles.hint} testID="vsc-new-model-fallback-notice">
+                  {modelFallbackNotice}
+                </Text>
+              ) : null}
             </View>
 
             {/* Thinking level selector (unavailable note renders in viewport overlay sheet via info icon) */}
@@ -2501,24 +2588,15 @@ export function NewChatComposer({
                         ...liveActiveFieldsRef.current,
                         thinking: null,
                       };
-                      const thinkPref = recordExplicitThinkingSelection(selectedModel.id, null);
-                      if (thinkPref) {
-                        void Promise.resolve(
-                          saveUiState({
-                            thinkingForModel: thinkPref.thinkingForModel,
-                            ...(thinkPref.updatedLastSelection
-                              ? { lastComposerSelection: thinkPref.updatedLastSelection }
-                              : {}),
-                          }),
-                        ).catch(() => {});
-                      }
                       setThinking(null);
                       setRequestId(createClientRequestId("new"));
                       scheduleDraftSave(buildCurrentDraft({ thinking: null }));
                     }}
                   >
                     <Text style={[styles.chipText, thinking === null ? styles.chipTextActive : null]}>
-                      模型默认
+                      {selectedModel.defaultThinking
+                        ? `模型默认 (${selectedModel.defaultThinking})`
+                        : "模型默认"}
                     </Text>
                   </Pressable>
                   {selectedModel.thinkingLevels.map((lvl) => {
@@ -2539,17 +2617,6 @@ export function NewChatComposer({
                             ...liveActiveFieldsRef.current,
                             thinking: lvl,
                           };
-                          const thinkPref = recordExplicitThinkingSelection(selectedModel.id, lvl);
-                          if (thinkPref) {
-                            void Promise.resolve(
-                              saveUiState({
-                                thinkingForModel: thinkPref.thinkingForModel,
-                                ...(thinkPref.updatedLastSelection
-                                  ? { lastComposerSelection: thinkPref.updatedLastSelection }
-                                  : {}),
-                              }),
-                            ).catch(() => {});
-                          }
                           setThinking(lvl);
                           setRequestId(createClientRequestId("new"));
                           scheduleDraftSave(buildCurrentDraft({ thinking: lvl }));
@@ -2810,11 +2877,10 @@ export function NewChatComposer({
       </View>
       </View>
       {isEditFormMounted && !hideFooterForCompactModelSearch ? (
-        <Pressable
-          accessible={false}
-          disabled={!hasVisibleBackdrop}
-          onPress={dismissTransientOverlays}
-          testID="vsc-new-footer-bar"
+        <OverlayDismissRegion
+          active={hasVisibleBackdrop}
+          onDismiss={dismissTransientOverlays}
+          regionTestID="vsc-new-footer-bar"
           style={{
             paddingHorizontal: compact ? 12 : 18,
             paddingTop: 8,
@@ -2848,28 +2914,30 @@ export function NewChatComposer({
           >
             <Text style={styles.primaryBtnText}>下一步：确认创建</Text>
           </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="收起键盘"
-            testID="vsc-new-dismiss-keyboard"
-            style={{
-              minWidth: MIN_TOUCH_TARGET,
-              minHeight: 48,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-            onPress={() => {
-              dismissTransientOverlays();
-              handleDismissComposeKeyboard();
-            }}
-          >
-            <Icon name="ChevronDown" size={18} color={theme.colors.foregroundMuted} />
-          </Pressable>
-        </Pressable>
+          {Platform.OS !== "web" || isKeyboardActive ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起键盘"
+              testID="vsc-new-dismiss-keyboard"
+              style={{
+                minWidth: MIN_TOUCH_TARGET,
+                minHeight: 48,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              onPress={() => {
+                dismissTransientOverlays();
+                handleDismissComposeKeyboard();
+              }}
+            >
+              <Icon name="ChevronDown" size={18} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </OverlayDismissRegion>
       ) : null}
     </KeyboardAvoidingView>
     </View>

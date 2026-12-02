@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -31,6 +31,7 @@ import {
   saveChatDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
+  setSessionReadRpc,
   stopChatRpc,
   type AgyRunProgress,
   type ChatDraft,
@@ -71,9 +72,18 @@ import {
   shortIdFromUri,
   sliceGraphemes,
   statusDisplayLabel,
+  summarizeToolCallsZh,
   toolStatusDisplay,
   truncateGraphemes,
 } from "../shared/formatters";
+import {
+  extractPromptFileLinks,
+  fileBasenameCrossPlatform,
+  formatLineRangeBadge,
+  inferToolCallFileTarget,
+  parsePromptFileLinkSegments,
+  type ParsedFileLinkRef,
+} from "../shared/file-links";
 import {
   areChatDraftContentsEquivalent,
   bumpChatPreservedEditEpoch,
@@ -92,6 +102,7 @@ import {
   getServerAckDraftVersion,
   hasPendingOrInFlightChatDraftSave,
   isChatDraftNonEmpty,
+  isDraftThinkingExplicit,
   isDraftUnchangedSinceSubmit,
   mergeConflictingChatDraftsLosslessly,
   nextUniqueSnapshotId,
@@ -114,16 +125,18 @@ import {
   emitClientListSync,
   subscribeClientListSync,
   syncCachedListSnapshotFromPrimaryDetail,
+  type ClientListSyncEvent,
   type ClientLocalAckOverride,
+  type ClientLocalReadOverride,
 } from "./chat-list-sync";
+import { useBridgeTranslation } from "./i18n";
+import { resolveFollowUpModelAndThinking } from "./composer-model-policy";
 import {
-  hydrateComposerPreferenceFromServer,
-  peekMemoryComposerPreference,
-  recordExplicitComposerModelSelection,
-  recordExplicitThinkingSelection,
-  resolveFollowUpModelAndThinking,
-} from "./composer-model-policy";
-import { DismissBackdrop, useExclusiveOverlay, type BackPressHandler } from "./dismiss-layer";
+  DismissBackdrop,
+  OverlayDismissRegion,
+  useExclusiveOverlay,
+  type BackPressHandler,
+} from "./dismiss-layer";
 import {
   computeFollowUpPickerChromeHeight,
   computeOverlaySheetBottomOffset,
@@ -132,8 +145,13 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { FilePreviewModal } from "./file-preview-modal";
 import { InputRequestPanel } from "./input-request-panel";
-import { resolveBottomSafeAreaPadding, useMeasuredKeyboardOffset } from "./keyboard-layout";
+import {
+  resolveBottomSafeAreaPadding,
+  resolveSoftKeyboardActive,
+  useMeasuredKeyboardOffset,
+} from "./keyboard-layout";
 import { MarkdownView, type MarkdownDisplayMode } from "./markdown-view";
 import {
   EMPTY_PENDING_QUEUE_STATE,
@@ -220,6 +238,8 @@ export interface ChatDetailProps {
   theme: PluginTheme;
   compact: boolean;
   bottomInset?: number | null;
+  host?: PluginScreenProps["host"] | null;
+  navigation?: PluginScreenProps["navigation"];
   sessionUri: string;
   initialTitle?: string;
   onBack?: () => void;
@@ -599,7 +619,11 @@ function areToolCallsEqual(a: readonly ToolCall[], b: readonly ToolCall[]): bool
       x.status !== y.status ||
       (x.contributorKind ?? null) !== (y.contributorKind ?? null) ||
       (x.contributorClientId ?? null) !== (y.contributorClientId ?? null) ||
-      (x.errorMessage ?? null) !== (y.errorMessage ?? null)
+      (x.errorMessage ?? null) !== (y.errorMessage ?? null) ||
+      (x.filePath ?? null) !== (y.filePath ?? null) ||
+      (x.lineStart ?? null) !== (y.lineStart ?? null) ||
+      (x.lineEnd ?? null) !== (y.lineEnd ?? null) ||
+      (x.detail ?? null) !== (y.detail ?? null)
     ) {
       return false;
     }
@@ -630,6 +654,8 @@ export function areTurnsEqual(a: Turn, b: Turn): boolean {
     a.startedAt === b.startedAt &&
     a.userText === b.userText &&
     a.model === b.model &&
+    (a.thinking ?? null) === (b.thinking ?? null) &&
+    (a.thinkingSource ?? "host_unexposed") === (b.thinkingSource ?? "host_unexposed") &&
     a.finalAssistantText === b.finalAssistantText &&
     a.state === b.state &&
     areTurnUsageEqual(a.usage, b.usage) &&
@@ -878,10 +904,14 @@ export function mergeStableDetail(
     prev.status === incoming.status &&
     prev.statusKey === incoming.statusKey &&
     prev.statusLabel === incoming.statusLabel &&
+    Boolean(prev.active) === Boolean(incoming.active) &&
+    (prev.isRead !== false) === (incoming.isRead !== false) &&
     prev.folder === incoming.folder &&
     prev.folderName === incoming.folderName &&
     prev.workspaceless === incoming.workspaceless &&
     prev.model === incoming.model &&
+    (prev.thinking ?? null) === (incoming.thinking ?? null) &&
+    (prev.thinkingSource ?? "host_unexposed") === (incoming.thinkingSource ?? "host_unexposed") &&
     modifiedAtEquivalent &&
     prev.createdAt === incoming.createdAt &&
     prev.totalTurns === incoming.totalTurns &&
@@ -991,6 +1021,8 @@ interface TurnCardProps {
   onToggleTools: (turnId: string) => void;
   onTogglePrompt: (turnId: string) => void;
   onCopyReply: (text: string, label: string) => void;
+  onQuoteReply?: (text: string) => void;
+  onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onOpenStageChat: (chatUri: string) => void;
 }
 
@@ -1011,8 +1043,11 @@ const TurnCard = memo(function TurnCard({
   onToggleTools,
   onTogglePrompt,
   onCopyReply,
+  onQuoteReply,
+  onOpenFileLink,
   onOpenStageChat,
 }: TurnCardProps) {
+  const [expandedToolDetails, setExpandedToolDetails] = useState<Record<string, boolean>>({});
   const { reply: replyText, reasoning: reasoningText } = getTurnDisplayParts(turn);
   const promptLines = turn.userText ? turn.userText.split("\n") : [];
   const promptIsLong = promptLines.length > 6 || hasMoreGraphemesThan(turn.userText, 360);
@@ -1020,6 +1055,17 @@ const TurnCard = memo(function TurnCard({
     promptIsLong && !promptExpanded
       ? sliceGraphemes(promptLines.slice(0, 5).join("\n"), 320) + "…"
       : turn.userText;
+  const promptParsed = useMemo(
+    () => (onOpenFileLink && shownPrompt ? parsePromptFileLinkSegments(shownPrompt) : null),
+    [onOpenFileLink, shownPrompt],
+  );
+  const promptFileChips = useMemo(() => {
+    if (!onOpenFileLink || !turn.userText) return [];
+    if (!promptIsLong || promptExpanded) {
+      return promptParsed?.fileRefs ?? [];
+    }
+    return extractPromptFileLinks(turn.userText);
+  }, [onOpenFileLink, turn.userText, promptIsLong, promptExpanded, promptParsed]);
 
   const runningTool = turn.toolCalls.find(
     (tc) =>
@@ -1030,6 +1076,10 @@ const TurnCard = memo(function TurnCard({
   );
   const failedTools = turn.toolCalls.filter(
     (tc) => tc.status === "error" || tc.status === "failed" || Boolean(tc.errorMessage),
+  );
+  const toolGroupSummary = useMemo(
+    () => (turn.toolCalls.length > 0 ? summarizeToolCallsZh(turn.toolCalls) : ""),
+    [turn.toolCalls],
   );
 
   const turnStateLabel =
@@ -1110,12 +1160,117 @@ const TurnCard = memo(function TurnCard({
           gap: 6,
         }}
       >
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-          提示词
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+            提示词
+          </Text>
+          {turn.userText ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="复制提示词"
+              testID={`vsc-copy-prompt-${idx}`}
+              style={{
+                minHeight: MIN_TOUCH_TARGET,
+                minWidth: MIN_TOUCH_TARGET,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 4,
+              }}
+              onPress={() => onCopyReply(turn.userText, "提示词")}
+            >
+              <Icon name="Copy" size={13} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                复制
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+        <Text
+          selectable
+          testID={`vsc-prompt-text-${idx}`}
+          style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}
+        >
+          {promptParsed?.hasFileLink && onOpenFileLink
+            ? promptParsed.segments.map((seg, sIdx) =>
+                seg.kind === "file-link" ? (
+                  <Text
+                    key={`pl-${sIdx}`}
+                    accessibilityRole="link"
+                    accessibilityLabel={`预览文件 ${seg.ref.displayLabel}`}
+                    testID={`vsc-prompt-filelink-${idx}-${sIdx}`}
+                    style={{
+                      color: theme.colors.accent,
+                      textDecorationLine: "underline",
+                      fontWeight: "600",
+                      ...(seg.isCode ? { fontFamily: MONO_FONT, fontSize: 13 } : {}),
+                    }}
+                    onPress={() => onOpenFileLink(seg.ref)}
+                  >
+                    {seg.text}
+                  </Text>
+                ) : (
+                  <Text key={`pt-${sIdx}`}>{seg.text}</Text>
+                ),
+              )
+            : shownPrompt || "(空提示)"}
         </Text>
-        <Text selectable style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}>
-          {shownPrompt || "(空提示)"}
-        </Text>
+        {promptFileChips.length > 0 && onOpenFileLink ? (
+          <View
+            style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}
+            testID={`vsc-prompt-file-chips-${idx}`}
+          >
+            {promptFileChips.slice(0, 8).map((ref, fIdx) => {
+              const base = fileBasenameCrossPlatform(ref.path) || ref.displayLabel;
+              const lineBadge = formatLineRangeBadge(ref.lineStart, ref.lineEnd);
+              return (
+                <Pressable
+                  key={`pchip-${fIdx}-${ref.path}-${ref.lineStart ?? ""}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`预览文件 ${base}${lineBadge ? ` ${lineBadge}` : ""}`}
+                  testID={`vsc-prompt-file-chip-${idx}-${fIdx}`}
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    maxWidth: "100%",
+                    flexShrink: 1,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                  onPress={() => onOpenFileLink(ref)}
+                >
+                  <Icon name="FileText" size={13} color={theme.colors.accent} />
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
+                    numberOfLines={1}
+                  >
+                    {base}
+                  </Text>
+                  {lineBadge ? (
+                    <Text
+                      style={{
+                        color: theme.colors.accent,
+                        fontFamily: MONO_FONT,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {lineBadge}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
         {promptIsLong ? (
           <Pressable
             accessibilityRole="button"
@@ -1161,7 +1316,9 @@ const TurnCard = memo(function TurnCard({
                   ? ` · ${runningTool.displayName}`
                   : failedTools.length > 0
                     ? ` · ${failedTools.length} 项失败`
-                    : ""}
+                    : toolGroupSummary
+                      ? ` · ${toolGroupSummary}`
+                      : ""}
               </Text>
             </View>
             <Icon
@@ -1183,9 +1340,17 @@ const TurnCard = memo(function TurnCard({
                       : st.tone === "active"
                         ? theme.colors.accent
                         : theme.colors.statusSuccess;
+                const toolFileRef = onOpenFileLink ? inferToolCallFileTarget(tc) : null;
+                const toolFileBadge = toolFileRef
+                  ? formatLineRangeBadge(toolFileRef.lineStart, toolFileRef.lineEnd)
+                  : null;
+                const detailKey = `${tc.id || tc.name}-${tIdx}`;
+                const hasMoreDetail = Boolean(tc.detail && tc.detail !== tc.arg);
+                const detailOpen = Boolean(expandedToolDetails[detailKey]);
+                const shownArg = detailOpen && tc.detail ? tc.detail : tc.arg || tc.detail || "";
                 return (
                   <View
-                    key={`${tc.id || tc.name}-${tIdx}`}
+                    key={detailKey}
                     style={{
                       flexDirection: "row",
                       alignItems: "flex-start",
@@ -1201,22 +1366,86 @@ const TurnCard = memo(function TurnCard({
                     <Text style={{ fontFamily: MONO_FONT, fontSize: 13, fontWeight: "700", marginTop: 1, color: symColor }}>
                       {st.symbol}
                     </Text>
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                       <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
                         {tc.displayName || tc.name} · {st.label}
                       </Text>
-                      {tc.arg ? (
+                      {shownArg ? (
                         <Text
+                          selectable={detailOpen}
+                          testID={detailOpen ? `vsc-tool-detail-${idx}-${tIdx}` : undefined}
                           style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}
-                          numberOfLines={2}
+                          numberOfLines={detailOpen ? undefined : 2}
                         >
-                          {tc.arg}
+                          {shownArg}
                         </Text>
                       ) : null}
                       {tc.errorMessage ? (
                         <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 17 }}>
                           {tc.errorMessage}
                         </Text>
+                      ) : null}
+                      {toolFileRef || hasMoreDetail ? (
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
+                          {toolFileRef ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`预览文件 ${fileBasenameCrossPlatform(toolFileRef.path)}`}
+                              testID={`vsc-tool-file-${idx}-${tIdx}`}
+                              style={{
+                                minHeight: MIN_TOUCH_TARGET,
+                                maxWidth: "100%",
+                                flexShrink: 1,
+                                paddingHorizontal: 10,
+                                paddingVertical: 6,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 5,
+                              }}
+                              onPress={() => onOpenFileLink?.(toolFileRef)}
+                            >
+                              <Icon name="FileText" size={12} color={theme.colors.accent} />
+                              <Text
+                                style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600", flexShrink: 1 }}
+                                numberOfLines={1}
+                              >
+                                预览 {fileBasenameCrossPlatform(toolFileRef.path)}
+                                {toolFileBadge ? ` (${toolFileBadge})` : ""}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          {hasMoreDetail ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityState={{ expanded: detailOpen }}
+                              testID={`vsc-tool-detail-toggle-${idx}-${tIdx}`}
+                              style={{
+                                minHeight: MIN_TOUCH_TARGET,
+                                paddingHorizontal: 10,
+                                paddingVertical: 6,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                                justifyContent: "center",
+                              }}
+                              onPress={() =>
+                                setExpandedToolDetails((prev) => ({
+                                  ...prev,
+                                  [detailKey]: !prev[detailKey],
+                                }))
+                              }
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                                {detailOpen ? "收起详情" : "展开详情"}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
                       ) : null}
                     </View>
                   </View>
@@ -1347,6 +1576,8 @@ const TurnCard = memo(function TurnCard({
                 theme={theme}
                 compact={true}
                 testID={`vsc-reasoning-md-${idx}`}
+                onOpenFileLink={onOpenFileLink}
+                showFileChips={false}
               />
             </View>
           ) : null}
@@ -1359,24 +1590,46 @@ const TurnCard = memo(function TurnCard({
             助手回复 ({viewMode === "preview" ? "Markdown 预览" : "原始源码"})
           </Text>
           {replyText ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="复制回复内容"
-              testID={`vsc-copy-reply-${idx}`}
-              style={{
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: 10,
-                borderRadius: 8,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-              }}
-              onPress={() => onCopyReply(replyText, "回复内容")}
-            >
-              <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>复制</Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              {onQuoteReply ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="引用回复到追问"
+                  testID={`vsc-quote-reply-${idx}`}
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 8,
+                    borderRadius: 8,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 4,
+                  }}
+                  onPress={() => onQuoteReply(replyText)}
+                >
+                  <Icon name="CornerDownLeft" size={13} color={theme.colors.foregroundMuted} />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>引用</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制回复内容"
+                testID={`vsc-copy-reply-${idx}`}
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 5,
+                }}
+                onPress={() => onCopyReply(replyText, "回复内容")}
+              >
+                <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>复制</Text>
+              </Pressable>
+            </View>
           ) : null}
         </View>
 
@@ -1387,6 +1640,7 @@ const TurnCard = memo(function TurnCard({
             theme={theme}
             compact={compact}
             testID={`vsc-turn-md-${idx}`}
+            onOpenFileLink={onOpenFileLink}
           />
         ) : turn.state === "running" ? (
           <View
@@ -1513,6 +1767,8 @@ export function ChatDetail({
   theme,
   compact,
   bottomInset = null,
+  host = null,
+  navigation,
   sessionUri,
   initialTitle,
   onBack,
@@ -1533,10 +1789,10 @@ export function ChatDetail({
   const saveChatDraft = useRpc(saveChatDraftRpc);
   const fetchUiState = useRpc(getUiStateRpc);
   const saveUiState = useRpc(saveUiStateRpc);
+  const setSessionRead = useRpc(setSessionReadRpc);
   const fetchAgyRunProgress = useRpc(getAgyRunProgressRpc);
   const fetchSessionDetailRpc = useRpc(getSessionDetailRpc);
   const fetchSessionDetailRpcRef = useRef(fetchSessionDetailRpc);
-  const [composerPrefRevision, setComposerPrefRevision] = useState(0);
   const [appStateActive, setAppStateActive] = useState(
     () => (AppState?.currentState ?? "active") === "active",
   );
@@ -1608,12 +1864,36 @@ export function ChatDetail({
   // Deferred snapshot: during scroll, buffer the latest snapshot and apply
   // on scroll-end to prevent mid-scroll layout shifts (content height changes
   // in streaming turns cause visible jitter on iOS).
-  const deferredSnapshotRef = useRef<DetailStreamState | null>(null);
+  const deferredSnapshotRef = useRef<{
+    state: DetailStreamState;
+    arrivedWithoutInFlightRead: boolean;
+  } | null>(null);
   const currentSessionUriRef = useRef(sessionUri);
   const readingKey = makeReadingPositionKey(sessionUri, selectedChatUri);
   const readingKeyRef = useRef(readingKey);
   const fetchUiStateRef = useRef(fetchUiState);
   const saveUiStateRef = useRef(saveUiState);
+  const setSessionReadRef = useRef(setSessionRead);
+  const { t } = useBridgeTranslation();
+  const [localReadOverrideState, setLocalReadOverrideState] = useState<{
+    sessionUri: string;
+    isRead: boolean;
+  } | null>(null);
+  const localReadOverrideStateRef = useRef<{
+    sessionUri: string;
+    isRead: boolean;
+  } | null>(null);
+  const explicitUnreadInVisitRef = useRef<Set<string>>(new Set());
+  const initialReadCheckedVisitRef = useRef<Set<string>>(new Set());
+  const autoMarkedReadVisitRef = useRef<Set<string>>(new Set());
+  const autoReadFailedVisitRef = useRef<Set<string>>(new Set());
+  const readToggleSeqRef = useRef<Record<string, number>>({});
+  const inFlightReadToggleSeqRef = useRef<Record<string, number>>({});
+  const emittingOwnReadSyncRef = useRef(false);
+  const [aliasEditorOpen, setAliasEditorOpen] = useState(false);
+  const [aliasInputText, setAliasInputText] = useState("");
+  const [aliasResetRev, setAliasResetRev] = useState(0);
+  const [savedSessionAlias, setSavedSessionAlias] = useState<string>("");
   const [uiStateSettledKey, setUiStateSettledKey] = useState<string | null>(() =>
     initialSavedReadingPos ? initialReadingKey : null,
   );
@@ -1699,10 +1979,20 @@ export function ChatDetail({
   const [isNearBottom, setIsNearBottom] = useState(() => initialSavedReadingPos?.mode !== "offset");
   const [collapsedBarWidth, setCollapsedBarWidth] = useState<number | null>(null);
 
-  // Per-turn UI toggles
+  // Per-turn UI toggles & in-chat file preview / search
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
+  const [filePreviewTarget, setFilePreviewTarget] = useState<ParsedFileLinkRef | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResetRev, setSearchResetRev] = useState(0);
+  const filePreviewOpenRef = useRef(false);
+  const searchOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    filePreviewOpenRef.current = filePreviewTarget !== null;
+    searchOpenRef.current = searchOpen;
+  }, [filePreviewTarget, searchOpen]);
 
   // Follow-up / Steer / Queue composer state + per-chat draft persistence
   const [composerOpen, setComposerOpen] = useState(() =>
@@ -1716,6 +2006,9 @@ export function ChatDetail({
   );
   const [followUpThinking, setFollowUpThinking] = useState<string | null>(() =>
     initialActivePreserved ? (initialActivePreserved.thinking ?? null) : (initialMemDraft?.thinking ?? null),
+  );
+  const [followUpThinkingExplicit, setFollowUpThinkingExplicit] = useState<boolean>(() =>
+    isDraftThinkingExplicit(initialActivePreserved ?? initialMemDraft),
   );
   const [inputDrafts, setInputDrafts] = useState<Record<string, Record<string, QuestionDraftState>>>(
     () => initialMemDraft?.inputDrafts ?? {},
@@ -1962,6 +2255,10 @@ export function ChatDetail({
     peekActiveRemovedPendingRecords(sessionUri),
   );
   const [removedPendingExpanded, setRemovedPendingExpanded] = useState(false);
+  const [removedAutoRevealedIds, setRemovedAutoRevealedIds] = useState<Record<string, boolean>>({});
+  const [preservedListExpanded, setPreservedListExpanded] = useState(false);
+  const [preservedBannerActionsOpen, setPreservedBannerActionsOpen] = useState(false);
+  const [confirmDiscardPreservedId, setConfirmDiscardPreservedId] = useState<string | null>(null);
   const [sourcePending, setSourcePending] = useState<PendingMessageOrigin | null>(
     () => initialMemDraft?.sourcePending ?? null,
   );
@@ -2012,8 +2309,11 @@ export function ChatDetail({
       setModelSearchFocused(false);
     }
   }, [keyboardVisible]);
-  const isKeyboardActive =
-    keyboardVisible || inputFocused || answerInputFocused || modelSearchFocused;
+  const anyInputFocused = inputFocused || answerInputFocused || modelSearchFocused;
+  const isKeyboardActive = resolveSoftKeyboardActive({
+    keyboardVisible,
+    inputFocused: anyInputFocused,
+  });
   const onInputInteractionActiveChangeRef = useRef(onInputInteractionActiveChange);
   const isInputInteractionActive =
     isKeyboardActive || isFollowUpSelecting || isInnerInputSelecting;
@@ -2270,6 +2570,9 @@ export function ChatDetail({
           preEditNormalDraftRef.current = {
             ...preEditNormalDraftRef.current,
             prompt: "",
+            model: null,
+            thinking: null,
+            thinkingExplicit: false,
             sourcePending: null,
           };
         }
@@ -2280,7 +2583,12 @@ export function ChatDetail({
           return;
         }
         followUpPromptRef.current = "";
+        userTouchedFollowUpRef.current = false;
+        userTouchedThinkingRef.current = false;
         setFollowUpPrompt("");
+        setFollowUpModel(null);
+        setFollowUpThinking(null);
+        setFollowUpThinkingExplicit(false);
         setSourcePending(null);
         setComposerOpen(false);
         setDraftRestoredNotice(false);
@@ -2305,13 +2613,17 @@ export function ChatDetail({
         if (activePreservedEditIdRef.current === peId && editingPendingRef.current === null) {
           const latest = getMemoryChatDraft(sessionUri);
           const untouchedPrompt = latest?.prompt ?? "";
+          const latestExplicit = isDraftThinkingExplicit(latest);
           activePreservedEditIdRef.current = null;
           followUpPromptRef.current = untouchedPrompt;
+          userTouchedFollowUpRef.current = untouchedPrompt.length > 0;
+          userTouchedThinkingRef.current = latestExplicit;
           setActivePreservedEditId(null);
           setSourcePending(latest?.sourcePending ?? null);
           setFollowUpPrompt(untouchedPrompt);
           setFollowUpModel(latest?.model ?? null);
           setFollowUpThinking(latest?.thinking ?? null);
+          setFollowUpThinkingExplicit(latestExplicit);
           setComposerOpen(false);
           setDraftRestoredNotice(false);
           setConvertedEditNotice(null);
@@ -2324,7 +2636,7 @@ export function ChatDetail({
 
   const userTouchedFollowUpRef = useRef(false);
   const userTouchedThinkingRef = useRef(
-    Boolean(initialActivePreserved ? initialActivePreserved.thinking : initialMemDraft?.thinking),
+    isDraftThinkingExplicit(initialActivePreserved ?? initialMemDraft),
   );
   const latestPendingIdsRef = useRef<Set<string>>(new Set());
   const latestPendingMessagesRef = useRef<PendingMessage[]>([]);
@@ -2335,6 +2647,7 @@ export function ChatDetail({
     promptEpoch: number;
     model: string | null;
     thinking: string | null;
+    thinkingExplicit: boolean;
     sourcePending: PendingMessageOrigin | null;
     preservedEdits: PreservedQueueEdit[];
   } | null>(null);
@@ -2418,9 +2731,11 @@ export function ChatDetail({
     maxTurnsRef.current = maxTurns;
     fetchUiStateRef.current = fetchUiState;
     saveUiStateRef.current = saveUiState;
+    setSessionReadRef.current = setSessionRead;
     fetchSessionDetailRpcRef.current = fetchSessionDetailRpc;
     switchingChatRef.current = switchingChat;
     streamStateRef.current = streamState;
+    localReadOverrideStateRef.current = localReadOverrideState;
     pendingQueueStateRef.current = pendingQueueState;
     sendRequestIdsByTargetRef.current = sendRequestIdsByTarget;
     uncertainSendsByTargetRef.current = uncertainSendsByTarget;
@@ -2435,6 +2750,7 @@ export function ChatDetail({
     removePendingRpcRef.current = removePendingRpc;
     flushPendingChatDraftRef.current = flushPendingChatDraft;
     followUpPromptRef.current = followUpPrompt;
+    userTouchedThinkingRef.current = followUpThinkingExplicit;
     editingPendingRef.current = editingPending;
     activePreservedEditIdRef.current = activePreservedEditId;
     inputDraftsRef.current = inputDrafts;
@@ -2502,9 +2818,10 @@ export function ChatDetail({
       nextSavedReadingPos?.mode === "offset" && typeof nextSavedReadingPos.maxTurns === "number"
         ? Math.max(DEFAULT_TURNS, Math.min(MAX_LOADABLE_TURNS, nextSavedReadingPos.maxTurns))
         : DEFAULT_TURNS;
+    const nextThinkingExplicit = isDraftThinkingExplicit(activePe ?? mem);
     setUiStateSettledKey(nextSavedReadingPos ? nextReadingKey : null);
     userTouchedFollowUpRef.current = false;
-    userTouchedThinkingRef.current = Boolean(activePe ? activePe.thinking : mem?.thinking);
+    userTouchedThinkingRef.current = nextThinkingExplicit;
     latestPendingIdsRef.current = new Set();
     latestPendingMessagesRef.current = [];
     userRemovingIdsRef.current.clear();
@@ -2534,6 +2851,10 @@ export function ChatDetail({
     setExpandedTools({});
     setExpandedPrompts({});
     setExpandedReasoning({});
+    setFilePreviewTarget(null);
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchResetRev((n) => n + 1);
     dispatchPendingQueue({ type: "RESET" });
     editingPendingRef.current = null;
     setEditingPending(null);
@@ -2571,6 +2892,7 @@ export function ChatDetail({
     setFollowUpPrompt(nextPrompt);
     setFollowUpModel(activePe ? (activePe.model ?? null) : (mem?.model ?? null));
     setFollowUpThinking(activePe ? (activePe.thinking ?? null) : (mem?.thinking ?? null));
+    setFollowUpThinkingExplicit(nextThinkingExplicit);
     const nextInputs = mem?.inputDrafts ?? {};
     inputDraftsRef.current = nextInputs;
     setInputDrafts(nextInputs);
@@ -2821,10 +3143,17 @@ export function ChatDetail({
     if (matchedActivePe && !followUpPrompt) {
       setActivePreservedEditId(matchedActivePe.id);
       setFollowUpPrompt(matchedActivePe.text);
-      if (matchedActivePe.model && !isPolicyBlockedModelId(matchedActivePe.model, composeOptionsQuery.data?.blockedModels)) {
+      const peModelBlocked = Boolean(
+        matchedActivePe.model &&
+          isPolicyBlockedModelId(matchedActivePe.model, composeOptionsQuery.data?.blockedModels),
+      );
+      if (matchedActivePe.model && !peModelBlocked) {
         setFollowUpModel(matchedActivePe.model);
+      }
+      if (!peModelBlocked && isDraftThinkingExplicit(matchedActivePe)) {
         setFollowUpThinking(matchedActivePe.thinking ?? null);
-        if (matchedActivePe.thinking) userTouchedThinkingRef.current = true;
+        setFollowUpThinkingExplicit(true);
+        userTouchedThinkingRef.current = true;
       }
       setFollowUpResetRev((n) => n + 1);
       setComposerOpen(true);
@@ -2855,12 +3184,16 @@ export function ChatDetail({
           });
         }
       }
-      if (disk.model && !followUpModel && !isPolicyBlockedModelId(disk.model, composeOptionsQuery.data?.blockedModels)) {
+      const diskModelBlocked = Boolean(
+        disk.model && isPolicyBlockedModelId(disk.model, composeOptionsQuery.data?.blockedModels),
+      );
+      if (disk.model && !followUpModel && !diskModelBlocked) {
         setFollowUpModel(disk.model);
+      }
+      if (!diskModelBlocked && !userTouchedThinkingRef.current && isDraftThinkingExplicit(disk)) {
         setFollowUpThinking(disk.thinking ?? null);
-        if (disk.thinking) {
-          userTouchedThinkingRef.current = true;
-        }
+        setFollowUpThinkingExplicit(true);
+        userTouchedThinkingRef.current = true;
       }
     }
     if (disk.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
@@ -2889,6 +3222,8 @@ export function ChatDetail({
     if (isPolicyBlockedModelId(followUpModel, blockedModels)) {
       setFollowUpModel(null);
       setFollowUpThinking(null);
+      setFollowUpThinkingExplicit(false);
+      userTouchedThinkingRef.current = false;
     }
   }, [blockedModels, followUpModel]);
 
@@ -2901,7 +3236,11 @@ export function ChatDetail({
   }, [eligibleModels, modelQuery]);
 
   const applyDetailSnapshot = useCallback(
-    (next: DetailStreamState, forcePruneOptimistic = false) => {
+    (
+      next: DetailStreamState,
+      forcePruneOptimistic = false,
+      arrivedWithoutInFlightRead = false,
+    ) => {
       const nowMs = Date.now();
       const cur = streamStateRef.current;
       const wasDisconnected = forcePruneOptimistic || Boolean(cur.disconnectedReason);
@@ -2949,6 +3288,25 @@ export function ChatDetail({
         }
       }
 
+      // Once any local read mutation has settled (`arrivedWithoutInFlightRead`), a fresh
+      // server snapshot is authoritative even if `mergedDetail === cur.detail` (e.g. when
+      // initial `detail.isRead` was `false`, auto-read settled without an intervening `true`
+      // snapshot, and native VS Code subsequently emitted `isRead: false`).
+      if (
+        arrivedWithoutInFlightRead &&
+        next.detail &&
+        !inFlightReadToggleSeqRef.current[next.detail.resource]
+      ) {
+        const incomingUri = next.detail.resource;
+        if (next.detail.isRead !== false) {
+          explicitUnreadInVisitRef.current.delete(incomingUri);
+        }
+        if (localReadOverrideStateRef.current?.sessionUri === incomingUri) {
+          localReadOverrideStateRef.current = null;
+          setLocalReadOverrideState(null);
+        }
+      }
+
       const mergedDetail = next.detail ? mergeStableDetail(cur.detail, next.detail) : null;
       if (
         cur.receivedOnce &&
@@ -2991,14 +3349,15 @@ export function ChatDetail({
           receivedOnce: true,
           requestedMaxTurns: activeSubMaxTurnsRef.current,
         };
+        const arrivedWithoutInFlightRead = !inFlightReadToggleSeqRef.current[event.detail.resource];
         // During active scroll/drag, momentum coast, or text-selection drag, defer snapshot
         // AND optimistic reconciliation atomically until gesture end to prevent mid-gesture
         // layout shifts or optimistic-item flicker.
         if (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current) {
-          deferredSnapshotRef.current = next;
+          deferredSnapshotRef.current = { state: next, arrivedWithoutInFlightRead };
           return;
         }
-        applyDetailSnapshot(next);
+        applyDetailSnapshot(next, false, arrivedWithoutInFlightRead);
       } else {
         // Discard any stale pre-disconnect deferred snapshot so drag-end can never
         // overwrite the live disconnected status banner.
@@ -3219,77 +3578,52 @@ export function ChatDetail({
     }
   }, [detail?.pendingMessages]);
 
-  useEffect(() => {
-    const data = composeOptionsQuery.data;
-    if (!data) return;
-    if (data.lastComposerSelection || data.thinkingByModel) {
-      hydrateComposerPreferenceFromServer({
-        lastSelection: data.lastComposerSelection ?? null,
-        thinkingByModel: data.thinkingByModel ?? null,
-      });
-      setComposerPrefRevision((n) => n + 1);
-    }
-  }, [composeOptionsQuery.data]);
-
   const resolvedFollowUp = useMemo(() => {
     const data = composeOptionsQuery.data;
-    const pref = peekMemoryComposerPreference();
-    const mergedThinkingByModel = {
-      ...(data?.thinkingByModel ?? {}),
-      ...pref.thinkingByModel,
-    };
-    const effectiveLastSelection = pref.lastSelection ?? data?.lastComposerSelection ?? null;
     if (data?.connected && data.models.length > 0) {
       return resolveFollowUpModelAndThinking({
         draftModel: followUpModel,
-        draftThinking: followUpThinking,
-        userTouchedThinking: userTouchedThinkingRef.current,
+        draftThinking: followUpThinkingExplicit || editingPending ? followUpThinking : null,
+        userTouchedThinking: followUpThinkingExplicit,
         editingPending: Boolean(editingPending),
         chatModel: detail?.model ?? null,
+        chatThinking: detail?.thinking ?? null,
+        chatThinkingSource: detail?.thinkingSource ?? "host_unexposed",
         models: data.models,
         blockedModels,
-        lastSelection: effectiveLastSelection,
-        thinkingByModel: mergedThinkingByModel,
         defaultModel: data.defaultModel,
+        defaultModelConfigured: data.defaultModelConfigured,
+        recommendedDefaultModel: data.recommendedDefaultModel,
         defaultThinking: data.defaultThinking,
       });
     }
     return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     composeOptionsQuery.data,
     blockedModels,
     followUpModel,
     followUpThinking,
+    followUpThinkingExplicit,
     editingPending,
     detail?.model,
-    composerPrefRevision,
+    detail?.thinking,
+    detail?.thinkingSource,
   ]);
 
   const effectiveFollowUpModelId = useMemo(() => {
     if (resolvedFollowUp?.model) {
       return resolvedFollowUp.model.id;
     }
-    const pref = peekMemoryComposerPreference();
-    const lastPrefModel =
-      pref.lastSelection?.model && !isPolicyBlockedModelId(pref.lastSelection.model, blockedModels)
-        ? pref.lastSelection.model
-        : composeOptionsQuery.data?.lastComposerSelection?.model &&
-            !isPolicyBlockedModelId(composeOptionsQuery.data.lastComposerSelection.model, blockedModels)
-          ? composeOptionsQuery.data.lastComposerSelection.model
-          : null;
     return (
       followUpModel ||
       (detail?.model && !isPolicyBlockedModelId(detail.model, blockedModels) ? detail.model : null) ||
-      lastPrefModel ||
       (composeOptionsQuery.data?.defaultModel &&
       !isPolicyBlockedModelId(composeOptionsQuery.data.defaultModel, blockedModels)
         ? composeOptionsQuery.data.defaultModel
         : null) ||
       null
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedFollowUp, followUpModel, detail?.model, blockedModels, composeOptionsQuery.data, composerPrefRevision]);
+  }, [resolvedFollowUp, followUpModel, detail?.model, blockedModels, composeOptionsQuery.data]);
 
   const selectedModelObj: ModelOption | null = useMemo(() => {
     if (resolvedFollowUp?.model) return resolvedFollowUp.model;
@@ -3301,10 +3635,35 @@ export function ChatDetail({
     );
   }, [resolvedFollowUp, eligibleModels, effectiveFollowUpModelId]);
 
-  // Hydrate / validate follow-up model & thinking level whenever compose options
-  // finish loading or the effective model changes. Existing valid per-chat choices
-  // are never silently overwritten; unavailable/blocked selections fall back cleanly
-  // to last explicitly used valid selection -> configured default -> host default.
+  const followUpModelStatusNote = useMemo(() => {
+    if (!resolvedFollowUp || !resolvedFollowUp.model) return null;
+    if (resolvedFollowUp.fellBackFrom) {
+      const reason =
+        resolvedFollowUp.fellBackReason === "blocked"
+          ? "已被屏蔽规则拦截"
+          : "当前在 VS Code 中不可用";
+      return `原模型「${resolvedFollowUp.fellBackFrom}」${reason}，已回退为 ${resolvedFollowUp.model.id}。`;
+    }
+    if (resolvedFollowUp.thinkingStatus === "tier_unsupported" && resolvedFollowUp.fellBackThinkingFrom) {
+      return `上次思考档位「${resolvedFollowUp.fellBackThinkingFrom}」不受 ${resolvedFollowUp.model.id} 支持，已回退为模型默认档位。`;
+    }
+    if (resolvedFollowUp.source === "chat") {
+      if (resolvedFollowUp.thinkingStatus === "inherited_explicit" && resolvedFollowUp.thinking) {
+        return `已沿用本对话上次思考档位：${resolvedFollowUp.thinking}`;
+      }
+      if (resolvedFollowUp.thinkingStatus === "inherited_default" && resolvedFollowUp.thinking) {
+        return `已沿用本对话上次思考档位：${resolvedFollowUp.thinking}（模型默认）`;
+      }
+      if (resolvedFollowUp.thinkingStatus === "host_unexposed") {
+        return "VS Code Host 未暴露本对话上次思考档位，将按模型原生默认档位执行。";
+      }
+    }
+    return null;
+  }, [resolvedFollowUp]);
+
+  // Synchronize follow-up model & reasoning tier whenever compose options or this
+  // specific conversation's last-used model/tier settle. Intentional per-chat user
+  // choices are never overwritten; unavailable/blocked models fall back cleanly.
   useEffect(() => {
     const data = composeOptionsQuery.data;
     if (!data?.connected || !resolvedFollowUp) return;
@@ -3323,6 +3682,8 @@ export function ChatDetail({
       if (followUpThinking !== resolvedFollowUp.thinking) {
         setFollowUpThinking(resolvedFollowUp.thinking);
       }
+      setFollowUpThinkingExplicit(false);
+      userTouchedThinkingRef.current = false;
       return;
     }
 
@@ -3335,20 +3696,24 @@ export function ChatDetail({
       return;
     }
 
-    if (
-      !followUpThinking &&
-      !userTouchedThinkingRef.current &&
-      !editingPending &&
-      resolvedFollowUp.thinking &&
-      matched.thinkingLevels.includes(resolvedFollowUp.thinking)
-    ) {
-      setFollowUpThinking(resolvedFollowUp.thinking);
+    // When the user hasn't manually overridden thinking on this chat draft, keep
+    // followUpThinking faithfully matched to this conversation's resolved tier
+    // (including setting inherited tier OR clearing to null when host_unexposed).
+    if (!followUpThinkingExplicit && !editingPending) {
+      const nextInherited =
+        resolvedFollowUp.thinking && matched.thinkingLevels.includes(resolvedFollowUp.thinking)
+          ? resolvedFollowUp.thinking
+          : null;
+      if (followUpThinking !== nextInherited) {
+        setFollowUpThinking(nextInherited);
+      }
     }
   }, [
     composeOptionsQuery.data,
     resolvedFollowUp,
     followUpModel,
     followUpThinking,
+    followUpThinkingExplicit,
     editingPending,
   ]);
 
@@ -3381,12 +3746,28 @@ export function ChatDetail({
         overrides && "activePreservedEditId" in overrides
           ? overrides.activePreservedEditId
           : (latest?.activePreservedEditId ?? activePreservedEditId);
+      const nextThinkingExplicit =
+        overrides && "thinkingExplicit" in overrides
+          ? Boolean(overrides.thinkingExplicit)
+          : overrides && "thinking" in overrides
+            ? Boolean(overrides.thinking)
+            : latest !== null
+              ? isDraftThinkingExplicit(latest)
+              : followUpThinkingExplicit;
+      const nextThinking =
+        overrides && "thinking" in overrides
+          ? (overrides.thinking ?? null)
+          : latest !== null
+            ? (latest.thinking ?? null)
+            : nextThinkingExplicit
+              ? followUpThinking
+              : null;
       return {
         sessionUri,
         prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : (latest?.prompt ?? followUpPrompt),
         model: overrides && "model" in overrides ? (overrides.model ?? null) : (latest?.model ?? followUpModel),
-        thinking:
-          overrides && "thinking" in overrides ? (overrides.thinking ?? null) : (latest?.thinking ?? followUpThinking),
+        thinking: nextThinking,
+        ...(nextThinkingExplicit ? { thinkingExplicit: true } : {}),
         mode: overrides && "mode" in overrides ? overrides.mode : latest?.mode,
         ...(nextOrigin ? { sourcePending: nextOrigin } : {}),
         ...(nextActivePreservedId ? { activePreservedEditId: nextActivePreservedId } : {}),
@@ -3401,6 +3782,7 @@ export function ChatDetail({
       followUpPrompt,
       followUpModel,
       followUpThinking,
+      followUpThinkingExplicit,
       sourcePending,
       activePreservedEditId,
       inputDrafts,
@@ -3417,9 +3799,12 @@ export function ChatDetail({
       nextText: string,
       nextModel: string | null,
       nextThinking: string | null,
+      nextThinkingExplicit?: boolean,
     ) => {
       const origin = buildPendingOrigin(pm);
       const base = preEditNormalDraftRef.current;
+      const entryThinkingExplicit =
+        nextThinkingExplicit !== undefined ? nextThinkingExplicit : Boolean(nextThinking);
       const hasDistinctNormal = Boolean(
         base?.prompt.trim() && base.prompt.trim() !== nextText.trim(),
       );
@@ -3432,6 +3817,7 @@ export function ChatDetail({
               prompt: base.prompt,
               model: base.model,
               thinking: base.thinking,
+              thinkingExplicit: base.thinkingExplicit,
               sourcePending: base.sourcePending,
               preservedEdits: base.preservedEdits,
               activePreservedEditId: null,
@@ -3445,6 +3831,7 @@ export function ChatDetail({
           text: nextText,
           model: nextModel,
           thinking: nextThinking,
+          ...(entryThinkingExplicit ? { thinkingExplicit: true } : {}),
           originalTextHash: origin.originalTextHash,
           ...(origin.originalTextPreview ? { originalTextPreview: origin.originalTextPreview } : {}),
           savedAt: new Date().toISOString(),
@@ -3457,6 +3844,7 @@ export function ChatDetail({
             prompt: base.prompt,
             model: base.model,
             thinking: base.thinking,
+            thinkingExplicit: base.thinkingExplicit,
             sourcePending: base.sourcePending,
             preservedEdits: nextPreserved,
             activePreservedEditId: pm.id,
@@ -3474,6 +3862,7 @@ export function ChatDetail({
             prompt: "",
             model: nextModel,
             thinking: nextThinking,
+            thinkingExplicit: entryThinkingExplicit,
             sourcePending: null,
             activePreservedEditId: null,
           }),
@@ -3487,6 +3876,7 @@ export function ChatDetail({
           prompt: nextText,
           model: nextModel,
           thinking: nextThinking,
+          thinkingExplicit: entryThinkingExplicit,
           sourcePending: origin,
           activePreservedEditId: null,
         }),
@@ -3523,6 +3913,8 @@ export function ChatDetail({
       const existingNormalPrompt = preEdit !== null ? preEdit.prompt : (latest?.prompt ?? "");
       const existingNormalModel = preEdit !== null ? preEdit.model : (latest?.model ?? null);
       const existingNormalThinking = preEdit !== null ? preEdit.thinking : (latest?.thinking ?? null);
+      const existingNormalThinkingExplicit =
+        preEdit !== null ? preEdit.thinkingExplicit : isDraftThinkingExplicit(latest);
       const existingNormalOrigin = preEdit !== null ? preEdit.sourcePending : (latest?.sourcePending ?? null);
       const existingPreserved = preEdit !== null ? preEdit.preservedEdits : (latest?.preservedEdits ?? preservedEdits);
       const origin: PendingMessageOrigin | null =
@@ -3541,6 +3933,10 @@ export function ChatDetail({
         setConvertedEditNotice(null);
         setSourcePending(existingNormalOrigin);
         setFollowUpPrompt(existingNormalPrompt);
+        setFollowUpModel(existingNormalModel);
+        setFollowUpThinking(existingNormalThinking);
+        setFollowUpThinkingExplicit(existingNormalThinkingExplicit);
+        userTouchedThinkingRef.current = existingNormalThinkingExplicit;
         setFollowUpResetRev((n) => n + 1);
         setComposerOpen(Boolean(existingNormalPrompt.trim()));
         if (preEdit !== null) {
@@ -3548,6 +3944,7 @@ export function ChatDetail({
             prompt: existingNormalPrompt,
             model: existingNormalModel,
             thinking: existingNormalThinking,
+            thinkingExplicit: existingNormalThinkingExplicit,
             sourcePending: existingNormalOrigin,
             preservedEdits: existingPreserved,
             activePreservedEditId: null,
@@ -3565,6 +3962,7 @@ export function ChatDetail({
         selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
           ? followUpThinking
           : null;
+      const convertedThinkingExplicit = followUpThinkingExplicit || Boolean(validThinking);
 
       // Case 1: No competing ordinary follow-up draft exists — convert directly
       // into the chat's normal follow-up draft without disrupting IME typing.
@@ -3616,6 +4014,7 @@ export function ChatDetail({
             prompt: unsentPrompt,
             model: followUpModel,
             thinking: validThinking,
+            thinkingExplicit: convertedThinkingExplicit,
             sourcePending: origin,
             activePreservedEditId: null,
             preservedEdits: existingPreserved,
@@ -3643,6 +4042,7 @@ export function ChatDetail({
         text: unsentPrompt,
         model: followUpModel,
         thinking: validThinking,
+        ...(convertedThinkingExplicit ? { thinkingExplicit: true } : {}),
         ...(origin?.originalTextHash ? { originalTextHash: origin.originalTextHash } : {}),
         ...(origin?.originalTextPreview ? { originalTextPreview: origin.originalTextPreview } : {}),
         savedAt: new Date().toISOString(),
@@ -3672,6 +4072,7 @@ export function ChatDetail({
           prompt: existingNormalPrompt,
           model: existingNormalModel,
           thinking: existingNormalThinking,
+          thinkingExplicit: existingNormalThinkingExplicit,
           sourcePending: existingNormalOrigin,
           activePreservedEditId: itemId,
           preservedEdits: nextPreserved,
@@ -3689,6 +4090,7 @@ export function ChatDetail({
       selectedModelObj,
       followUpModel,
       followUpThinking,
+      followUpThinkingExplicit,
       buildChatDraft,
       persistChatDraftNow,
       toast,
@@ -3712,6 +4114,8 @@ export function ChatDetail({
       const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
       const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
       const restoredThinking = preEdit !== null ? preEdit.thinking : (mem?.thinking ?? null);
+      const restoredThinkingExplicit =
+        preEdit !== null ? preEdit.thinkingExplicit : isDraftThinkingExplicit(mem);
       const restoredOrigin = preEdit !== null ? preEdit.sourcePending : (mem?.sourcePending ?? null);
       const restoredPreserved =
         preEdit !== null ? preEdit.preservedEdits : (mem?.preservedEdits ?? []);
@@ -3721,7 +4125,8 @@ export function ChatDetail({
       setFollowUpPrompt(restoredPrompt);
       setFollowUpModel(restoredModel);
       setFollowUpThinking(restoredThinking);
-      userTouchedThinkingRef.current = Boolean(restoredThinking);
+      setFollowUpThinkingExplicit(restoredThinkingExplicit);
+      userTouchedThinkingRef.current = restoredThinkingExplicit;
       setFollowUpResetRev((n) => n + 1);
       if (opts?.closeComposerIfEmpty) {
         setComposerOpen(Boolean(restoredPrompt.trim()));
@@ -3734,6 +4139,7 @@ export function ChatDetail({
           prompt: restoredPrompt,
           model: restoredModel,
           thinking: restoredThinking,
+          thinkingExplicit: restoredThinkingExplicit,
           sourcePending: restoredOrigin,
           preservedEdits: restoredPreserved,
           activePreservedEditId: null,
@@ -3850,7 +4256,7 @@ export function ChatDetail({
     const deferred = deferredSnapshotRef.current;
     if (deferred) {
       deferredSnapshotRef.current = null;
-      applyDetailSnapshot(deferred);
+      applyDetailSnapshot(deferred.state, false, deferred.arrivedWithoutInFlightRead);
     }
     if (agyProgressDeferredDuringScrollRef.current) {
       agyProgressDeferredDuringScrollRef.current = false;
@@ -3943,6 +4349,7 @@ export function ChatDetail({
               prompt: followUpPrompt,
               model: followUpModel,
               thinking: followUpThinking,
+              thinkingExplicit: followUpThinkingExplicit,
               sourcePending: buildPendingOrigin(editingPending),
             },
             {
@@ -3959,10 +4366,10 @@ export function ChatDetail({
         setConflictSnapshots(nextSnapshots);
       }
 
-      const safeModel =
-        rec.model && !isPolicyBlockedModelId(rec.model, blockedModels) ? rec.model : followUpModel;
-      const safeThinking =
-        rec.model && !isPolicyBlockedModelId(rec.model, blockedModels) ? (rec.thinking ?? null) : followUpThinking;
+      const recHasSafeModel = Boolean(rec.model && !isPolicyBlockedModelId(rec.model, blockedModels));
+      const safeModel = recHasSafeModel ? rec.model! : followUpModel;
+      const safeThinking = recHasSafeModel ? (rec.thinking ?? null) : followUpThinking;
+      const safeThinkingExplicit = recHasSafeModel ? Boolean(rec.thinking) : followUpThinkingExplicit;
 
       preEditNormalDraftRef.current = null;
       editingPendingRef.current = null;
@@ -3981,7 +4388,8 @@ export function ChatDetail({
       setFollowUpPrompt(rec.text);
       setFollowUpModel(safeModel);
       setFollowUpThinking(safeThinking);
-      userTouchedThinkingRef.current = Boolean(safeThinking);
+      setFollowUpThinkingExplicit(safeThinkingExplicit);
+      userTouchedThinkingRef.current = safeThinkingExplicit;
       setFollowUpResetRev((n) => n + 1);
       setComposerOpen(true);
       setDraftRestoredNotice(false);
@@ -3996,6 +4404,7 @@ export function ChatDetail({
           prompt: rec.text,
           model: safeModel,
           thinking: safeThinking,
+          thinkingExplicit: safeThinkingExplicit,
           sourcePending: null,
           activePreservedEditId: null,
           conflictSnapshots: nextSnapshots,
@@ -4012,6 +4421,7 @@ export function ChatDetail({
       followUpPrompt,
       followUpModel,
       followUpThinking,
+      followUpThinkingExplicit,
       sourcePending,
       conflictSnapshots,
       flushPendingChatDraft,
@@ -4201,11 +4611,13 @@ export function ChatDetail({
             latestForTarget.activePreservedEditId !== peId
               ? latestForTarget.activePreservedEditId
               : undefined;
+          const nextNormalExplicit = isDraftThinkingExplicit(latestForTarget);
           const nextDraft: ChatDraft = {
             sessionUri: params.targetSessionUri,
             prompt: untouchedNormalPrompt,
             model: latestForTarget?.model ?? null,
             thinking: latestForTarget?.thinking ?? null,
+            ...(nextNormalExplicit ? { thinkingExplicit: true } : {}),
             mode: latestForTarget?.mode,
             ...(latestForTarget?.sourcePending
               ? { sourcePending: latestForTarget.sourcePending }
@@ -4234,11 +4646,14 @@ export function ChatDetail({
               clearedActiveComposerDraft = true;
               activePreservedEditIdRef.current = null;
               followUpPromptRef.current = untouchedNormalPrompt;
+              userTouchedFollowUpRef.current = untouchedNormalPrompt.length > 0;
+              userTouchedThinkingRef.current = nextNormalExplicit;
               setActivePreservedEditId(null);
               setSourcePending(latestForTarget?.sourcePending ?? null);
               setFollowUpPrompt(untouchedNormalPrompt);
               setFollowUpModel(latestForTarget?.model ?? null);
               setFollowUpThinking(latestForTarget?.thinking ?? null);
+              setFollowUpThinkingExplicit(nextNormalExplicit);
               setFollowUpResetRev((n) => n + 1);
               setComposerOpen(false);
             }
@@ -4283,14 +4698,13 @@ export function ChatDetail({
           const keepSnapshots =
             latestForTarget?.conflictSnapshots ?? fallbackMeta?.conflictSnapshots;
           const keepInputs = latestForTarget?.inputDrafts ?? fallbackMeta?.inputDrafts ?? {};
-          const keepModel = latestForTarget?.model ?? fallbackMeta?.model ?? null;
-          const keepThinking = latestForTarget?.thinking ?? fallbackMeta?.thinking ?? null;
+          // Per-send model/tier overrides belong only to the sent prompt: clear them so
+          // subsequent follow-ups default to this conversation's latest turn.
           const nextDraft: ChatDraft = {
             sessionUri: params.targetSessionUri,
             prompt: "",
-            model: keepModel,
-            thinking: keepThinking,
-            mode: latestForTarget?.mode,
+            model: null,
+            thinking: null,
             inputDrafts: keepInputs,
             ...(cleanPreserved ? { preservedEdits: cleanPreserved } : {}),
             ...(keepSnapshots && keepSnapshots.length > 0
@@ -4306,8 +4720,13 @@ export function ChatDetail({
             clearedActiveComposerDraft = true;
             followUpPromptRef.current = "";
             activePreservedEditIdRef.current = null;
+            userTouchedFollowUpRef.current = false;
+            userTouchedThinkingRef.current = false;
             setComposerOpen(false);
             setFollowUpPrompt("");
+            setFollowUpModel(null);
+            setFollowUpThinking(null);
+            setFollowUpThinkingExplicit(false);
             setSourcePending(null);
             setActivePreservedEditId(null);
             setFollowUpResetRev((n) => n + 1);
@@ -4322,6 +4741,9 @@ export function ChatDetail({
               preEditNormalDraftRef.current = {
                 ...preEditNormalDraftRef.current,
                 prompt: "",
+                model: null,
+                thinking: null,
+                thinkingExplicit: false,
                 sourcePending: null,
               };
             }
@@ -5726,13 +6148,6 @@ export function ChatDetail({
       }
       if (cancelled || !requestGuard.isLatest(token)) return;
       if (res && res.ok) {
-        if (res.state?.lastComposerSelection || res.state?.thinkingByModel) {
-          hydrateComposerPreferenceFromServer({
-            lastSelection: res.state.lastComposerSelection ?? null,
-            thinkingByModel: res.state.thinkingByModel ?? null,
-          });
-          setComposerPrefRevision((n) => n + 1);
-        }
         const serverPos = res.readingPosition ?? null;
         if (serverPos) {
           const hydrated = hydrateReadingPositionFromServer(readingKey, serverPos);
@@ -7111,6 +7526,143 @@ export function ChatDetail({
     setSelectedChatUri(chatUri);
   }, [dismissAllOverlays, setSelectedChatUri]);
 
+  const handleOpenFileLink = useCallback(
+    (ref: ParsedFileLinkRef) => {
+      dismissFloatingOverlays();
+      setFilePreviewTarget(ref);
+    },
+    [dismissFloatingOverlays],
+  );
+
+  const handleCloseFilePreview = useCallback(() => {
+    setFilePreviewTarget(null);
+  }, []);
+
+  const handleInsertToComposer = useCallback(
+    (snippet: string) => {
+      const trimmed = snippet.trim();
+      if (!trimmed) return;
+      if (isViewingStageChat || streamState.fallback) {
+        void handleCopy(trimmed, "引用内容");
+        return;
+      }
+      userTouchedFollowUpRef.current = true;
+      const prev = followUpPromptRef.current;
+      const nextText = prev.trim().length > 0 ? `${prev.replace(/\s+$/, "")}\n\n${trimmed}` : trimmed;
+      followUpPromptRef.current = nextText;
+      setFollowUpPrompt(nextText);
+      setFollowUpResetRev((n) => n + 1);
+      setComposerOpen(true);
+      setDraftRestoredNotice(false);
+      dismissFloatingOverlays();
+      rotateSendRequestIdForTarget(sendTargetKey);
+      if (editingPendingRef.current) {
+        const validThink =
+          selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
+            ? followUpThinking
+            : null;
+        schedulePendingEditAutoSave(
+          editingPendingRef.current,
+          nextText,
+          followUpModel,
+          validThink,
+          followUpThinkingExplicit,
+        );
+        return;
+      }
+      if (activePreservedEditIdRef.current) {
+        const peId = activePreservedEditIdRef.current;
+        bumpChatPreservedEditEpoch(sessionUri, peId);
+        const latest = getMemoryChatDraft(sessionUri);
+        const nextPreserved = preservedEdits.map((pe) =>
+          pe.id === peId ? { ...pe, text: nextText, savedAt: new Date().toISOString() } : pe,
+        );
+        setPreservedEdits(nextPreserved);
+        scheduleChatDraftSave(
+          sessionUri,
+          buildChatDraft({
+            prompt: latest?.prompt ?? "",
+            preservedEdits: nextPreserved,
+            activePreservedEditId: peId,
+          }),
+        );
+        return;
+      }
+      bumpChatPromptDraftEpoch(sessionUri);
+      scheduleChatDraftSave(sessionUri, buildChatDraft({ prompt: nextText }));
+    },
+    [
+      isViewingStageChat,
+      streamState.fallback,
+      handleCopy,
+      dismissFloatingOverlays,
+      rotateSendRequestIdForTarget,
+      sendTargetKey,
+      selectedModelObj,
+      followUpThinking,
+      followUpThinkingExplicit,
+      followUpModel,
+      schedulePendingEditAutoSave,
+      sessionUri,
+      preservedEdits,
+      scheduleChatDraftSave,
+      buildChatDraft,
+    ],
+  );
+
+  const handleInsertToComposerRef = useRef(handleInsertToComposer);
+  const toastForQuoteRef = useRef(toast);
+  useLayoutEffect(() => {
+    handleInsertToComposerRef.current = handleInsertToComposer;
+    toastForQuoteRef.current = toast;
+  }, [handleInsertToComposer, toast]);
+
+  // Keep onQuoteReply referentially stable across follow-up composer keystrokes
+  // so React.memo(TurnCard) never re-renders completed turns while typing!
+  const handleQuoteReply = useCallback((replyText: string) => {
+    const cleaned = replyText.replace(/\r\n/g, "\n").trim();
+    if (!cleaned) return;
+    const excerpt = truncateGraphemes(cleaned, 180);
+    const quoted = excerpt
+      .split("\n")
+      .slice(0, 4)
+      .map((line) => `> ${line}`)
+      .join("\n");
+    handleInsertToComposerRef.current(quoted);
+    toastForQuoteRef.current.show("已引用到追问输入框", { variant: "success", durationMs: 1600 });
+  }, []);
+
+  const filteredTurnEntries = useMemo(() => {
+    const turns = detail?.turns ?? [];
+    const baseOffset = detail?.turnOffset ?? 0;
+    const rawQuery = searchOpen ? searchQuery.trim().toLowerCase() : "";
+    const entries = turns.map((turn, idx) => ({
+      turn,
+      idx,
+      turnNumber: turn.turnNumber || baseOffset + idx + 1,
+    }));
+    if (!rawQuery) return entries;
+    return entries.filter(({ turn }) => {
+      if ((turn.userText || "").toLowerCase().includes(rawQuery)) return true;
+      if ((turn.finalAssistantText || "").toLowerCase().includes(rawQuery)) return true;
+      if (turn.assistantParts.some((p) => p.toLowerCase().includes(rawQuery))) return true;
+      if ((turn.reasoningParts ?? []).some((p) => p.toLowerCase().includes(rawQuery))) return true;
+      if (
+        turn.toolCalls.some(
+          (tc) =>
+            (tc.name || "").toLowerCase().includes(rawQuery) ||
+            (tc.displayName || "").toLowerCase().includes(rawQuery) ||
+            (tc.arg || "").toLowerCase().includes(rawQuery) ||
+            (tc.filePath || "").toLowerCase().includes(rawQuery) ||
+            (tc.detail || "").toLowerCase().includes(rawQuery),
+        )
+      ) {
+        return true;
+      }
+      return false;
+    });
+  }, [detail?.turns, detail?.turnOffset, searchOpen, searchQuery]);
+
   const handleReturnMainChat = useCallback(() => {
     dismissAllOverlays();
     setSelectedChatUri(null);
@@ -7167,6 +7719,7 @@ export function ChatDetail({
           prompt: latest.prompt,
           model: latest.model,
           thinking: latest.thinking,
+          thinkingExplicit: isDraftThinkingExplicit(latest),
           mode: latest.mode,
           sourcePending: latest.sourcePending ?? null,
           activePreservedEditId: latest.activePreservedEditId ?? null,
@@ -7194,11 +7747,14 @@ export function ChatDetail({
         : (serverDraft?.updatedAt ?? null);
     const localMem = getMemoryChatDraft(sessionUri);
     const localPrompt = localMem?.prompt ?? (activePreservedEditId ? "" : followUpPrompt);
+    const localThinkingExplicit =
+      localMem !== null ? isDraftThinkingExplicit(localMem) : followUpThinkingExplicit;
     const merged = mergeConflictingChatDraftsLosslessly(
       {
         prompt: localPrompt,
         model: localMem?.model ?? followUpModel,
         thinking: localMem?.thinking ?? followUpThinking,
+        thinkingExplicit: localThinkingExplicit,
         mode: localMem?.mode,
         sourcePending: localMem?.sourcePending ?? sourcePending,
         inputDrafts: localMem?.inputDrafts ?? inputDrafts,
@@ -7216,6 +7772,7 @@ export function ChatDetail({
       prompt: merged.prompt,
       model: merged.model,
       thinking: merged.thinking,
+      thinkingExplicit: isDraftThinkingExplicit(merged),
       mode: merged.mode,
       sourcePending: merged.sourcePending ?? null,
       inputDrafts: merged.inputDrafts,
@@ -7239,6 +7796,7 @@ export function ChatDetail({
     conflictSnapshots,
     followUpModel,
     followUpThinking,
+    followUpThinkingExplicit,
     inputDrafts,
     buildChatDraft,
     persistChatDraftNow,
@@ -7262,6 +7820,7 @@ export function ChatDetail({
           prompt: latest.prompt,
           model: latest.model,
           thinking: latest.thinking,
+          thinkingExplicit: isDraftThinkingExplicit(latest),
           mode: latest.mode,
           sourcePending: latest.sourcePending ?? null,
           activePreservedEditId: latest.activePreservedEditId ?? null,
@@ -7290,6 +7849,8 @@ export function ChatDetail({
       const curPrompt = latest?.prompt ?? (activePreservedEditId ? "" : followUpPrompt);
       const curModel = latest?.model ?? followUpModel;
       const curThinking = latest?.thinking ?? followUpThinking;
+      const curThinkingExplicit =
+        latest !== null ? isDraftThinkingExplicit(latest) : followUpThinkingExplicit;
       const curMode = latest?.mode;
       const curOrigin = latest?.sourcePending ?? sourcePending;
       const curInputs = latest?.inputDrafts ?? inputDrafts;
@@ -7310,6 +7871,7 @@ export function ChatDetail({
             prompt: curPrompt,
             model: curModel,
             thinking: curThinking,
+            thinkingExplicit: curThinkingExplicit,
             mode: curMode,
             sourcePending: curOrigin,
             inputDrafts: curInputs,
@@ -7325,6 +7887,7 @@ export function ChatDetail({
 
       const restoredInputs = cloneInputDrafts(snap.inputDrafts) ?? {};
       const restoredEdits = snap.preservedEdits ? snap.preservedEdits.map((e) => ({ ...e })) : [];
+      const snapThinkingExplicit = isDraftThinkingExplicit(snap);
       bumpChatPromptDraftEpoch(sessionUri);
       preEditNormalDraftRef.current = null;
       editingPendingRef.current = null;
@@ -7340,7 +7903,8 @@ export function ChatDetail({
       setFollowUpPrompt(snap.prompt);
       setFollowUpModel(snap.model ?? null);
       setFollowUpThinking(snap.thinking ?? null);
-      userTouchedThinkingRef.current = Boolean(snap.thinking);
+      setFollowUpThinkingExplicit(snapThinkingExplicit);
+      userTouchedThinkingRef.current = snapThinkingExplicit;
       setInputDrafts(restoredInputs);
       setPreservedEdits(restoredEdits);
       setConflictSnapshots(remaining);
@@ -7352,6 +7916,7 @@ export function ChatDetail({
         prompt: snap.prompt,
         model: snap.model ?? null,
         thinking: snap.thinking ?? null,
+        thinkingExplicit: snapThinkingExplicit,
         mode: snap.mode,
         sourcePending: snap.sourcePending ?? null,
         activePreservedEditId: null,
@@ -7374,6 +7939,7 @@ export function ChatDetail({
       followUpPrompt,
       followUpModel,
       followUpThinking,
+      followUpThinkingExplicit,
       sourcePending,
       inputDrafts,
       preservedEdits,
@@ -7445,19 +8011,25 @@ export function ChatDetail({
     const token = requestGuard.begin("send", { sentRawPrompt: rawPrompt }, { lock: true });
     setSendError(null);
 
-    const chosenModel =
-      selectedModelObj?.id ||
-      (effectiveFollowUpModelId && !isPolicyBlockedModelId(effectiveFollowUpModelId, blockedModels)
-        ? effectiveFollowUpModelId
-        : undefined);
+    const shouldDeferInheritanceToServer =
+      !selectedModelObj && !userTouchedFollowUpRef.current && !followUpModel;
+    const chosenModel = shouldDeferInheritanceToServer
+      ? undefined
+      : selectedModelObj?.id ||
+        (effectiveFollowUpModelId && !isPolicyBlockedModelId(effectiveFollowUpModelId, blockedModels)
+          ? effectiveFollowUpModelId
+          : undefined);
     const effectiveThinkingForSend =
-      followUpThinking ??
-      (!userTouchedThinkingRef.current ? (resolvedFollowUp?.thinking ?? null) : null);
+      followUpThinkingExplicit || editingPending
+        ? followUpThinking
+        : (resolvedFollowUp?.thinking ?? followUpThinking);
     const chosenThinking: string | null | undefined = selectedModelObj
       ? effectiveThinkingForSend && selectedModelObj.thinkingLevels.includes(effectiveThinkingForSend)
         ? effectiveThinkingForSend
         : null
-      : null;
+      : !followUpThinkingExplicit && !followUpModel
+        ? undefined
+        : followUpThinking;
 
     let activeOrigin: PendingMessageOrigin | null = null;
     if (activePreservedEditId) {
@@ -7520,7 +8092,7 @@ export function ChatDetail({
       sentPromptDraftEpoch,
       sentPreservedEditEpoch,
       model: chosenModel,
-      thinking: chosenThinking ?? null,
+      thinking: chosenThinking,
       mode,
       baseRequestId: activeBaseReqId,
       requestId: effectiveReqId,
@@ -7544,12 +8116,23 @@ export function ChatDetail({
   const backPressRef = useRef<BackPressHandler>(() => false);
   useLayoutEffect(() => {
     backPressRef.current = () => {
+      if (filePreviewOpenRef.current) {
+        setFilePreviewTarget(null);
+        return true;
+      }
       if (overlay.hasVisibleBackdrop) {
         dismissFloatingOverlays();
         return true;
       }
       if (overlay.active !== null) {
         overlay.dismissAll();
+        return true;
+      }
+      if (searchOpenRef.current) {
+        setSearchOpen(false);
+        setSearchQuery("");
+        setSearchResetRev((n) => n + 1);
+        Keyboard.dismiss();
         return true;
       }
       if (isKeyboardActive) {
@@ -7824,6 +8407,33 @@ export function ChatDetail({
         alignItems: "center" as const,
         justifyContent: "center" as const,
         gap: 6,
+      },
+      chatSearchBar: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        paddingHorizontal: pad,
+        paddingVertical: 8,
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
+      chatSearchInput: {
+        flex: 1,
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        color: theme.colors.foreground,
+        fontSize: 13,
+      },
+      chatSearchCount: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 11,
+        fontWeight: "600" as const,
       },
       btn: {
         minHeight: MIN_TOUCH_TARGET,
@@ -8678,15 +9288,418 @@ export function ChatDetail({
     });
   }, [detail, sessionUri, failureAckScopeKey, isViewingPrimaryChat]);
 
+  const emitDetailReadSync = useCallback(
+    (event: Extract<ClientListSyncEvent, { kind: "read_state" }>) => {
+      emittingOwnReadSyncRef.current = true;
+      try {
+        emitClientListSync(event);
+      } finally {
+        emittingOwnReadSyncRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const setVisitLocalReadOverride = useCallback((targetUri: string, isRead: boolean | null) => {
+    const prev = localReadOverrideStateRef.current;
+    let next: { sessionUri: string; isRead: boolean } | null;
+    if (currentSessionUriRef.current !== targetUri || isRead === null) {
+      next = prev && prev.sessionUri === targetUri ? null : prev;
+    } else if (prev && prev.sessionUri === targetUri && prev.isRead === isRead) {
+      next = prev;
+    } else {
+      next = { sessionUri: targetUri, isRead };
+    }
+    if (next === prev) return;
+    localReadOverrideStateRef.current = next;
+    setLocalReadOverrideState(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    explicitUnreadInVisitRef.current.clear();
+    initialReadCheckedVisitRef.current.clear();
+    autoMarkedReadVisitRef.current.clear();
+    autoReadFailedVisitRef.current.clear();
+    if (localReadOverrideStateRef.current && localReadOverrideStateRef.current.sessionUri !== sessionUri) {
+      localReadOverrideStateRef.current = null;
+      setLocalReadOverrideState(null);
+    }
+  }, [sessionUri]);
+
   useEffect(() => {
-    if (!detail || !isViewingPrimaryChat) return;
-    syncCachedListSnapshotFromPrimaryDetail(detail, matchedLocalAckOverride);
-  }, [detail, isViewingPrimaryChat, matchedLocalAckOverride]);
+    setRemovedAutoRevealedIds({});
+    setPreservedListExpanded(false);
+    setPreservedBannerActionsOpen(false);
+    setConfirmDiscardPreservedId(null);
+    setAliasEditorOpen(false);
+    let cancelled = false;
+    void Promise.resolve(fetchUiStateRef.current({}))
+      .then((res) => {
+        if (cancelled || !requestGuard.isMounted()) return;
+        const alias = res?.state?.sessionAliases?.[sessionUri]?.alias ?? "";
+        setSavedSessionAlias(alias);
+        setAliasInputText(alias);
+        setAliasResetRev((n) => n + 1);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionUri, requestGuard]);
+
+  const activeLocalReadOverride =
+    localReadOverrideState?.sessionUri === sessionUri
+      ? localReadOverrideState.isRead
+      : undefined;
+
+  const effectiveIsRead =
+    activeLocalReadOverride !== undefined
+      ? activeLocalReadOverride
+      : detail && detail.resource === sessionUri
+        ? detail.isRead !== false
+        : true;
+
+  const matchedLocalReadOverride: ClientLocalReadOverride | null =
+    activeLocalReadOverride !== undefined
+      ? {
+          isRead: activeLocalReadOverride,
+          modifiedAt:
+            detail && detail.resource === sessionUri
+              ? (detail.sessionModifiedAt ?? detail.modifiedAt ?? null)
+              : null,
+        }
+      : null;
+
+  // Opening an unread conversation marks it as read automatically ONCE upon initial visit load,
+  // while allowing subsequent live host / cross-pane changes (both Read -> Unread and Unread -> Read)
+  // to converge cleanly without being undone or clobbered.
+  useEffect(() => {
+    if (!detail || detail.resource !== sessionUri || !isViewingPrimaryChat) return;
+    const hasInFlightToggle = Boolean(inFlightReadToggleSeqRef.current[sessionUri]);
+
+    if (detail.isRead !== false) {
+      initialReadCheckedVisitRef.current.add(sessionUri);
+      if (!hasInFlightToggle) {
+        explicitUnreadInVisitRef.current.delete(sessionUri);
+        if (localReadOverrideStateRef.current?.sessionUri === sessionUri) {
+          localReadOverrideStateRef.current = null;
+          setLocalReadOverrideState(null);
+        }
+      }
+      return;
+    }
+
+    if (localReadOverrideState?.sessionUri === sessionUri && localReadOverrideState.isRead === false) {
+      initialReadCheckedVisitRef.current.add(sessionUri);
+      if (!hasInFlightToggle) {
+        // Server snapshot caught up with explicit unread; clear local override so any later
+        // native VS Code read (`detail.isRead !== false`) converges immediately.
+        localReadOverrideStateRef.current = null;
+        setLocalReadOverrideState(null);
+      }
+      return;
+    }
+
+    if (
+      initialReadCheckedVisitRef.current.has(sessionUri) ||
+      explicitUnreadInVisitRef.current.has(sessionUri) ||
+      autoMarkedReadVisitRef.current.has(sessionUri) ||
+      autoReadFailedVisitRef.current.has(sessionUri)
+    ) {
+      return;
+    }
+
+    initialReadCheckedVisitRef.current.add(sessionUri);
+    autoMarkedReadVisitRef.current.add(sessionUri);
+    const targetUri = sessionUri;
+    const modAt = detail.sessionModifiedAt ?? detail.modifiedAt ?? null;
+    const seq = (readToggleSeqRef.current[targetUri] ?? 0) + 1;
+    readToggleSeqRef.current[targetUri] = seq;
+    inFlightReadToggleSeqRef.current[targetUri] = seq;
+    setVisitLocalReadOverride(targetUri, true);
+    emitDetailReadSync({
+      kind: "read_state",
+      sessionUri: targetUri,
+      isRead: true,
+      modifiedAt: modAt,
+      inFlight: true,
+    });
+    const rollbackAutoRead = () => {
+      if (inFlightReadToggleSeqRef.current[targetUri] === seq) {
+        delete inFlightReadToggleSeqRef.current[targetUri];
+      }
+      if (!requestGuard.isMounted()) return;
+      if (readToggleSeqRef.current[targetUri] !== seq) return;
+      autoMarkedReadVisitRef.current.delete(targetUri);
+      if (currentSessionUriRef.current === targetUri) {
+        autoReadFailedVisitRef.current.add(targetUri);
+      }
+      setVisitLocalReadOverride(targetUri, null);
+      emitDetailReadSync({
+        kind: "read_state",
+        sessionUri: targetUri,
+        isRead: false,
+        modifiedAt: modAt,
+        inFlight: false,
+        rollback: true,
+      });
+    };
+    void Promise.resolve(
+      setSessionReadRef.current({
+        requestId: `detail-autoread-${seq}-${Date.now()}`,
+        sessionUri: targetUri,
+        isRead: true,
+        hostModifiedAt: modAt,
+      }),
+    )
+      .then((res) => {
+        if (inFlightReadToggleSeqRef.current[targetUri] === seq) {
+          delete inFlightReadToggleSeqRef.current[targetUri];
+        }
+        if (!requestGuard.isMounted()) return;
+        if (readToggleSeqRef.current[targetUri] !== seq) return;
+        if (!res || !res.ok) {
+          rollbackAutoRead();
+          return;
+        }
+        if (
+          streamStateRef.current.detail?.resource === targetUri &&
+          streamStateRef.current.detail.isRead !== false
+        ) {
+          setVisitLocalReadOverride(targetUri, null);
+        }
+        emitDetailReadSync({
+          kind: "read_state",
+          sessionUri: targetUri,
+          isRead: true,
+          modifiedAt: modAt,
+          inFlight: false,
+        });
+        onListRefreshNeededRef.current?.();
+      })
+      .catch(() => {
+        rollbackAutoRead();
+      });
+  }, [
+    detail,
+    sessionUri,
+    isViewingPrimaryChat,
+    localReadOverrideState,
+    requestGuard,
+    setVisitLocalReadOverride,
+    emitDetailReadSync,
+  ]);
+
+  const handleToggleReadState = useCallback(() => {
+    const targetUri = sessionUri;
+    const prevIsRead = effectiveIsRead;
+    const nextIsRead = !prevIsRead;
+    const modAt = detail?.sessionModifiedAt ?? detail?.modifiedAt ?? null;
+    const seq = (readToggleSeqRef.current[targetUri] ?? 0) + 1;
+    readToggleSeqRef.current[targetUri] = seq;
+    inFlightReadToggleSeqRef.current[targetUri] = seq;
+    initialReadCheckedVisitRef.current.add(targetUri);
+
+    if (!nextIsRead) {
+      explicitUnreadInVisitRef.current.add(targetUri);
+      autoReadFailedVisitRef.current.delete(targetUri);
+    } else {
+      explicitUnreadInVisitRef.current.delete(targetUri);
+      autoMarkedReadVisitRef.current.add(targetUri);
+      autoReadFailedVisitRef.current.delete(targetUri);
+    }
+
+    setVisitLocalReadOverride(targetUri, nextIsRead);
+    emitDetailReadSync({
+      kind: "read_state",
+      sessionUri: targetUri,
+      isRead: nextIsRead,
+      modifiedAt: modAt,
+      inFlight: true,
+    });
+
+    const rollbackManualToggle = (errMsg?: string | null) => {
+      if (inFlightReadToggleSeqRef.current[targetUri] === seq) {
+        delete inFlightReadToggleSeqRef.current[targetUri];
+      }
+      if (!requestGuard.isMounted()) return;
+      if (readToggleSeqRef.current[targetUri] !== seq) return;
+      if (currentSessionUriRef.current === targetUri) {
+        if (!nextIsRead) {
+          explicitUnreadInVisitRef.current.delete(targetUri);
+        } else if (!prevIsRead) {
+          autoMarkedReadVisitRef.current.delete(targetUri);
+          autoReadFailedVisitRef.current.add(targetUri);
+        }
+      }
+      setVisitLocalReadOverride(targetUri, prevIsRead);
+      emitDetailReadSync({
+        kind: "read_state",
+        sessionUri: targetUri,
+        isRead: prevIsRead,
+        modifiedAt: modAt,
+        inFlight: false,
+        rollback: true,
+      });
+      toast.error(errMsg || "保存已读状态失败");
+    };
+
+    void Promise.resolve(
+      setSessionReadRef.current({
+        requestId: `detail-read-${seq}-${Date.now()}`,
+        sessionUri: targetUri,
+        isRead: nextIsRead,
+        hostModifiedAt: modAt,
+      }),
+    )
+      .then((res) => {
+        if (inFlightReadToggleSeqRef.current[targetUri] === seq) {
+          delete inFlightReadToggleSeqRef.current[targetUri];
+        }
+        if (!requestGuard.isMounted()) return;
+        if (readToggleSeqRef.current[targetUri] !== seq) return;
+        if (!res || !res.ok) {
+          rollbackManualToggle(res?.error);
+          return;
+        }
+        if (
+          streamStateRef.current.detail?.resource === targetUri &&
+          (streamStateRef.current.detail.isRead !== false) === nextIsRead
+        ) {
+          setVisitLocalReadOverride(targetUri, null);
+        }
+        emitDetailReadSync({
+          kind: "read_state",
+          sessionUri: targetUri,
+          isRead: nextIsRead,
+          modifiedAt: modAt,
+          inFlight: false,
+        });
+        toast.show(nextIsRead ? t("list.markedReadToast") : t("list.markedUnreadToast"), {
+          variant: "info",
+        });
+        onListRefreshNeededRef.current?.();
+      })
+      .catch(() => {
+        rollbackManualToggle();
+      });
+  }, [
+    sessionUri,
+    effectiveIsRead,
+    detail?.sessionModifiedAt,
+    detail?.modifiedAt,
+    requestGuard,
+    t,
+    toast,
+    setVisitLocalReadOverride,
+    emitDetailReadSync,
+  ]);
+
+  const handleSaveSessionAlias = useCallback(
+    (nextAliasRaw: string | null) => {
+      const targetUri = sessionUri;
+      const cleaned =
+        typeof nextAliasRaw === "string"
+          ? nextAliasRaw.replace(/[\r\n\t]+/g, " ").trim().slice(0, 28)
+          : "";
+      void Promise.resolve(
+        saveUiStateRef.current({
+          sessionAlias: {
+            sessionUri: targetUri,
+            alias: cleaned || null,
+          },
+        }),
+      )
+        .then((res) => {
+          if (!requestGuard.isMounted() || currentSessionUriRef.current !== targetUri) return;
+          if (res && res.saved === false) {
+            toast.error(res.error || "保存推送别名失败");
+            return;
+          }
+          setSavedSessionAlias(cleaned);
+          setAliasInputText(cleaned);
+          setAliasResetRev((n) => n + 1);
+          setAliasEditorOpen(false);
+          toast.show(cleaned ? `已设置手机推送代号「${cleaned}」` : "已清除推送代号（仅显示短 ID）", {
+            variant: "info",
+          });
+        })
+        .catch(() => {
+          if (requestGuard.isMounted()) {
+            toast.error("保存推送别名失败");
+          }
+        });
+    },
+    [sessionUri, requestGuard, toast],
+  );
+
+  useEffect(() => {
+    if (!detail || detail.resource !== sessionUri || !isViewingPrimaryChat) return;
+    syncCachedListSnapshotFromPrimaryDetail(
+      detail,
+      matchedLocalAckOverride,
+      matchedLocalReadOverride,
+    );
+  }, [detail, sessionUri, isViewingPrimaryChat, matchedLocalAckOverride, matchedLocalReadOverride]);
 
   useEffect(() => {
     return subscribeClientListSync((ev) => {
-      if (!requestGuard.isMounted() || ev.kind !== "ack_failure") return;
+      if (!requestGuard.isMounted()) return;
+      if (ev.kind === "read_state") {
+        if (emittingOwnReadSyncRef.current) return;
+        if (ev.sessionUri !== currentSessionUriRef.current) {
+          explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+          initialReadCheckedVisitRef.current.delete(ev.sessionUri);
+          autoMarkedReadVisitRef.current.delete(ev.sessionUri);
+          autoReadFailedVisitRef.current.delete(ev.sessionUri);
+          delete inFlightReadToggleSeqRef.current[ev.sessionUri];
+          if (localReadOverrideStateRef.current?.sessionUri === ev.sessionUri) {
+            localReadOverrideStateRef.current = null;
+            setLocalReadOverrideState(null);
+          }
+          return;
+        }
+        if (ev.inFlight === false && !ev.rollback) {
+          delete inFlightReadToggleSeqRef.current[ev.sessionUri];
+          if (
+            streamStateRef.current.detail?.resource === ev.sessionUri &&
+            (streamStateRef.current.detail.isRead !== false) === ev.isRead
+          ) {
+            setVisitLocalReadOverride(ev.sessionUri, null);
+          }
+          return;
+        }
+        const nextSeq = (readToggleSeqRef.current[ev.sessionUri] ?? 0) + 1;
+        readToggleSeqRef.current[ev.sessionUri] = nextSeq;
+        if (ev.inFlight) {
+          inFlightReadToggleSeqRef.current[ev.sessionUri] = nextSeq;
+        } else {
+          delete inFlightReadToggleSeqRef.current[ev.sessionUri];
+        }
+        initialReadCheckedVisitRef.current.add(ev.sessionUri);
+        if (ev.rollback) {
+          if (ev.isRead) {
+            explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+          } else {
+            autoMarkedReadVisitRef.current.delete(ev.sessionUri);
+            autoReadFailedVisitRef.current.add(ev.sessionUri);
+          }
+          setVisitLocalReadOverride(ev.sessionUri, ev.isRead);
+          return;
+        }
+        if (!ev.isRead) {
+          explicitUnreadInVisitRef.current.add(ev.sessionUri);
+          autoReadFailedVisitRef.current.delete(ev.sessionUri);
+        } else {
+          explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+          autoMarkedReadVisitRef.current.add(ev.sessionUri);
+          autoReadFailedVisitRef.current.delete(ev.sessionUri);
+        }
+        setVisitLocalReadOverride(ev.sessionUri, ev.isRead);
+        return;
+      }
       if (ev.sessionUri !== currentSessionUriRef.current) return;
+      if (ev.kind !== "ack_failure") return;
       setLocalAckOverrides((prev) => {
         const existing = prev[ev.sessionUri];
         if (
@@ -9049,12 +10062,11 @@ export function ChatDetail({
             : styles.headerShell
         }
       >
-      <Pressable
-        accessible={false}
-        disabled={!hasActiveTransientOverlay}
-        onPress={dismissFloatingOverlays}
+      <OverlayDismissRegion
+        active={hasActiveTransientOverlay}
+        onDismiss={dismissFloatingOverlays}
         onLayout={headerCollapsed ? headerMotion.onCollapsedLayout : headerMotion.onExpandedLayout}
-        testID="vsc-header-dismiss-area"
+        regionTestID="vsc-header-dismiss-area"
         style={[styles.header, headerCollapsed ? styles.headerCollapsed : null]}
       >
         <Animated.View
@@ -9347,6 +10359,32 @@ export function ChatDetail({
                   <>
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={effectiveIsRead ? "将本对话标为未读" : "将本对话标为已读"}
+                      testID="vsc-detail-toggle-read"
+                      style={styles.btn}
+                      onPress={() => {
+                        dismissFloatingOverlays();
+                        handleToggleReadState();
+                      }}
+                    >
+                      <Icon
+                        name={effectiveIsRead ? "Mail" : "MailOpen"}
+                        size={15}
+                        color={effectiveIsRead ? theme.colors.foreground : theme.colors.accent}
+                      />
+                      <Text
+                        style={[
+                          styles.btnText,
+                          !effectiveIsRead ? { color: theme.colors.accent } : null,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {effectiveIsRead ? t("detail.markUnread") : t("detail.markRead")}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
                       accessibilityLabel="刷新对话详情"
                       testID="vsc-detail-refresh"
                       style={styles.btn}
@@ -9422,6 +10460,21 @@ export function ChatDetail({
                         {detail.statusKey === "error" && isFailureAcknowledged
                           ? "异常（已阅）"
                           : statusDisplayLabel(detail.statusKey)}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {!effectiveIsRead ? (
+                    <View
+                      style={[styles.statusBadge, { borderColor: theme.colors.accent }]}
+                      testID="vsc-detail-unread-badge"
+                      accessibilityLabel="当前标记为未读"
+                    >
+                      <View style={[styles.statusDot, { backgroundColor: theme.colors.accent }]} />
+                      <Text
+                        style={[styles.statusBadgeText, { color: theme.colors.accent }]}
+                        numberOfLines={1}
+                      >
+                        {t("detail.unreadBadge")}
                       </Text>
                     </View>
                   ) : null}
@@ -9586,7 +10639,7 @@ export function ChatDetail({
           </>
         )}
         </Animated.View>
-      </Pressable>
+      </OverlayDismissRegion>
       <View
         pointerEvents="none"
         testID="vsc-header-bottom-border"
@@ -9668,9 +10721,58 @@ export function ChatDetail({
               </View>
             </View>
 
-            {compact || headerCollapsed || (partitionedChats.stageChats.length > 0 && !showInlineStagesToggle) ? (
-              <View style={styles.toolbarMoreActionsRow}>
-                {partitionedChats.stageChats.length > 0 && (headerCollapsed || !showInlineStagesToggle) ? (
+            <View style={styles.toolbarMoreActionsRow}>
+              {compact || headerCollapsed ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={effectiveIsRead ? "将本对话标为未读" : "将本对话标为已读"}
+                  testID="vsc-detail-toggle-read"
+                  style={[
+                    styles.toolbarMoreMenuItem,
+                    !effectiveIsRead ? styles.nestedChipActive : null,
+                  ]}
+                  onPress={() => {
+                    overlay.close("toolbarMore");
+                    handleToggleReadState();
+                  }}
+                >
+                  <Icon
+                    name={effectiveIsRead ? "Mail" : "MailOpen"}
+                    size={15}
+                    color={!effectiveIsRead ? theme.colors.accent : theme.colors.foreground}
+                  />
+                  <Text style={styles.btnText}>
+                    {effectiveIsRead ? t("detail.markUnread") : t("detail.markRead")}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={searchOpen ? "关闭对话内搜索" : "搜索本对话"}
+                testID="vsc-toolbar-search"
+                style={[styles.toolbarMoreMenuItem, searchOpen ? styles.nestedChipActive : null]}
+                onPress={() => {
+                  overlay.close("toolbarMore");
+                  setSearchOpen((prev) => {
+                    if (prev) {
+                      setSearchQuery("");
+                      setSearchResetRev((n) => n + 1);
+                      return false;
+                    }
+                    return true;
+                  });
+                }}
+              >
+                <Icon
+                  name="Search"
+                  size={15}
+                  color={searchOpen ? theme.colors.accent : theme.colors.foreground}
+                />
+                <Text style={styles.btnText}>{searchOpen ? "关闭搜索" : "搜索本对话"}</Text>
+              </Pressable>
+
+              {partitionedChats.stageChats.length > 0 && (headerCollapsed || !showInlineStagesToggle) ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`查看子阶段记录 (${partitionedChats.stageChats.length})`}
@@ -9730,6 +10832,82 @@ export function ChatDetail({
                     </Pressable>
                   </>
                 ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="设置手机推送脱敏别名"
+                  testID="vsc-more-push-alias"
+                  style={[
+                    styles.toolbarMoreMenuItem,
+                    aliasEditorOpen || Boolean(savedSessionAlias) ? styles.nestedChipActive : null,
+                  ]}
+                  onPress={() => {
+                    setAliasEditorOpen((prev) => !prev);
+                  }}
+                >
+                  <Icon
+                    name="Bell"
+                    size={15}
+                    color={savedSessionAlias ? theme.colors.accent : theme.colors.foreground}
+                  />
+                  <Text style={styles.btnText}>
+                    {savedSessionAlias ? `${t("detail.aliasButton")} (${savedSessionAlias})` : t("detail.aliasButton")}
+                  </Text>
+                </Pressable>
+            </View>
+            {aliasEditorOpen ? (
+              <View
+                testID="vsc-push-alias-editor"
+                style={{
+                  marginTop: 6,
+                  padding: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 8,
+                }}
+              >
+                <Text style={styles.metaText}>{t("detail.aliasHint")}</Text>
+                <ImeSafeTextInput
+                  testID="vsc-push-alias-input"
+                  accessibilityLabel={t("detail.aliasTitle")}
+                  style={[
+                    styles.chatSearchInput,
+                    {
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                  placeholder={t("detail.aliasPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  initialValue={aliasInputText}
+                  resetRevision={aliasResetRev}
+                  onChangeText={setAliasInputText}
+                />
+                <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-push-alias-save"
+                    style={styles.btn}
+                    onPress={() => handleSaveSessionAlias(aliasInputText)}
+                  >
+                    <Text style={styles.btnText}>{t("detail.aliasSave")}</Text>
+                  </Pressable>
+                  {savedSessionAlias ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-push-alias-clear"
+                      style={styles.btn}
+                      onPress={() => handleSaveSessionAlias(null)}
+                    >
+                      <Text style={styles.btnText}>{t("detail.aliasClear")}</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
               </View>
             ) : null}
             </ScrollView>
@@ -9872,6 +11050,47 @@ export function ChatDetail({
         ) : (
           <>
             <View style={styles.bodyWrap}>
+            {searchOpen ? (
+              <View style={styles.chatSearchBar} testID="vsc-chat-search-bar">
+                <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+                <ImeSafeTextInput
+                  testID="vsc-chat-search-input"
+                  accessibilityLabel="在当前对话轮次中搜索关键词"
+                  placeholder="搜索已加载轮次（提问 / 回复 / 文件 / 工具）…"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  initialValue={searchQuery}
+                  resetRevision={searchResetRev}
+                  onChangeText={setSearchQuery}
+                  style={styles.chatSearchInput}
+                />
+                {searchQuery.trim() ? (
+                  <Text style={styles.chatSearchCount} testID="vsc-chat-search-count">
+                    {filteredTurnEntries.length}/{detail?.turns.length ?? 0}
+                  </Text>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="关闭对话搜索"
+                  testID="vsc-chat-search-close"
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    minWidth: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 8,
+                    borderRadius: 8,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                  onPress={() => {
+                    setSearchOpen(false);
+                    setSearchQuery("");
+                    setSearchResetRev((n) => n + 1);
+                    Keyboard.dismiss();
+                  }}
+                >
+                  <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            ) : null}
             <ScrollView
               ref={scrollRef}
               testID="vsc-detail-scroll"
@@ -10005,28 +11224,50 @@ export function ChatDetail({
                 : null}
 
               {detail && detail.turns.length > 0 ? (
-                detail.turns.map((turn, idx) => (
-                  <TurnCard
-                    key={turn.id || `turn-${turn.turnNumber || detail.turnOffset + idx + 1}`}
-                    turn={turn}
-                    idx={idx}
-                    turnNumber={turn.turnNumber || detail.turnOffset + idx + 1}
-                    viewMode={viewMode}
-                    toolsOpen={Boolean(expandedTools[turn.id])}
-                    promptExpanded={Boolean(expandedPrompts[turn.id])}
-                    reasoningExpanded={Boolean(expandedReasoning[turn.id])}
-                    hasGlobalPendingInput={detail.inputNeeded.length > 0}
-                    liveActivity={turn.state === "running" ? detail.activity : null}
-                    linkedStages={partitionedChats.stagesByTurnId[turn.id] ?? EMPTY_STAGES}
-                    theme={theme}
-                    compact={compact}
-                    onToggleReasoning={toggleReasoning}
-                    onToggleTools={toggleTools}
-                    onTogglePrompt={togglePrompt}
-                    onCopyReply={handleCopy}
-                    onOpenStageChat={handleOpenStageChat}
-                  />
-                ))
+                filteredTurnEntries.length > 0 ? (
+                  filteredTurnEntries.map(({ turn, idx, turnNumber }) => (
+                    <TurnCard
+                      key={turn.id || `turn-${turnNumber}`}
+                      turn={turn}
+                      idx={idx}
+                      turnNumber={turnNumber}
+                      viewMode={viewMode}
+                      toolsOpen={Boolean(expandedTools[turn.id])}
+                      promptExpanded={Boolean(expandedPrompts[turn.id])}
+                      reasoningExpanded={Boolean(expandedReasoning[turn.id])}
+                      hasGlobalPendingInput={detail.inputNeeded.length > 0}
+                      liveActivity={turn.state === "running" ? detail.activity : null}
+                      linkedStages={partitionedChats.stagesByTurnId[turn.id] ?? EMPTY_STAGES}
+                      theme={theme}
+                      compact={compact}
+                      onToggleReasoning={toggleReasoning}
+                      onToggleTools={toggleTools}
+                      onTogglePrompt={togglePrompt}
+                      onCopyReply={handleCopy}
+                      onQuoteReply={!isViewingStageChat && !streamState.fallback ? handleQuoteReply : undefined}
+                      onOpenFileLink={handleOpenFileLink}
+                      onOpenStageChat={handleOpenStageChat}
+                    />
+                  ))
+                ) : (
+                  <View style={styles.centerState} testID="vsc-chat-search-empty">
+                    <Text style={styles.centerTitle}>未在已加载轮次中找到匹配内容</Text>
+                    <Text style={styles.centerBody}>
+                      关键词「{searchQuery.trim()}」没有命中当前显示的 {detail.turns.length} 轮对话。
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-chat-search-clear"
+                      style={styles.btn}
+                      onPress={() => {
+                        setSearchQuery("");
+                        setSearchResetRev((n) => n + 1);
+                      }}
+                    >
+                      <Text style={styles.btnText}>清除搜索词</Text>
+                    </Pressable>
+                  </View>
+                )
               ) : (
                 <View style={styles.centerState}>
                   <Text style={styles.centerTitle}>暂无已加载的对话轮次</Text>
@@ -10188,6 +11429,7 @@ export function ChatDetail({
                   onInputSelectionActiveChange={handleInnerInputSelectionActiveChange}
                   onInputFocus={handleAnswerInputFocus}
                   onInputBlur={handleAnswerInputBlur}
+                  onOpenFileLink={handleOpenFileLink}
                   onResolved={handleInputResolved}
                 />
               ) : null}
@@ -10220,10 +11462,7 @@ export function ChatDetail({
             ) : null}
           </View>
 
-          <Pressable
-            accessible={false}
-            disabled={!hasActiveTransientOverlay}
-            onPress={dismissFloatingOverlays}
+          <View
             style={styles.dockedBannersWrap}
             testID="vsc-docked-banners"
           >
@@ -10502,11 +11741,16 @@ export function ChatDetail({
                                   promptEpoch: getChatPromptDraftEpoch(sessionUri),
                                   model: latest?.model ?? followUpModel,
                                   thinking: latest?.thinking ?? followUpThinking,
+                                  thinkingExplicit:
+                                    latest !== null
+                                      ? isDraftThinkingExplicit(latest)
+                                      : followUpThinkingExplicit,
                                   sourcePending: latest?.sourcePending ?? sourcePending,
                                   preservedEdits: [...(latest?.preservedEdits ?? preservedEdits)],
                                 };
+                                const pmThinkingExplicit = Boolean(pm.thinking);
                                 userTouchedFollowUpRef.current = true;
-                                userTouchedThinkingRef.current = false;
+                                userTouchedThinkingRef.current = pmThinkingExplicit;
                                 overlay.dismissAll();
                                 activePreservedEditIdRef.current = null;
                                 editingPendingRef.current = pm;
@@ -10518,6 +11762,7 @@ export function ChatDetail({
                                 setFollowUpPrompt(pm.text);
                                 setFollowUpModel(pm.model ?? null);
                                 setFollowUpThinking(pm.thinking ?? null);
+                                setFollowUpThinkingExplicit(pmThinkingExplicit);
                                 setFollowUpResetRev((n) => n + 1);
                                 setComposerOpen(true);
                                 setSendError(null);
@@ -10603,56 +11848,146 @@ export function ChatDetail({
               </View>
             ) : null}
             {removedPendingRecords.length > 0 ? (
-              <View style={styles.removedPendingBanner} testID="vsc-removed-pending-banner">
-                {visibleRemovedRecords.map((rec) => (
-                  <View
-                    key={`${rec.id}-${rec.removedAtMs}`}
-                    style={styles.removedPendingItem}
-                    testID={`vsc-removed-pending-item-${rec.id}`}
-                  >
-                    <Text style={styles.alertTitle}>
-                      {rec.source === "auto_after_edit"
-                        ? "已自动移除原排队消息（可找回原文，保留 10 分钟）"
-                        : rec.kind === "steering"
-                          ? "已撤回插队消息（保留 10 分钟，可撤销放回草稿）"
-                          : "已移除排队消息（保留 10 分钟，可撤销放回草稿）"}
-                    </Text>
-                    <Text style={styles.alertText} numberOfLines={2}>
-                      {formatPendingPreview80(rec.text)}
-                    </Text>
-                    <View style={styles.confirmRow}>
-                      <Pressable
-                        accessibilityRole="button"
-                        testID={`vsc-restore-removed-pending-${rec.id}`}
-                        style={[styles.btn, styles.btnPrimary]}
-                        onPress={() => handleRestoreRemovedPending(rec)}
+              <View
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 6,
+                }}
+                testID="vsc-removed-pending-banner"
+              >
+                {visibleRemovedRecords.map((rec) => {
+                  const isAutoAfterEdit = rec.source === "auto_after_edit";
+                  const isAutoRevealed = Boolean(removedAutoRevealedIds[rec.id]);
+                  return (
+                    <View
+                      key={`${rec.id}-${rec.removedAtMs}`}
+                      style={{ gap: 4 }}
+                      testID={`vsc-removed-pending-item-${rec.id}`}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
                       >
-                        <Text style={styles.btnPrimaryText}>
-                          {rec.source === "auto_after_edit" ? "找回原排队消息" : "撤销 / 放回草稿"}
+                        <Text
+                          style={{
+                            flex: 1,
+                            minWidth: 140,
+                            color: theme.colors.foregroundMuted,
+                            fontSize: 12,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {isAutoAfterEdit
+                            ? "已自动移除原排队消息（保留 10 分钟）"
+                            : rec.kind === "steering"
+                              ? `已撤回插队：${formatPendingPreview80(rec.text)}`
+                              : `已移除排队：${formatPendingPreview80(rec.text)}`}
                         </Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        testID={`vsc-dismiss-removed-pending-${rec.id}`}
-                        style={styles.btn}
-                        onPress={() => handleDismissRemovedPending(rec)}
-                      >
-                        <Text style={styles.btnText}>关闭</Text>
-                      </Pressable>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          {isAutoAfterEdit && !isAutoRevealed ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel="展开原排队消息恢复选项"
+                              testID={`vsc-removed-pending-auto-reveal-${rec.id}`}
+                              style={{
+                                minHeight: MIN_TOUCH_TARGET,
+                                paddingHorizontal: 8,
+                                justifyContent: "center",
+                              }}
+                              onPress={() => {
+                                dismissFloatingOverlays();
+                                setRemovedAutoRevealedIds((prev) => ({
+                                  ...prev,
+                                  [rec.id]: true,
+                                }));
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: 12,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                更多…
+                              </Text>
+                            </Pressable>
+                          ) : (
+                            <Pressable
+                              accessibilityRole="button"
+                              testID={`vsc-restore-removed-pending-${rec.id}`}
+                              style={{
+                                minHeight: MIN_TOUCH_TARGET,
+                                paddingHorizontal: 10,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                                justifyContent: "center",
+                              }}
+                              onPress={() => handleRestoreRemovedPending(rec)}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: 12,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {isAutoAfterEdit ? "找回原排队消息" : "撤销 / 放回草稿"}
+                              </Text>
+                            </Pressable>
+                          )}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="关闭已移除消息提示"
+                            testID={`vsc-dismiss-removed-pending-${rec.id}`}
+                            style={{
+                              minWidth: MIN_TOUCH_TARGET,
+                              minHeight: MIN_TOUCH_TARGET,
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                            onPress={() => handleDismissRemovedPending(rec)}
+                          >
+                            <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+                          </Pressable>
+                        </View>
+                      </View>
+                      {isAutoAfterEdit && isAutoRevealed ? (
+                        <Text style={styles.metaText} numberOfLines={2}>
+                          {formatPendingPreview80(rec.text)}
+                        </Text>
+                      ) : null}
                     </View>
-                  </View>
-                ))}
+                  );
+                })}
                 {removedPendingRecords.length > 1 ? (
                   <Pressable
                     accessibilityRole="button"
                     testID="vsc-removed-pending-expand-toggle"
-                    style={styles.btn}
+                    style={{
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: 8,
+                      justifyContent: "center",
+                      alignSelf: "flex-start",
+                    }}
                     onPress={() => {
                       dismissFloatingOverlays();
                       setRemovedPendingExpanded((v) => !v);
                     }}
                   >
-                    <Text style={styles.btnText}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
                       {removedPendingExpanded
                         ? "收起更多已移除消息"
                         : `展开其余 ${removedPendingRecords.length - 1} 条已移除消息`}
@@ -10662,92 +11997,143 @@ export function ChatDetail({
               </View>
             ) : null}
             {preservedEdits.length > 0 && !activePreservedEditId ? (
-              <View style={styles.pendingBar} testID="vsc-preserved-edits-list">
-                <Text style={styles.metaText}>
-                  已保留的未发送排队编辑草稿（未自动发送，与原追问草稿独立保存）
-                </Text>
-                {preservedEdits.map((pe) => (
-                  <View key={pe.id} style={styles.pendingRow} testID={`vsc-preserved-edit-${pe.id}`}>
-                    <View style={styles.pendingTop}>
-                      <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
-                        恢复草稿 · {pe.kind === "steering" ? "原插队" : "原排队"}
-                      </Text>
-                      <View style={{ flexDirection: "row", gap: 8 }}>
-                        <Pressable
-                          accessibilityRole="button"
-                          testID={`vsc-load-preserved-${pe.id}`}
-                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
-                          onPress={() => {
-                            flushPendingChatDraft();
-                            userTouchedFollowUpRef.current = true;
-                            overlay.dismissAll();
-                            editingPendingRef.current = null;
-                            activePreservedEditIdRef.current = pe.id;
-                            followUpPromptRef.current = pe.text;
-                            setEditingPending(null);
-                            setActivePreservedEditId(pe.id);
-                            setFollowUpPrompt(pe.text);
-                            setFollowUpModel(pe.model ?? null);
-                            setFollowUpThinking(pe.thinking ?? null);
-                            setFollowUpResetRev((n) => n + 1);
-                            setComposerOpen(true);
-                            setSendError(null);
-                            setConvertedEditNotice({
-                              kind: latestPendingIdsRef.current.has(pe.id) ? "still_queued" : "consumed",
-                              pendingId: pe.id,
-                              pendingKind: pe.kind,
-                              message: pe.reason ?? "正在编辑已保留的追问草稿（未覆盖原追问草稿，未自动发送）。",
-                            });
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-                            加载编辑
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          accessibilityRole="button"
-                          testID={`vsc-copy-preserved-${pe.id}`}
-                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
-                          onPress={() => {
-                            dismissFloatingOverlays();
-                            void handleCopy(pe.text, "恢复草稿");
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                            复制
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          accessibilityRole="button"
-                          testID={`vsc-remove-preserved-${pe.id}`}
-                          style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
-                          onPress={() => {
-                            dismissFloatingOverlays();
-                            bumpChatPreservedEditEpoch(sessionUri, pe.id);
-                            const next = preservedEdits.filter((item) => item.id !== pe.id);
-                            setPreservedEdits(next);
-                            const latest = getMemoryChatDraft(sessionUri);
-                            const nextDraft = buildChatDraft({
-                              prompt: latest?.prompt ?? "",
-                              preservedEdits: next,
-                            });
-                            persistChatDraftNow(
-                              sessionUri,
-                              isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
-                            );
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
-                            丢弃
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                    <Text style={styles.alertText} numberOfLines={2}>
-                      {pe.text}
+              <View
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 6,
+                }}
+                testID="vsc-preserved-edits-list"
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <Text style={styles.metaText} numberOfLines={1}>
+                    已另存 {preservedEdits.length} 条未发送编辑草稿
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: preservedListExpanded }}
+                    testID="vsc-preserved-edits-list-toggle"
+                    style={{
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: 8,
+                      justifyContent: "center",
+                    }}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      setPreservedListExpanded((v) => !v);
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {preservedListExpanded ? "收起" : "查看"}
                     </Text>
-                  </View>
-                ))}
+                  </Pressable>
+                </View>
+                {preservedListExpanded
+                  ? preservedEdits.map((pe) => (
+                      <View key={pe.id} style={styles.pendingRow} testID={`vsc-preserved-edit-${pe.id}`}>
+                        <View style={styles.pendingTop}>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                            恢复草稿 · {pe.kind === "steering" ? "原插队" : "原排队"}
+                          </Text>
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <Pressable
+                              accessibilityRole="button"
+                              testID={`vsc-load-preserved-${pe.id}`}
+                              style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
+                              onPress={() => {
+                                flushPendingChatDraft();
+                                const peExplicit = isDraftThinkingExplicit(pe);
+                                userTouchedFollowUpRef.current = true;
+                                userTouchedThinkingRef.current = peExplicit;
+                                overlay.dismissAll();
+                                editingPendingRef.current = null;
+                                activePreservedEditIdRef.current = pe.id;
+                                followUpPromptRef.current = pe.text;
+                                setEditingPending(null);
+                                setActivePreservedEditId(pe.id);
+                                setPreservedBannerActionsOpen(false);
+                                setConfirmDiscardPreservedId(null);
+                                setFollowUpPrompt(pe.text);
+                                setFollowUpModel(pe.model ?? null);
+                                setFollowUpThinking(pe.thinking ?? null);
+                                setFollowUpThinkingExplicit(peExplicit);
+                                setFollowUpResetRev((n) => n + 1);
+                                setComposerOpen(true);
+                                setSendError(null);
+                                setConvertedEditNotice({
+                                  kind: latestPendingIdsRef.current.has(pe.id) ? "still_queued" : "consumed",
+                                  pendingId: pe.id,
+                                  pendingKind: pe.kind,
+                                  message: pe.reason ?? "正在编辑已保留的追问草稿（未覆盖原追问草稿，未自动发送）。",
+                                });
+                              }}
+                            >
+                              <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                                加载编辑
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              testID={`vsc-copy-preserved-${pe.id}`}
+                              style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
+                              onPress={() => {
+                                dismissFloatingOverlays();
+                                void handleCopy(pe.text, "恢复草稿");
+                              }}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                                复制
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              testID={`vsc-remove-preserved-${pe.id}`}
+                              style={{ minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 10, justifyContent: "center" }}
+                              onPress={() => {
+                                dismissFloatingOverlays();
+                                bumpChatPreservedEditEpoch(sessionUri, pe.id);
+                                const next = preservedEdits.filter((item) => item.id !== pe.id);
+                                setPreservedEdits(next);
+                                const latest = getMemoryChatDraft(sessionUri);
+                                const nextDraft = buildChatDraft({
+                                  prompt: latest?.prompt ?? "",
+                                  preservedEdits: next,
+                                });
+                                persistChatDraftNow(
+                                  sessionUri,
+                                  isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+                                );
+                              }}
+                            >
+                              <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
+                                丢弃
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                        <Text style={styles.alertText} numberOfLines={2}>
+                          {pe.text}
+                        </Text>
+                      </View>
+                    ))
+                  : null}
               </View>
             ) : null}
             {conflictSnapshots.length > 0 ? (
@@ -10805,13 +12191,10 @@ export function ChatDetail({
                 </>
               );
             })()}
-          </Pressable>
+          </View>
 
         {detail ? (
-          <Pressable
-            accessible={false}
-            disabled={!hasActiveTransientOverlay}
-            onPress={dismissFloatingOverlays}
+          <View
             style={styles.footerBar}
             testID="vsc-followup-bar"
           >
@@ -11082,7 +12465,14 @@ export function ChatDetail({
                       ? " · Host 未暴露可调思考档位（按模型默认）"
                       : followUpThinking && selectedModelObj?.thinkingLevels.includes(followUpThinking)
                         ? ` · thinking: ${followUpThinking}`
-                        : " · 模型默认档位"}
+                        : selectedModelObj?.defaultThinking
+                          ? ` · 模型默认档位 (${selectedModelObj.defaultThinking})`
+                          : " · 模型默认档位"}
+                  </Text>
+                ) : null}
+                {followUpModelStatusNote ? (
+                  <Text style={styles.metaText} testID="vsc-followup-confirm-model-note">
+                    {followUpModelStatusNote}
                   </Text>
                 ) : null}
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
@@ -11335,15 +12725,17 @@ export function ChatDetail({
                           已恢复草稿
                         </Text>
                       ) : null}
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="收起键盘"
-                        testID="vsc-followup-dismiss-keyboard"
-                        style={styles.dismissKbBtn}
-                        onPress={handleDismissKeyboard}
-                      >
-                        <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
-                      </Pressable>
+                      {Platform.OS !== "web" ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="收起键盘"
+                          testID="vsc-followup-dismiss-keyboard"
+                          style={styles.dismissKbBtn}
+                          onPress={handleDismissKeyboard}
+                        >
+                          <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+                      ) : null}
                     </View>
                   )}
                 </View>
@@ -11493,7 +12885,13 @@ export function ChatDetail({
                           selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
                             ? followUpThinking
                             : null;
-                        schedulePendingEditAutoSave(editingPending, text, followUpModel, validThink);
+                        schedulePendingEditAutoSave(
+                          editingPending,
+                          text,
+                          followUpModel,
+                          validThink,
+                          followUpThinkingExplicit,
+                        );
                         return;
                       }
                       if (activePreservedEditId) {
@@ -11538,91 +12936,199 @@ export function ChatDetail({
                 ) : null}
 
                 {activePreservedEditId && !editingPending && !isKeyboardActive ? (
-                  <View style={styles.alertInfoCard} testID="vsc-preserved-edits-banner">
-                    <Text style={styles.alertTitle}>正在编辑已保留的追问草稿（未覆盖原追问草稿）</Text>
-                    {convertedEditNotice ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      gap: 4,
+                    }}
+                    testID="vsc-preserved-edits-banner"
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
                       <Text
-                        style={styles.alertText}
+                        style={{
+                          flex: 1,
+                          color: theme.colors.foregroundMuted,
+                          fontSize: 12,
+                        }}
+                        numberOfLines={preservedBannerActionsOpen ? 3 : 1}
                         testID={
-                          convertedEditNotice.kind === "still_queued"
-                            ? "vsc-pending-still-queued-notice"
-                            : "vsc-pending-consumed-notice"
+                          convertedEditNotice
+                            ? convertedEditNotice.kind === "still_queued"
+                              ? "vsc-pending-still-queued-notice"
+                              : "vsc-pending-consumed-notice"
+                            : undefined
                         }
                       >
-                        {convertedEditNotice.message}
+                        {convertedEditNotice
+                          ? convertedEditNotice.message
+                          : "正在编辑独立保存的追问草稿（原追问草稿未覆盖）"}
                       </Text>
-                    ) : null}
-                    <View style={styles.confirmRow}>
                       <Pressable
                         accessibilityRole="button"
-                        testID="vsc-switch-normal-draft"
-                        style={styles.btn}
+                        accessibilityLabel="展开或收起恢复草稿切换选项"
+                        accessibilityState={{ expanded: preservedBannerActionsOpen }}
+                        testID="vsc-preserved-edits-overflow-toggle"
+                        style={{
+                          minHeight: MIN_TOUCH_TARGET,
+                          paddingHorizontal: 8,
+                          justifyContent: "center",
+                        }}
                         onPress={() => {
                           dismissFloatingOverlays();
-                          const latest = getMemoryChatDraft(sessionUri);
-                          const normalPrompt = latest?.prompt ?? "";
-                          activePreservedEditIdRef.current = null;
-                          followUpPromptRef.current = normalPrompt;
-                          setActivePreservedEditId(null);
-                          setSourcePending(latest?.sourcePending ?? null);
-                          setConvertedEditNotice(null);
-                          setFollowUpPrompt(normalPrompt);
-                          setFollowUpModel(latest?.model ?? null);
-                          setFollowUpThinking(latest?.thinking ?? null);
-                          setFollowUpResetRev((n) => n + 1);
-                          persistChatDraftNow(sessionUri, buildChatDraft({ activePreservedEditId: null }));
+                          setConfirmDiscardPreservedId(null);
+                          setPreservedBannerActionsOpen((v) => !v);
                         }}
                       >
-                        <Text style={styles.btnText}>切回原追问草稿</Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        testID="vsc-discard-active-preserved"
-                        style={[styles.btn, styles.btnDanger]}
-                        onPress={() => {
-                          dismissFloatingOverlays();
-                          const removedId = activePreservedEditId;
-                          if (removedId) {
-                            bumpChatPreservedEditEpoch(sessionUri, removedId);
-                          }
-                          const next = preservedEdits.filter((item) => item.id !== removedId);
-                          const latest = getMemoryChatDraft(sessionUri);
-                          const nextNormalPrompt = latest?.prompt ?? "";
-                          activePreservedEditIdRef.current = null;
-                          followUpPromptRef.current = nextNormalPrompt;
-                          setPreservedEdits(next);
-                          setActivePreservedEditId(null);
-                          setSourcePending(latest?.sourcePending ?? null);
-                          setConvertedEditNotice(null);
-                          setFollowUpPrompt(nextNormalPrompt);
-                          setFollowUpModel(latest?.model ?? null);
-                          setFollowUpThinking(latest?.thinking ?? null);
-                          setFollowUpResetRev((n) => n + 1);
-                          const nextDraft = buildChatDraft({
-                            prompt: nextNormalPrompt,
-                            preservedEdits: next,
-                            activePreservedEditId: null,
-                          });
-                          persistChatDraftNow(
-                            sessionUri,
-                            isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
-                          );
-                        }}
-                      >
-                        <Text style={styles.btnDangerText}>丢弃此恢复草稿</Text>
+                        <Text
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: 12,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {preservedBannerActionsOpen ? "收起" : "草稿选项 ⋯"}
+                        </Text>
                       </Pressable>
                     </View>
+                    {preservedBannerActionsOpen ? (
+                      <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", paddingBottom: 4 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          testID="vsc-switch-normal-draft"
+                          style={styles.btn}
+                          onPress={() => {
+                            dismissFloatingOverlays();
+                            setPreservedBannerActionsOpen(false);
+                            setConfirmDiscardPreservedId(null);
+                            const latest = getMemoryChatDraft(sessionUri);
+                            const normalPrompt = latest?.prompt ?? "";
+                            const latestExplicit = isDraftThinkingExplicit(latest);
+                            activePreservedEditIdRef.current = null;
+                            followUpPromptRef.current = normalPrompt;
+                            userTouchedThinkingRef.current = latestExplicit;
+                            setActivePreservedEditId(null);
+                            setSourcePending(latest?.sourcePending ?? null);
+                            setConvertedEditNotice(null);
+                            setFollowUpPrompt(normalPrompt);
+                            setFollowUpModel(latest?.model ?? null);
+                            setFollowUpThinking(latest?.thinking ?? null);
+                            setFollowUpThinkingExplicit(latestExplicit);
+                            setFollowUpResetRev((n) => n + 1);
+                            persistChatDraftNow(sessionUri, buildChatDraft({ activePreservedEditId: null }));
+                          }}
+                        >
+                          <Text style={styles.btnText}>切回原追问草稿</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          testID="vsc-discard-active-preserved"
+                          style={[styles.btn, confirmDiscardPreservedId === activePreservedEditId ? styles.btnDanger : null]}
+                          onPress={() => {
+                            dismissFloatingOverlays();
+                            if (confirmDiscardPreservedId !== activePreservedEditId) {
+                              setConfirmDiscardPreservedId(activePreservedEditId);
+                              return;
+                            }
+                            setConfirmDiscardPreservedId(null);
+                            setPreservedBannerActionsOpen(false);
+                            const removedId = activePreservedEditId;
+                            if (removedId) {
+                              bumpChatPreservedEditEpoch(sessionUri, removedId);
+                            }
+                            const next = preservedEdits.filter((item) => item.id !== removedId);
+                            const latest = getMemoryChatDraft(sessionUri);
+                            const nextNormalPrompt = latest?.prompt ?? "";
+                            const latestExplicit = isDraftThinkingExplicit(latest);
+                            activePreservedEditIdRef.current = null;
+                            followUpPromptRef.current = nextNormalPrompt;
+                            userTouchedThinkingRef.current = latestExplicit;
+                            setPreservedEdits(next);
+                            setActivePreservedEditId(null);
+                            setSourcePending(latest?.sourcePending ?? null);
+                            setConvertedEditNotice(null);
+                            setFollowUpPrompt(nextNormalPrompt);
+                            setFollowUpModel(latest?.model ?? null);
+                            setFollowUpThinking(latest?.thinking ?? null);
+                            setFollowUpThinkingExplicit(latestExplicit);
+                            setFollowUpResetRev((n) => n + 1);
+                            const nextDraft = buildChatDraft({
+                              prompt: nextNormalPrompt,
+                              preservedEdits: next,
+                              activePreservedEditId: null,
+                            });
+                            persistChatDraftNow(
+                              sessionUri,
+                              isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+                            );
+                          }}
+                        >
+                          <Text
+                            style={
+                              confirmDiscardPreservedId === activePreservedEditId
+                                ? styles.btnDangerText
+                                : styles.btnText
+                            }
+                          >
+                            {confirmDiscardPreservedId === activePreservedEditId
+                              ? "再次点击确认丢弃"
+                              : "丢弃此恢复草稿"}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
                   </View>
                 ) : convertedEditNotice && !editingPending && !isKeyboardActive ? (
                   <View
-                    style={styles.alertInfoCard}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 2,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    }}
                     testID={
                       convertedEditNotice.kind === "still_queued"
                         ? "vsc-pending-still-queued-notice"
                         : "vsc-pending-consumed-notice"
                     }
                   >
-                    <Text style={styles.alertText}>{convertedEditNotice.message}</Text>
+                    <Text
+                      style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }}
+                      numberOfLines={2}
+                    >
+                      {convertedEditNotice.message}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="关闭转换草稿提示"
+                      testID="vsc-converted-notice-dismiss"
+                      style={{
+                        minWidth: MIN_TOUCH_TARGET,
+                        minHeight: MIN_TOUCH_TARGET,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      onPress={() => setConvertedEditNotice(null)}
+                    >
+                      <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+                    </Pressable>
                   </View>
                 ) : null}
 
@@ -11768,7 +13274,7 @@ export function ChatDetail({
                 ) : null}
               </View>
             )}
-          </Pressable>
+          </View>
         ) : null}
           </>
         )}
@@ -11876,30 +13382,28 @@ export function ChatDetail({
                         onPress={() => {
                           userTouchedFollowUpRef.current = true;
                           userTouchedThinkingRef.current = true;
-                          if (selectedModelObj?.id) {
-                            const thinkPref = recordExplicitThinkingSelection(selectedModelObj.id, null);
-                            setComposerPrefRevision((n) => n + 1);
-                            if (thinkPref) {
-                              void Promise.resolve(
-                                saveUiState({
-                                  thinkingForModel: thinkPref.thinkingForModel,
-                                  ...(thinkPref.updatedLastSelection
-                                    ? { lastComposerSelection: thinkPref.updatedLastSelection }
-                                    : {}),
-                                }),
-                              ).catch(() => {});
-                            }
-                          }
+                          setFollowUpThinkingExplicit(true);
                           setFollowUpThinking(null);
                           rotateSendRequestIdForTarget(sendTargetKey);
                           if (editingPending) {
-                            schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, null);
+                            schedulePendingEditAutoSave(
+                              editingPending,
+                              followUpPrompt,
+                              followUpModel,
+                              null,
+                              true,
+                            );
                           } else if (activePreservedEditId) {
                             bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
                             const latest = getMemoryChatDraft(sessionUri);
                             const nextPreserved = preservedEdits.map((pe) =>
                               pe.id === activePreservedEditId
-                                ? { ...pe, thinking: null, savedAt: new Date().toISOString() }
+                                ? {
+                                    ...pe,
+                                    thinking: null,
+                                    thinkingExplicit: true,
+                                    savedAt: new Date().toISOString(),
+                                  }
                                 : pe,
                             );
                             setPreservedEdits(nextPreserved);
@@ -11909,7 +13413,10 @@ export function ChatDetail({
                             );
                           } else {
                             bumpChatPromptDraftEpoch(sessionUri);
-                            scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: null }));
+                            scheduleChatDraftSave(
+                              sessionUri,
+                              buildChatDraft({ thinking: null, thinkingExplicit: true }),
+                            );
                           }
                         }}
                       >
@@ -11922,7 +13429,9 @@ export function ChatDetail({
                               : theme.colors.foreground,
                           }}
                         >
-                          默认档
+                          {selectedModelObj.defaultThinking
+                            ? `默认档 (${selectedModelObj.defaultThinking})`
+                            : "默认档"}
                         </Text>
                       </Pressable>
                       {selectedModelObj.thinkingLevels.map((lvl) => {
@@ -11936,30 +13445,28 @@ export function ChatDetail({
                             onPress={() => {
                               userTouchedFollowUpRef.current = true;
                               userTouchedThinkingRef.current = true;
-                              if (selectedModelObj?.id) {
-                                const thinkPref = recordExplicitThinkingSelection(selectedModelObj.id, lvl);
-                                setComposerPrefRevision((n) => n + 1);
-                                if (thinkPref) {
-                                  void Promise.resolve(
-                                    saveUiState({
-                                      thinkingForModel: thinkPref.thinkingForModel,
-                                      ...(thinkPref.updatedLastSelection
-                                        ? { lastComposerSelection: thinkPref.updatedLastSelection }
-                                        : {}),
-                                    }),
-                                  ).catch(() => {});
-                                }
-                              }
+                              setFollowUpThinkingExplicit(true);
                               setFollowUpThinking(lvl);
                               rotateSendRequestIdForTarget(sendTargetKey);
                               if (editingPending) {
-                                schedulePendingEditAutoSave(editingPending, followUpPrompt, followUpModel, lvl);
+                                schedulePendingEditAutoSave(
+                                  editingPending,
+                                  followUpPrompt,
+                                  followUpModel,
+                                  lvl,
+                                  true,
+                                );
                               } else if (activePreservedEditId) {
                                 bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
                                 const latest = getMemoryChatDraft(sessionUri);
                                 const nextPreserved = preservedEdits.map((pe) =>
                                   pe.id === activePreservedEditId
-                                    ? { ...pe, thinking: lvl, savedAt: new Date().toISOString() }
+                                    ? {
+                                        ...pe,
+                                        thinking: lvl,
+                                        thinkingExplicit: true,
+                                        savedAt: new Date().toISOString(),
+                                      }
                                     : pe,
                                 );
                                 setPreservedEdits(nextPreserved);
@@ -11972,7 +13479,10 @@ export function ChatDetail({
                                 );
                               } else {
                                 bumpChatPromptDraftEpoch(sessionUri);
-                                scheduleChatDraftSave(sessionUri, buildChatDraft({ thinking: lvl }));
+                                scheduleChatDraftSave(
+                                  sessionUri,
+                                  buildChatDraft({ thinking: lvl, thinkingExplicit: true }),
+                                );
                               }
                             }}
                           >
@@ -12015,6 +13525,11 @@ export function ChatDetail({
               ) : showFollowUpThinkingUnavailableNote ? (
                 <Text style={[styles.metaText, { flexShrink: 0 }]} testID="vsc-followup-thinking-unavailable">
                   当前模型未通过 VS Code Host 暴露可调思考档位（按模型默认执行）。
+                </Text>
+              ) : null}
+              {followUpModelStatusNote && !followUpCompactChrome ? (
+                <Text style={[styles.metaText, { flexShrink: 0 }]} testID="vsc-followup-model-status-note">
+                  {followUpModelStatusNote}
                 </Text>
               ) : null}
               <ScrollView
@@ -12061,50 +13576,61 @@ export function ChatDetail({
                         ]}
                         onPress={() => {
                           userTouchedFollowUpRef.current = true;
-                          const pref = peekMemoryComposerPreference();
                           let nextThink: string | null = null;
+                          let nextThinkingExplicit = false;
                           if (m.thinkingLevels.length > 0) {
-                            const rememberedKey = Object.keys(pref.thinkingByModel).find(
-                              (k) => k.toLowerCase() === m.id.toLowerCase(),
-                            );
-                            if (userTouchedThinkingRef.current && followUpThinking && m.thinkingLevels.includes(followUpThinking)) {
-                              nextThink = followUpThinking;
-                            } else if (rememberedKey !== undefined) {
-                              const rem = pref.thinkingByModel[rememberedKey];
-                              nextThink = rem && m.thinkingLevels.includes(rem) ? rem : null;
-                            } else if (followUpThinking && m.thinkingLevels.includes(followUpThinking)) {
-                              nextThink = followUpThinking;
-                            } else if (!userTouchedThinkingRef.current) {
-                              const defThink = composeOptionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
-                              if (m.isDefault && defThink && m.thinkingLevels.includes(defThink)) {
-                                nextThink = defThink;
+                            if (followUpThinkingExplicit) {
+                              if (followUpThinking === null) {
+                                nextThink = null;
+                                nextThinkingExplicit = true;
+                              } else if (m.thinkingLevels.includes(followUpThinking)) {
+                                nextThink = followUpThinking;
+                                nextThinkingExplicit = true;
                               }
+                            } else if (
+                              detail?.model &&
+                              m.id.toLowerCase() === detail.model.toLowerCase() &&
+                              detail.thinking &&
+                              detail.thinkingSource !== "host_unexposed" &&
+                              m.thinkingLevels.includes(detail.thinking)
+                            ) {
+                              nextThink = detail.thinking;
+                              nextThinkingExplicit = false;
                             }
                           }
-                          const savedPref = recordExplicitComposerModelSelection(m.id, nextThink);
-                          setComposerPrefRevision((n) => n + 1);
-                          if (savedPref) {
-                            void Promise.resolve(
-                              saveUiState({
-                                lastComposerSelection: savedPref,
-                                thinkingForModel: { model: m.id, thinking: nextThink },
-                              }),
-                            ).catch(() => {});
-                          }
+                          const draftThinking = nextThinkingExplicit ? nextThink : null;
+                          userTouchedThinkingRef.current = nextThinkingExplicit;
                           setFollowUpModel(m.id);
                           setFollowUpThinking(nextThink);
+                          setFollowUpThinkingExplicit(nextThinkingExplicit);
                           rotateSendRequestIdForTarget(sendTargetKey);
                           closeModelPicker();
                           if (editingPending) {
-                            schedulePendingEditAutoSave(editingPending, followUpPrompt, m.id, nextThink);
+                            schedulePendingEditAutoSave(
+                              editingPending,
+                              followUpPrompt,
+                              m.id,
+                              draftThinking,
+                              nextThinkingExplicit,
+                            );
                           } else if (activePreservedEditId) {
                             bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
                             const latest = getMemoryChatDraft(sessionUri);
-                            const nextPreserved = preservedEdits.map((pe) =>
-                              pe.id === activePreservedEditId
-                                ? { ...pe, model: m.id, thinking: nextThink, savedAt: new Date().toISOString() }
-                                : pe,
-                            );
+                            const nextPreserved = preservedEdits.map((pe) => {
+                              if (pe.id !== activePreservedEditId) return pe;
+                              const updated: PreservedQueueEdit = {
+                                ...pe,
+                                model: m.id,
+                                thinking: draftThinking,
+                                savedAt: new Date().toISOString(),
+                              };
+                              if (nextThinkingExplicit) {
+                                updated.thinkingExplicit = true;
+                              } else {
+                                delete updated.thinkingExplicit;
+                              }
+                              return updated;
+                            });
                             setPreservedEdits(nextPreserved);
                             scheduleChatDraftSave(
                               sessionUri,
@@ -12114,7 +13640,11 @@ export function ChatDetail({
                             bumpChatPromptDraftEpoch(sessionUri);
                             scheduleChatDraftSave(
                               sessionUri,
-                              buildChatDraft({ model: m.id, thinking: nextThink }),
+                              buildChatDraft({
+                                model: m.id,
+                                thinking: draftThinking,
+                                thinkingExplicit: nextThinkingExplicit,
+                              }),
                             );
                           }
                         }}
@@ -12139,6 +13669,19 @@ export function ChatDetail({
         </View>
         </View>
         </KeyboardAvoidingView>
+        <FilePreviewModal
+          open={filePreviewTarget !== null}
+          onClose={handleCloseFilePreview}
+          target={filePreviewTarget}
+          sessionUri={sessionUri}
+          chatUri={detail?.chatUri ?? selectedChatUri}
+          workspaceFolder={detail?.folder ?? null}
+          host={host ?? null}
+          navigation={navigation}
+          theme={theme}
+          compact={compact}
+          onInsertToComposer={!isViewingStageChat && !streamState.fallback ? handleInsertToComposer : undefined}
+        />
     </View>
   );
 }

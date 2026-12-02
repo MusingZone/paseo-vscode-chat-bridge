@@ -279,9 +279,12 @@ test('classifyStatus handles Idle, InProgress, InputNeeded, Error, IsRead, IsArc
   assert.equal(classifyStatus(56).word, 'needs input');
 
   assert.equal(classifyStatus(2).key, 'error');
-  assert.equal(classifyStatus(2).isActive, true);
+  assert.equal(classifyStatus(2).isActive, false);
+  assert.equal(classifyStatus(2 | SessionStatus.IsRead).isActive, false);
+  assert.equal(classifyStatus(SessionStatus.InProgress | SessionStatus.Error).isActive, true);
 
   assert.equal(isStatusActive(SessionStatus.Idle | SessionStatus.IsArchived), false);
+  assert.equal(isStatusActive(SessionStatus.Error | SessionStatus.IsRead), false);
 });
 
 // ─── 3. URI conversion with spaces & Chinese characters ─────────────────────
@@ -3196,5 +3199,595 @@ test('cross-platform folder labels, normalizeDirKey, and platform push-helper di
     if (prevPush === undefined) delete process.env.VSC_PUSH_SCRIPT;
     else process.env.VSC_PUSH_SCRIPT = prevPush;
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test('findHostDefaultEligibleModel and extractTurnThinkingInfo pick eligible host default without guessing and report tier truthfully', async () => {
+  const { extractModelDefaultThinking, findHostDefaultEligibleModel } = await import('../../server/lib/protocol.mjs');
+  const { extractTurnThinkingInfo } = await import('../../server/lib/format.mjs');
+
+  const list = [
+    { id: 'blocked-model-x', name: 'Blocked Model X', policyState: 'enabled', isDefault: true },
+    { id: 'gpt-4.1', name: 'GPT-4.1', policyState: 'enabled', isDefault: false },
+    { id: 'gpt-5.1', name: 'GPT-5.1', policyState: 'enabled', isDefault: true, configSchema: { properties: { thinkingLevel: { enum: ['low', 'medium', 'high'], default: 'medium' } } } },
+  ];
+  assert.equal(findHostDefaultEligibleModel(list, ['blocked-model-x', '^auto'])?.id, 'gpt-5.1');
+  assert.equal(extractModelDefaultThinking(list[2]), 'medium');
+  assert.equal(findHostDefaultEligibleModel([], []), null);
+
+  assert.deepEqual(
+    extractTurnThinkingInfo({ message: { model: { id: 'gpt-5.1', config: { thinkingLevel: 'high' } } } }),
+    { thinking: 'high', thinkingSource: 'explicit' },
+  );
+  assert.deepEqual(
+    extractTurnThinkingInfo({ message: { model: { id: 'gpt-5.1' } } }),
+    { thinking: null, thinkingSource: 'host_unexposed' },
+  );
+});
+
+test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/isReadChanged dispatch, privacy-safe push labels, and intermediate backgroundWork wait suppression', async () => {
+  const { setBridgeSessionRead, fetchBridgeSessions, waitForTurnOnClient } = await import('../../server/lib/commands.mjs');
+  const { resolveSafePushSessionLabel, updateUiState, setPhonePushTransport, writeConfig } = await import('../../server/lib/runtime.mjs');
+  const { ActionType, AhpClient, SessionStatus } = await import('../../server/lib/protocol.mjs');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-cli-unread-'));
+  const entriesDir = path.join(tmp, 'entries');
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const pipePath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\vsc-cli-unread-${process.pid}-${Date.now()}`
+      : path.join(tmp, 'ahp.sock');
+  const token = 'unread-test-token';
+  fs.writeFileSync(
+    path.join(entriesDir, 'ep.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: 'editor',
+      pid: process.pid,
+      instanceId: 'unread-inst',
+      protocolVersion: '1.2.0',
+      connectionToken: token,
+      endpoint: { type: 'socket', path: pipePath },
+    }),
+    'utf8',
+  );
+
+  const sessA = 'ahp-session:/aaaa1111-0000-0000-0000-000000000001';
+  const chatA1 = 'ahp-chat:/ca111111-0000-0000-0000-000000000001';
+  const chatA2 = 'ahp-chat:/ca222222-0000-0000-0000-000000000002';
+  const sessErr = 'ahp-session:/eeee2222-0000-0000-0000-000000000002';
+  const chatErr = 'ahp-chat:/ce222222-0000-0000-0000-000000000002';
+
+  let sessAStatus = SessionStatus.Idle | SessionStatus.IsRead;
+  let chatA1Status = SessionStatus.Idle | SessionStatus.IsRead;
+  let chatA2Status = SessionStatus.Idle; // unread interactive subchat!
+  const dispatchedActions = [];
+  let waitChatBgWork = [{ id: 'bg-1', command: 'npm test', status: 'running' }];
+  let waitTurnState = 'running';
+  let serverApi = null;
+
+  const srv = createMockWsServer({
+    expectedToken: token,
+    onClient: (api) => {
+    serverApi = api;
+    let clientId = '';
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        clientId = String(msg.params?.clientId || '');
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '1.2.0', serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === 'listSessions') {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessA,
+                  defaultChat: chatA1,
+                  provider: 'copilotcli',
+                  title: 'Sensitive Secret Project Alpha',
+                  status: sessAStatus,
+                  modifiedAt: '2026-12-01T10:00:00Z',
+                  workingDirectories: ['file:///workspace/secret-alpha'],
+                  chats: [
+                    { resource: chatA1, title: 'Main', status: chatA1Status, interactivity: 'interactive' },
+                    { resource: chatA2, title: 'Followup', status: chatA2Status, interactivity: 'interactive' },
+                  ],
+                },
+                {
+                  resource: sessErr,
+                  defaultChat: chatErr,
+                  provider: 'copilotcli',
+                  title: 'Ended Error Session',
+                  status: SessionStatus.Error | SessionStatus.IsRead,
+                  modifiedAt: '2026-12-01T09:00:00Z',
+                  workingDirectories: [],
+                  chats: [{ resource: chatErr, title: 'Main', status: SessionStatus.Error | SessionStatus.IsRead }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === 'subscribe') {
+        const ch = String(msg.params?.channel || '');
+        if (ch === sessA) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: sessA,
+                  fromSeq: 1,
+                  state: {
+                    title: 'Sensitive Secret Project Alpha',
+                    status: sessAStatus,
+                    defaultChat: chatA1,
+                    chats: [
+                      { resource: chatA1, title: 'Main', status: chatA1Status, interactivity: 'interactive' },
+                      { resource: chatA2, title: 'Followup', status: chatA2Status, interactivity: 'interactive' },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InProgress,
+                    backgroundWork: waitChatBgWork,
+                    ...(waitTurnState === 'running'
+                      ? {
+                          activeTurn: {
+                            id: 'turn-wait-1',
+                            userMessage: { text: 'run suite' },
+                            responseParts: [{ kind: 'markdown', content: 'working' }],
+                          },
+                          turns: [],
+                        }
+                      : {
+                          turns: [
+                            {
+                              id: 'turn-wait-1',
+                              state: 'complete',
+                              userMessage: { text: 'run suite' },
+                              responseParts: [{ kind: 'markdown', content: 'done' }],
+                            },
+                          ],
+                        }),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === 'dispatchAction') {
+        const channel = String(msg.params?.channel || '');
+        const action = msg.params?.action || {};
+        dispatchedActions.push({ channel, action });
+        if (action.type === ActionType.SessionIsReadChanged) {
+          sessAStatus = action.isRead ? (SessionStatus.Idle | SessionStatus.IsRead) : SessionStatus.Idle;
+        } else if (action.type === ActionType.ChatIsReadChanged) {
+          if (channel === chatA1) {
+            chatA1Status = action.isRead ? (SessionStatus.Idle | SessionStatus.IsRead) : SessionStatus.Idle;
+          } else if (channel === chatA2) {
+            chatA2Status = action.isRead ? (SessionStatus.Idle | SessionStatus.IsRead) : SessionStatus.Idle;
+          }
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'action',
+            params: {
+              channel,
+              seq: dispatchedActions.length + 1,
+              origin: { clientId, clientSeq: msg.params?.clientSeq },
+              action,
+            },
+          }),
+        );
+      }
+    };
+  },
+  });
+
+  await new Promise((resolve) => srv.listen(pipePath, resolve));
+  const pushes = [];
+  const restorePush = setPhonePushTransport((req) => {
+    pushes.push(req);
+    return { ok: true, status: 'pushed', message: req.message };
+  });
+
+  try {
+    // 1. Terminal Error session is NOT included in `active: true`
+    const activeLs = await fetchBridgeSessions({ active: true, endpointOptions: { entriesDir } });
+    assert.equal(activeLs.sessions.some((s) => s.resource === sessErr), false, 'terminal Error session must never appear in active list');
+
+    // 2. Mark session unread -> dispatches session/isReadChanged + chat/isReadChanged and appears in `unread: true`
+    const markUnreadRes = await setBridgeSessionRead(sessA, false, { endpointOptions: { entriesDir } });
+    assert.equal(markUnreadRes.ok, true);
+    assert.equal(markUnreadRes.isRead, false);
+    assert.equal(markUnreadRes.hostSynced, true);
+
+    const unreadLs = await fetchBridgeSessions({ unread: true, endpointOptions: { entriesDir } });
+    assert.equal(unreadLs.sessions.length, 1);
+    assert.equal(unreadLs.sessions[0].resource, sessA);
+    assert.equal(unreadLs.sessions[0].isRead, false);
+
+    // 3. Mark multi-chat session read -> dispatches chat/isReadChanged on unread interactive subchat chatA2 so host does not clamp back to unread
+    dispatchedActions.length = 0;
+    const markReadRes = await setBridgeSessionRead(sessA, true, { endpointOptions: { entriesDir } });
+    assert.equal(markReadRes.ok, true);
+    assert.equal(markReadRes.isRead, true);
+    assert.ok(
+      dispatchedActions.some((d) => d.channel === chatA2 && d.action.type === ActionType.ChatIsReadChanged && d.action.isRead === true),
+      'marking multi-chat session read must also mark unread interactive subchat read',
+    );
+    assert.ok(
+      dispatchedActions.some((d) => d.channel === sessA && d.action.type === ActionType.SessionIsReadChanged && d.action.isRead === true),
+    );
+
+    const unreadAfterRead = await fetchBridgeSessions({ unread: true, endpointOptions: { entriesDir } });
+    assert.equal(unreadAfterRead.sessions.length, 0);
+
+    // 4. Privacy-safe push labels: default #shortId vs user-approved alias (never raw title)
+    writeConfig({});
+    assert.equal(resolveSafePushSessionLabel(sessA), '对话 #aaaa1111');
+    updateUiState({
+      sessionAlias: { sessionUri: sessA, alias: '模块A验收' },
+    });
+    assert.equal(resolveSafePushSessionLabel(sessA), '模块A验收 (#aaaa1111)');
+
+    // 5. waitForTurnOnClient does NOT exit or push prematurely on intermediate ChatTurnComplete while backgroundWork is still attached
+    const client = await AhpClient.connect({
+      schemaVersion: 2,
+      type: 'editor',
+      pid: process.pid,
+      instanceId: 'unread-inst',
+      protocolVersion: '1.2.0',
+      connectionToken: token,
+      endpoint: { type: 'socket', path: pipePath },
+    });
+    try {
+      const nullIo = { stdout: { write() {} }, stderr: { write() {} } };
+      const waitPromise = waitForTurnOnClient(
+        client,
+        {
+          sessionUri: sessA,
+          chatUri: chatA1,
+          title: 'Sensitive Secret Project Alpha',
+          timeoutSec: 5,
+          push: true,
+        },
+        nullIo,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      // Emit intermediate ChatTurnComplete while waitChatBgWork still has running background task
+      waitTurnState = 'complete';
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: chatA1,
+            seq: 50,
+            action: { type: ActionType.ChatTurnComplete, turnId: 'turn-wait-1' },
+          },
+        }),
+      );
+      let settledEarly = false;
+      void waitPromise.then(() => {
+        settledEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(settledEarly, false, 'waitForTurnOnClient must not finish while backgroundWork is still attached');
+      assert.equal(pushes.length, 0, 'intermediate completion must not send phone push');
+
+      // Clear backgroundWork and emit final turn complete -> now wait settles and sends ONE privacy-safe push!
+      waitChatBgWork = [];
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: chatA1,
+            seq: 51,
+            action: { type: ActionType.ChatTurnComplete, turnId: 'turn-wait-2' },
+          },
+        }),
+      );
+      const waitOutcome = await waitPromise;
+      assert.equal(waitOutcome.state, 'done');
+      assert.equal(pushes.length, 1);
+      assert.ok(pushes[0].message.includes('模块A验收 (#aaaa1111)'));
+      assert.ok(!pushes[0].message.includes('Sensitive Secret Project Alpha'));
+      assert.equal(pushes[0].cwd, null);
+
+      // 6. waitForTurnOnClient WITH explicit `turnId` (as passed by `vsc send --wait --push` & `vsc approve --wait --push`)
+      //    ALSO suppresses intermediate completion while backgroundWork is running, then settles on the final wakeup turn!
+      pushes.length = 0;
+      waitTurnState = 'running';
+      waitChatBgWork = [{ id: 'bw-2', kind: 'shell', label: 'bg-task', command: 'node worker.mjs' }];
+      const waitWithTurnIdPromise = waitForTurnOnClient(
+        client,
+        {
+          sessionUri: sessA,
+          chatUri: chatA1,
+          title: 'Sensitive Secret Project Alpha',
+          timeoutSec: 5,
+          push: true,
+          expectTurnStart: true,
+          turnId: 'turn-send-1',
+        },
+        nullIo,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      waitTurnState = 'complete';
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: chatA1,
+            seq: 60,
+            action: { type: ActionType.ChatTurnComplete, turnId: 'turn-send-1' },
+          },
+        }),
+      );
+      let settledTurnIdEarly = false;
+      void waitWithTurnIdPromise.then(() => {
+        settledTurnIdEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(
+        settledTurnIdEarly,
+        false,
+        'waitForTurnOnClient with turnId must not exit while backgroundWork is still running',
+      );
+      assert.equal(
+        pushes.length,
+        0,
+        'waitForTurnOnClient with turnId must not send intermediate completion push',
+      );
+
+      // Wakeup turn-send-2 finishes after backgroundWork clears -> settles and sends 1 push!
+      waitChatBgWork = [];
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: chatA1,
+            seq: 61,
+            action: { type: ActionType.ChatTurnComplete, turnId: 'turn-send-2' },
+          },
+        }),
+      );
+      const waitTurnIdOutcome = await waitWithTurnIdPromise;
+      assert.equal(waitTurnIdOutcome.state, 'done');
+      assert.equal(pushes.length, 1);
+    } finally {
+      client.close();
+    }
+  } finally {
+    restorePush();
+    await new Promise((resolve) => srv.close(resolve));
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('waitForTurnOnClient waits for live non-archived subchats before final push while ignoring archived subchats', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-wait-subchats-'));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+
+  const pipePath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\vsc-wait-sub-${crypto.randomUUID()}`
+      : path.join(tmp, 'wait-sub.sock');
+  const authToken = 'wait-sub-token';
+  const sessionUri = 'ahp-session:/00000000-0000-4000-8000-000000000091';
+  const rootChat = 'ahp-chat:/root-aa01';
+  const liveSubChat = 'ahp-chat:/sub-live-aa02';
+  const archivedSubChat = 'ahp-chat:/sub-arch-aa03';
+
+  let rootTurnState = 'running';
+  let liveSubStatus = SessionStatus.InProgress;
+  let serverApi = null;
+
+  const srv = createMockWsServer({
+    expectedToken: authToken,
+    onClient: (api) => {
+      serverApi = api;
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '1.2.0', serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === 'subscribe') {
+        const ch = msg.params?.resource || msg.params?.channel;
+        if (ch === sessionUri) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: sessionUri,
+                  state: {
+                    title: 'Subchat Wait Session',
+                    status: SessionStatus.InProgress,
+                    defaultChat: rootChat,
+                    chats: [
+                      {
+                        resource: rootChat,
+                        title: '(默认对话)',
+                        status: rootTurnState === 'running' ? SessionStatus.InProgress : SessionStatus.Idle,
+                      },
+                      {
+                        resource: liveSubChat,
+                        title: 'Live Subagent',
+                        status: liveSubStatus,
+                        origin: { kind: 'tool' },
+                      },
+                      {
+                        resource: archivedSubChat,
+                        title: 'Archived Subagent',
+                        status: SessionStatus.InProgress | SessionStatus.IsArchived,
+                        origin: { kind: 'tool' },
+                      },
+                    ],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          const tObj = { id: 't-sub-1', state: rootTurnState, responseParts: [] };
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: rootChat,
+                  state: {
+                    status: rootTurnState === 'running' ? SessionStatus.InProgress : SessionStatus.Idle,
+                    turns: rootTurnState === 'complete' ? [tObj] : [],
+                    ...(rootTurnState === 'running' ? { activeTurn: tObj } : {}),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === 'unsubscribe') {
+        if (typeof msg.id === 'number') {
+          api.sendText(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+        }
+      }
+    };
+    },
+  });
+
+  await new Promise((resolve) => srv.listen(pipePath, resolve));
+
+  const pushes = [];
+  const restorePush = setPhonePushTransport(async (req) => {
+    pushes.push(req);
+    return { ok: true, status: 'pushed', delivery: 'delivered', message: req.state };
+  });
+  const nullIo = { stdout: { write() {} }, stderr: { write() {} } };
+
+  try {
+    const client = await AhpClient.connect(
+      {
+        schemaVersion: 2,
+        type: 'editor',
+        pid: process.pid,
+        instanceId: 'wait-sub-inst',
+        protocolVersion: '1.2.0',
+        connectionToken: authToken,
+        endpoint: { type: 'socket', path: pipePath },
+      },
+      { initialSubscriptions: [] },
+    );
+    try {
+      const waitPromise = waitForTurnOnClient(
+        client,
+        {
+          sessionUri,
+          chatUri: rootChat,
+          title: 'Subchat Wait Session',
+          timeoutSec: 5,
+          push: true,
+          expectTurnStart: true,
+          turnId: 't-sub-1',
+        },
+        nullIo,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Root turn completes while liveSubChat is still InProgress -> must stay waiting (0 pushes)
+      rootTurnState = 'complete';
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: rootChat,
+            seq: 10,
+            action: { type: ActionType.ChatTurnComplete, turnId: 't-sub-1' },
+          },
+        }),
+      );
+      let settledEarly = false;
+      void waitPromise.then(() => {
+        settledEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(settledEarly, false, 'must not settle while live non-archived subchat is running');
+      assert.equal(pushes.length, 0);
+
+      // Live subchat finishes (archivedSubChat STILL has InProgress | IsArchived!) -> settles and pushes once!
+      liveSubStatus = SessionStatus.Idle | SessionStatus.IsRead;
+      serverApi.sendText(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'action',
+          params: {
+            channel: sessionUri,
+            seq: 11,
+            action: {
+              type: ActionType.SessionChatUpdated,
+              summary: { resource: liveSubChat, title: 'Live Subagent', status: liveSubStatus },
+            },
+          },
+        }),
+      );
+      const outcome = await waitPromise;
+      assert.equal(outcome.state, 'done');
+      assert.equal(pushes.length, 1);
+    } finally {
+      client.close();
+    }
+  } finally {
+    restorePush();
+    await new Promise((resolve) => srv.close(resolve));
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

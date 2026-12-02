@@ -45,6 +45,11 @@ export interface AhpModelEntry {
     properties?: {
       thinkingLevel?: {
         enum?: string[];
+        default?: string;
+      };
+      reasoningEffort?: {
+        enum?: string[];
+        default?: string;
       };
     };
   };
@@ -132,6 +137,8 @@ export const ActionType: {
   readonly SessionChatRemoved: string;
   readonly SessionChatUpdated: string;
   readonly SessionTitleChanged: string;
+  readonly SessionIsReadChanged: string;
+  readonly SessionIsArchivedChanged: string;
   readonly SessionActivityChanged: string;
   readonly SessionActiveClientSet: string;
   readonly SessionActiveClientRemoved: string;
@@ -157,6 +164,8 @@ export const ActionType: {
   readonly ChatPendingMessageSet: string;
   readonly ChatPendingMessageRemoved: string;
   readonly ChatQueuedMessagesReordered: string;
+  readonly ChatIsReadChanged: string;
+  readonly ChatIsArchivedChanged: string;
   readonly ChatInputRequested: string;
   readonly ChatInputAnswerChanged: string;
   readonly ChatInputCompleted: string;
@@ -183,7 +192,7 @@ export class AhpClient {
   request<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<T>;
   notify(method: string, params?: Record<string, unknown>): void;
   dispatchAction(channel: string, action: Record<string, unknown>): number;
-  dispatchActionAndWait(channel: string, action: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<AhpActionEnvelope>;
+  dispatchActionAndWait(channel: string, action: Record<string, unknown>, opts?: number | { timeoutMs?: number }): Promise<AhpActionEnvelope>;
   listSessions(): Promise<AhpSessionSummary[]>;
   subscribe<T = Record<string, unknown>>(channel: string, opts?: Record<string, unknown>): Promise<AhpSnapshotResponse<T>>;
   unsubscribe(channel: string): void;
@@ -196,11 +205,20 @@ export class AhpClient {
 export function checkProtocolVersion(version: string | null | undefined): ProtocolVersionCheck;
 export function classifyStatus(status: number | undefined): StatusInfo;
 export function isStatusActive(status: number | undefined): boolean;
+export function supportsChatReadState(protocolVersion: string | null | undefined): boolean;
+export function buildSessionIsReadChangedAction(isRead: boolean): { type: string; isRead: boolean };
+export function buildChatIsReadChangedAction(isRead: boolean): { type: string; isRead: boolean };
 export function findMatchingBlockedModelRule(
   modelOrId: AhpModelEntry | string | null | undefined,
   blockedModels?: readonly string[],
 ): string | null;
 export function isModelEligible(model: AhpModelEntry | null | undefined, blockedModels?: readonly string[]): boolean;
+export function extractModelThinkingLevels(model: AhpModelEntry | null | undefined): string[];
+export function extractModelDefaultThinking(model: AhpModelEntry | null | undefined): string | null;
+export function findHostDefaultEligibleModel(
+  models: readonly AhpModelEntry[] | null | undefined,
+  blockedModels?: readonly string[],
+): AhpModelEntry | null;
 export function validateModelPolicy(
   modelId: string | null | undefined,
   availableModels?: AhpModelEntry[] | null,

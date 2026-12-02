@@ -1,5 +1,8 @@
 import type {
   ChatSummary,
+  ReadStateOverride,
+  SessionHealth,
+  SessionHealthState,
   SessionSummary,
   SessionUsage,
   StatusKey,
@@ -75,6 +78,21 @@ export function formatRelativeTimeZh(isoString: string | null | undefined, nowMs
   return `${Math.floor(days / 30)}个月前`;
 }
 
+export function formatTimestamp(isoString: string | null | undefined): string {
+  if (!isoString) return "";
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) return String(isoString);
+  const d = new Date(ts);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  const mm = pad2(d.getMonth() + 1);
+  const dd = pad2(d.getDate());
+  const hh = pad2(d.getHours());
+  const min = pad2(d.getMinutes());
+  const currentYear = new Date().getFullYear();
+  return yyyy === currentYear ? `${mm}-${dd} ${hh}:${min}` : `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+}
+
 export function formatDurationZh(seconds: number | null | undefined): string {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
   const s = Math.floor(seconds);
@@ -85,6 +103,39 @@ export function formatDurationZh(seconds: number | null | undefined): string {
   const h = Math.floor(m / 60);
   const remM = m % 60;
   return remM > 0 ? `${h}小时${remM}分` : `${h}小时`;
+}
+
+export function formatFileSizeShort(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function summarizeToolCallsZh(toolCalls: readonly { name: string }[]): string {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return "";
+  let reads = 0;
+  let edits = 0;
+  let commands = 0;
+  let searches = 0;
+  for (const tc of toolCalls) {
+    const n = (tc.name || "").toLowerCase();
+    if (/^(?:read_file|view|view_file|file_read|open_file|read)$/.test(n)) {
+      reads += 1;
+    } else if (/^(?:edit|edit_file|write_file|create|create_file|apply_patch|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|delete_file|file_edit|file_write)$/.test(n)) {
+      edits += 1;
+    } else if (/(?:powershell|bash|shell|terminal|run_command|exec|cmd)/.test(n)) {
+      commands += 1;
+    } else if (/(?:grep|glob|search|find|rg|list_dir|ls)/.test(n)) {
+      searches += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (reads > 0) parts.push(`读取 ${reads}`);
+  if (edits > 0) parts.push(`编辑 ${edits}`);
+  if (commands > 0) parts.push(`命令 ${commands}`);
+  if (searches > 0) parts.push(`搜索 ${searches}`);
+  return parts.join(" · ");
 }
 
 export function formatClockHm(isoString: string | null | undefined): string {
@@ -515,7 +566,182 @@ export function partitionSessionChats(
   return { defaultChat, peerChats, stageChats, stagesByTurnId };
 }
 
-export type SessionFilterMode = "all" | "active" | "input";
+export type SessionFilterMode = "all" | "active" | "unread" | "input";
+
+export const ONGOING_HEALTH_STATES: ReadonlySet<SessionHealthState> = new Set<SessionHealthState>([
+  "tool_running",
+  "tool_long_running",
+  "background_waiting",
+  "delegated_running",
+  "stalled",
+  "stalled_client_tool",
+]);
+
+export function isHealthStateOngoing(
+  health: Pick<SessionHealth, "state"> | null | undefined,
+): boolean {
+  if (!health) return false;
+  return ONGOING_HEALTH_STATES.has(health.state);
+}
+
+export function isStatusKeyOngoing(statusKey: StatusKey | null | undefined): boolean {
+  return statusKey === "running" || statusKey === "input";
+}
+
+/**
+ * Canonical ongoing ("进行中") classification shared across server RPCs, live subscriptions,
+ * client warm-cache sync, and filter counts.
+ *
+ * - Terminal ended states (`idle`, `error`, `cancelled`, `health.state === "interrupted"`) with
+ *   no running/input chat and no live background/delegated work return `false` (whether the
+ *   exception is acknowledged or unacknowledged).
+ * - Acknowledging a historical failure (`health.acknowledged === true`) NEVER forces `false`
+ *   when any chat, pending input, background work, or delegated run is genuinely active.
+ */
+export function computeSessionOngoing(params: {
+  statusKey: StatusKey;
+  chats?: readonly Pick<ChatSummary, "resource" | "status" | "statusKey" | "isArchived">[] | null;
+  health?: Pick<SessionHealth, "state" | "acknowledged"> | null;
+  hasPendingInput?: boolean;
+  hasBackgroundWork?: boolean;
+  authoritativePrimaryChat?: {
+    chatUri: string | null;
+    hasActiveTurn: boolean;
+    lastTurnState: string | null;
+  } | null;
+}): boolean {
+  if (params.hasPendingInput || params.statusKey === "input") {
+    return true;
+  }
+  if (params.hasBackgroundWork || isHealthStateOngoing(params.health)) {
+    return true;
+  }
+  const auth = params.authoritativePrimaryChat ?? null;
+  const authEnded =
+    auth !== null &&
+    !auth.hasActiveTurn &&
+    (auth.lastTurnState === "complete" ||
+      auth.lastTurnState === "cancelled" ||
+      auth.lastTurnState === "error" ||
+      auth.lastTurnState === null);
+
+  if (Array.isArray(params.chats) && params.chats.length > 0) {
+    let anyChatActive = false;
+    for (const c of params.chats) {
+      if (c.isArchived || ((c.status ?? 0) & 64) !== 0) continue;
+      if (auth && auth.chatUri && c.resource === auth.chatUri) {
+        if (auth.hasActiveTurn) return true;
+        if (!authEnded && isStatusKeyOngoing(c.statusKey)) {
+          anyChatActive = true;
+        }
+        continue;
+      }
+      if (isStatusKeyOngoing(c.statusKey)) {
+        anyChatActive = true;
+      }
+    }
+    if (anyChatActive) return true;
+    if (auth && authEnded) return false;
+  } else if (auth) {
+    return auth.hasActiveTurn;
+  }
+
+  if (params.health?.state === "interrupted") {
+    return false;
+  }
+
+  return isStatusKeyOngoing(params.statusKey);
+}
+
+/**
+ * Reconciles VS Code Agent Host's `SessionStatus.IsRead` bit (`32`) with persistent
+ * plugin `readStateOverrides` so explicit Mark Unread / Mark Read survives navigation,
+ * reconnects, adoptable CLI sessions, and read-only fallback mode, while still allowing
+ * genuinely newer unread host replies to surface as unread.
+ */
+export function resolveEffectiveSessionReadState(params: {
+  hostStatusBits?: number | null;
+  hostIsRead?: boolean | null;
+  modifiedAt?: string | null;
+  override?: ReadStateOverride | null;
+  authoritativeHost?: boolean;
+  inFlightIsRead?: boolean | null;
+}): boolean {
+  if (typeof params.inFlightIsRead === "boolean") {
+    return params.inFlightIsRead;
+  }
+
+  const bits = typeof params.hostStatusBits === "number" ? params.hostStatusBits : null;
+  const derivedHostIsRead =
+    typeof params.hostIsRead === "boolean"
+      ? params.hostIsRead
+      : bits !== null
+        ? bits === 0
+          ? true
+          : (bits & 32) !== 0
+        : true;
+
+  const ov = params.override;
+  if (!ov) return derivedHostIsRead;
+
+  // When host and override already agree, return immediately.
+  if (derivedHostIsRead === ov.isRead) {
+    return ov.isRead;
+  }
+
+  // If the live authoritative AHP host previously acknowledged and reflected `ov.isRead`
+  // (`ov.hostAcked === true`) and no local mutation is in flight, a subsequent disagreement
+  // (`derivedHostIsRead !== ov.isRead`) proves the host changed `IsRead` natively after our
+  // mutation (e.g. reading or marking unread in VS Code without advancing `modifiedAt`).
+  if (params.authoritativeHost === true && ov.hostAcked === true) {
+    return derivedHostIsRead;
+  }
+
+  // Unacknowledged / offline / passive-session override: keep `ov.isRead` at its recorded
+  // snapshot, and yield to the host once `modifiedAt` advances strictly past both
+  // `ov.hostModifiedAt` and `ov.updatedAt`.
+  const modMs = params.modifiedAt ? Date.parse(params.modifiedAt) : NaN;
+  if (!Number.isFinite(modMs)) {
+    return ov.isRead;
+  }
+  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
+  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
+  if (Number.isFinite(refHostMs) && modMs <= refHostMs + 1000) {
+    return ov.isRead;
+  }
+  if (Number.isFinite(ovUpdatedMs) && modMs <= ovUpdatedMs + 1000) {
+    return ov.isRead;
+  }
+  return derivedHostIsRead;
+}
+
+/**
+ * Builds a privacy-preserving conversation label safe for third-party push relays
+ * (Expo / APNs / FCM): uses a user-configured non-sensitive alias if set, or falls
+ * back to `对话 #<shortId8>` without ever exposing raw conversation titles, folder
+ * names, file paths, or prompt text.
+ */
+export function formatPrivacySafePushLabel(
+  sessionUri: string | null | undefined,
+  userAlias?: string | null,
+): string {
+  const cleanAlias = typeof userAlias === "string" ? userAlias.replace(/[\r\n\t]+/g, " ").trim() : "";
+  const shortId = shortIdFromUri(sessionUri) || "unknown";
+  if (cleanAlias) {
+    const safeAlias = sliceGraphemes(cleanAlias, 28);
+    return `${safeAlias} (#${shortId})`;
+  }
+  return `对话 #${shortId}`;
+}
+
+export function isSessionUnread(session: Pick<SessionSummary, "isRead" | "status">): boolean {
+  if (typeof session.isRead === "boolean") {
+    return !session.isRead;
+  }
+  const bits = Number(session.status) || 0;
+  if (bits === 0) return false;
+  return (bits & 32) === 0;
+}
 
 export function filterSessionSummaries(
   sessions: readonly SessionSummary[],
@@ -526,6 +752,7 @@ export function filterSessionSummaries(
 
   return sessions.filter((s) => {
     if (opts.filter === "active" && !s.active) return false;
+    if (opts.filter === "unread" && !isSessionUnread(s)) return false;
     if (opts.filter === "input" && s.statusKey !== "input") return false;
     if (folderTarget) {
       if (s.workspaceless) return false;
@@ -584,6 +811,48 @@ export function isPolicyBlockedModelId(
     if (haystack.includes(rule.toLowerCase())) return true;
   }
   return false;
+}
+
+function modelPolicyRank(policyState: string | null | undefined): number {
+  const s = typeof policyState === "string" ? policyState.trim().toLowerCase() : "";
+  if (s === "enabled") return 3;
+  if (!s) return 2;
+  if (s === "disabled") return 0;
+  return 1;
+}
+
+/**
+ * Dynamically picks the best eligible host-default model from a live catalog
+ * without hardcoding or guessing any model ID.
+ */
+export function findHostDefaultEligibleModel<
+  T extends { id: string; name?: string; policyState?: string | null; isDefault?: boolean },
+>(models: readonly T[], blockedModels: readonly string[] = []): T | null {
+  if (!Array.isArray(models) || models.length === 0) return null;
+  const candidates: Array<{
+    model: T;
+    isDefaultRank: number;
+    policyRank: number;
+    idx: number;
+  }> = [];
+  for (let idx = 0; idx < models.length; idx += 1) {
+    const m = models[idx];
+    if (!m?.id?.trim()) continue;
+    if (isPolicyBlockedModelId(m.id, blockedModels, m.name || "")) continue;
+    candidates.push({
+      model: m,
+      isDefaultRank: m.isDefault ? 1 : 0,
+      policyRank: modelPolicyRank(m.policyState),
+      idx,
+    });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.isDefaultRank !== b.isDefaultRank) return b.isDefaultRank - a.isDefaultRank;
+    if (a.policyRank !== b.policyRank) return b.policyRank - a.policyRank;
+    return a.idx - b.idx;
+  });
+  return candidates[0].model;
 }
 
 // ─── Pure-JS UTF-8 SHA-256 (Hermes / React Native & Node compatible) ────────

@@ -10,6 +10,8 @@ export const ChatSummarySchema = z.object({
   status: z.number(),
   statusKey: StatusKeySchema,
   statusLabel: z.string(),
+  isRead: z.boolean().optional(),
+  isArchived: z.boolean().optional(),
   modifiedAt: z.string().nullable(),
   isDefault: z.boolean().optional(),
   interactivity: z.string().nullable().optional(),
@@ -162,6 +164,8 @@ export const SessionSummarySchema = z.object({
   statusKey: StatusKeySchema,
   statusLabel: z.string(),
   active: z.boolean(),
+  isRead: z.boolean().optional(),
+  isArchived: z.boolean().optional(),
   folder: z.string(),
   folderName: z.string().nullable(),
   workspaceless: z.boolean(),
@@ -185,6 +189,10 @@ export const ToolCallSchema = z.object({
   contributorKind: z.string().nullable().optional(),
   contributorClientId: z.string().nullable().optional(),
   errorMessage: z.string().nullable().optional(),
+  filePath: z.string().nullable().optional(),
+  lineStart: z.number().int().positive().nullable().optional(),
+  lineEnd: z.number().int().positive().nullable().optional(),
+  detail: z.string().nullable().optional(),
 });
 export type ToolCall = z.infer<typeof ToolCallSchema>;
 
@@ -210,12 +218,17 @@ export const SessionUsageSchema = z.object({
 });
 export type SessionUsage = z.infer<typeof SessionUsageSchema>;
 
+export const TurnThinkingSourceSchema = z.enum(["explicit", "default", "host_unexposed"]);
+export type TurnThinkingSource = z.infer<typeof TurnThinkingSourceSchema>;
+
 export const TurnSchema = z.object({
   id: z.string(),
   turnNumber: z.number().int().positive(),
   startedAt: z.string().nullable(),
   userText: z.string(),
   model: z.string().nullable(),
+  thinking: z.string().nullable().optional(),
+  thinkingSource: TurnThinkingSourceSchema.optional(),
   usage: TurnUsageSchema.nullable().optional(),
   toolCalls: z.array(ToolCallSchema),
   assistantParts: z.array(z.string()),
@@ -334,10 +347,14 @@ export const SessionDetailSchema = z.object({
   status: z.number(),
   statusKey: StatusKeySchema,
   statusLabel: z.string(),
+  active: z.boolean().optional(),
+  isRead: z.boolean().optional(),
   folder: z.string(),
   folderName: z.string().nullable(),
   workspaceless: z.boolean(),
   model: z.string().nullable(),
+  thinking: z.string().nullable().optional(),
+  thinkingSource: TurnThinkingSourceSchema.optional(),
   modifiedAt: z.string().nullable(),
   sessionModifiedAt: z.string().nullable().optional(),
   createdAt: z.string().nullable(),
@@ -361,6 +378,7 @@ export const ModelOptionSchema = z.object({
   name: z.string(),
   policyState: z.string().nullable(),
   thinkingLevels: z.array(z.string()),
+  defaultThinking: z.string().nullable().optional(),
   isDefault: z.boolean(),
 });
 export type ModelOption = z.infer<typeof ModelOptionSchema>;
@@ -424,6 +442,7 @@ export const PreservedQueueEditSchema = z.object({
   text: z.string(),
   model: z.string().nullable().optional(),
   thinking: z.string().nullable().optional(),
+  thinkingExplicit: z.boolean().optional(),
   originalTextHash: z.string().optional(),
   originalTextPreview: z.string().optional(),
   savedAt: z.string(),
@@ -436,6 +455,7 @@ export const PreservedChatDraftSnapshotSchema = z.object({
   prompt: z.string(),
   model: z.string().nullable(),
   thinking: z.string().nullable(),
+  thinkingExplicit: z.boolean().optional(),
   mode: z.enum(["send", "steer", "queue"]).optional(),
   sourcePending: PendingMessageOriginSchema.nullable().optional(),
   inputDrafts: z.record(z.string(), z.record(z.string(), QuestionDraftStateSchema)).optional(),
@@ -451,6 +471,7 @@ export const ChatDraftSchema = z.object({
   prompt: z.string(),
   model: z.string().nullable(),
   thinking: z.string().nullable(),
+  thinkingExplicit: z.boolean().optional(),
   mode: z.enum(["send", "steer", "queue"]).optional(),
   sourcePending: PendingMessageOriginSchema.nullable().optional(),
   activePreservedEditId: z.string().nullable().optional(),
@@ -572,12 +593,28 @@ export const AcknowledgedFailureSchema = z.object({
 });
 export type AcknowledgedFailure = z.infer<typeof AcknowledgedFailureSchema>;
 
+export const ReadStateOverrideSchema = z.object({
+  isRead: z.boolean(),
+  hostModifiedAt: z.string().nullable().optional(),
+  hostAcked: z.boolean().optional(),
+  updatedAt: z.string(),
+});
+export type ReadStateOverride = z.infer<typeof ReadStateOverrideSchema>;
+
+export const SessionAliasRecordSchema = z.object({
+  alias: z.string().min(1).max(40),
+  updatedAt: z.string(),
+});
+export type SessionAliasRecord = z.infer<typeof SessionAliasRecordSchema>;
+
 export const UiStateSchema = z.object({
   version: z.literal(1),
   lastComposerSelection: ComposerSelectionPreferenceSchema.nullable(),
   thinkingByModel: z.record(z.string(), z.string().nullable()),
   readingPositions: z.record(z.string(), ReadingPositionSchema),
   acknowledgedFailures: z.record(z.string(), AcknowledgedFailureSchema).optional(),
+  readStateOverrides: z.record(z.string(), ReadStateOverrideSchema).optional(),
+  sessionAliases: z.record(z.string(), SessionAliasRecordSchema).optional(),
 });
 export type UiState = z.infer<typeof UiStateSchema>;
 
@@ -592,7 +629,9 @@ export const getComposeOptionsRpc = defineRpc({
     provider: z.string(),
     defaultModel: z.string().nullable(),
     defaultModelConfigured: z.boolean().optional(),
+    recommendedDefaultModel: z.string().nullable().optional(),
     defaultThinking: z.string().nullable(),
+    droppedDefaultThinking: z.string().nullable().optional(),
     blockedModels: z.array(z.string()).optional(),
     lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
     thinkingByModel: z.record(z.string(), z.string().nullable()).optional(),
@@ -892,11 +931,301 @@ export const saveUiStateRpc = defineRpc({
         record: AcknowledgedFailureSchema.nullable(),
       })
       .optional(),
+    readStateOverride: z
+      .object({
+        sessionUri: z.string().min(1).max(512),
+        record: ReadStateOverrideSchema.nullable(),
+      })
+      .optional(),
+    sessionAlias: z
+      .object({
+        sessionUri: z.string().min(1).max(512),
+        alias: z.string().max(40).nullable(),
+      })
+      .optional(),
   }),
   output: z.object({
     saved: z.boolean(),
     error: z.string().nullable().optional(),
   }),
+});
+
+export const setSessionReadRpc = defineRpc({
+  name: "vsc.session.set-read",
+  input: z.object({
+    requestId: z.string().max(160).optional(),
+    sessionUri: z.string().min(1).max(512),
+    isRead: z.boolean(),
+    hostModifiedAt: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resource: z.string(),
+    isRead: z.boolean(),
+    hostSynced: z.boolean(),
+    fallbackPersisted: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const FilePreviewKindSchema = z.enum([
+  "markdown",
+  "text",
+  "directory",
+  "image",
+  "binary",
+  "too_large",
+  "not_found",
+  "access_denied",
+  "error",
+]);
+export type FilePreviewKind = z.infer<typeof FilePreviewKindSchema>;
+
+export const FilePreviewScopeSchema = z.enum([
+  "workspace",
+  "session_referenced",
+  "external_blocked",
+  "unknown",
+]);
+export type FilePreviewScope = z.infer<typeof FilePreviewScopeSchema>;
+
+export const FilePreviewDirectoryEntrySchema = z.object({
+  name: z.string(),
+  isDirectory: z.boolean(),
+  path: z.string(),
+  sizeBytes: z.number().int().nonnegative().nullable(),
+});
+export type FilePreviewDirectoryEntry = z.infer<typeof FilePreviewDirectoryEntrySchema>;
+
+export const FilePreviewResultSchema = z.object({
+  ok: z.boolean(),
+  kind: FilePreviewKindSchema,
+  resolvedPath: z.string().nullable(),
+  displayPath: z.string(),
+  relativePath: z.string().nullable(),
+  fileName: z.string(),
+  extension: z.string(),
+  mimeType: z.string().nullable().optional(),
+  sizeBytes: z.number().int().nonnegative().nullable(),
+  modifiedAt: z.string().nullable(),
+  encoding: z.string().nullable().optional(),
+  totalLines: z.number().int().nonnegative().nullable(),
+  startLine: z.number().int().positive().nullable(),
+  endLine: z.number().int().positive().nullable(),
+  highlightStartLine: z.number().int().positive().nullable(),
+  highlightEndLine: z.number().int().positive().nullable(),
+  truncated: z.boolean(),
+  content: z.string().nullable(),
+  imageDataUrl: z.string().nullable().optional(),
+  entries: z.array(FilePreviewDirectoryEntrySchema).optional(),
+  scope: FilePreviewScopeSchema,
+  error: z.string().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+});
+export type FilePreviewResult = z.infer<typeof FilePreviewResultSchema>;
+
+export const filePreviewRpc = defineRpc({
+  name: "vsc.file.preview",
+  input: z.object({
+    sessionUri: z.string().min(1).max(512),
+    chatUri: z.string().min(1).max(512).nullable().optional(),
+    rawPath: z.string().min(1).max(2048),
+    lineStart: z.number().int().positive().max(10_000_000).nullable().optional(),
+    lineEnd: z.number().int().positive().max(10_000_000).nullable().optional(),
+    windowStartLine: z.number().int().positive().max(10_000_000).nullable().optional(),
+    maxLines: z.number().int().min(1).max(2000).optional(),
+    maxBytes: z.number().int().min(1024).max(1_048_576).optional(),
+    workspaceHint: z.string().max(1024).nullable().optional(),
+  }),
+  output: FilePreviewResultSchema,
+});
+
+export const BridgeSettingsPushStatusSchema = z.enum(["custom", "auto", "off"]);
+export type BridgeSettingsPushStatus = z.infer<typeof BridgeSettingsPushStatusSchema>;
+
+export const BridgeSettingsSnapshotSchema = z.object({
+  connected: z.boolean(),
+  hostError: z.string().nullable(),
+  provider: z.string(),
+  defaultModel: z.string().nullable(),
+  defaultModelEnvOverride: z.string().nullable(),
+  effectiveDefaultModel: z.string().nullable(),
+  hostDefaultModel: z.string().nullable(),
+  defaultThinking: z.string().nullable(),
+  blockedModels: z.array(z.string()),
+  effectiveBlockedModels: z.array(z.string()),
+  blockedModelsEnvOverride: z.boolean(),
+  notifyOnStall: z.boolean(),
+  notifyOnComplete: z.boolean().optional(),
+  enablePaseoDesktopNotifications: z.boolean(),
+  pushStatus: BridgeSettingsPushStatusSchema,
+  models: z.array(ModelOptionSchema),
+});
+export type BridgeSettingsSnapshot = z.infer<typeof BridgeSettingsSnapshotSchema>;
+
+export const getBridgeSettingsRpc = defineRpc({
+  name: "vsc.settings.get",
+  input: z.object({
+    provider: z.string().optional(),
+  }),
+  output: BridgeSettingsSnapshotSchema,
+});
+
+export const saveBridgeSettingsRpc = defineRpc({
+  name: "vsc.settings.save",
+  input: z.object({
+    provider: z.string().optional(),
+    defaultModel: z.string().max(256).nullable().optional(),
+    defaultThinking: z.string().max(64).nullable().optional(),
+    blockedModels: z.array(z.string().max(128)).max(64).optional(),
+    notifyOnStall: z.boolean().optional(),
+    notifyOnComplete: z.boolean().optional(),
+    enablePaseoDesktopNotifications: z.boolean().optional(),
+  }),
+  output: z.object({
+    saved: z.boolean(),
+    error: z.string().nullable(),
+    settings: BridgeSettingsSnapshotSchema.nullable(),
+  }),
+});
+
+export const UsagePeriodFilterSchema = z.enum(["today", "7d", "30d", "all"]);
+export type UsagePeriodFilter = z.infer<typeof UsagePeriodFilterSchema>;
+
+export const UsageSourceStatusSchema = z.enum([
+  "available",
+  "loading",
+  "stale",
+  "empty",
+  "expired_auth",
+  "sso_required",
+  "permission_denied",
+  "offline",
+  "unavailable",
+  "error",
+]);
+export type UsageSourceStatus = z.infer<typeof UsageSourceStatusSchema>;
+
+export const UsageSourceCategorySchema = z.enum([
+  "allowance",
+  "gateway_budget",
+  "enterprise_portal",
+  "local_telemetry",
+]);
+export type UsageSourceCategory = z.infer<typeof UsageSourceCategorySchema>;
+
+export const UsageQuotaWindowSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  used: z.number().nullable(),
+  limit: z.number().nullable(),
+  remaining: z.number().nullable(),
+  percentUsed: z.number().nullable(),
+  percentRemaining: z.number().nullable(),
+  unit: z.string().nullable(),
+  periodLabel: z.string().nullable(),
+  resetsAt: z.string().nullable(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+  note: z.string().nullable().optional(),
+});
+export type UsageQuotaWindow = z.infer<typeof UsageQuotaWindowSchema>;
+
+export const UsageDetailFactSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  value: z.string(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+});
+export type UsageDetailFact = z.infer<typeof UsageDetailFactSchema>;
+
+export const UsageSourceCardSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  subtitle: z.string().nullable(),
+  category: UsageSourceCategorySchema,
+  provider: z.string().nullable(),
+  status: UsageSourceStatusSchema,
+  statusLabel: z.string(),
+  statusMessage: z.string().nullable(),
+  actionHint: z.string().nullable().optional(),
+  observedAt: z.string().nullable(),
+  sourceLabel: z.string(),
+  limitations: z.array(z.string()),
+  windows: z.array(UsageQuotaWindowSchema),
+  facts: z.array(UsageDetailFactSchema),
+});
+export type UsageSourceCard = z.infer<typeof UsageSourceCardSchema>;
+
+export const LocalModelUsageRowSchema = z.object({
+  model: z.string(),
+  provider: z.string(),
+  sessionCount: z.number().int().nonnegative(),
+  turnCount: z.number().int().nonnegative(),
+  credits: z.number().nullable(),
+  inputTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  cacheReadTokens: z.number().nullable(),
+  lastUsedAt: z.string().nullable(),
+});
+export type LocalModelUsageRow = z.infer<typeof LocalModelUsageRowSchema>;
+
+export const LocalWorkspaceUsageRowSchema = z.object({
+  workspaceLabel: z.string(),
+  workspaceless: z.boolean(),
+  sessionCount: z.number().int().nonnegative(),
+  activeCount: z.number().int().nonnegative(),
+  turnCount: z.number().int().nonnegative(),
+  credits: z.number().nullable(),
+  inputTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  lastUsedAt: z.string().nullable(),
+});
+export type LocalWorkspaceUsageRow = z.infer<typeof LocalWorkspaceUsageRowSchema>;
+
+export const LocalSessionTelemetrySummarySchema = z.object({
+  period: UsagePeriodFilterSchema,
+  periodLabel: z.string(),
+  hostConnected: z.boolean(),
+  fallbackMode: z.boolean(),
+  completeness: z.enum(["complete", "partial"]).optional(),
+  targetSessions: z.number().int().nonnegative().optional(),
+  scannedSessions: z.number().int().nonnegative(),
+  deferredSessions: z.number().int().nonnegative().optional(),
+  coveredRangeStartAt: z.string().nullable().optional(),
+  coveredRangeEndAt: z.string().nullable().optional(),
+  matchedSessions: z.number().int().nonnegative(),
+  activeSessions: z.number().int().nonnegative(),
+  totalTurns: z.number().int().nonnegative(),
+  totalCredits: z.number().nullable(),
+  totalInputTokens: z.number().nullable(),
+  totalOutputTokens: z.number().nullable(),
+  totalCacheReadTokens: z.number().nullable(),
+  byModel: z.array(LocalModelUsageRowSchema),
+  byWorkspace: z.array(LocalWorkspaceUsageRowSchema),
+  observedAt: z.string(),
+  limitations: z.array(z.string()),
+});
+export type LocalSessionTelemetrySummary = z.infer<typeof LocalSessionTelemetrySummarySchema>;
+
+export const UsageDashboardSnapshotSchema = z.object({
+  period: UsagePeriodFilterSchema,
+  updatedAt: z.string(),
+  configHintPath: z.string().nullable(),
+  sourcesCompleteness: z.enum(["complete", "partial", "stale", "error"]).optional(),
+  pendingSourcesMessage: z.string().nullable().optional(),
+  sources: z.array(UsageSourceCardSchema),
+  localTelemetry: LocalSessionTelemetrySummarySchema,
+});
+export type UsageDashboardSnapshot = z.infer<typeof UsageDashboardSnapshotSchema>;
+
+export const getUsageDashboardRpc = defineRpc({
+  name: "vsc.usage.dashboard",
+  input: z.object({
+    period: UsagePeriodFilterSchema.optional(),
+    forceRefresh: z.boolean().optional(),
+    workspacePath: z.string().max(1024).nullable().optional(),
+  }),
+  output: UsageDashboardSnapshotSchema,
 });
 
 // ─── Live AHP Subscriptions (only open while mounted) ───────────────────────

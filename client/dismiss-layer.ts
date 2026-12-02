@@ -1,5 +1,14 @@
-import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Pressable } from "react-native";
+import {
+  createElement,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Pressable, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from "react-native";
 
 /**
  * Callback registered by child screens (`ChatDetail`, `NewChatComposer`) with
@@ -8,6 +17,47 @@ import { Pressable } from "react-native";
  * Returns `true` when the press was consumed.
  */
 export type BackPressHandler = () => boolean;
+
+export interface OverlayDismissRegionProps {
+  /**
+   * When `false` (normal editing/browsing), renders a plain `<View>` so
+   * react-native-web `<Pressable disabled>` never injects `aria-disabled="true"`,
+   * `pointer-events: none`, or `PressResponder` onto ancestor toolbars/inputs.
+   * When `true` (a transient overlay is open), renders a dismissible `<Pressable>`.
+   */
+  active: boolean;
+  onDismiss: () => void;
+  style?: StyleProp<ViewStyle>;
+  onLayout?: (event: LayoutChangeEvent) => void;
+  /** Passed strictly to the inner `<View>` or `<Pressable>` so `testID` lookups resolve the real host container. */
+  regionTestID?: string;
+  children?: ReactNode;
+}
+
+export function OverlayDismissRegion({
+  active,
+  onDismiss,
+  style,
+  onLayout,
+  regionTestID,
+  children,
+}: OverlayDismissRegionProps) {
+  if (!active) {
+    return createElement(View, { style, onLayout, testID: regionTestID }, children);
+  }
+  return createElement(
+    Pressable,
+    {
+      accessible: false,
+      disabled: false,
+      onPress: onDismiss,
+      style,
+      onLayout,
+      testID: regionTestID,
+    },
+    children,
+  );
+}
 
 export interface DismissBackdropProps {
   visible: boolean;

@@ -17,14 +17,19 @@ You can expect an initial response within 7 days.
 - **In-memory local endpoint credentials.**
   - VS Code's local `connectionToken` is read from the per-user endpoint registry (`%APPDATA%\Code\agent-host\local-endpoint\entries\` on Windows, `~/Library/Application Support/Code/...` on macOS, `~/.config/Code/...` on Linux) and held strictly in process memory for the WebSocket upgrade handshake.
   - `redactEndpoint()` strips `connectionToken` before any diagnostic output.
-- **Strictly read-only storage access.**
+- **Strictly read-only storage access & scoped file preview.**
   - Fallback session and transcript inspection opens `agent-host.db` in SQLite read-only mode (`{ readOnly: true }` / `mode=ro`) and never writes, locks, or alters VS Code databases or `events.jsonl` transcripts.
   - The optional delegated background-run progress reader (`vsc.agy.progress`) validates `runId` against `^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$`, rejects path traversal tokens, colons, and symbolic links via `lstatSync` + `realpathSync` containment checks inside `delegatedRunsDir`, caps JSON reads at 2 MiB, and exposes zero process-kill or file-write actions.
+  - Interactive file preview (`vsc.file.preview`, `server/file-preview.ts`) is strictly read-only, authorizes only files inside the session's workspace root or exact files referenced in that session (never recursively opening unmentioned external directories or broad OS/home roots), verifies canonical targets via `realpathSync` to block symlink escapes, rejects UNC network paths and Windows device paths before `stat`, blocks sensitive credential/key files (`.env*`, `.ssh`, `.aws`, `.netrc`, `.npmrc`, private keys, VS Code endpoint/token stores), and caps text/image/directory payloads.
+- **On-demand Usage Dashboard boundaries (`server/usage-dashboard.ts`).**
+  - Runs strictly on view open or explicit user refresh with zero background polling timers.
+  - Optional external probes configured in `usage-sources.json` enforce `http:`/`https:` URL schemes, bound response reads to 256 KiB, send only user-configured `keyFile`/`keyEnv` credentials in request headers without logging secrets, follow at most one same-host non-SSO HTTPS redirect, and never extract browser cookies or automate interactive SSO logins.
 - **Linear-time Markdown sanitization (`shared/markdown.ts`).**
   - Before rendering assistant Markdown on mobile or PC, `sanitizeMarkdownForPreview()` neutralizes raw HTML tags/comments, auto-loading CommonMark/GFM images (preventing remote tracking pixels), and plain, percent-encoded, or HTML-entity-encoded unsafe URL schemes (`javascript:`, `vbscript:`, `data:`, `file:`, `blob:`) using linear `O(n)` scanners with a 1 MiB input bound (immune to ReDoS).
-- **Status-only push notifications.**
-  - Optional phone push notifications (sent by your configured `pushScript` through Expo's push service and APNs/FCM) contain **only** `<sanitized title (≤80 chars)> — <status label>` and allow-listed Paseo routing identifiers (`pluginId`, `screenId`, `notificationId`, `session`, `reason`, capped at 1024 UTF-8 bytes).
-  - Chat prompts, assistant responses, pending question text, tool arguments, background log lines, and push tokens are never embedded in push payloads or diagnostic strings.
+- **Privacy-safe status-only push notifications.**
+  - Optional phone push notifications (sent by your configured `pushScript` through Expo's push service and APNs/FCM) contain **only** a privacy-safe label (`对话 #<shortId8>` or an explicit user-approved non-sensitive alias ≤ 28 chars stored in `ui-state.json` / `config.json`), a short status label, and allow-listed Paseo routing identifiers (`pluginId`, `screenId`, `notificationId`, `session`, `reason`, capped at 1024 UTF-8 bytes).
+  - Raw conversation titles, workspace paths, chat prompts, assistant responses, pending question text, tool arguments, background log lines, and push tokens are never embedded in push payloads or diagnostic strings.
+  - Opt-in final-answer pushes (`notifyOnComplete`) suppress stage/subagent chats and intermediate pre-wakeup turns; independent external scripts invoking a shared push helper without stage metadata remain outside this plugin's lifecycle tracking.
 - **Fail-closed protocol & mutation guards.**
   - Unrecognized future VS Code AHP versions automatically disable write actions (`new`, `send`, `answer`, `approve`, `stop`) while preserving read-only inspection.
   - Non-atomic in-place pending-message edits (`vsc.pending.edit`) fail closed with `PENDING_EDIT_UNSUPPORTED`; pending-message removal verifies the expected UTF-8 SHA-256 text hash before dispatching `chat/pendingMessageRemoved`.

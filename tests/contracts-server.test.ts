@@ -8,15 +8,22 @@ import test from "node:test";
 import {
   ActionType,
   BridgeError,
+  buildModelSelection,
   DEFAULT_MODEL_ID,
   defaultUserDataDir,
+  extractModelDefaultThinking,
+  extractModelThinkingLevels,
+  findHostDefaultEligibleModel,
   normalizeDirKey,
   pathBasenameCrossPlatform,
   ROOT_CHANNEL,
   SessionStatus,
 } from "#bridge/protocol";
-import { normalizeAhpTurn } from "#bridge/format";
+import { extractTurnThinkingInfo, normalizeAhpTurn } from "#bridge/format";
+import { serializeSessionSummary } from "#bridge/commands";
 import {
+  beginInFlightReadMutation,
+  clearInFlightReadMutationsForTests,
   getChatDraftsPath,
   getDelegatedLaunchers,
   getDelegatedRunsDir,
@@ -33,8 +40,19 @@ import {
   writeConfig,
   type PhonePushRequest,
 } from "#bridge/runtime";
-import { sanitizeSessionUriParam as sharedSanitizeSessionUriParam } from "../shared/formatters";
-import { clearSessionIdentityAliasCache, lookupSessionIdentityAliasesSync } from "#bridge/store";
+import {
+  computeSessionOngoing,
+  isSessionUnread,
+  resolveEffectiveSessionReadState,
+  sanitizeSessionUriParam as sharedSanitizeSessionUriParam,
+} from "../shared/formatters";
+import {
+  clearSessionIdentityAliasCache,
+  clearTranscriptTelemetryCache,
+  getInFlightTranscriptScanCount,
+  lookupSessionIdentityAliasesSync,
+  scanSdkTranscriptTelemetryIncremental,
+} from "#bridge/store";
 import {
   classifyBackgroundWorkAgy,
   clearAgyRunsCache,
@@ -46,12 +64,14 @@ import contributeServer from "../index.server";
 import {
   armPhoneWatchdog,
   clearServerDedupeState,
+  computePeerSessionHealthContext,
   describeInputNeeded,
   handleAnswerInput,
   handleConfirmTool,
   handleCreateChat,
   handleEditPendingMessage,
   handleGetAgyRunProgress,
+  handleGetBridgeSettings,
   handleGetChatDraft,
   handleGetComposeDraft,
   handleGetComposeOptions,
@@ -60,11 +80,15 @@ import {
   handleListSessions,
   handleReleaseActiveClient,
   handleRemovePendingMessage,
+  handleSaveBridgeSettings,
   handleSaveChatDraft,
   handleSaveComposeDraft,
   handleSaveUiState,
   handleSendFollowUp,
+  handleSetSessionRead,
+  mapNormalizedToolCall,
   mapSessionDetail,
+  mapSessionSummary,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
   runOneShotWatchdogCheck,
@@ -73,6 +97,7 @@ import {
   buildPaseoNativeNotificationInput,
   cancelTurnWatchdog,
   clearHealthMonitorState,
+  computeNextWatchdogDelayMs,
   evaluateDetailHealth,
   evaluateSummaryHealth,
   getRecentHealthDiagnostics,
@@ -80,6 +105,7 @@ import {
   isValidAgyRunId,
   markUserStoppedSession,
   maybeNotifyHealthTransition,
+  notifyFinalTurnCompleteWithDiagnostic,
   notifyHealthTransitionWithDiagnostic,
   notifyInputNeededWithDiagnostic,
   readAgyRunProgressById,
@@ -99,12 +125,23 @@ import {
 import {
   applyAhpActionToDetail,
   closeAllActiveSubscriptions,
+  detailSnapshotFingerprint,
   handleChatWatch,
   handleSessionsWatch,
 } from "../server/subscriptions";
+import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
+import {
+  buildConfiguredBudgetUsageSource,
+  clearUsageDashboardCache,
+  collectLocalSessionTelemetry,
+  handleGetUsageDashboard,
+  setUsageDashboardTestHooks,
+} from "../server/usage-dashboard";
+import { inferToolCallFileTarget } from "../shared/file-links";
 import {
   chatWatchSub,
   ChatWatchEventSchema,
+  FilePreviewResultSchema,
   sessionsWatchSub,
   SessionsWatchEventSchema,
   type ChatDraft,
@@ -6445,10 +6482,13 @@ test("Mobile round-2 Issue 3 server regression: input/health phone pushes attach
     assert.equal(out1.pushed, true);
     assert.equal(captured.length, 1);
     const req1 = captured[0];
-    assert.equal(req1.message, "核心回归任务 — 等待你的回答");
+    assert.equal(req1.message, "对话 #9f8e7d6c — 等待你的回答");
+    assert.ok(!req1.message.includes("核心回归任务"), "push message must NEVER leak raw conversation title to third-party relay");
+    assert.equal(req1.cwd, null, "push request must NEVER send raw workspace folder path to third-party relay");
     assert.equal(req1.sessionIdShort, "9f8e7d6c");
     const guide1 = req1.guideText ?? "";
-    assert.ok(guide1.includes("核心回归任务"));
+    assert.ok(guide1.includes("对话 #9f8e7d6c"));
+    assert.ok(!guide1.includes("核心回归任务"));
     assert.ok(guide1.includes("等待你的回答"));
     assert.ok(guide1.includes("当前工作区的「VS Code 对话」标签页"));
     assert.ok(guide1.includes("vsc answer 9f8e7d6c"));
@@ -6476,7 +6516,7 @@ test("Mobile round-2 Issue 3 server regression: input/health phone pushes attach
     assert.equal(out2.pushed, true);
     assert.equal(captured.length, 2);
     const req2 = captured[1];
-    assert.equal(req2.message, "核心回归任务 — 等待确认工具调用");
+    assert.equal(req2.message, "对话 #9f8e7d6c — 等待确认工具调用");
     assert.ok(req2.guideText?.includes("当前工作区的「VS Code 对话」标签页"));
     assert.ok(req2.guideText?.includes("vsc approve 9f8e7d6c"));
     assert.ok(req2.guideText?.includes("vsc deny 9f8e7d6c"));
@@ -6503,8 +6543,9 @@ test("Mobile round-2 Issue 3 server regression: input/health phone pushes attach
     assert.equal(captured.length, 3);
     const req3 = captured[2];
     assert.equal(req3.sessionIdShort, "9f8e7d6c");
-    assert.equal(req3.message, "核心回归任务 — 长时间无进展（可能卡住）");
-    assert.ok(req3.guideText?.includes("核心回归任务"));
+    assert.equal(req3.message, "对话 #9f8e7d6c — 长时间无进展（可能卡住）");
+    assert.ok(req3.guideText?.includes("对话 #9f8e7d6c"));
+    assert.ok(!req3.guideText?.includes("核心回归任务"));
     assert.ok(req3.guideText?.includes("当前工作区的「VS Code 对话」标签页"));
     assert.ok(req3.guideText?.includes("vsc show 9f8e7d6c"));
     assert.ok(!req3.guideText?.includes(secretReplyProse), "health guide must NEVER leak turn/detail prose");
@@ -6652,7 +6693,8 @@ test("Paseo 0.18+ server notification routing attaches pluginData to direct push
       assert.equal(capturedPush.length, 2);
       assert.equal(capturedNative.length, 1);
       assert.equal(capturedNative[0].title, "VS Code");
-      assert.equal(capturedNative[0].body, "Paseo 0.18 通知测试 — 等待你的回答");
+      assert.equal(capturedNative[0].body, "对话 #01810000 — 等待你的回答");
+      assert.ok(!capturedNative[0].body.includes("Paseo 0.18 通知测试"));
       assert.ok(capturedNative[0].key && capturedNative[0].key.length <= 128);
       assert.deepEqual(capturedNative[0].open, {
         type: "screen",
@@ -15965,5 +16007,6282 @@ test("Failure acknowledgement reconciles list summary/detail turn keys, survives
     if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test("handleFilePreview enforces workspace/session scope, sensitive-file denylist, traversal/UNC/device/symlink blocks, binary & size caps, directory browsing, image preview, and line windowing", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-file-preview-"));
+  const workspaceDir = path.join(tmpRoot, "workspace");
+  const externalDir = path.join(tmpRoot, "external");
+  fs.mkdirSync(path.join(workspaceDir, "docs"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceDir, "笔记 目录"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceDir, "agent-host", "local-endpoint"), { recursive: true });
+  fs.mkdirSync(externalDir, { recursive: true });
+
+  const guidePath = path.join(workspaceDir, "docs", "guide.md");
+  fs.writeFileSync(guidePath, "# 标题\n第二行内容\n第三行内容\n第四行\n", "utf8");
+
+  const unicodePath = path.join(workspaceDir, "笔记 目录", "测试 笔记.md");
+  fs.writeFileSync(unicodePath, "第一行中文\n第二行中文\n", "utf8");
+
+  const bigLinesPath = path.join(workspaceDir, "docs", "long.ts");
+  fs.writeFileSync(
+    bigLinesPath,
+    Array.from({ length: 600 }, (_, i) => `export const line_${i + 1} = ${i + 1};`).join("\n"),
+    "utf8",
+  );
+
+  // Tiny valid 1x1 PNG (67 bytes) & oversized fake PNG (> 512 KiB)
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  fs.writeFileSync(path.join(workspaceDir, "docs", "tiny.png"), tinyPng);
+  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.png"), Buffer.alloc(520 * 1024, 0x41));
+
+  // Binary file with NUL bytes & known binary ext
+  fs.writeFileSync(path.join(workspaceDir, "docs", "blob.txt"), Buffer.from([0x61, 0x00, 0x62, 0x00, 0x63]));
+  fs.writeFileSync(path.join(workspaceDir, "docs", "archive.zip"), Buffer.from("PK\x03\x04dummy"));
+
+  // Oversized text file (> 4 MiB)
+  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.log"), "A".repeat(4 * 1024 * 1024 + 64), "utf8");
+
+  // Sensitive files inside workspace + allowed .env.example
+  fs.writeFileSync(path.join(workspaceDir, ".env"), "SECRET_KEY=do-not-leak\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, ".env.local"), "TOKEN=do-not-leak\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, ".env.example"), "API_HOST=https://example.com\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, "prod.pem"), "dummy-pem-fixture-content\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, "id_rsa"), "SSH_PRIVATE\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, "agent-host.db"), "sqlite", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, ".privacy-denylist"), "secret-word\n", "utf8");
+  fs.writeFileSync(path.join(workspaceDir, "agent-host", "local-endpoint", "ep.json"), '{"connectionToken":"x"}', "utf8");
+
+  // External files: one session-referenced, one unreferenced
+  const externalReferenced = path.join(externalDir, "linked-report.md");
+  const externalSecret = path.join(externalDir, "unreferenced.txt");
+  fs.writeFileSync(externalReferenced, "# External Report\nAllowed via session reference\n", "utf8");
+  fs.writeFileSync(externalSecret, "DO NOT READ EXTERNAL\n", "utf8");
+
+  // Optional symlink inside workspace pointing to external unreferenced file (skip if OS blocks symlink creation)
+  const escapingLink = path.join(workspaceDir, "docs", "escape-link.txt");
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(externalSecret, escapingLink);
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+
+  const resolveCtx = async () => ({
+    workspaceRoots: [workspaceDir],
+    referencedPaths: [externalReferenced],
+  });
+
+  try {
+    // 1. Positive: relative markdown with #L2-L3
+    const rMd = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/guide.md#L2-L3" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rMd.ok, true);
+    assert.equal(rMd.kind, "markdown");
+    assert.equal(rMd.scope, "workspace");
+    assert.equal(rMd.relativePath, "docs/guide.md");
+    assert.equal(rMd.highlightStartLine, 2);
+    assert.equal(rMd.highlightEndLine, 3);
+    assert.match(rMd.content ?? "", /第二行内容/);
+
+    // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
+    const encodedUnicodeUrl =
+      "file:///" +
+      unicodePath
+        .replaceAll("\\", "/")
+        .split("/")
+        .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+        .join("/") +
+      "#L1";
+    const rUni = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: encodedUnicodeUrl },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rUni.ok, true);
+    assert.equal(rUni.kind, "markdown");
+    assert.match(rUni.content ?? "", /第一行中文/);
+
+    // 3. Positive: large file centered window around #L450 + explicit paging
+    const rWin = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/long.ts#L450", maxLines: 50 },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rWin.ok, true);
+    assert.equal(rWin.kind, "text");
+    assert.equal(rWin.truncated, true);
+    assert.equal(rWin.totalLines, 600);
+    assert.ok((rWin.startLine ?? 0) <= 450 && (rWin.endLine ?? 0) >= 450);
+    assert.equal(rWin.highlightStartLine, 450);
+
+    const rPage1 = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/long.ts", windowStartLine: 1, maxLines: 20 },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rPage1.startLine, 1);
+    assert.equal(rPage1.endLine, 20);
+    assert.match(rPage1.content ?? "", /line_1 = 1/);
+
+    // 4. Positive: session-referenced external file
+    const rExtRef = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: externalReferenced },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rExtRef.ok, true);
+    assert.equal(rExtRef.scope, "session_referenced");
+    assert.match(rExtRef.content ?? "", /Allowed via session reference/);
+
+    // 5. Positive: directory browsing omits sensitive files & escaping symlinks while keeping .env.example
+    const rDir = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "." },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rDir.ok, true);
+    assert.equal(rDir.kind, "directory");
+    const entryNames = (rDir.entries ?? []).map((e) => e.name);
+    assert.ok(entryNames.includes("docs"));
+    assert.ok(entryNames.includes(".env.example"));
+    assert.ok(!entryNames.includes(".env"));
+    assert.ok(!entryNames.includes(".env.local"));
+    assert.ok(!entryNames.includes("prod.pem"));
+    assert.ok(!entryNames.includes("id_rsa"));
+    assert.ok(!entryNames.includes("agent-host.db"));
+    assert.ok(!entryNames.includes(".privacy-denylist"));
+
+    const rEnvExample = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: ".env.example" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rEnvExample.ok, true);
+    assert.match(rEnvExample.content ?? "", /API_HOST=/);
+
+    // 6. Positive: bounded raster image & oversized image cap
+    const rImg = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/tiny.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rImg.ok, true);
+    assert.equal(rImg.kind, "image");
+    assert.ok(rImg.imageDataUrl?.startsWith("data:image/png;base64,"));
+
+    const rHugeImg = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/huge.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rHugeImg.kind, "too_large");
+    assert.equal(rHugeImg.errorCode, "IMAGE_TOO_LARGE");
+
+    // 7. Negative: binary detection & >4 MiB text cap & missing file
+    const rBinBytes = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/blob.txt" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rBinBytes.kind, "binary");
+    assert.equal(rBinBytes.errorCode, "BINARY_FILE");
+
+    const rBinExt = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/archive.zip" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rBinExt.kind, "binary");
+
+    const rHugeLog = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/huge.log" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rHugeLog.kind, "too_large");
+    assert.equal(rHugeLog.errorCode, "FILE_TOO_LARGE");
+
+    const rMissing = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/does-not-exist.md" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rMissing.ok, false);
+    assert.equal(rMissing.kind, "not_found");
+    assert.equal(rMissing.errorCode, "FILE_NOT_FOUND");
+
+    // 8. Security: path traversal, unreferenced external, UNC, device path, sensitive denylist, symlink escape, workspaceless relative
+    const rTraversal = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "../external/unreferenced.txt" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rTraversal.ok, false);
+    assert.equal(rTraversal.kind, "access_denied");
+    assert.equal(rTraversal.errorCode, "PATH_TRAVERSAL_BLOCKED");
+
+    const rOutside = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: externalSecret },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rOutside.ok, false);
+    assert.equal(rOutside.kind, "access_denied");
+    assert.equal(rOutside.errorCode, "OUTSIDE_WORKSPACE");
+
+    const rUnc = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "\\\\fileserver\\share\\secret.txt" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rUnc.ok, false);
+    assert.equal(rUnc.errorCode, "UNC_BLOCKED");
+
+    const rDev = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "\\\\.\\pipe\\vscode-agent-host" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rDev.ok, false);
+    assert.equal(rDev.errorCode, "DEVICE_PATH_BLOCKED");
+
+    // 8b. Adversarial mixed-slash UNC & device-namespace bypasses MUST be blocked BEFORE touching fs.statSync!
+    const origStatSync = fs.statSync;
+    const probedPaths: string[] = [];
+    (fs as unknown as { statSync: typeof fs.statSync }).statSync = ((p: fs.PathLike, ...rest: unknown[]) => {
+      probedPaths.push(String(p));
+      return (origStatSync as unknown as (...a: unknown[]) => fs.Stats)(p, ...rest);
+    }) as typeof fs.statSync;
+    try {
+      for (const mixed of [
+        { raw: "/\\attacker-host/share/secret.txt", code: "UNC_BLOCKED" },
+        { raw: "\\/attacker-host/share/secret.txt", code: "UNC_BLOCKED" },
+        { raw: "\\/./pipe/vscode-agent-host", code: "DEVICE_PATH_BLOCKED" },
+        { raw: "/\\?/C:/Windows/win.ini", code: "DEVICE_PATH_BLOCKED" },
+      ]) {
+        const resMixed = FilePreviewResultSchema.parse(
+          await handleFilePreview(
+            { sessionUri: "ahp-session:/fp-1", rawPath: mixed.raw },
+            {
+              resolveSessionContext: async () => ({
+                workspaceRoots: [workspaceDir],
+                referencedPaths: [mixed.raw],
+              }),
+            },
+          ),
+        );
+        assert.equal(resMixed.ok, false, `mixed-slash path must be blocked: ${mixed.raw}`);
+        assert.equal(resMixed.errorCode, mixed.code, `mixed-slash errorCode mismatch for ${mixed.raw}`);
+      }
+      assert.equal(probedPaths.length, 0, `mixed-slash UNC/device paths MUST NOT invoke fs.statSync (probed: ${probedPaths.join(", ")})`);
+    } finally {
+      (fs as unknown as { statSync: typeof fs.statSync }).statSync = origStatSync;
+    }
+
+    // 8c. session_referenced scope escalation guards: relative `../..`, drive/root/home dirs, and sensitive dir without trailing slash
+    const escalationCtx = async () => ({
+      workspaceRoots: [workspaceDir],
+      referencedPaths: ["../..", "..", path.parse(workspaceDir).root, os.homedir()],
+    });
+    const rEscParent = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-esc", rawPath: externalSecret },
+        { resolveSessionContext: escalationCtx },
+      ),
+    );
+    assert.equal(rEscParent.ok, false);
+    assert.equal(rEscParent.errorCode, "OUTSIDE_WORKSPACE");
+
+    const rEscRoot = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-esc", rawPath: path.parse(workspaceDir).root },
+        { resolveSessionContext: escalationCtx },
+      ),
+    );
+    assert.equal(rEscRoot.ok, false);
+    assert.equal(rEscRoot.kind, "access_denied");
+
+    const rSensDirNoTrail = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "agent-host/local-endpoint" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rSensDirNoTrail.ok, false);
+    assert.equal(rSensDirNoTrail.errorCode, "SENSITIVE_FILE_BLOCKED");
+
+    for (const sensitive of [
+      ".env",
+      ".env.local",
+      "prod.pem",
+      "id_rsa",
+      "agent-host.db",
+      ".privacy-denylist",
+      "agent-host/local-endpoint/ep.json",
+    ]) {
+      const rSens = FilePreviewResultSchema.parse(
+        await handleFilePreview(
+          { sessionUri: "ahp-session:/fp-1", rawPath: sensitive },
+          { resolveSessionContext: resolveCtx },
+        ),
+      );
+      assert.equal(rSens.ok, false, `sensitive file must be blocked: ${sensitive}`);
+      assert.equal(rSens.kind, "access_denied");
+      assert.equal(rSens.errorCode, "SENSITIVE_FILE_BLOCKED");
+      assert.equal(rSens.content, null);
+    }
+
+    if (symlinkCreated) {
+      const rSym = FilePreviewResultSchema.parse(
+        await handleFilePreview(
+          { sessionUri: "ahp-session:/fp-1", rawPath: "docs/escape-link.txt" },
+          { resolveSessionContext: resolveCtx },
+        ),
+      );
+      assert.equal(rSym.ok, false);
+      assert.equal(rSym.kind, "access_denied");
+      const rDocsDir = FilePreviewResultSchema.parse(
+        await handleFilePreview(
+          { sessionUri: "ahp-session:/fp-1", rawPath: "docs" },
+          { resolveSessionContext: resolveCtx },
+        ),
+      );
+      assert.ok(!(rDocsDir.entries ?? []).some((e) => e.name === "escape-link.txt"));
+    }
+
+    // 8d. Fix Round 1 security: external directory mentions MUST NOT grant recursive child read OR external directory listing
+    const fakeHome = path.join(tmpRoot, "fake-home");
+    const fakeHomeDocs = path.join(fakeHome, "Documents");
+    const fakeHomeSecret = path.join(fakeHomeDocs, "private-note.txt");
+    fs.mkdirSync(fakeHomeDocs, { recursive: true });
+    fs.writeFileSync(fakeHomeSecret, "PRIVATE HOME DOC\n", "utf8");
+
+    const dirMentionCtx = async () => ({
+      workspaceRoots: [workspaceDir],
+      referencedPaths: [externalDir, "~/Documents", fakeHomeDocs],
+    });
+    const rExtDirChild = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-dir-bypass", rawPath: externalSecret },
+        { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+      ),
+    );
+    assert.equal(rExtDirChild.ok, false, "mentioning externalDir must NOT expose unmentioned child files");
+    assert.equal(rExtDirChild.kind, "access_denied");
+    assert.equal(rExtDirChild.errorCode, "OUTSIDE_WORKSPACE");
+
+    const rExtDirList = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-dir-bypass", rawPath: externalDir },
+        { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+      ),
+    );
+    assert.equal(rExtDirList.ok, false, "external directory listing outside workspace must be blocked");
+    assert.equal(rExtDirList.errorCode, "OUTSIDE_WORKSPACE");
+
+    const rHomeDocsChild = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-dir-bypass", rawPath: "~/Documents/private-note.txt" },
+        { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+      ),
+    );
+    assert.equal(rHomeDocsChild.ok, false, "mentioning ~/Documents must NOT expose unmentioned files inside ~/Documents");
+    assert.equal(rHomeDocsChild.errorCode, "OUTSIDE_WORKSPACE");
+
+    // 8e. End-to-end collectSessionPreviewContextFromDetail: blocks escaped image alt leak, extracts inputNeeded & >50 turns
+    const leakedImagePath = path.join(externalDir, "img-leaked.txt");
+    fs.writeFileSync(leakedImagePath, "SHOULD NEVER BE READ VIA IMAGE ALT\n", "utf8");
+    const planFilePath = path.join(externalDir, "plan-review.md");
+    fs.writeFileSync(planFilePath, "# Plan\nReview me\n", "utf8");
+    const olderTurnFile = path.join(externalDir, "turn-1-report.md");
+    fs.writeFileSync(olderTurnFile, "# Old Turn Report\n", "utf8");
+    const askDescFile = path.join(externalDir, "ask-context.md");
+    fs.writeFileSync(askDescFile, "# Ask Context\n", "utf8");
+    const confirmToolFile = path.join(externalDir, "tool-target.md");
+    fs.writeFileSync(confirmToolFile, "# Tool Confirm Target\n", "utf8");
+
+    const manyTurns = Array.from({ length: 65 }, (_, i) => ({
+      userText: i === 0 ? `Check [turn-1-report.md](${olderTurnFile})` : `turn ${i + 1}`,
+      finalAssistantText:
+        i === 64
+          ? `![diagram \\] v1](file:///${leakedImagePath.replaceAll("\\", "/")}) and \`~/Documents\``
+          : "ok",
+      assistantParts: [],
+      reasoningParts: [],
+      toolCalls: [],
+    }));
+    const extractedCtx = collectSessionPreviewContextFromDetail({
+      workspaceless: false,
+      folder: workspaceDir,
+      totalTurns: 65,
+      turns: manyTurns,
+      inputNeeded: [
+        // Raw AHP `InputNeededRecord` shape returned by `fetchSessionDetail()`
+        {
+          kind: "chatInput",
+          request: {
+            message: `Please inspect [ask-context.md](${askDescFile})`,
+            planReview: {
+              title: "Migration Plan",
+              content: { value: "Details in `docs/guide.md`" },
+              planUri: `file:///${planFilePath.replaceAll("\\", "/")}`,
+            },
+            questions: [{ message: "Proceed?", description: { value: `Check \`${externalReferenced}\`` } }],
+          },
+        },
+        {
+          kind: "toolConfirmation",
+          toolCall: {
+            toolName: "edit_file",
+            confirmationMessage: { value: `Writing [tool-target.md](${confirmToolFile})` },
+          },
+        },
+      ],
+    });
+
+    const rImgLeak = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-img-leak", rawPath: leakedImagePath },
+        { homeDir: fakeHome, resolveSessionContext: async () => extractedCtx },
+      ),
+    );
+    assert.equal(rImgLeak.ok, false, "escaped-bracket image must NOT authorize target file in handleFilePreview");
+    assert.equal(rImgLeak.errorCode, "OUTSIDE_WORKSPACE");
+
+    for (const allowedFromContext of [olderTurnFile, planFilePath, askDescFile, confirmToolFile]) {
+      const rAllowed = FilePreviewResultSchema.parse(
+        await handleFilePreview(
+          { sessionUri: "ahp-session:/fp-ctx-allow", rawPath: allowedFromContext },
+          { homeDir: fakeHome, resolveSessionContext: async () => extractedCtx },
+        ),
+      );
+      assert.equal(rAllowed.ok, true, `context-referenced file must be previewable: ${allowedFromContext}`);
+      assert.equal(rAllowed.scope, "session_referenced");
+    }
+
+    const rNoWs = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-nows", rawPath: "README.md" },
+        { resolveSessionContext: async () => ({ workspaceRoots: [], referencedPaths: [] }) },
+      ),
+    );
+    assert.equal(rNoWs.ok, false);
+    assert.equal(rNoWs.errorCode, "NO_WORKSPACE_FOR_RELATIVE_PATH");
+
+    const rBadLink = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "https://example.com/a.md" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rBadLink.ok, false);
+    assert.equal(rBadLink.errorCode, "UNSUPPORTED_LINK");
+
+    // 9. Tool call filePath / lineStart / lineEnd / detail normalization end-to-end
+    const normalizedTurn = normalizeAhpTurn(
+      {
+        id: "t-fp-1",
+        startedAt: "2026-12-01T03:00:00Z",
+        message: { text: "inspect file" },
+        responseParts: [
+          {
+            kind: "toolCall",
+            toolCall: {
+              toolCallId: "tc-read-1",
+              toolName: "read_file",
+              status: "completed",
+              toolInput: JSON.stringify({ filePath: "docs/guide.md", startLine: 2, endLine: 4 }),
+              invocationMessage: "Reading docs/guide.md lines 2-4",
+            },
+          },
+          {
+            kind: "toolCall",
+            toolCall: {
+              toolCallId: "tc-cmd-1",
+              toolName: "run_in_terminal",
+              status: "completed",
+              toolInput: JSON.stringify({
+                command: "node tools/dev-toolchain.mjs test-plugin --test-name-pattern=handleFilePreview --reporter=spec --verify-full-command-preservation",
+              }),
+            },
+          },
+        ],
+      },
+      { active: false },
+    );
+    assert.equal(normalizedTurn.toolCalls.length, 2);
+    assert.equal(normalizedTurn.toolCalls[0].filePath, "docs/guide.md");
+    assert.equal(normalizedTurn.toolCalls[0].lineStart, 2);
+    assert.equal(normalizedTurn.toolCalls[0].lineEnd, 4);
+    assert.match(normalizedTurn.toolCalls[1].detail ?? "", /--verify-full-command-preservation/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding #1 & #3 regression: vsc.chat.watch live snapshot, streaming updates, events.jsonl fallback, probe mapping, fingerprint sensitivity, and prompt bare-path authorization preserve tool metadata without leaking sensitive content", async () => {
+  const longPath =
+    "packages/very/deeply/nested/workspace/architecture/module/subscriptions-tool-metadata-target.ts";
+  assert.ok(longPath.length > 48, "test path must exceed 48-char summarizeToolArgs cap");
+  const longCmd =
+    "node tools/dev-toolchain.mjs test-plugin --test-name-pattern=vscChatWatchToolMetadataEndToEnd --reporter=spec";
+  assert.ok(longCmd.length > 48);
+
+  // 1. Fingerprint MUST observe changes in filePath, lineStart, lineEnd, and detail even when tc.arg stays identical
+  const baseDetail: SessionDetail = {
+    ...sampleDetail(),
+    turns: [
+      {
+        id: "t-fp",
+        turnNumber: 1,
+        startedAt: "2026-12-01T04:00:00Z",
+        userText: "inspect",
+        model: "claude-opus-4.6",
+        usage: null,
+        toolCalls: [
+          {
+            id: "tc-long-1",
+            name: "read_file",
+            displayName: "读取文件",
+            arg: longPath.slice(0, 47) + "…",
+            status: "running",
+            contributorKind: null,
+            contributorClientId: null,
+            errorMessage: null,
+          },
+        ],
+        assistantParts: [],
+        finalAssistantText: "",
+        inputRequests: [],
+        errors: [],
+        state: "running",
+      },
+    ],
+  };
+  const fpBase = detailSnapshotFingerprint(baseDetail, false, null);
+  const withFilePath: SessionDetail = {
+    ...baseDetail,
+    turns: [{ ...baseDetail.turns[0], toolCalls: [{ ...baseDetail.turns[0].toolCalls[0], filePath: longPath }] }],
+  };
+  const withLineStart: SessionDetail = {
+    ...baseDetail,
+    turns: [{ ...baseDetail.turns[0], toolCalls: [{ ...withFilePath.turns[0].toolCalls[0], lineStart: 12 }] }],
+  };
+  const withLineEnd: SessionDetail = {
+    ...baseDetail,
+    turns: [{ ...baseDetail.turns[0], toolCalls: [{ ...withLineStart.turns[0].toolCalls[0], lineEnd: 48 }] }],
+  };
+  const withDetail: SessionDetail = {
+    ...baseDetail,
+    turns: [{ ...baseDetail.turns[0], toolCalls: [{ ...withLineEnd.turns[0].toolCalls[0], detail: longPath }] }],
+  };
+  assert.notEqual(detailSnapshotFingerprint(withFilePath, false, null), fpBase, "fingerprint must detect filePath change");
+  assert.notEqual(
+    detailSnapshotFingerprint(withLineStart, false, null),
+    detailSnapshotFingerprint(withFilePath, false, null),
+    "fingerprint must detect lineStart change",
+  );
+  assert.notEqual(
+    detailSnapshotFingerprint(withLineEnd, false, null),
+    detailSnapshotFingerprint(withLineStart, false, null),
+    "fingerprint must detect lineEnd change",
+  );
+  assert.notEqual(
+    detailSnapshotFingerprint(withDetail, false, null),
+    detailSnapshotFingerprint(withLineEnd, false, null),
+    "fingerprint must detect detail change",
+  );
+
+  // 2. Shared mapNormalizedToolCall preserves valid fields and drops redundant detail === arg
+  const mappedTc = mapNormalizedToolCall({
+    id: "tc-m1",
+    name: "read_file",
+    arg: longPath.slice(0, 47) + "…",
+    status: "completed",
+    filePath: longPath,
+    lineStart: 10,
+    lineEnd: 25,
+    detail: longPath,
+  });
+  assert.equal(mappedTc.filePath, longPath);
+  assert.equal(mappedTc.lineStart, 10);
+  assert.equal(mappedTc.lineEnd, 25);
+  assert.equal(mappedTc.detail, longPath);
+  assert.equal(
+    mapNormalizedToolCall({ id: "tc-m2", name: "read_file", arg: "README.md", detail: "README.md" }).detail,
+    undefined,
+  );
+
+  // 3. Real handleChatWatch integration: live AHP snapshot + streaming actions + events.jsonl fallback + sensitive-content safety
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-vsc-watch-meta-"));
+  const epDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  const copilotStateDir = path.join(tmp, "copilot-state");
+  const workspaceDir = path.join(tmp, "workspace");
+  fs.mkdirSync(epDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(copilotStateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevDb = process.env.VSC_BRIDGE_AGENT_HOST_DB;
+  const prevCopilot = process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
+
+  const pipeName = `paseo-vsc-watch-meta-${process.pid}-${Date.now()}`;
+  const pipePath = process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+  const sessionLive = "ahp-session:/00000000-0000-0000-0000-0000000000a1";
+  const chatLive = "ahp-chat:/00000000-0000-0000-0000-0000000000b1";
+  const sessionFallback = "ahp-session:/00000000-0000-0000-0000-0000000000a2";
+  const chatFallback = "ahp-chat:/00000000-0000-0000-0000-0000000000b2";
+  const sdkFallbackId = "00000000-0000-0000-0000-0000000000c2";
+
+  try {
+    // Prepare read-only SQLite agent-host.db + events.jsonl for fallback session
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = path.join(tmp, "agent-host.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(
+        "CREATE TABLE chats_v2 (chat_uri TEXT PRIMARY KEY, owner_session_uri TEXT, chat_order INTEGER, parent_chat TEXT, provider_data TEXT, tombstoned INTEGER DEFAULT 0);",
+      );
+      db.prepare(
+        "INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, parent_chat, provider_data, tombstoned) VALUES (?, ?, 0, NULL, ?, 0)",
+      ).run(chatFallback, sessionFallback, JSON.stringify({ sdkSessionId: sdkFallbackId, model: { id: "claude-opus-4.6" } }));
+    } finally {
+      db.close();
+    }
+    const sdkDir = path.join(copilotStateDir, sdkFallbackId);
+    fs.mkdirSync(sdkDir, { recursive: true });
+    const eventsLines = [
+      JSON.stringify({ type: "session.start", data: { cwd: workspaceDir, model: "claude-opus-4.6" } }),
+      JSON.stringify({ type: "user.message", data: { content: "fallback read check" }, timestamp: "2026-12-01T04:01:00Z" }),
+      JSON.stringify({
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "tc-fb-1",
+          toolName: "read_file",
+          arguments: { filePath: longPath, startLine: 15, endLine: 45, content: "SENSITIVE_FALLBACK_FILE_BODY" },
+        },
+      }),
+      JSON.stringify({
+        type: "tool.execution_complete",
+        data: { toolCallId: "tc-fb-1", toolName: "read_file", success: true, result: "SENSITIVE_FALLBACK_STDOUT" },
+      }),
+      JSON.stringify({
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "tc-fb-search",
+          toolName: "grep_search",
+          arguments: { path: longPath, pattern: "detailSnapshotFingerprint" },
+        },
+      }),
+      JSON.stringify({ type: "tool.execution_complete", data: { toolCallId: "tc-fb-search", toolName: "grep_search", success: true } }),
+      JSON.stringify({ type: "assistant.message", data: { content: "fallback done" } }),
+      JSON.stringify({ type: "assistant.turn_end", data: {} }),
+    ];
+    fs.writeFileSync(path.join(sdkDir, "events.jsonl"), eventsLines.join("\n") + "\n", "utf8");
+
+    const token = "watch-meta-secret-token";
+    const clientRef: { current: MockClientApi | null } = { current: null };
+    const wsUri = `file:///${workspaceDir.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase() + "%3A")}`;
+
+    const server = createMockAhpServer(token, (api) => {
+      clientRef.current = api;
+      api.onText = (text) => {
+        const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+            }),
+          );
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: sessionLive,
+                    defaultChat: chatLive,
+                    provider: "copilotcli",
+                    title: "Live Metadata Chat",
+                    status: SessionStatus.InProgress,
+                    workingDirectories: [wsUri],
+                    modifiedAt: "2026-12-01T04:05:00Z",
+                    chats: [{ resource: chatLive, title: "Live Metadata Chat", status: SessionStatus.InProgress }],
+                  },
+                  {
+                    resource: sessionFallback,
+                    defaultChat: chatFallback,
+                    provider: "copilotcli",
+                    title: "Fallback Metadata Chat",
+                    status: SessionStatus.Idle,
+                    workingDirectories: [wsUri],
+                    modifiedAt: "2026-12-01T04:01:00Z",
+                    chats: [{ resource: chatFallback, title: "Fallback Metadata Chat", status: SessionStatus.Idle }],
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const channel = String(msg.params?.channel || "");
+          if (channel === sessionLive || channel === sessionFallback) {
+            const isLive = channel === sessionLive;
+            const cUri = isLive ? chatLive : chatFallback;
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    fromSeq: 1,
+                    state: {
+                      title: isLive ? "Live Metadata Chat" : "Fallback Metadata Chat",
+                      status: isLive ? SessionStatus.InProgress : SessionStatus.Idle,
+                      defaultChat: cUri,
+                      chats: [{ resource: cUri, title: isLive ? "Live Metadata Chat" : "Fallback Metadata Chat", status: isLive ? SessionStatus.InProgress : SessionStatus.Idle }],
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else if (channel === chatLive) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    fromSeq: 1,
+                    state: {
+                      status: SessionStatus.InProgress,
+                      turns: [
+                        {
+                          id: "t-hist-1",
+                          startedAt: "2026-12-01T04:00:00Z",
+                          message: { text: "check long file" },
+                          responseParts: [
+                            {
+                              kind: "toolCall",
+                              toolCall: {
+                                toolCallId: "tc-hist-read",
+                                toolName: "read_file",
+                                displayName: "读取文件",
+                                status: "completed",
+                                toolInput: JSON.stringify({ filePath: longPath, startLine: 10, endLine: 42, content: "SENSITIVE_HIST_CONTENT" }),
+                                invocationMessage: "Reading long nested module",
+                              },
+                            },
+                            {
+                              kind: "toolCall",
+                              toolCall: {
+                                toolCallId: "tc-hist-search",
+                                toolName: "grep_search",
+                                displayName: "搜索代码",
+                                status: "completed",
+                                toolInput: { path: longPath, pattern: "applyStreamingToolCallMetadata" },
+                              },
+                            },
+                            { kind: "markdown", content: "checked historical turn" },
+                          ],
+                          state: "complete",
+                        },
+                      ],
+                      activeTurn: {
+                        id: "t-live-2",
+                        startedAt: "2026-12-01T04:04:00Z",
+                        message: { text: "stream tool updates" },
+                        responseParts: [],
+                      },
+                    },
+                  },
+                },
+              }),
+            );
+          } else if (channel === chatFallback) {
+            // Empty AHP turns forces buildDetailSnapshotOnClient into readSdkTranscript (`events.jsonl`) fallback!
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  snapshot: {
+                    resource: channel,
+                    fromSeq: 1,
+                    state: { status: SessionStatus.Idle, turns: [] },
+                  },
+                },
+              }),
+            );
+          }
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+    fs.writeFileSync(
+      path.join(epDir, "editor-watch-meta.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "inst-watch-meta",
+        protocolVersion: "1.2.0",
+        endpoint: { type: "socket", path: pipePath },
+        connectionToken: token,
+      }),
+    );
+
+    process.env.VSC_BRIDGE_ENDPOINTS_DIR = epDir;
+    process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+    process.env.VSC_BRIDGE_AGENT_HOST_DB = dbPath;
+    process.env.VSC_BRIDGE_COPILOT_STATE_DIR = copilotStateDir;
+
+    try {
+      // 3a. Live AHP snapshot + streaming updates via real handleChatWatch
+      const liveEvents: ChatWatchEvent[] = [];
+      const liveAbort = new AbortController();
+      const livePromise = handleChatWatch(
+        { sessionUri: sessionLive, maxTurns: 10, nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: liveAbort.signal,
+          push: async (ev) => {
+            liveEvents.push(ChatWatchEventSchema.parse(ev));
+          },
+        },
+      );
+      try {
+        await new Promise((r) => setTimeout(r, 90));
+        assert.ok(liveEvents.length >= 1, "initial live snapshot must emit");
+        const snap0 = liveEvents[0];
+        assert.equal(snap0.type, "snapshot");
+        if (snap0.type === "snapshot") {
+          const histRead = snap0.detail.turns[0].toolCalls[0];
+          assert.ok(histRead.arg.endsWith("…"), "arg is truncated at 48 chars");
+          assert.equal(histRead.filePath, longPath, "live vsc.chat.watch MUST preserve >48-char filePath");
+          assert.equal(histRead.lineStart, 10);
+          assert.equal(histRead.lineEnd, 42);
+          assert.equal(histRead.detail, longPath);
+          assert.ok(!JSON.stringify(histRead).includes("SENSITIVE_HIST_CONTENT"), "must never leak content field");
+          const inferred = inferToolCallFileTarget(histRead);
+          assert.ok(inferred && inferred.path === longPath && inferred.lineStart === 10 && inferred.lineEnd === 42);
+
+          const histSearch = snap0.detail.turns[0].toolCalls[1];
+          assert.equal(histSearch.filePath, longPath);
+          assert.match(histSearch.detail ?? "", /applyStreamingToolCallMetadata/);
+          assert.match(histSearch.detail ?? "", /subscriptions-tool-metadata-target\.ts/);
+        }
+
+        // Stream ChatToolCallStart -> ChatToolCallReady (object toolInput + truncated malformed JSON + commandLine) -> ChatToolCallComplete
+        const countBeforeStream = liveEvents.length;
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatLive,
+              action: {
+                type: ActionType.ChatToolCallStart,
+                turnId: "t-live-2",
+                toolCallId: "tc-stream-1",
+                toolName: "read_file",
+                displayName: "读取文件",
+                intention: longPath,
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        // Now ChatToolCallReady arrives with SAME truncated 48-char arg prefix, adding lineStart/lineEnd/filePath!
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatLive,
+              action: {
+                type: ActionType.ChatToolCallReady,
+                turnId: "t-live-2",
+                toolCallId: "tc-stream-1",
+                toolName: "read_file",
+                confirmed: "not-needed",
+                toolInput: { filePath: longPath, startLine: 20, endLine: 60, content: "SENSITIVE_STREAM_BODY" },
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        // Stream a terminal tool with commandLine + malformed truncated JSON + sensitive result.content on Complete
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatLive,
+              action: {
+                type: ActionType.ChatToolCallReady,
+                turnId: "t-live-2",
+                toolCallId: "tc-stream-cmd",
+                toolName: "run_in_terminal",
+                displayName: "执行命令",
+                confirmed: "not-needed",
+                commandLine: longCmd,
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatLive,
+              action: {
+                type: ActionType.ChatToolCallReady,
+                turnId: "t-live-2",
+                toolCallId: "tc-stream-malformed",
+                toolName: "edit_file",
+                confirmed: "not-needed",
+                toolInput: '{"filePath":"docs/a.md","newString":"TOP_SECRET_MALFORMED_JSON_BODY',
+                invocationMessage: "Editing [subscriptions-tool-metadata-target.ts](file:///C:/Work/repo/packages/very/deeply/nested/workspace/architecture/module/subscriptions-tool-metadata-target.ts#L70-L85)",
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        clientRef.current?.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatLive,
+              action: {
+                type: ActionType.ChatToolCallComplete,
+                turnId: "t-live-2",
+                toolCallId: "tc-stream-1",
+                result: {
+                  success: true,
+                  pastTenseMessage: "Read file successfully",
+                  content: "SENSITIVE_RESULT_STDOUT_MUST_NOT_LEAK",
+                },
+              },
+            },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.ok(liveEvents.length > countBeforeStream, "streaming tool metadata updates must push snapshots");
+        const latest = liveEvents[liveEvents.length - 1];
+        assert.equal(latest.type, "snapshot");
+        if (latest.type === "snapshot") {
+          const liveTurn = latest.detail.turns[1];
+          const tc1 = liveTurn.toolCalls.find((x) => x.id === "tc-stream-1");
+          assert.ok(tc1);
+          assert.equal(tc1.filePath, longPath);
+          assert.equal(tc1.lineStart, 20);
+          assert.equal(tc1.lineEnd, 60);
+          assert.equal(tc1.detail, longPath);
+
+          const tcCmd = liveTurn.toolCalls.find((x) => x.id === "tc-stream-cmd");
+          assert.ok(tcCmd);
+          assert.equal(tcCmd.detail, longCmd);
+
+          const tcMalformed = liveTurn.toolCalls.find((x) => x.id === "tc-stream-malformed");
+          assert.ok(tcMalformed);
+          assert.match(tcMalformed.filePath ?? "", /subscriptions-tool-metadata-target\.ts#L70-L85/);
+          const serializedAll = JSON.stringify(liveTurn.toolCalls);
+          assert.ok(!serializedAll.includes("SENSITIVE_STREAM_BODY"), "must never leak toolInput.content");
+          assert.ok(!serializedAll.includes("TOP_SECRET_MALFORMED_JSON_BODY"), "must never leak truncated malformed JSON body");
+          assert.ok(!serializedAll.includes("SENSITIVE_RESULT_STDOUT_MUST_NOT_LEAK"), "must never leak result.content");
+        }
+      } finally {
+        liveAbort.abort();
+        await livePromise.catch(() => {});
+      }
+
+      // 3b. Real handleChatWatch events.jsonl fallback path preserves filePath, lineStart, lineEnd, detail
+      const fbEvents: ChatWatchEvent[] = [];
+      const fbAbort = new AbortController();
+      const fbPromise = handleChatWatch(
+        { sessionUri: sessionFallback, maxTurns: 10, nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: fbAbort.signal,
+          push: async (ev) => {
+            fbEvents.push(ChatWatchEventSchema.parse(ev));
+          },
+        },
+      );
+      try {
+        await new Promise((r) => setTimeout(r, 90));
+        assert.ok(fbEvents.length >= 1, "fallback snapshot must emit");
+        const fbSnap = fbEvents[0];
+        assert.equal(fbSnap.type, "snapshot");
+        if (fbSnap.type === "snapshot") {
+          assert.equal(fbSnap.detail.source, "events.jsonl");
+          const fbRead = fbSnap.detail.turns[0].toolCalls[0];
+          assert.equal(fbRead.filePath, longPath, "events.jsonl fallback MUST preserve >48-char filePath");
+          assert.equal(fbRead.lineStart, 15);
+          assert.equal(fbRead.lineEnd, 45);
+          assert.equal(fbRead.detail, longPath);
+          const fbSearch = fbSnap.detail.turns[0].toolCalls[1];
+          assert.equal(fbSearch.filePath, longPath);
+          assert.match(fbSearch.detail ?? "", /detailSnapshotFingerprint/);
+          assert.ok(!JSON.stringify(fbSnap.detail.turns).includes("SENSITIVE_FALLBACK_"));
+        }
+      } finally {
+        fbAbort.abort();
+        await fbPromise.catch(() => {});
+      }
+
+      // 3c. handleSessionsWatch probe path succeeds cleanly with long tool metadata
+      const listEvents: SessionsWatchEvent[] = [];
+      const listAbort = new AbortController();
+      const listPromise = handleSessionsWatch(
+        { nonce: 0 },
+        {
+          paseo: {} as never,
+          signal: listAbort.signal,
+          push: async (ev) => {
+            listEvents.push(SessionsWatchEventSchema.parse(ev));
+          },
+        },
+      );
+      try {
+        await new Promise((r) => setTimeout(r, 120));
+        assert.ok(listEvents.length >= 1);
+        assert.equal(listEvents[0].type, "snapshot");
+      } finally {
+        listAbort.abort();
+        await listPromise.catch(() => {});
+      }
+    } finally {
+      clearHealthMonitorState();
+      closeAllActiveSubscriptions();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 4. Finding #3 server scope alignment: bare POSIX/home/relative paths in turn.userText are authorized in session_referenced
+    const promptCtx = collectSessionPreviewContextFromDetail({
+      folder: workspaceDir,
+      workspaceless: false,
+      turns: [
+        {
+          userText:
+            "请看 /tmp/external-notes/design.md#L5 和 ~/notes/checklist.md 以及 docs/ARCHITECTURE.md#L10，不要放行 javascript:alert(1) 或 /plan 或 ~/Documents",
+          finalAssistantText: "",
+          assistantParts: [],
+          toolCalls: [],
+        },
+      ],
+    });
+    assert.ok(promptCtx.referencedPaths.includes("/tmp/external-notes/design.md"));
+    assert.ok(promptCtx.referencedPaths.includes("~/notes/checklist.md"));
+    assert.ok(promptCtx.referencedPaths.includes("docs/ARCHITECTURE.md"));
+    assert.ok(!promptCtx.referencedPaths.some((p) => p.includes("javascript") || p.includes("/plan") || p.includes("Documents")));
+  } finally {
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevDb === undefined) delete process.env.VSC_BRIDGE_AGENT_HOST_DB;
+    else process.env.VSC_BRIDGE_AGENT_HOST_DB = prevDb;
+    if (prevCopilot === undefined) delete process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
+    else process.env.VSC_BRIDGE_COPILOT_STATE_DIR = prevCopilot;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Server model defaults, per-turn reasoning tier extraction, follow-up inheritance, and Settings RPC validation", async () => {
+  // 1. Dynamic eligible host-default resolution (never hardcodes/guesses IDs; respects blockedModels)
+  const catalog = [
+    { id: "gpt-4.1", name: "GPT-4.1", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium", "high"], default: "medium" } } } },
+    { id: "gpt-5.1-mini", name: "GPT-5.1 Mini", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium"], default: "medium" } } } },
+    { id: "gpt-5.1", name: "GPT-5.1", policyState: "enabled", isDefault: true, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium", "high", "xhigh", "max"], default: "medium" } } } },
+    { id: "blocked-model-x", name: "Blocked Model X", policyState: "enabled", isDefault: true },
+    { id: "auto", name: "Auto Router", policyState: "enabled", isDefault: false },
+    { id: "claude-opus-4.5", name: "Claude Opus 4.5", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["medium", "max"] } } } },
+    { id: "deepseek-chat", name: "DeepSeek Chat", policyState: "enabled", isDefault: false },
+  ];
+  assert.equal(findHostDefaultEligibleModel(catalog, ["blocked-model-x", "^auto"])?.id, "gpt-5.1");
+  assert.equal(findHostDefaultEligibleModel(catalog, ["blocked-model-x", "gpt-5.1"])?.id, "gpt-4.1");
+  assert.equal(findHostDefaultEligibleModel([], []), null);
+  assert.equal(extractModelDefaultThinking(catalog[2]), "medium");
+  assert.equal(extractModelDefaultThinking(catalog[5]), null);
+  assert.equal(extractModelDefaultThinking(catalog[6]), null);
+
+  // 2. Truthful turn thinking extraction (explicit, default, host_unexposed — never guesses!)
+  assert.deepEqual(
+    extractTurnThinkingInfo({
+      message: {
+        model: {
+          id: "gpt-5.1",
+          config: { reasoningEffort: "max", "vscode.modelConfiguration.thinkingLevel.source": "explicit" },
+        },
+      },
+    }),
+    { thinking: "max", thinkingSource: "explicit" },
+  );
+  assert.deepEqual(
+    extractTurnThinkingInfo({
+      message: {
+        model: {
+          id: "gpt-5.1",
+          config: { reasoningEffort: "medium", "vscode.modelConfiguration.thinkingLevel.source": "default" },
+        },
+      },
+    }),
+    { thinking: "medium", thinkingSource: "default" },
+  );
+  assert.deepEqual(
+    extractTurnThinkingInfo({ message: { model: { id: "deepseek-chat" } } }),
+    { thinking: null, thinkingSource: "host_unexposed" },
+  );
+
+  // 3. End-to-end mock AHP host: compose options, distinct session details, follow-up inheritance, and Settings RPCs
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-model-settings-"));
+  const epDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(epDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevDefaultEnv = process.env.VSC_DEFAULT_MODEL;
+  const prevBlockedEnv = process.env.VSC_BLOCKED_MODELS;
+  const prevPushEnv = process.env.VSC_PUSH_SCRIPT;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = epDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  delete process.env.VSC_DEFAULT_MODEL;
+  delete process.env.VSC_BLOCKED_MODELS;
+  delete process.env.VSC_PUSH_SCRIPT;
+
+  const token = "settings-test-token";
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-settings-test-${process.pid}-${Date.now()}`
+      : path.join(tmp, "ahp.sock");
+  fs.writeFileSync(
+    path.join(epDir, "editor-1.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "settings-test-1",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(stateDir, "config.json"),
+    JSON.stringify({
+      blockedModels: ["blocked-model-x", "^auto", "^router-x"],
+      pushScript: "/opt/local/custom-push.py",
+    }),
+  );
+
+  const dispatchedActions: Array<{ channel: string; action: Record<string, unknown> }> = [];
+  const server = createMockAhpServer(token, (api) => {
+    let connectedClientId = "";
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      const respond = (result: unknown) => {
+        if (msg.id !== undefined) {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+        }
+      };
+      if (msg.method === "initialize") {
+        connectedClientId = String(msg.params?.clientId || "");
+        respond({
+          protocolVersion: "1.2.0",
+          serverSeq: 1,
+          snapshots: [
+            {
+              resource: ROOT_CHANNEL,
+              fromSeq: 1,
+              state: { agents: [{ provider: "copilotcli", models: catalog }] },
+            },
+          ],
+        });
+      } else if (msg.method === "listSessions") {
+        respond({
+          items: [
+            {
+              resource: "ahp-session:/chat-opus-max",
+              defaultChat: "ahp-chat:/c-opus",
+              provider: "copilotcli",
+              title: "Opus Max Session",
+              status: SessionStatus.Idle,
+              modifiedAt: "2026-12-01T10:00:00Z",
+            },
+            {
+              resource: "ahp-session:/chat-gpt5-unexposed",
+              defaultChat: "ahp-chat:/c-gpt5",
+              provider: "copilotcli",
+              title: "GPT-5.1 Unexposed Tier Session",
+              status: SessionStatus.Idle,
+              modifiedAt: "2026-12-01T09:50:00Z",
+            },
+            {
+              resource: "ahp-session:/chat-retired-model",
+              defaultChat: "ahp-chat:/c-retired",
+              provider: "copilotcli",
+              title: "Retired Model Session",
+              status: SessionStatus.Idle,
+              modifiedAt: "2026-12-01T09:40:00Z",
+            },
+          ],
+        });
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch === "ahp-session:/chat-opus-max") {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "Opus Max Session", defaultChat: "ahp-chat:/c-opus", status: SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-opus", status: SessionStatus.Idle }] } } });
+        } else if (ch === "ahp-chat:/c-opus") {
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: {
+                status: SessionStatus.Idle,
+                turns: [
+                  {
+                    id: "t-opus-1",
+                    state: "complete",
+                    message: {
+                      text: "previous turn",
+                      model: {
+                        id: "claude-opus-4.5",
+                        config: { reasoningEffort: "max", "vscode.modelConfiguration.thinkingLevel.source": "explicit" },
+                      },
+                    },
+                    parts: [{ kind: "markdown", content: "ok" }],
+                  },
+                ],
+              },
+            },
+          });
+        } else if (ch === "ahp-session:/chat-gpt5-unexposed") {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "GPT-5.1 Unexposed Tier Session", defaultChat: "ahp-chat:/c-gpt5", status: SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-gpt5", status: SessionStatus.Idle }] } } });
+        } else if (ch === "ahp-chat:/c-gpt5") {
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: {
+                status: SessionStatus.Idle,
+                turns: [
+                  {
+                    id: "t-gpt5-1",
+                    state: "complete",
+                    message: { text: "previous turn", model: { id: "gpt-5.1" } },
+                    parts: [{ kind: "markdown", content: "ok" }],
+                  },
+                ],
+              },
+            },
+          });
+        } else if (ch === "ahp-session:/chat-retired-model") {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "Retired Model Session", defaultChat: "ahp-chat:/c-retired", status: SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-retired", status: SessionStatus.Idle }] } } });
+        } else if (ch === "ahp-chat:/c-retired") {
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: {
+                status: SessionStatus.Idle,
+                turns: [
+                  {
+                    id: "t-ret-1",
+                    state: "complete",
+                    message: { text: "previous turn", model: { id: "retired-v0", config: { reasoningEffort: "high" } } },
+                    parts: [{ kind: "markdown", content: "ok" }],
+                  },
+                ],
+              },
+            },
+          });
+        } else {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: {} } });
+        }
+      } else if (msg.method === "dispatchAction") {
+        const ch = String(msg.params?.channel || "");
+        const action = (msg.params?.action || {}) as Record<string, unknown>;
+        dispatchedActions.push({ channel: ch, action });
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: ch,
+              origin: { clientId: connectedClientId, clientSeq: msg.params?.clientSeq },
+              action,
+            },
+          }),
+        );
+      } else if (msg.id !== undefined) {
+        respond({});
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    clearServerDedupeState();
+
+    // 3a. Compose options automatically resolves eligible host default + native default tier metadata
+    const opts = await handleGetComposeOptions({});
+    assert.equal(opts.connected, true);
+    assert.equal(opts.defaultModel, "gpt-5.1");
+    assert.equal(opts.defaultModelConfigured, false);
+    assert.equal(opts.recommendedDefaultModel, "gpt-5.1");
+    assert.equal(opts.defaultThinking, null);
+    assert.equal(opts.models.some((m) => m.id === "blocked-model-x" || m.id === "auto"), false);
+    const defaultOpt = opts.models.find((m) => m.id === "gpt-5.1");
+    assert.equal(defaultOpt?.isDefault, true);
+    assert.equal(defaultOpt?.defaultThinking, "medium");
+
+    // 3b. Distinct session details expose accurate thinking & thinkingSource
+    const dOpus = await handleGetSessionDetail({ sessionUri: "ahp-session:/chat-opus-max" });
+    assert.equal(dOpus.detail.model, "claude-opus-4.5");
+    assert.equal(dOpus.detail.thinking, "max");
+    assert.equal(dOpus.detail.thinkingSource, "explicit");
+
+    const dGptUnexp = await handleGetSessionDetail({ sessionUri: "ahp-session:/chat-gpt5-unexposed" });
+    assert.equal(dGptUnexp.detail.model, "gpt-5.1");
+    assert.equal(dGptUnexp.detail.thinking, null);
+    assert.equal(dGptUnexp.detail.thinkingSource, "host_unexposed");
+
+    // 3b-live. Live vsc.chat.watch subscription snapshots MUST preserve per-conversation thinking & thinkingSource (Audit Finding #1)
+    const watchEvents: ChatWatchEvent[] = [];
+    const watchAbort = new AbortController();
+    const watchPromise = handleChatWatch(
+      { sessionUri: "ahp-session:/chat-opus-max", maxTurns: 5, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: watchAbort.signal,
+        push: async (ev) => {
+          watchEvents.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+    );
+    try {
+      await new Promise((r) => setTimeout(r, 90));
+      const snap = watchEvents.find((e) => e.type === "snapshot");
+      assert.ok(snap && snap.type === "snapshot", "live vsc.chat.watch must emit snapshot");
+      assert.equal(snap.detail.model, "claude-opus-4.5");
+      assert.equal(snap.detail.thinking, "max");
+      assert.equal(snap.detail.thinkingSource, "explicit");
+      assert.equal(snap.detail.turns[0]?.thinking, "max");
+      assert.equal(snap.detail.turns[0]?.thinkingSource, "explicit");
+    } finally {
+      watchAbort.abort();
+      await watchPromise.catch(() => {});
+    }
+
+    // 3c. Live reducer propagates ChatTurnStarted model + reasoning tier cleanly
+    const reduced = applyAhpActionToDetail(dGptUnexp.detail, {
+      channel: "ahp-chat:/c-gpt5",
+      action: {
+        type: ActionType.ChatTurnStarted,
+        turnId: "t-live-2",
+        message: { text: "next", model: { id: "gpt-5.1", config: { thinkingLevel: "high" } } },
+      },
+    });
+    assert.equal(reduced.detail.thinking, "high");
+    assert.equal(reduced.detail.thinkingSource, "explicit");
+
+    // 3d. Follow-up on Opus Max session inherits claude-opus-4.5 + max even when host default is gpt-5.1,
+    //     AND even when opts.model matches claude-opus-4.5 with thinking omitted (Audit Finding #6)!
+    const sentOpus = await handleSendFollowUp({
+      requestId: "inherit-opus-1",
+      sessionUri: "ahp-session:/chat-opus-max",
+      prompt: "continue opus",
+    });
+    assert.equal(sentOpus.model, "claude-opus-4.5");
+    assert.equal(sentOpus.thinking, "max");
+
+    const sentOpusSameModel = await handleSendFollowUp({
+      requestId: "inherit-opus-same-model-2",
+      sessionUri: "ahp-session:/chat-opus-max",
+      prompt: "continue opus with model passed before compose options",
+      model: "claude-opus-4.5",
+    });
+    assert.equal(sentOpusSameModel.model, "claude-opus-4.5");
+    assert.equal(sentOpusSameModel.thinking, "max");
+
+    // 3d-reasoningEffort. Models advertising ONLY reasoningEffort.enum work symmetrically (Audit Finding #10)
+    const effortOnlyModel = {
+      id: "effort-only-1",
+      name: "Effort Only 1",
+      policyState: "enabled",
+      configSchema: { properties: { reasoningEffort: { enum: ["low", "high"], default: "low" } } },
+    };
+    assert.deepEqual(extractModelThinkingLevels(effortOnlyModel), ["low", "high"]);
+    assert.equal(extractModelDefaultThinking(effortOnlyModel), "low");
+    assert.deepEqual(buildModelSelection("effort-only-1", "high", [effortOnlyModel]), {
+      id: "effort-only-1",
+      config: { reasoningEffort: "high" },
+    });
+
+    // 3e. Follow-up on Retired Model session falls back cleanly to eligible host default + native default!
+    const sentRetired = await handleSendFollowUp({
+      requestId: "inherit-retired-1",
+      sessionUri: "ahp-session:/chat-retired-model",
+      prompt: "continue retired",
+    });
+    assert.equal(sentRetired.model, "gpt-5.1");
+    assert.equal(sentRetired.thinking, null);
+
+    // 3e-auto-tier. Saving Auto defaultModel (null) + explicit defaultThinking ("high") persists & applies cleanly (Audit Finding #4)
+    const savedAutoTier = await handleSaveBridgeSettings({
+      defaultModel: null,
+      defaultThinking: "high",
+    });
+    assert.equal(savedAutoTier.saved, true);
+    assert.equal(savedAutoTier.settings?.defaultModel, null);
+    assert.equal(savedAutoTier.settings?.defaultThinking, "high");
+    const optsAutoTier = await handleGetComposeOptions({});
+    assert.equal(optsAutoTier.defaultModelConfigured, false);
+    assert.equal(optsAutoTier.defaultThinking, "high");
+    assert.equal(optsAutoTier.recommendedDefaultModel, "gpt-5.1");
+
+    // Reset defaultThinking before testing final explicit save
+    await handleSaveBridgeSettings({ defaultThinking: null });
+
+    // 3f. Settings RPCs: get, reject blocked defaultModel, reject unsupported defaultThinking, save valid settings preserving pushScript!
+    const gotSettings = await handleGetBridgeSettings({});
+    assert.equal(gotSettings.connected, true);
+    assert.equal(gotSettings.hostDefaultModel, "gpt-5.1");
+    assert.equal(gotSettings.pushStatus, "custom");
+
+    const blockedRes = await handleSaveBridgeSettings({ defaultModel: "blocked-model-x" });
+    assert.equal(blockedRes.saved, false);
+    assert.match(blockedRes.error || "", /blockedModels/);
+
+    const badTierRes = await handleSaveBridgeSettings({
+      defaultModel: "deepseek-chat",
+      defaultThinking: "high",
+    });
+    assert.equal(badTierRes.saved, false);
+    assert.match(badTierRes.error || "", /reasoning tiers|not offered/i);
+
+    const savedRes = await handleSaveBridgeSettings({
+      defaultModel: "gpt-5.1",
+      defaultThinking: null,
+      blockedModels: ["blocked-model-x", "^auto", "^router-x"],
+      notifyOnStall: true,
+      enablePaseoDesktopNotifications: false,
+    });
+    assert.equal(savedRes.saved, true);
+    assert.equal(savedRes.settings?.defaultModel, "gpt-5.1");
+    assert.equal(savedRes.settings?.defaultThinking, null);
+    assert.equal(savedRes.settings?.pushStatus, "custom");
+
+    // Verify unrelated pushScript in config.json was preserved untouched!
+    const onDisk = readConfig();
+    assert.equal(onDisk.defaultModel, "gpt-5.1");
+    assert.equal(onDisk.defaultThinking, undefined);
+    assert.equal(onDisk.pushScript, "/opt/local/custom-push.py");
+    assert.deepEqual(onDisk.blockedModels, ["blocked-model-x", "^auto", "^router-x"]);
+
+    // 3g. Partial settings save updating blockedModels enforces display-name (`model.name`) check on existing defaultModel!
+    // Switch saved defaultModel to deepseek-chat (display name "DeepSeek Chat", id does NOT contain space).
+    const savedDs = await handleSaveBridgeSettings({ defaultModel: "deepseek-chat", defaultThinking: null });
+    assert.equal(savedDs.saved, true);
+    const displayNameBlocked = await handleSaveBridgeSettings({
+      blockedModels: ["blocked-model-x", "^auto", "^router-x", "DeepSeek Chat"],
+    });
+    assert.equal(displayNameBlocked.saved, false, "partial blockedModels update must check existing defaultModel display name");
+    assert.match(displayNameBlocked.error || "", /blockedModels|DeepSeek Chat/i);
+
+    // 3h. handleSaveChatDraft / handleGetChatDraft preserves thinkingExplicit: true (including thinking: null) across disk round-trip
+    const draftSaved = await handleSaveChatDraft({
+      sessionUri: "ahp-session:/thinking-explicit-rt",
+      draft: {
+        sessionUri: "ahp-session:/thinking-explicit-rt",
+        prompt: "explicit native default",
+        model: null,
+        thinking: null,
+        thinkingExplicit: true,
+        preservedEdits: [
+          {
+            id: "pe-exp-1",
+            kind: "queued",
+            text: "queued explicit null",
+            model: null,
+            thinking: null,
+            thinkingExplicit: true,
+            savedAt: "2026-12-01T12:00:00Z",
+          },
+        ],
+        conflictSnapshots: [
+          {
+            id: "snap-exp-1",
+            prompt: "snap explicit null",
+            model: "claude-opus-4.5",
+            thinking: null,
+            thinkingExplicit: true,
+            savedAt: "2026-12-01T12:00:00Z",
+          },
+        ],
+        updatedAt: "2026-12-01T12:00:00Z",
+      },
+    });
+    assert.equal(draftSaved.saved, true);
+    const draftLoaded = await handleGetChatDraft({ sessionUri: "ahp-session:/thinking-explicit-rt" });
+    assert.equal(draftLoaded.draft?.thinking, null);
+    assert.equal(draftLoaded.draft?.thinkingExplicit, true);
+    assert.equal(draftLoaded.draft?.preservedEdits?.[0]?.thinking, null);
+    assert.equal(draftLoaded.draft?.preservedEdits?.[0]?.thinkingExplicit, true);
+    assert.equal(draftLoaded.draft?.conflictSnapshots?.[0]?.thinking, null);
+    assert.equal(draftLoaded.draft?.conflictSnapshots?.[0]?.thinkingExplicit, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevDefaultEnv === undefined) delete process.env.VSC_DEFAULT_MODEL;
+    else process.env.VSC_DEFAULT_MODEL = prevDefaultEnv;
+    if (prevBlockedEnv === undefined) delete process.env.VSC_BLOCKED_MODELS;
+    else process.env.VSC_BLOCKED_MODELS = prevBlockedEnv;
+    if (prevPushEnv === undefined) delete process.env.VSC_PUSH_SCRIPT;
+    else process.env.VSC_PUSH_SCRIPT = prevPushEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Workstream 1 & 2 server regressions: ongoing status precedence (ended/acknowledged/cancelled vs active/delegated/subchat) and Mark Unread persistence across multi-session & host timestamp transitions", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-ws12-srv-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  // 1. Pure computeSessionOngoing matrix
+  // 1a. Ended acknowledged failure -> active: false
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "error",
+      health: { state: "interrupted", acknowledged: true },
+    }),
+    false,
+    "ended acknowledged failure MUST NOT remain ongoing",
+  );
+  // 1b. Ended unacknowledged failure -> active: false
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "error",
+      health: { state: "interrupted", acknowledged: false },
+    }),
+    false,
+    "ended unacknowledged failure MUST NOT remain ongoing",
+  );
+  // 1c. Cancelled turn -> active: false
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "idle",
+      authoritativePrimaryChat: {
+        chatUri: "ahp-chat:/c-main",
+        hasActiveTurn: false,
+        lastTurnState: "cancelled",
+      },
+    }),
+    false,
+    "cancelled finished turn MUST NOT remain ongoing",
+  );
+  // 1d. Truly active task with an acknowledged failure record -> MUST remain active: true!
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "running",
+      health: { state: "healthy", acknowledged: true },
+    }),
+    true,
+    "acknowledging an error MUST NEVER mark a genuinely active task as completed",
+  );
+  // 1e. Idle primary chat with delegated_running or active non-archived subchat -> active: true
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "idle",
+      health: { state: "delegated_running" },
+    }),
+    true,
+    "delegated_running health MUST roll up as ongoing",
+  );
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "idle",
+      chats: [
+        { resource: "ahp-chat:/c-main", status: SessionStatus.Idle, statusKey: "idle", isArchived: false },
+        { resource: "ahp-chat:/c-sub", status: SessionStatus.InProgress, statusKey: "running", isArchived: false },
+      ],
+    }),
+    true,
+    "running non-archived subchat MUST roll up as ongoing",
+  );
+  // 1f. Stale summary statusKey="running" reconciled to false once authoritative primary turn is complete with no active subchats/input/bgWork
+  assert.equal(
+    computeSessionOngoing({
+      statusKey: "running",
+      chats: [{ resource: "ahp-chat:/c-main", status: SessionStatus.Idle, statusKey: "idle" }],
+      authoritativePrimaryChat: {
+        chatUri: "ahp-chat:/c-main",
+        hasActiveTurn: false,
+        lastTurnState: "complete",
+      },
+      hasPendingInput: false,
+      hasBackgroundWork: false,
+    }),
+    false,
+    "stale summary InProgress must clear once authoritative primary detail shows terminal turn",
+  );
+
+  // 2. End-to-end handleListSessions + handleSetSessionRead over mock AHP
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-ws12-${process.pid}-${Date.now()}`
+      : path.join(tmp, "ws12.sock");
+  const token = "ws12-tok";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "ws12-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+    "utf8",
+  );
+
+  const sAckErr = "ahp-session:/aaaa0001-0000-0000-0000-000000000001";
+  const sActiveWithOldAck = "ahp-session:/aaaa0002-0000-0000-0000-000000000002";
+  const sSubchatRun = "ahp-session:/aaaa0003-0000-0000-0000-000000000003";
+  let sAckErrStatus = SessionStatus.Error | SessionStatus.IsRead;
+  let sAckErrModAt = "2026-12-01T10:00:00Z";
+
+  const srv = createMockAhpServer(token, (api) => {
+    let cid = "";
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        cid = String(msg.params?.clientId || "");
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] } }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sAckErr,
+                  defaultChat: "ahp-chat:/c1",
+                  provider: "copilotcli",
+                  title: "Synthetic Acked Error",
+                  status: sAckErrStatus,
+                  modifiedAt: sAckErrModAt,
+                  workingDirectories: [],
+                  chats: [{ resource: "ahp-chat:/c1", title: "Main", status: sAckErrStatus }],
+                },
+                {
+                  resource: sActiveWithOldAck,
+                  defaultChat: "ahp-chat:/c2",
+                  provider: "copilotcli",
+                  title: "Synthetic Active Task",
+                  status: SessionStatus.InProgress | SessionStatus.IsRead,
+                  modifiedAt: "2026-12-01T10:05:00Z",
+                  workingDirectories: [],
+                  chats: [{ resource: "ahp-chat:/c2", title: "Main", status: SessionStatus.InProgress | SessionStatus.IsRead }],
+                },
+                {
+                  resource: sSubchatRun,
+                  defaultChat: "ahp-chat:/c3-main",
+                  provider: "copilotcli",
+                  title: "Synthetic Subchat Running",
+                  status: SessionStatus.Idle | SessionStatus.IsRead,
+                  modifiedAt: "2026-12-01T10:06:00Z",
+                  workingDirectories: [],
+                  chats: [
+                    { resource: "ahp-chat:/c3-main", title: "Main", status: SessionStatus.Idle | SessionStatus.IsRead },
+                    { resource: "ahp-chat:/c3-sub", title: "Worker", status: SessionStatus.InputNeeded },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              snapshot: {
+                resource: ch,
+                fromSeq: 1,
+                state: {
+                  title: "Sub",
+                  status: SessionStatus.Idle,
+                  defaultChat: "ahp-chat:/c1",
+                  chats: [{ resource: "ahp-chat:/c1", title: "Main", status: sAckErrStatus }],
+                  turns: [],
+                },
+              },
+            },
+          }),
+        );
+      } else if (msg.method === "dispatchAction") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: msg.params?.channel,
+              seq: 2,
+              origin: { clientId: cid, clientSeq: msg.params?.clientSeq },
+              action: msg.params?.action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+  try {
+    // Acknowledge failure on BOTH sAckErr and sActiveWithOldAck
+    await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri: sAckErr,
+        record: {
+          failureKey: `summary:session_error:${sAckErrModAt}`,
+          summaryModifiedAt: sAckErrModAt,
+          chatModifiedAt: sAckErrModAt,
+          acknowledgedAt: "2026-12-01T10:01:00Z",
+        },
+      },
+    });
+    await handleSaveUiState({
+      acknowledgedFailure: {
+        sessionUri: sActiveWithOldAck,
+        record: {
+          failureKey: "summary:session_error:2026-12-01T09:50:00Z",
+          summaryModifiedAt: "2026-12-01T09:50:00Z",
+          chatModifiedAt: "2026-12-01T09:50:00Z",
+          acknowledgedAt: "2026-12-01T09:51:00Z",
+        },
+      },
+    });
+
+    const activeOnly = await handleListSessions({ active: true });
+    assert.equal(activeOnly.connected, true);
+    const activeIds = activeOnly.sessions.map((s) => s.resource);
+    assert.ok(!activeIds.includes(sAckErr), "finished acknowledged error session MUST NOT appear in active filter");
+    assert.ok(activeIds.includes(sActiveWithOldAck), "genuinely active session MUST remain in active filter despite old ack");
+    assert.ok(activeIds.includes(sSubchatRun), "session with InputNeeded subchat MUST appear in active filter");
+
+    // Mark sAckErr unread while leaving sActiveWithOldAck read -> isolated per session!
+    const unreadRes = await handleSetSessionRead({
+      requestId: "r-unread-1",
+      sessionUri: sAckErr,
+      isRead: false,
+      hostModifiedAt: sAckErrModAt,
+    });
+    assert.equal(unreadRes.ok, true);
+    assert.equal(unreadRes.isRead, false);
+
+    // Even if host still reports IsRead bit set (e.g. adoptable CLI session ignoring passive read bit), ui-state override keeps it unread!
+    const allAfterUnread = await handleListSessions({});
+    const rowAckErr = allAfterUnread.sessions.find((s) => s.resource === sAckErr)!;
+    const rowActive = allAfterUnread.sessions.find((s) => s.resource === sActiveWithOldAck)!;
+    assert.equal(rowAckErr.isRead, false, "marked-unread session must persist as unread");
+    assert.equal(rowActive.isRead, true, "other session read state must stay untouched");
+    assert.equal(
+      filterSessionSummaries(allAfterUnread.sessions, { filter: "unread", query: "" }).length,
+      1,
+    );
+
+    // Mark back as read -> override updates to isRead: true; if host later emits a newer unread turn (hostModifiedAt advances & hostIsRead=false), stale read override yields to host unread!
+    await handleSetSessionRead({
+      requestId: "r-read-2",
+      sessionUri: sAckErr,
+      isRead: true,
+      hostModifiedAt: sAckErrModAt,
+    });
+    const uiAfterRead = readUiState();
+    const readOverride = uiAfterRead.readStateOverrides?.[sAckErr] ?? null;
+    assert.equal(
+      resolveEffectiveSessionReadState({
+        hostIsRead: false,
+        modifiedAt: sAckErrModAt,
+        override: readOverride,
+      }),
+      true,
+      "same-timestamp read override keeps session read",
+    );
+    const futureTurnIso = new Date(Date.now() + 60_000).toISOString();
+    assert.equal(
+      resolveEffectiveSessionReadState({
+        hostIsRead: false,
+        modifiedAt: futureTurnIso,
+        override: readOverride,
+      }),
+      false,
+      "newer host turn with hostIsRead=false must surface session as unread again",
+    );
+  } finally {
+    clearHealthMonitorState();
+    clearServerDedupeState();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Workstream 4 server regressions: final-answer push suppresses stage/subagent & intermediate backgroundWork turns, deduplicates per (sessionUri, turnId), and enforces privacy-safe routing/aliases", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-ws4-push-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearHealthMonitorState();
+
+  const pushes: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport((req) => {
+    pushes.push(req);
+    return { ok: true, status: "pushed", message: req.message };
+  });
+
+  const sessionUri = "ahp-session:/bbbb4444-0000-0000-0000-000000000004";
+  const mainChatUri = "ahp-chat:/cb444444-0000-0000-0000-000000000004";
+  const stageChatUri = "ahp-chat:/cs444444-0000-0000-0000-000000000005";
+  const secretTitle = "CONFIDENTIAL_CUSTOMER_INCIDENT_TITLE_44";
+  const secretFolder = "/workspace/confidential-project-44";
+  const secretPrompt = "CONFIDENTIAL_PROMPT_BODY_44";
+
+  const makeDetail = (overrides: Partial<SessionDetail>): SessionDetail => ({
+    resource: sessionUri,
+    defaultChat: mainChatUri,
+    chatUri: mainChatUri,
+    title: secretTitle,
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    statusKey: "idle",
+    statusLabel: "idle",
+    active: false,
+    isRead: false,
+    folder: secretFolder,
+    folderName: "confidential-project-44",
+    workspaceless: false,
+    model: "claude-sonnet-4.5",
+    modifiedAt: "2026-12-01T11:00:00Z",
+    createdAt: "2026-12-01T10:50:00Z",
+    chats: [
+      { resource: mainChatUri, title: "Main", status: SessionStatus.Idle, statusKey: "idle", statusLabel: "idle", modifiedAt: "2026-12-01T11:00:00Z", isDefault: true, interactivity: "interactive" },
+      { resource: stageChatUri, title: "Subagent Reviewer", status: SessionStatus.Idle, statusKey: "idle", statusLabel: "idle", modifiedAt: "2026-12-01T11:00:00Z", originKind: "tool", interactivity: "read-only", parentChat: mainChatUri },
+    ],
+    inputNeeded: [],
+    pendingMessages: [],
+    backgroundWork: [],
+    activeClients: [],
+    turns: [
+      {
+        id: "turn-final-1",
+        turnNumber: 1,
+        startedAt: "2026-12-01T10:55:00Z",
+        userText: secretPrompt,
+        model: "claude-sonnet-4.5",
+        toolCalls: [],
+        assistantParts: ["Final answer ready."],
+        reasoningParts: [],
+        finalAssistantText: "Final answer ready.",
+        inputRequests: [],
+        errors: [],
+        state: "complete",
+      },
+    ],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+    health: null,
+    ...overrides,
+  });
+
+  try {
+    writeConfig({ notifyOnStall: true, notifyOnComplete: true });
+
+    // 1. Subagent / read-only stage chat completion MUST NEVER push
+    const stageDiag = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({ chatUri: stageChatUri }),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:01Z") },
+    );
+    assert.equal(stageDiag.pushed, false);
+    assert.equal(stageDiag.diagnostic.decision, "suppressed_stage_chat");
+    assert.equal(pushes.length, 0);
+
+    // 2. Stage chat input/stall MUST ALSO be suppressed
+    const stageInputDiag = await notifyInputNeededWithDiagnostic(
+      makeDetail({
+        chatUri: stageChatUri,
+        status: SessionStatus.InputNeeded,
+        statusKey: "input",
+        inputNeeded: [{ id: "in-s1", kind: "chatInput", label: "q", chatUri: stageChatUri }],
+      }),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:02Z") },
+    );
+    assert.equal(stageInputDiag.pushed, false);
+    assert.equal(stageInputDiag.diagnostic.decision, "suppressed_stage_chat");
+    assert.equal(pushes.length, 0);
+
+    // 3. Intermediate complete turn while backgroundWork or pendingMessages or delegated_running still active MUST NOT push
+    const intermediateBgDiag = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({
+        backgroundWork: [{ id: "bg-1", kind: "shell", label: "helper script" }],
+      }),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:03Z") },
+    );
+    assert.equal(intermediateBgDiag.pushed, false);
+    assert.equal(intermediateBgDiag.diagnostic.decision, "suppressed_intermediate_stage");
+
+    const intermediateDelegatedDiag = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({
+        health: {
+          state: "delegated_running",
+          label: "后台代理运行中",
+          detail: "",
+          canRetry: false,
+          retryPrompt: null,
+          stuckClientId: null,
+          agyRun: null,
+        },
+      }),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:04Z") },
+    );
+    assert.equal(intermediateDelegatedDiag.pushed, false);
+    assert.equal(intermediateDelegatedDiag.diagnostic.decision, "suppressed_intermediate_stage");
+    assert.equal(pushes.length, 0);
+
+    // 4. Genuine final answer pushes ONCE with privacy-safe #shortId (zero raw title/folder/prompt), then deduplicates exact (sessionUri, turnId)
+    const finalDiag1 = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({}),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:10Z") },
+    );
+    assert.equal(finalDiag1.pushed, true);
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0].message, "对话 #bbbb4444 — 已完成回复");
+    assert.equal(pushes[0].cwd, null);
+    assert.ok(!JSON.stringify(pushes[0]).includes(secretTitle));
+    assert.ok(!JSON.stringify(pushes[0]).includes(secretFolder));
+    assert.ok(!JSON.stringify(pushes[0]).includes(secretPrompt));
+    assert.equal(pushes[0].pluginData?.kind, "plugin");
+    assert.equal(pushes[0].pluginData?.open.screenId, "chats");
+    assert.equal(pushes[0].pluginData?.open.params.session, sessionUri);
+    assert.equal(pushes[0].pluginData?.data.reason, "done");
+
+    const finalDiagDup = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({}),
+      { source: "watchdog", nowMs: Date.parse("2026-12-01T11:00:25Z") },
+    );
+    assert.equal(finalDiagDup.pushed, false);
+    assert.equal(finalDiagDup.diagnostic.decision, "suppressed_deduped");
+    assert.equal(pushes.length, 1);
+
+    // 5. Next turn (turn-final-2) with user-approved non-sensitive alias uses alias + #shortId
+    await handleSaveUiState({
+      sessionAlias: { sessionUri, alias: "模块验收单" },
+    });
+    const finalDiagTurn2 = await notifyFinalTurnCompleteWithDiagnostic(
+      makeDetail({
+        turns: [
+          ...makeDetail({}).turns,
+          {
+            id: "turn-final-2",
+            turnNumber: 2,
+            startedAt: "2026-12-01T11:02:00Z",
+            userText: secretPrompt,
+            model: "claude-sonnet-4.5",
+            toolCalls: [],
+            assistantParts: ["Second answer."],
+            reasoningParts: [],
+            finalAssistantText: "Second answer.",
+            inputRequests: [],
+            errors: [],
+            state: "complete",
+          },
+        ],
+      }),
+      { source: "live_transition", nowMs: Date.parse("2026-12-01T11:02:30Z") },
+    );
+    assert.equal(finalDiagTurn2.pushed, true);
+    assert.equal(pushes.length, 2);
+    assert.equal(pushes[1].message, "模块验收单 (#bbbb4444) — 已完成回复");
+    assert.ok(!JSON.stringify(pushes[1]).includes(secretTitle));
+  } finally {
+    restorePush();
+    clearHealthMonitorState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Workstream 5 server regressions: UsageDashboard aggregates Paseo reports, LiteLLM key budgets, distinct 401/302/403/offline states, period/unit normalization, and local telemetry without fabricating totals", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-ws5-usage-"));
+  const stateDir = path.join(tmp, "state");
+  const entriesDir = path.join(tmp, "entries");
+  const keysDir = path.join(tmp, "keys");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(keysDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir; // empty -> host cleanly offline for deterministic fallback check
+
+  const keyFile = path.join(keysDir, "synthetic-gateway.key");
+  fs.writeFileSync(keyFile, "sk-synth-demo-0000\n", "utf8");
+
+  fs.writeFileSync(
+    path.join(stateDir, "usage-sources.json"),
+    JSON.stringify(
+      {
+        sources: [
+          {
+            id: "gateway-budget",
+            title: "AI 网关预算",
+            subtitle: "团队共享网关密钥",
+            category: "gateway_budget",
+            provider: "litellm",
+            kind: "litellm_key_info",
+            url: "https://gateway.example.test/key/info",
+            keyFile,
+            unit: "credits",
+            periodLabel: "月度预算",
+          },
+          {
+            id: "portal-tokens",
+            title: "企业配额中心 A",
+            category: "enterprise_portal",
+            kind: "http_json",
+            url: "https://tokens.example.test/api/usage",
+          },
+          {
+            id: "portal-copa",
+            title: "企业配额中心 B",
+            category: "enterprise_portal",
+            kind: "http_json",
+            url: "https://copa.example.test/api/usage",
+          },
+          {
+            id: "portal-denied",
+            title: "受限配额源 C",
+            category: "enterprise_portal",
+            kind: "http_json",
+            url: "https://forbidden.example.test/api/usage",
+          },
+          {
+            id: "portal-offline",
+            title: "离线配额源 D",
+            category: "enterprise_portal",
+            kind: "http_json",
+            url: "https://offline.example.test/api/usage",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => Date.parse("2026-12-01T12:00:00Z"),
+    listPaseoUsage: async () => [
+      {
+        id: "copilot:default",
+        sourceId: "copilot",
+        providerId: "copilot",
+        observedAt: "2026-12-01T11:59:00Z",
+        report: {
+          status: "available",
+          planLabel: "Enterprise",
+          observedAt: "2026-12-01T11:59:00Z",
+          windows: [
+            {
+              id: "premium_interactions",
+              label: "高级交互额度",
+              usedPct: 32.5,
+              remainingPct: 67.5,
+              durationSeconds: 2592000,
+              resetsAt: "2027-01-01T00:00:00Z",
+              tone: "ok",
+            },
+          ],
+          details: [{ id: "chat_quota", label: "基础对话", value: "不限量", tone: "ok" }],
+        },
+      },
+    ],
+    httpFetch: async (url: string, headers: Record<string, string>) => {
+      if (url === "https://gateway.example.test/key/info") {
+        assert.equal(headers.Authorization, "Bearer sk-synth-demo-0000");
+        return {
+          status: 200,
+          contentType: "application/json",
+          location: null,
+          bodyText: JSON.stringify({
+            info: {
+              spend: 42.5,
+              max_budget: 200,
+              budget_duration: "30d",
+              budget_reset_at: "2026-12-31T23:59:59Z",
+              rpm_limit: 120,
+              model_spend: {
+                "claude-sonnet-4.5": 30,
+                "gpt-4.1": 12.5,
+              },
+            },
+          }),
+        };
+      }
+      if (url === "https://tokens.example.test/api/usage") {
+        return {
+          status: 401,
+          contentType: "application/json",
+          location: null,
+          bodyText: JSON.stringify({ error: "Unauthorized" }),
+        };
+      }
+      if (url === "https://copa.example.test/api/usage") {
+        return {
+          status: 302,
+          contentType: "text/html",
+          location: "/api/auth/signin",
+          bodyText: "",
+        };
+      }
+      if (url === "https://forbidden.example.test/api/usage") {
+        return {
+          status: 403,
+          contentType: "application/json",
+          location: null,
+          bodyText: JSON.stringify({ error: "Forbidden" }),
+        };
+      }
+      throw new Error("connect ECONNREFUSED");
+    },
+  });
+
+  try {
+    clearUsageDashboardCache();
+    const snap = await handleGetUsageDashboard({ period: "7d", forceRefresh: true });
+    assert.equal(snap.period, "7d");
+    assert.equal(snap.sources.length, 6);
+
+    const byId = new Map(snap.sources.map((s) => [s.id, s]));
+    const copilot = byId.get("paseo-copilot:default")!;
+    assert.equal(copilot.status, "available");
+    assert.equal(copilot.windows[0].percentUsed, 32.5);
+    assert.equal(copilot.windows[0].percentRemaining, 67.5);
+    assert.equal(copilot.windows[0].periodLabel, "月度周期");
+    assert.equal(copilot.windows[0].used, null, "must not fabricate numeric count when provider only supplies percentage");
+
+    const gw = byId.get("gateway-budget")!;
+    assert.equal(gw.status, "available");
+    assert.equal(gw.windows[0].used, 42.5);
+    assert.equal(gw.windows[0].limit, 200);
+    assert.equal(gw.windows[0].remaining, 157.5);
+    assert.equal(gw.windows[0].percentUsed, 21.3);
+    assert.equal(gw.windows[0].periodLabel, "月度周期");
+    assert.ok(
+      gw.facts.some((f) => f.label.includes("claude-sonnet-4.5")),
+      "must surface per-model spend breakdown when supplied",
+    );
+    assert.ok(!JSON.stringify(snap).includes("sk-synth-demo-0000"), "API key secret must NEVER appear in dashboard output");
+
+    assert.equal(byId.get("portal-tokens")!.status, "expired_auth", "HTTP 401 without token must classify as expired_auth");
+    assert.equal(byId.get("portal-copa")!.status, "sso_required", "HTTP 302 to /api/auth/signin must classify as sso_required");
+    assert.equal(byId.get("portal-denied")!.status, "permission_denied", "HTTP 403 must classify as permission_denied");
+    assert.equal(byId.get("portal-offline")!.status, "offline", "network error must classify as offline");
+
+    // Host disconnected -> localTelemetry reports hostConnected: false and null token/credit totals (never fake 0s)
+    assert.equal(snap.localTelemetry.hostConnected, false);
+    assert.equal(snap.localTelemetry.totalCredits, null);
+    assert.equal(snap.localTelemetry.totalInputTokens, null);
+    assert.equal(snap.localTelemetry.totalOutputTokens, null);
+
+    // Verify Paseo UsageSourceRegistration (`configured-api-budgets`) discovers & fetches litellm_key_info cleanly
+    const usageSource = buildConfiguredBudgetUsageSource();
+    const discovered = await usageSource.discover({ kind: "global" } as never);
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0].label, "AI 网关预算");
+    const report = await usageSource.fetch({ sourceId: "gateway-budget" });
+    assert.equal(report.status, "available");
+    if (report.status === "available") {
+      assert.equal(report.balances?.[0]?.used, 42.5);
+      assert.equal(report.balances?.[0]?.limit, 200);
+      assert.equal(report.balances?.[0]?.remaining, 157.5);
+    }
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1 Server: handleChatWatch suppresses premature completion push & watchdog cancel on intermediate backgroundWork, retries completion push on watchdog failure, and validates setBridgeSessionRead hostSynced/convergence", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix-r1-srv-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-fix-r1-${process.pid}-${Date.now()}`
+      : path.join(tmp, "ahp.sock");
+  const token = "tok-fix-r1";
+  fs.writeFileSync(
+    path.join(entriesDir, "entry.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "inst-fix-r1",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const sessUri = "ahp-session:/44440001-0000-0000-0000-000000000001";
+  const chatUri = "ahp-chat:/c4440001-0000-0000-0000-000000000001";
+  let sessStatus = SessionStatus.InProgress | SessionStatus.IsRead;
+  let sessModifiedAt = "2026-12-01T14:00:00.000Z";
+  let activeTurnObj: Record<string, unknown> | null = {
+    id: "turn-1",
+    startedAt: "2026-12-01T14:00:00.000Z",
+    userMessage: { text: "run delegated verification" },
+    responseParts: [],
+  };
+  let completedTurns: Array<Record<string, unknown>> = [];
+  let bgWorkList: Array<Record<string, unknown>> = [];
+  let rejectAllDispatches = false;
+  const dispatched: Array<{ channel: string; action: Record<string, unknown> }> = [];
+  const connectedApis = new Set<{ sendText: (payload: string) => void }>();
+
+  const srv = createMockAhpServer(token, (api) => {
+    connectedApis.add(api);
+    let cid = "c";
+    api.onClose = () => {
+      connectedApis.delete(api);
+    };
+    api.onText = (raw: string) => {
+      const msg = JSON.parse(raw);
+      if (msg.method === "initialize") {
+        cid = msg.params?.clientId || "c";
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", defaultDirectory: null, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessUri,
+                  provider: "copilotcli",
+                  title: "Confidential Project Run",
+                  status: sessStatus,
+                  createdAt: "2026-12-01T13:59:00.000Z",
+                  modifiedAt: sessModifiedAt,
+                  workingDirectories: ["file:///workspace/alpha"],
+                  defaultChat: chatUri,
+                  chats: [{ resource: chatUri, title: "Main", status: sessStatus }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch === ROOT_CHANNEL) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { snapshot: { resource: ROOT_CHANNEL, fromSeq: 1, state: { agents: [] } } },
+            }),
+          );
+        } else if (ch === sessUri) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: sessUri,
+                  fromSeq: 1,
+                  state: {
+                    title: "Confidential Project Run",
+                    status: sessStatus,
+                    defaultChat: chatUri,
+                    chats: [{ resource: chatUri, title: "Main", status: sessStatus }],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Main",
+                    status: sessStatus,
+                    backgroundWork: bgWorkList,
+                    turns: completedTurns,
+                    ...(activeTurnObj ? { activeTurn: activeTurnObj } : {}),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      } else if (msg.method === "dispatchAction") {
+        const channel = String(msg.params?.channel || "");
+        const action = (msg.params?.action || {}) as Record<string, unknown>;
+        dispatched.push({ channel, action });
+        if (rejectAllDispatches) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "actionRejected",
+              params: {
+                channel,
+                clientSeq: msg.params?.clientSeq,
+                reason: "Host refused action",
+              },
+            }),
+          );
+          return;
+        }
+        if (action.type === ActionType.SessionIsReadChanged) {
+          sessStatus = action.isRead
+            ? sessStatus | SessionStatus.IsRead
+            : sessStatus & ~SessionStatus.IsRead;
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel,
+              seq: dispatched.length + 1,
+              origin: { clientId: cid, clientSeq: msg.params?.clientSeq },
+              action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+  const pushes: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport(async (req) => {
+    pushes.push(req);
+    return { ok: true, status: "pushed", message: req.message };
+  });
+
+  try {
+    writeConfig({ notifyOnComplete: true, notifyOnStall: true });
+    clearHealthMonitorState();
+
+    // Schedule a long watchdog on sessUri to verify intermediate completion does NOT cancel it
+    scheduleTurnWatchdog(
+      sessUri,
+      async () => ({ nextDelayMs: 60_000 }),
+      { initialDelayMs: 60_000 },
+    );
+    assert.equal(hasActiveTurnWatchdog(sessUri), true);
+
+    const chatAbort = new AbortController();
+    const watchEvents: ChatWatchEvent[] = [];
+    const watchPromise = handleChatWatch(
+      { sessionUri: sessUri, maxTurns: 5, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: chatAbort.signal,
+        push: async (ev) => {
+          watchEvents.push(ChatWatchEventSchema.parse(ev));
+        },
+      },
+    );
+
+    const waitUntil = async (pred: () => boolean, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      await waitUntil(() => watchEvents.length >= 1, 3000);
+      assert.ok(watchEvents.length >= 1);
+
+      // 1. Intermediate turn completion while backgroundWork is active -> 0 pushes, watchdog stays armed!
+      bgWorkList = [
+        {
+          id: "bw-sub-1",
+          kind: "shell",
+          label: "Background verification runner",
+          command: "node verify.mjs",
+          startedAt: "2026-12-01T14:00:05.000Z",
+        },
+      ];
+      activeTurnObj = null;
+      completedTurns = [
+        {
+          id: "turn-1",
+          state: "complete",
+          startedAt: "2026-12-01T14:00:00.000Z",
+          userMessage: { text: "run delegated verification" },
+          responseParts: [{ kind: "markdown", content: "Started background verification." }],
+        },
+      ];
+      for (const api of connectedApis) {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatUri,
+              seq: 10,
+              action: { type: "chat/backgroundWorkAdded", id: "bw-sub-1" },
+            },
+          }),
+        );
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatUri,
+              seq: 11,
+              action: { type: ActionType.ChatTurnComplete, turnId: "turn-1", duration: 500 },
+            },
+          }),
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 130));
+      assert.equal(pushes.length, 0, "must NOT send completion push while backgroundWork is still active");
+      assert.equal(hasActiveTurnWatchdog(sessUri), true, "must NOT cancel watchdog while backgroundWork is active");
+
+      // 2. Wakeup turn-2 completes after backgroundWork finishes -> sends exactly ONE privacy-safe push and cancels watchdog!
+      bgWorkList = [];
+      sessStatus = SessionStatus.Idle | SessionStatus.IsRead;
+      completedTurns = [
+        ...completedTurns,
+        {
+          id: "turn-2",
+          state: "complete",
+          startedAt: "2026-12-01T14:01:00.000Z",
+          userMessage: { text: "[wakeup]" },
+          responseParts: [{ kind: "markdown", content: "All checks passed." }],
+        },
+      ];
+      for (const api of connectedApis) {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatUri,
+              seq: 12,
+              action: {
+                type: ActionType.ChatTurnStarted,
+                turnId: "turn-2",
+                startedAt: "2026-12-01T14:01:00.000Z",
+                message: { text: "[wakeup]" },
+              },
+            },
+          }),
+        );
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatUri,
+              seq: 13,
+              action: { type: "chat/backgroundWorkRemoved", id: "bw-sub-1" },
+            },
+          }),
+        );
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel: chatUri,
+              seq: 14,
+              action: { type: ActionType.ChatTurnComplete, turnId: "turn-2", duration: 600 },
+            },
+          }),
+        );
+      }
+
+      await waitUntil(() => pushes.length >= 1, 3000);
+      assert.equal(pushes.length, 1, "final turn completion after backgroundWork must send exactly 1 push");
+      assert.equal(pushes[0].message, "对话 #44440001 — 已完成回复");
+      assert.ok(!pushes[0].message.includes("Confidential Project Run"));
+      assert.equal(hasActiveTurnWatchdog(sessUri), false, "watchdog must stop once final turn completes");
+    } finally {
+      chatAbort.abort();
+      await watchPromise.catch(() => {});
+    }
+
+    // 3. computeNextWatchdogDelayMs retries transient completion push failures (`push_failed` / `suppressed_retry_backoff`)
+    const completedDetail = {
+      resource: sessUri,
+      defaultChat: chatUri,
+      chatUri,
+      title: "Done",
+      provider: "copilotcli",
+      status: SessionStatus.Idle | SessionStatus.IsRead,
+      statusKey: "idle" as const,
+      statusLabel: "idle",
+      folder: "/workspace/alpha",
+      folderName: "alpha",
+      workspaceless: false,
+      model: "gpt-4.1",
+      modifiedAt: "2026-12-01T14:01:00.000Z",
+      createdAt: "2026-12-01T13:59:00.000Z",
+      chats: [],
+      inputNeeded: [],
+      turns: [
+        {
+          id: "turn-2",
+          turnNumber: 2,
+          startedAt: "2026-12-01T14:01:00.000Z",
+          userText: "done",
+          model: "gpt-4.1",
+          toolCalls: [],
+          assistantParts: ["ok"],
+          finalAssistantText: "ok",
+          inputRequests: [],
+          errors: [],
+          state: "complete" as const,
+        },
+      ],
+      totalTurns: 2,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+    };
+    const healthyObj = { state: "healthy" as const, label: "", detail: null };
+    assert.equal(
+      computeNextWatchdogDelayMs(completedDetail, healthyObj, "push_failed", Date.now(), {
+        minRecheckMs: 5_000,
+        retryDelayMs: 30_000,
+      }),
+      30_000,
+      "watchdog must schedule retry when final completion push fails transiently",
+    );
+    assert.equal(
+      computeNextWatchdogDelayMs(completedDetail, healthyObj, "pushed", Date.now(), {
+        minRecheckMs: 5_000,
+        retryDelayMs: 30_000,
+      }),
+      null,
+    );
+
+    // 4. Single-chat session setRead dispatches BOTH chat/isReadChanged & session/isReadChanged,
+    //    reports hostSynced: false when host rejects dispatchAction, and converges when VS Code advances modifiedAt!
+    dispatched.length = 0;
+    const okUnread = await handleSetSessionRead({
+      requestId: "r-single-1",
+      sessionUri: sessUri,
+      isRead: false,
+      hostModifiedAt: sessModifiedAt,
+    });
+    assert.equal(okUnread.ok, true);
+    assert.equal(okUnread.hostSynced, true);
+    assert.ok(
+      dispatched.some((d) => d.channel === chatUri && d.action.type === ActionType.ChatIsReadChanged && d.action.isRead === false),
+      "single-chat session must also dispatch chat/isReadChanged",
+    );
+    assert.ok(
+      dispatched.some((d) => d.channel === sessUri && d.action.type === ActionType.SessionIsReadChanged && d.action.isRead === false),
+    );
+
+    // Rejecting host -> hostSynced MUST be false while fallbackPersisted remains true!
+    rejectAllDispatches = true;
+    const rejectedSync = await handleSetSessionRead({
+      requestId: "r-reject-1",
+      sessionUri: sessUri,
+      isRead: false,
+      hostModifiedAt: sessModifiedAt,
+    });
+    assert.equal(rejectedSync.ok, true);
+    assert.equal(rejectedSync.hostSynced, false, "hostSynced must be false when AHP host rejects dispatchAction");
+    assert.equal(rejectedSync.fallbackPersisted, true);
+    rejectAllDispatches = false;
+
+    // Native VS Code reads/continues the session later (`IsRead` set + `modifiedAt` advances past override) -> converges to isRead: true!
+    sessStatus = SessionStatus.Idle | SessionStatus.IsRead;
+    sessModifiedAt = new Date(Date.now() + 60_000).toISOString();
+    const convergedList = await handleListSessions({});
+    const convergedRow = convergedList.sessions.find((s) => s.resource === sessUri)!;
+    assert.equal(
+      convergedRow.isRead,
+      true,
+      "unread override must yield once native VS Code reads/continues the conversation at a newer modifiedAt",
+    );
+  } finally {
+    restorePush();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1 UsageDashboard Server: supports Paseo SDK providers.listUsage() wire payload, preserves entry.fetchedAt, keeps absent token fields null, separates same-basename workspaces, and rejects non-http(s) protocols", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix-r1-usage-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-fix-r1-usage-${process.pid}-${Date.now()}`
+      : path.join(tmp, "ahp-usage.sock");
+  fs.writeFileSync(
+    path.join(entriesDir, "entry.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "inst-usage-r1",
+      protocolVersion: "1.2.0",
+      connectionToken: "tok-usage-r1",
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const sTeamA = "ahp-session:/55550001-0000-0000-0000-000000000001";
+  const sTeamB = "ahp-session:/55550002-0000-0000-0000-000000000002";
+  const nowIso = "2026-12-01T16:00:00.000Z";
+
+  const srv = createMockAhpServer("tok-usage-r1", (api) => {
+    api.onText = (raw: string) => {
+      const msg = JSON.parse(raw);
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", defaultDirectory: null, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sTeamA,
+                  provider: "copilotcli",
+                  title: "Team A Service",
+                  status: SessionStatus.Idle | SessionStatus.IsRead,
+                  createdAt: "2026-12-01T15:00:00.000Z",
+                  modifiedAt: "2026-12-01T15:30:00.000Z",
+                  workingDirectories: ["file:///org/team-a/service"],
+                  defaultChat: "ahp-chat:/cta",
+                  chats: [{ resource: "ahp-chat:/cta", title: "Main", status: SessionStatus.Idle | SessionStatus.IsRead }],
+                },
+                {
+                  resource: sTeamB,
+                  provider: "copilotcli",
+                  title: "Team B Service",
+                  status: SessionStatus.Idle | SessionStatus.IsRead,
+                  createdAt: "2026-12-01T15:05:00.000Z",
+                  modifiedAt: "2026-12-01T15:40:00.000Z",
+                  workingDirectories: ["file:///org/team-b/service"],
+                  defaultChat: "ahp-chat:/ctb",
+                  chats: [{ resource: "ahp-chat:/ctb", title: "Main", status: SessionStatus.Idle | SessionStatus.IsRead }],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const ch = String(msg.params?.channel || "");
+        if (ch === ROOT_CHANNEL) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { snapshot: { resource: ROOT_CHANNEL, fromSeq: 1, state: { agents: [] } } },
+            }),
+          );
+        } else if (ch === sTeamA || ch === sTeamB) {
+          const chat = ch === sTeamA ? "ahp-chat:/cta" : "ahp-chat:/ctb";
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Service",
+                    status: SessionStatus.Idle | SessionStatus.IsRead,
+                    defaultChat: chat,
+                    chats: [{ resource: chat, title: "Main", status: SessionStatus.Idle | SessionStatus.IsRead }],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          // Each chat has a turn supplying ONLY `inputTokens` (`outputTokens` & `cacheReadTokens` omitted)
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: ch,
+                  fromSeq: 1,
+                  state: {
+                    title: "Main",
+                    status: SessionStatus.Idle | SessionStatus.IsRead,
+                    turns: [
+                      {
+                        id: `t-${ch}`,
+                        state: "complete",
+                        startedAt: "2026-12-01T15:20:00.000Z",
+                        userMessage: { text: "hello" },
+                        usage: {
+                          model: "claude-sonnet-4.5",
+                          inputTokens: 1200,
+                        },
+                        responseParts: [{ kind: "markdown", content: "hi" }],
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+
+  let httpFetchCalledForFtp = false;
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => Date.parse(nowIso),
+    readConfiguredSources: () => [
+      {
+        id: "invalid-ftp-source",
+        title: "Invalid FTP Endpoint",
+        kind: "http_json",
+        url: "ftp://invalid.example.test/usage.json",
+      },
+    ],
+    httpFetch: async () => {
+      httpFetchCalledForFtp = true;
+      return { status: 200, contentType: "application/json", location: null, bodyText: "{}" };
+    },
+  });
+
+  try {
+    clearUsageDashboardCache();
+    const sdkFetchedAt = "2026-12-01T15:58:00.000Z";
+    const snap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: true },
+      {
+        paseo: {
+          providers: {
+            listUsage: async () => ({
+              requestId: "req-sdk-1",
+              fetchedAt: sdkFetchedAt,
+              providers: [
+                {
+                  providerId: "copilot",
+                  displayName: "GitHub Copilot",
+                  status: "available",
+                  planLabel: "Copilot Enterprise",
+                  windows: [
+                    {
+                      id: "premium_interactions",
+                      label: "Premium interactions",
+                      usedPct: 18.4,
+                      remainingPct: 81.6,
+                      durationSeconds: 2592000,
+                      resetsAt: "2027-01-01T00:00:00Z",
+                      tone: "ok",
+                    },
+                  ],
+                  balances: [],
+                  details: [],
+                  error: null,
+                },
+                {
+                  providerId: "configured-api-budgets",
+                  displayName: "API Key Budgets (Self)",
+                  status: "available",
+                  planLabel: null,
+                  windows: [],
+                  balances: [],
+                  details: [],
+                  error: null,
+                },
+                {
+                  providerId: "claude",
+                  displayName: "Claude",
+                  status: "unavailable",
+                  planLabel: null,
+                  windows: [],
+                  balances: [],
+                  details: [],
+                  error: "Login expired 2h ago. Sign in again.",
+                },
+                {
+                  providerId: "openrouter",
+                  displayName: "OpenRouter",
+                  status: "unavailable",
+                  planLabel: null,
+                  windows: [],
+                  balances: [],
+                  details: [],
+                  error: "Login rejected (HTTP 403). Sign in again.",
+                },
+              ],
+            }),
+          },
+        },
+      },
+    );
+
+    // 1. In-process Paseo SDK `{ providers: [...] }` payload is parsed cleanly (and self-source deduplicated)
+    const sourceMap = new Map(snap.sources.map((s) => [s.id, s]));
+    assert.equal(sourceMap.has("paseo-configured-api-budgets"), false, "self usage source must be filtered");
+    const copilotCard = sourceMap.get("paseo-copilot")!;
+    assert.ok(copilotCard, "must retain provider from paseo.providers.listUsage()");
+    assert.equal(copilotCard.status, "available");
+    assert.equal(copilotCard.observedAt, sdkFetchedAt, "must preserve SDK fetchedAt freshness timestamp");
+    assert.equal(copilotCard.windows[0].percentUsed, 18.4);
+
+    assert.equal(sourceMap.get("paseo-claude")!.status, "expired_auth");
+    assert.equal(sourceMap.get("paseo-openrouter")!.status, "permission_denied");
+
+    // 2. Non-http(s) protocol is rejected before httpFetch / http.request and classified as error
+    assert.equal(httpFetchCalledForFtp, false, "non-http(s) URL must reject before transport");
+    assert.equal(sourceMap.get("invalid-ftp-source")!.status, "error");
+
+    // 3. Absent token fields stay `null` (never fabricated as `0`)
+    assert.equal(snap.localTelemetry.totalInputTokens, 2400);
+    assert.equal(snap.localTelemetry.totalOutputTokens, null, "absent outputTokens must remain null, not 0");
+    assert.equal(snap.localTelemetry.totalCacheReadTokens, null, "absent cacheReadTokens must remain null, not 0");
+    assert.equal(snap.localTelemetry.byModel[0].inputTokens, 2400);
+    assert.equal(snap.localTelemetry.byModel[0].outputTokens, null);
+    assert.equal(snap.localTelemetry.byModel[0].cacheReadTokens, null);
+
+    // 4. Two distinct directories with identical basename (`service`) remain 2 distinct workspace rows
+    assert.equal(snap.localTelemetry.byWorkspace.length, 2, "same-basename folders must not collide");
+    const wsLabels = snap.localTelemetry.byWorkspace.map((w) => w.workspaceLabel).sort();
+    assert.deepEqual(wsLabels, ["team-a/service", "team-b/service"]);
+    assert.equal(snap.localTelemetry.byWorkspace[0].outputTokens, null);
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Fix #1: cold usage dashboard over 60 synthetic multi-MB sessions (~240 MB) responds <5s, keeps concurrent RPCs and event loop responsive, incrementally tails ongoing refreshes, and reports progressive completeness", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-usage-scale-60-"));
+  const stateDir = path.join(tmp, "state");
+  const endpointsDir = path.join(tmp, "endpoints");
+  const copilotDir = path.join(tmp, "copilot-state");
+  const dbPath = path.join(tmp, "agent-host.db");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(endpointsDir, { recursive: true });
+  fs.mkdirSync(copilotDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevDb = process.env.VSC_BRIDGE_AGENT_HOST_DB;
+  const prevCopilot = process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = endpointsDir;
+  process.env.VSC_BRIDGE_AGENT_HOST_DB = dbPath;
+  process.env.VSC_BRIDGE_COPILOT_STATE_DIR = copilotDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-scale60-${crypto.randomUUID()}`
+      : path.join(tmp, "scale60.sock");
+  const authToken = "scale60-token";
+  fs.writeFileSync(
+    path.join(endpointsDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "scale60-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: authToken,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const nowMs = Date.parse("2026-12-02T01:00:00.000Z");
+  const sessionCount = 60;
+  const sessionItems: Array<Record<string, unknown>> = [];
+
+  // Build 60 synthetic sessions with 4 MB `events.jsonl` each (~240 MB total) in %TEMP%
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(
+      "CREATE TABLE chats_v2 (chat_uri TEXT PRIMARY KEY, owner_session_uri TEXT, chat_order INTEGER, parent_chat TEXT, provider_data TEXT, tombstoned INTEGER DEFAULT 0);",
+    );
+    const insertStmt = db.prepare(
+      "INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, parent_chat, provider_data, tombstoned) VALUES (?, ?, 0, NULL, ?, 0)",
+    );
+    // Large synthetic tool output (~1 MB per line, 4 per file -> ~4 MB per session, 240 MB across 60 sessions)
+    const bigBlob = "x".repeat(1024 * 1024);
+    const heavyToolLine = `{"type":"tool.execution_complete","timestamp":"2026-12-01T12:00:02.000Z","data":{"toolCallId":"tc-heavy","output":"${bigBlob}"}}\n`;
+
+    for (let i = 0; i < sessionCount; i += 1) {
+      const padded = String(i + 1).padStart(4, "0");
+      const sdkId = `00000000-0000-4000-8000-00000000${padded}`;
+      const sessionUri = `ahp-session:/${sdkId}`;
+      const chatUri = `ahp-chat:/chat-${padded}`;
+      const isOngoing = i < 4;
+      const turnTs = new Date(nowMs - (i + 1) * 60_000).toISOString();
+      const modelId = i % 2 === 0 ? "claude-sonnet-4.5" : "gpt-5.1";
+
+      insertStmt.run(
+        chatUri,
+        sessionUri,
+        JSON.stringify({ sdkSessionId: sdkId, modelId }),
+      );
+
+      const sessDir = path.join(copilotDir, sdkId);
+      fs.mkdirSync(sessDir, { recursive: true });
+      const transcriptPath = path.join(sessDir, "events.jsonl");
+      const fd = fs.openSync(transcriptPath, "w");
+      try {
+        fs.writeSync(
+          fd,
+          `{"type":"session.start","timestamp":"${turnTs}","data":{"context":{"cwd":"/workspace/proj-${i % 5}"}}}\n`,
+        );
+        fs.writeSync(
+          fd,
+          `{"type":"user.message","timestamp":"${turnTs}","data":{"content":"synthetic prompt ${i}"}}\n`,
+        );
+        fs.writeSync(fd, heavyToolLine);
+        fs.writeSync(fd, heavyToolLine);
+        if (i % 10 === 0) {
+          fs.writeSync(
+            fd,
+            `{"type":"session.fusion_completed","timestamp":"${turnTs}","data":{"finalSourceModel":"copilot-fusion","inputTokens":1500,"outputTokens":350,"cachedTokens":450,"totalNanoAiu":1500000000}}\n`,
+          );
+        } else {
+          fs.writeSync(
+            fd,
+            `{"type":"session.usage_record","timestamp":"${turnTs}","data":{"usage":{"model":"${modelId}","inputTokens":1000,"outputTokens":250,"cacheReadTokens":400,"copilotUsage":{"totalNanoAiu":1000000000}}}}\n`,
+          );
+        }
+        fs.writeSync(fd, heavyToolLine);
+        fs.writeSync(fd, heavyToolLine);
+        fs.writeSync(
+          fd,
+          `{"type":"assistant.turn_end","timestamp":"${turnTs}","data":{}}\n`,
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      sessionItems.push({
+        resource: sessionUri,
+        defaultChat: chatUri,
+        title: `Synthetic Session ${padded}`,
+        provider: "copilotcli",
+        status: isOngoing
+          ? SessionStatus.InProgress | SessionStatus.IsRead
+          : SessionStatus.Idle | SessionStatus.IsRead,
+        workingDirectories: [`file:///workspace/proj-${i % 5}`],
+        chats: [
+          {
+            resource: chatUri,
+            title: "(默认对话)",
+            status: isOngoing
+              ? SessionStatus.InProgress | SessionStatus.IsRead
+              : SessionStatus.Idle | SessionStatus.IsRead,
+            modifiedAt: turnTs,
+          },
+        ],
+        createdAt: turnTs,
+        modifiedAt: turnTs,
+      });
+    }
+  } finally {
+    db.close();
+  }
+
+  const srv = createMockAhpServer(authToken, (api) => {
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { items: sessionItems, nextCursor: null },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        // Ensure cold dashboard does NOT need 60 per-session AHP subscribes when transcript telemetry exists
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { snapshot: { state: { chats: [], turns: [] } } },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+
+  let restoreHooks = setUsageDashboardTestHooks({
+    now: () => nowMs,
+    readConfiguredSources: () => [],
+  });
+
+  try {
+    clearUsageDashboardCache();
+    clearTranscriptTelemetryCache();
+
+    // Sample event-loop responsiveness continuously while 3 concurrent cold dashboard calls + unrelated RPCs run
+    let maxLoopLagMs = 0;
+    let sampling = true;
+    const sampleLoop = () => {
+      if (!sampling) return;
+      const t0 = performance.now();
+      setImmediate(() => {
+        const lag = performance.now() - t0;
+        if (lag > maxLoopLagMs) maxLoopLagMs = lag;
+        if (sampling) sampleLoop();
+      });
+    };
+    sampleLoop();
+
+    const tCold0 = performance.now();
+    const unrelatedPromise = (async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      const tRpc0 = performance.now();
+      const [listRes, uiRes] = await Promise.all([
+        handleListSessions({}),
+        handleGetUiState({}),
+      ]);
+      return {
+        rpcMs: performance.now() - tRpc0,
+        count: listRes.sessions.length,
+        hasUi: Boolean(uiRes),
+      };
+    })();
+
+    const [snap1, snap2, snap3, unrelated] = await Promise.all([
+      handleGetUsageDashboard({ period: "30d", forceRefresh: true }),
+      handleGetUsageDashboard({ period: "30d", forceRefresh: true }),
+      handleGetUsageDashboard({ period: "7d", forceRefresh: false }),
+      unrelatedPromise,
+    ]);
+    const coldMs = performance.now() - tCold0;
+    sampling = false;
+
+    assert.ok(coldMs < 5000, `cold 240 MB / 60-session dashboard took ${coldMs.toFixed(1)} ms (expected < 5000 ms)`);
+    assert.ok(
+      unrelated.rpcMs < 1500,
+      `concurrent unrelated RPCs took ${unrelated.rpcMs.toFixed(1)} ms while cold dashboard ran`,
+    );
+    assert.ok(
+      maxLoopLagMs < 400,
+      `event loop max setImmediate lag was ${maxLoopLagMs.toFixed(1)} ms (must yield between chunks)`,
+    );
+    assert.equal(unrelated.count, 60);
+    assert.equal(unrelated.hasUi, true);
+    assert.equal(snap1.localTelemetry.completeness, "complete");
+    assert.equal(snap1.localTelemetry.scannedSessions, 60);
+    assert.equal(snap1.localTelemetry.deferredSessions, 0);
+    // 60 sessions * 1.0 credit + 6 fusion sessions * 0.5 credit = 63.0 credits
+    assert.equal(snap1.localTelemetry.totalCredits, 63);
+    // 60 * 1000 + 6 * 500 = 63,000 inputTokens
+    assert.equal(snap1.localTelemetry.totalInputTokens, 63_000);
+    assert.equal(snap2.localTelemetry.totalCredits, 63);
+    assert.equal(snap3.localTelemetry.totalCredits, 63);
+
+    // Append a new usage_record to ongoing session #0001 and forceRefresh -> incremental tail cursor reads ONLY new bytes!
+    const ongoingFile = path.join(copilotDir, "00000000-0000-4000-8000-000000000001", "events.jsonl");
+    const nextTs = new Date(nowMs - 5_000).toISOString();
+    fs.appendFileSync(
+      ongoingFile,
+      `{"type":"user.message","timestamp":"${nextTs}","data":{"content":"follow-up"}}\n` +
+        `{"type":"session.usage_record","timestamp":"${nextTs}","data":{"usage":{"model":"claude-sonnet-4.5","inputTokens":2000,"outputTokens":500,"cacheReadTokens":100,"copilotUsage":{"totalNanoAiu":2000000000}}}}\n` +
+        `{"type":"assistant.turn_end","timestamp":"${nextTs}","data":{}}\n`,
+    );
+    (sessionItems[0] as { modifiedAt: string }).modifiedAt = nextTs;
+
+    const tWarm0 = performance.now();
+    const warmSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
+    const warmMs = performance.now() - tWarm0;
+    assert.ok(warmMs < 600, `incremental refresh with ongoing session took ${warmMs.toFixed(1)} ms (expected < 600 ms)`);
+    assert.equal(warmSnap.localTelemetry.totalCredits, 65);
+    assert.equal(warmSnap.localTelemetry.totalInputTokens, 65_000);
+
+    // Progressive budget mode: coldScanBudgetMs returns truthful partial completeness, then completes on continuation!
+    restoreHooks();
+    restoreHooks = setUsageDashboardTestHooks({
+      now: () => nowMs,
+      readConfiguredSources: () => [],
+      coldScanBudgetMs: 12,
+      perTranscriptArtificialDelayMs: 4,
+    });
+    clearUsageDashboardCache();
+    clearTranscriptTelemetryCache();
+
+    const partialSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
+    assert.equal(partialSnap.localTelemetry.completeness, "partial");
+    assert.equal(partialSnap.localTelemetry.targetSessions, 60);
+    assert.ok((partialSnap.localTelemetry.deferredSessions ?? 0) > 0);
+    assert.ok(partialSnap.localTelemetry.coveredRangeStartAt);
+    assert.ok(partialSnap.localTelemetry.coveredRangeEndAt);
+
+    // Increase budget for follow-up pass -> finishes remaining deferred sessions using cached first batch!
+    restoreHooks();
+    restoreHooks = setUsageDashboardTestHooks({
+      now: () => nowMs,
+      readConfiguredSources: () => [],
+      coldScanBudgetMs: 5_000,
+    });
+    const completedSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
+    assert.equal(completedSnap.localTelemetry.completeness, "complete");
+    assert.equal(completedSnap.localTelemetry.scannedSessions, 60);
+    assert.equal(completedSnap.localTelemetry.deferredSessions, 0);
+    assert.equal(completedSnap.localTelemetry.totalCredits, 65);
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    clearTranscriptTelemetryCache();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevDb === undefined) delete process.env.VSC_BRIDGE_AGENT_HOST_DB;
+    else process.env.VSC_BRIDGE_AGENT_HOST_DB = prevDb;
+    if (prevCopilot === undefined) delete process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
+    else process.env.VSC_BRIDGE_COPILOT_STATE_DIR = prevCopilot;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconciliation with unchanged modifiedAt, offline fallback, and in-flight race fencing", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-read-reconcile-"));
+  const stateDir = path.join(tmp, "state");
+  const endpointsDir = path.join(tmp, "endpoints");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(endpointsDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = endpointsDir;
+  clearInFlightReadMutationsForTests();
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-readrec-${crypto.randomUUID()}`
+      : path.join(tmp, "readrec.sock");
+  const authToken = "readrec-tok";
+  fs.writeFileSync(
+    path.join(endpointsDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "readrec-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: authToken,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const sA = "ahp-session:/00000000-0000-4000-8000-000000000081";
+  const cA = "ahp-chat:/chat-81";
+  const sB = "ahp-session:/00000000-0000-4000-8000-000000000082";
+  const cB = "ahp-chat:/chat-82";
+  const sPassive = "ahp-session:/00000000-0000-4000-8000-000000000083";
+  const cPassive = "ahp-chat:/chat-83";
+  const fixedModAt = "2026-12-01T18:00:00.000Z";
+
+  let statusA = SessionStatus.Idle | SessionStatus.IsRead;
+  let statusB = SessionStatus.Idle | SessionStatus.IsRead;
+  // sPassive simulates an adoptable/passive host session that echoes dispatchAction without flipping its summary status bit
+  const statusPassive = SessionStatus.Idle | SessionStatus.IsRead;
+  const connectedApis = new Set<MockClientApi>();
+
+  const buildItems = () => [
+    {
+      resource: sA,
+      defaultChat: cA,
+      title: "Session Alpha",
+      provider: "copilotcli",
+      status: statusA,
+      workingDirectories: ["file:///workspace/alpha"],
+      chats: [{ resource: cA, title: "(默认对话)", status: statusA, modifiedAt: fixedModAt }],
+      createdAt: fixedModAt,
+      modifiedAt: fixedModAt,
+    },
+    {
+      resource: sB,
+      defaultChat: cB,
+      title: "Session Beta",
+      provider: "copilotcli",
+      status: statusB,
+      workingDirectories: ["file:///workspace/beta"],
+      chats: [{ resource: cB, title: "(默认对话)", status: statusB, modifiedAt: fixedModAt }],
+      createdAt: fixedModAt,
+      modifiedAt: fixedModAt,
+    },
+    {
+      resource: sPassive,
+      defaultChat: cPassive,
+      title: "Session Passive",
+      provider: "copilotcli",
+      status: statusPassive,
+      workingDirectories: ["file:///workspace/passive"],
+      chats: [{ resource: cPassive, title: "(默认对话)", status: statusPassive, modifiedAt: fixedModAt }],
+      createdAt: fixedModAt,
+      modifiedAt: fixedModAt,
+    },
+  ];
+
+  const srv = createMockAhpServer(authToken, (api) => {
+    connectedApis.add(api);
+    let clientId = "mock-client";
+    api.onClose = () => connectedApis.delete(api);
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        clientId = String(msg.params?.clientId || "mock-client");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { items: buildItems(), nextCursor: null },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const resUri = String(msg.params?.resource || msg.params?.channel || "");
+        if (resUri === sA || resUri === sB || resUri === sPassive) {
+          const item = buildItems().find((x) => x.resource === resUri)!;
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: resUri,
+                  state: {
+                    title: item.title,
+                    status: item.status,
+                    defaultChat: item.defaultChat,
+                    chats: item.chats,
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: resUri,
+                  state: { status: statusA, modifiedAt: fixedModAt, turns: [] },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        if (typeof msg.id === "number") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        }
+      } else if (msg.method === "dispatchAction") {
+        const channel = String(msg.params?.channel || "");
+        const clientSeq = msg.params?.clientSeq;
+        const action = msg.params?.action as { type?: string; isRead?: boolean } | undefined;
+        if (action?.type === ActionType.SessionIsReadChanged && typeof action.isRead === "boolean") {
+          if (channel === sA) {
+            statusA = action.isRead
+              ? SessionStatus.Idle | SessionStatus.IsRead
+              : SessionStatus.Idle;
+          } else if (channel === sB) {
+            statusB = action.isRead
+              ? SessionStatus.Idle | SessionStatus.IsRead
+              : SessionStatus.Idle;
+          }
+          // Note: sPassive intentionally leaves statusPassive unchanged to test hostAcked: false fallback!
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel,
+              serverSeq: 2,
+              origin: { clientId, clientSeq },
+              action,
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+
+  const watchListEvents: Array<Record<string, unknown>> = [];
+  const watchChatEvents: Array<Record<string, unknown>> = [];
+  const listAbort = new AbortController();
+  const chatAbort = new AbortController();
+
+  try {
+    // 1. Mount both handleSessionsWatch and handleChatWatch on sA
+    const listWatchPromise = handleSessionsWatch(
+      {},
+      {
+        push: async (ev) => {
+          watchListEvents.push(ev as unknown as Record<string, unknown>);
+        },
+        signal: listAbort.signal,
+        paseo: {} as never,
+      },
+    );
+    const chatWatchPromise = handleChatWatch(
+      { sessionUri: sA, maxTurns: 20 },
+      {
+        push: async (ev) => {
+          watchChatEvents.push(ev as unknown as Record<string, unknown>);
+        },
+        signal: chatAbort.signal,
+        paseo: {} as never,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Mark BOTH sA and sB Unread from Paseo (host acknowledges both -> hostAcked: true)
+    await handleSetSessionRead({ sessionUri: sA, isRead: false });
+    await handleSetSessionRead({ sessionUri: sB, isRead: false });
+    assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
+    assert.equal(readUiState().readStateOverrides?.[sB]?.hostAcked, true);
+
+    // 2. Direction 1 (Paseo Unread -> Native VS Code Read WITHOUT advancing modifiedAt):
+    statusA = SessionStatus.Idle | SessionStatus.IsRead;
+    for (const api of connectedApis) {
+      api.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: sA,
+            serverSeq: 10,
+            origin: { clientId: "vscode-workbench", clientSeq: 1 },
+            action: { type: ActionType.SessionIsReadChanged, isRead: true },
+          },
+        }),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 180));
+
+    const latestDetailA = (watchChatEvents[watchChatEvents.length - 1] as { detail?: { isRead?: boolean } })?.detail;
+    assert.equal(latestDetailA?.isRead, true, "handleChatWatch must immediately reconcile native VS Code Read");
+    const latestList1 = (watchListEvents[watchListEvents.length - 1] as { sessions?: Array<{ resource: string; isRead?: boolean }> })?.sessions || [];
+    assert.equal(
+      latestList1.find((s) => s.resource === sA)?.isRead,
+      true,
+      "handleSessionsWatch must immediately reconcile sA to Read via emitReadStateChange",
+    );
+    assert.equal(
+      latestList1.find((s) => s.resource === sB)?.isRead,
+      false,
+      "unrelated session sB must keep its Unread state untouched",
+    );
+    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, true, "sA override must sync to host Read");
+    assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
+    assert.equal(readUiState().readStateOverrides?.[sB]?.isRead, false, "sB override must remain intact");
+
+    // 3. Direction 2 (Paseo Read -> Native VS Code Unread WITHOUT advancing modifiedAt, cold reopen RPC):
+    await handleSetSessionRead({ sessionUri: sA, isRead: true });
+    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, true);
+    assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
+
+    // Native VS Code flips sA to Unread while modifiedAt remains fixedModAt
+    statusA = SessionStatus.Idle;
+    const coldList = await handleListSessions({});
+    assert.equal(
+      coldList.sessions.find((s) => s.resource === sA)?.isRead,
+      false,
+      "cold handleListSessions must yield to native VS Code Unread despite unchanged modifiedAt",
+    );
+    const coldDetail = await handleGetSessionDetail({ sessionUri: sA, turns: 10 });
+    assert.equal(coldDetail.detail.isRead, false, "cold handleGetSessionDetail must reflect native VS Code Unread");
+    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, false);
+    assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
+
+    // 4. Passive / unsupported host fallback (hostAcked === false): override persists while modifiedAt is unchanged!
+    await handleSetSessionRead({ sessionUri: sPassive, isRead: false });
+    assert.equal(readUiState().readStateOverrides?.[sPassive]?.hostAcked, false);
+    const listPassive = await handleListSessions({});
+    assert.equal(
+      listPassive.sessions.find((s) => s.resource === sPassive)?.isRead,
+      false,
+      "unacknowledged/passive override must persist when host status bit never reflected the write",
+    );
+
+    // 5. In-flight local mutation race fencing: stale host snapshot MUST NOT clobber in-flight intent!
+    const releaseFence = beginInFlightReadMutation(sA, true);
+    try {
+      // statusA on host is still Idle (Unread = false), yet in-flight local mutation targets Read (true)
+      const racedList = await handleListSessions({});
+      assert.equal(
+        racedList.sessions.find((s) => s.resource === sA)?.isRead,
+        true,
+        "in-flight local read mutation must win over stale host snapshot",
+      );
+    } finally {
+      releaseFence();
+    }
+
+    // 6. Offline host fallback: local read/unread writes persist locally and survive offline reads
+    listAbort.abort();
+    chatAbort.abort();
+    await Promise.allSettled([listWatchPromise, chatWatchPromise]);
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    fs.rmSync(path.join(endpointsDir, "ep.json"), { force: true });
+
+    const offlineWrite = await handleSetSessionRead({ sessionUri: sA, isRead: false });
+    assert.equal(offlineWrite.ok, true);
+    assert.equal(offlineWrite.hostSynced, false);
+    assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, false);
+    assert.equal(
+      resolveEffectiveSessionReadState({
+        hostStatusBits: SessionStatus.Idle | SessionStatus.IsRead,
+        modifiedAt: fixedModAt,
+        override: readUiState().readStateOverrides?.[sA] ?? null,
+        authoritativeHost: false,
+      }),
+      false,
+    );
+  } finally {
+    listAbort.abort();
+    chatAbort.abort();
+    closeAllActiveSubscriptions();
+    clearInFlightReadMutationsForTests();
+    try {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    } catch {
+      // already closed
+    }
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round-2 Fix #3: final completion push matrix — finished vs alive child stages, live vs archived subchats, input/cancel suppression, VSC_DISABLE_STALL_PUSH watchdog independence, and once-only plugin routing", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-final-push-matrix-"));
+  const stateDir = path.join(tmp, "state");
+  const endpointsDir = path.join(tmp, "endpoints");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(endpointsDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevStall = process.env.VSC_DISABLE_STALL_PUSH;
+  const prevComplete = process.env.VSC_DISABLE_COMPLETE_PUSH;
+  const prevInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  const prevPhone = process.env.VSC_DISABLE_PHONE_PUSH;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = endpointsDir;
+  delete process.env.VSC_DISABLE_STALL_PUSH;
+  delete process.env.VSC_DISABLE_COMPLETE_PUSH;
+  delete process.env.VSC_DISABLE_INPUT_PUSH;
+  delete process.env.VSC_DISABLE_PHONE_PUSH;
+
+  writeConfig({ notifyOnComplete: true, notifyOnStall: true });
+  updateUiState({
+    sessionAlias: {
+      sessionUri: "ahp-session:/00000000-0000-4000-8000-000000000084",
+      alias: "核心发布验收",
+    },
+  });
+  clearHealthMonitorState();
+
+  const capturedPushes: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport(async (req) => {
+    capturedPushes.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered", message: `${req.title} — ${req.state}` };
+  });
+
+  const baseCompleteDetail = (overrides: Partial<Record<string, unknown>> = {}) =>
+    ({
+      resource: "ahp-session:/00000000-0000-4000-8000-000000000084",
+      defaultChat: "ahp-chat:/root-c1",
+      chatUri: "ahp-chat:/root-c1",
+      title: "CONFIDENTIAL RAW USER TITLE MUST NEVER LEAK",
+      provider: "copilotcli",
+      status: SessionStatus.Idle | SessionStatus.IsRead,
+      statusKey: "idle",
+      statusLabel: "idle",
+      isRead: true,
+      isArchived: false,
+      folder: "C:\\secret\\private-repo",
+      folderName: "private-repo",
+      workspaceless: false,
+      model: "claude-sonnet-4.5",
+      modifiedAt: "2026-12-02T01:10:00.000Z",
+      sessionModifiedAt: "2026-12-02T01:10:00.000Z",
+      createdAt: "2026-12-02T01:00:00.000Z",
+      chats: [
+        {
+          resource: "ahp-chat:/root-c1",
+          title: "(默认对话)",
+          status: SessionStatus.Idle | SessionStatus.IsRead,
+          statusKey: "idle",
+          statusLabel: "idle",
+          isRead: true,
+          isArchived: false,
+          modifiedAt: "2026-12-02T01:10:00.000Z",
+          isDefault: true,
+        },
+      ],
+      inputNeeded: [],
+      turns: [
+        {
+          id: "turn-root-1",
+          turnNumber: 1,
+          startedAt: "2026-12-02T01:01:00.000Z",
+          userText: "CONFIDENTIAL PROMPT",
+          model: "claude-sonnet-4.5",
+          usage: null,
+          toolCalls: [],
+          assistantParts: ["Final answer."],
+          finalAssistantText: "Final answer.",
+          inputRequests: [],
+          errors: [],
+          state: "complete",
+        },
+      ],
+      totalTurns: 1,
+      turnOffset: 0,
+      source: "ahp",
+      activity: null,
+      health: null,
+      ...overrides,
+    }) as never;
+
+  try {
+    // 1. Alive child stage (`isChildStage: true, alive: true`) suppresses premature completion push
+    const aliveChildRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        health: {
+          state: "healthy",
+          label: "",
+          detail: null,
+          agyRun: {
+            runId: "run-child-1",
+            alive: true,
+            isChildStage: true,
+            status: "running",
+            model: "delegated-verifier-pro",
+            cwd: null,
+            startedAt: "2026-12-02T01:02:00.000Z",
+            updatedAt: "2026-12-02T01:09:00.000Z",
+            elapsedSeconds: 420,
+            lastLine: null,
+          },
+        },
+      }),
+    );
+    assert.equal(aliveChildRes.pushed, false);
+    assert.equal(aliveChildRes.diagnostic.decision, "suppressed_intermediate_stage");
+    assert.equal(capturedPushes.length, 0);
+
+    // 2. Completed child stage (`isChildStage: true, alive: false`) MUST NOT suppress root completion push!
+    const finishedChildRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        health: {
+          state: "healthy",
+          label: "",
+          detail: null,
+          agyRun: {
+            runId: "run-child-1",
+            alive: false,
+            isChildStage: true,
+            status: "ok",
+            model: "delegated-verifier-pro",
+            cwd: null,
+            startedAt: "2026-12-02T01:02:00.000Z",
+            updatedAt: "2026-12-02T01:09:30.000Z",
+            elapsedSeconds: 450,
+            lastLine: null,
+          },
+        },
+      }),
+    );
+    assert.equal(finishedChildRes.pushed, true, "completed child stage (alive: false) must allow final push");
+    assert.equal(finishedChildRes.diagnostic.decision, "pushed");
+    assert.equal(capturedPushes.length, 1);
+    assert.equal(capturedPushes[0].title, "核心发布验收 (#00000000)");
+    assert.equal(capturedPushes[0].state, "已完成回复");
+    assert.doesNotMatch(JSON.stringify(capturedPushes[0]), /CONFIDENTIAL|private-repo/);
+    assert.equal(capturedPushes[0].pluginData?.kind, "plugin");
+    assert.equal(capturedPushes[0].pluginData?.pluginId, "vscode-chat-bridge");
+    assert.equal(
+      (capturedPushes[0].pluginData?.open as { params?: { session?: string } })?.params?.session,
+      "ahp-session:/00000000-0000-4000-8000-000000000084",
+    );
+
+    // Exact once-only deduplication for (sessionUri, turnId)
+    const dupRes = await notifyFinalTurnCompleteWithDiagnostic(baseCompleteDetail());
+    assert.equal(dupRes.pushed, false);
+    assert.equal(dupRes.diagnostic.decision, "suppressed_deduped");
+    assert.equal(capturedPushes.length, 1);
+
+    // 3. Live non-archived running subchat suppresses premature push; archived running subchat does NOT!
+    const runningSubchatRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        turns: [{ ...(baseCompleteDetail() as { turns: unknown[] }).turns[0] as object, id: "turn-root-2" }],
+        chats: [
+          {
+            resource: "ahp-chat:/root-c1",
+            title: "(默认对话)",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            isRead: true,
+            isArchived: false,
+            modifiedAt: "2026-12-02T01:10:00.000Z",
+            isDefault: true,
+          },
+          {
+            resource: "ahp-chat:/subagent-live",
+            title: "Subagent Worker",
+            status: SessionStatus.InProgress,
+            statusKey: "running",
+            statusLabel: "running",
+            isRead: true,
+            isArchived: false,
+            modifiedAt: "2026-12-02T01:10:00.000Z",
+            isDefault: false,
+            originKind: "tool",
+          },
+        ],
+      }),
+    );
+    assert.equal(runningSubchatRes.pushed, false);
+    assert.equal(runningSubchatRes.diagnostic.decision, "suppressed_intermediate_stage");
+
+    // Live non-archived input-needed subchat suppresses as waiting_input
+    const inputSubchatRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        turns: [{ ...(baseCompleteDetail() as { turns: unknown[] }).turns[0] as object, id: "turn-root-2" }],
+        chats: [
+          {
+            resource: "ahp-chat:/root-c1",
+            title: "(默认对话)",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            isRead: true,
+            isArchived: false,
+            modifiedAt: "2026-12-02T01:10:00.000Z",
+            isDefault: true,
+          },
+          {
+            resource: "ahp-chat:/subagent-input",
+            title: "Subagent Input",
+            status: SessionStatus.InputNeeded,
+            statusKey: "input",
+            statusLabel: "needs input",
+            isRead: false,
+            isArchived: false,
+            modifiedAt: "2026-12-02T01:10:00.000Z",
+            isDefault: false,
+          },
+        ],
+      }),
+    );
+    assert.equal(inputSubchatRes.pushed, false);
+    assert.equal(inputSubchatRes.diagnostic.decision, "suppressed_waiting_input");
+
+    // Archived subchat with stale InProgress bit is ignored -> turn-root-2 delivers cleanly!
+    const archivedSubchatRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        status: SessionStatus.InProgress,
+        statusKey: "running",
+        turns: [{ ...(baseCompleteDetail() as { turns: unknown[] }).turns[0] as object, id: "turn-root-2" }],
+        chats: [
+          {
+            resource: "ahp-chat:/root-c1",
+            title: "(默认对话)",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            isRead: true,
+            isArchived: false,
+            modifiedAt: "2026-12-02T01:10:00.000Z",
+            isDefault: true,
+          },
+          {
+            resource: "ahp-chat:/subagent-archived",
+            title: "Archived Subagent",
+            status: SessionStatus.InProgress | SessionStatus.IsArchived,
+            statusKey: "running",
+            statusLabel: "running",
+            isRead: true,
+            isArchived: true,
+            modifiedAt: "2026-12-02T01:05:00.000Z",
+            isDefault: false,
+            originKind: "tool",
+          },
+        ],
+      }),
+    );
+    assert.equal(archivedSubchatRes.pushed, true, "archived subchat must not suppress root completion push");
+    assert.equal(capturedPushes.length, 2);
+
+    // 4. Cancelled turn never triggers completion push
+    const cancelledRes = await notifyFinalTurnCompleteWithDiagnostic(
+      baseCompleteDetail({
+        turns: [{ ...(baseCompleteDetail() as { turns: unknown[] }).turns[0] as object, id: "turn-cancelled-1", state: "cancelled" }],
+      }),
+    );
+    assert.equal(cancelledRes.pushed, false);
+    assert.equal(cancelledRes.diagnostic.decision, "suppressed_not_running");
+
+    // 5. Environment flag matrix & watchdog independence:
+    // Disabling stall push (`VSC_DISABLE_STALL_PUSH=1`) MUST STILL arm `armPhoneWatchdog`,
+    // keep polling past `stallMs` without sending a stall push, keep polling while a subchat runs,
+    // and deliver the final completion push once the root turn & subchat finish!
+    process.env.VSC_DISABLE_STALL_PUSH = "1";
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\vsc-wd-indep-${crypto.randomUUID()}`
+        : path.join(tmp, "wd-indep.sock");
+    const authToken = "wd-indep-tok";
+    fs.writeFileSync(
+      path.join(endpointsDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "wd-indep-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: authToken,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+    );
+
+    const wdSessionUri = "ahp-session:/00000000-0000-4000-8000-000000000085";
+    const wdChatUri = "ahp-chat:/wd-root-c1";
+    const wdSubUri = "ahp-chat:/wd-sub-c2";
+    let simNowMs = Date.parse("2026-12-02T02:00:00.000Z");
+    let wdTurnState: "running" | "complete" = "running";
+    let wdSubStatus = SessionStatus.InProgress;
+    const wdStartIso = new Date(simNowMs).toISOString();
+
+    const wdSrv = createMockAhpServer(authToken, (api) => {
+      api.onText = (raw) => {
+        const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+        const rootStatus =
+          wdTurnState === "running" || wdSubStatus === SessionStatus.InProgress
+            ? SessionStatus.InProgress
+            : SessionStatus.Idle | SessionStatus.IsRead;
+        const chats = [
+          {
+            resource: wdChatUri,
+            title: "(默认对话)",
+            status: wdTurnState === "running" ? SessionStatus.InProgress : SessionStatus.Idle | SessionStatus.IsRead,
+            modifiedAt: wdStartIso,
+          },
+          {
+            resource: wdSubUri,
+            title: "Subagent",
+            status: wdSubStatus,
+            modifiedAt: wdStartIso,
+            origin: { kind: "tool" },
+          },
+        ];
+        if (msg.method === "initialize") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+            }),
+          );
+        } else if (msg.method === "listSessions") {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                items: [
+                  {
+                    resource: wdSessionUri,
+                    defaultChat: wdChatUri,
+                    title: "Watchdog Independence Session",
+                    provider: "copilotcli",
+                    status: rootStatus,
+                    workingDirectories: ["file:///workspace/wd"],
+                    chats,
+                    createdAt: wdStartIso,
+                    modifiedAt: wdStartIso,
+                  },
+                ],
+                nextCursor: null,
+              },
+            }),
+          );
+        } else if (msg.method === "subscribe") {
+          const ch = String(msg.params?.resource || msg.params?.channel || "");
+          if (ch === wdSessionUri) {
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  serverSeq: 1,
+                  snapshot: {
+                    resource: wdSessionUri,
+                    state: {
+                      title: "Watchdog Independence Session",
+                      status: rootStatus,
+                      defaultChat: wdChatUri,
+                      chats,
+                      inputNeeded: [],
+                    },
+                  },
+                },
+              }),
+            );
+          } else {
+            const turnObj = {
+              id: "turn-wd-1",
+              state: wdTurnState,
+              startedAt: wdStartIso,
+              message: { text: "run long task" },
+              responseParts: wdTurnState === "complete" ? [{ kind: "markdown", content: "Done." }] : [],
+            };
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  serverSeq: 1,
+                  snapshot: {
+                    resource: wdChatUri,
+                    state: {
+                      status: wdTurnState === "running" ? SessionStatus.InProgress : SessionStatus.Idle,
+                      modifiedAt: wdStartIso,
+                      turns: wdTurnState === "complete" ? [turnObj] : [],
+                      ...(wdTurnState === "running" ? { activeTurn: turnObj } : {}),
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        } else if (msg.method === "unsubscribe") {
+          if (typeof msg.id === "number") {
+            api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          }
+        }
+      };
+    });
+
+    await new Promise<void>((resolve) => wdSrv.listen(pipePath, resolve));
+    try {
+      capturedPushes.length = 0;
+      const fakeTimers = new Map<number, { dueMs: number; fn: () => void }>();
+      let nextTimerId = 1;
+      const setTimer = ((fn: () => void, ms: number) => {
+        const id = nextTimerId++;
+        fakeTimers.set(id, { dueMs: simNowMs + ms, fn });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      const clearTimer = ((handle: ReturnType<typeof setTimeout>) => {
+        fakeTimers.delete(handle as unknown as number);
+      }) as typeof clearTimeout;
+      const runNextTimer = async (): Promise<boolean> => {
+        let pick: { id: number; dueMs: number; fn: () => void } | null = null;
+        for (const [id, entry] of fakeTimers.entries()) {
+          if (!pick || entry.dueMs < pick.dueMs) pick = { id, ...entry };
+        }
+        if (!pick) return false;
+        fakeTimers.delete(pick.id);
+        simNowMs = pick.dueMs;
+        pick.fn();
+        await new Promise((r) => setTimeout(r, 50));
+        return true;
+      };
+
+      armPhoneWatchdog(
+        wdSessionUri,
+        wdChatUri,
+        { entriesDir: endpointsDir },
+        {
+          stallThresholdMs: 5 * 60_000,
+          clientToolStallMs: 90_000,
+          graceMs: 15_000,
+          now: () => simNowMs,
+          setTimer,
+          clearTimer,
+        },
+      );
+      assert.equal(
+        hasActiveTurnWatchdog(wdSessionUri),
+        true,
+        "VSC_DISABLE_STALL_PUSH=1 must NOT disable completion/input watchdog",
+      );
+
+      // Tick #1 (+105s): still healthy running -> re-armed
+      assert.equal(await runNextTimer(), true);
+      assert.equal(capturedPushes.length, 0);
+      assert.equal(hasActiveTurnWatchdog(wdSessionUri), true);
+
+      // Tick #2 (+315s, past 5m stallMs): stall push is disabled, BUT notifyOnComplete=true keeps watchdog alive!
+      assert.equal(await runNextTimer(), true);
+      assert.equal(capturedPushes.length, 0, "stall push must remain suppressed when VSC_DISABLE_STALL_PUSH=1");
+      assert.equal(
+        hasActiveTurnWatchdog(wdSessionUri),
+        true,
+        "completion watchdog must stay armed past stallMs while turn is still running",
+      );
+
+      // Root turn completes while subchat is STILL running -> intermediate suppression, watchdog stays armed!
+      wdTurnState = "complete";
+      assert.equal(await runNextTimer(), true);
+      assert.equal(capturedPushes.length, 0, "must not push while non-archived subchat is still running");
+      assert.equal(hasActiveTurnWatchdog(wdSessionUri), true);
+
+      // Subchat finishes -> next check delivers the final completion push once and stops watchdog!
+      wdSubStatus = SessionStatus.Idle | SessionStatus.IsRead;
+      assert.equal(await runNextTimer(), true);
+      assert.equal(capturedPushes.length, 1);
+      assert.equal(capturedPushes[0].state, "已完成回复");
+      assert.equal(capturedPushes[0].pluginData?.data.reason, "done");
+      assert.equal(hasActiveTurnWatchdog(wdSessionUri), false);
+
+      // Global VSC_DISABLE_PHONE_PUSH=1 disables all channels & watchdog arming cleanly
+      process.env.VSC_DISABLE_PHONE_PUSH = "1";
+      armPhoneWatchdog(wdSessionUri, wdChatUri, { entriesDir: endpointsDir }, { now: () => simNowMs, setTimer, clearTimer });
+      assert.equal(hasActiveTurnWatchdog(wdSessionUri), false);
+      const disabledAllRes = await notifyFinalTurnCompleteWithDiagnostic(
+        baseCompleteDetail({
+          turns: [{ ...(baseCompleteDetail() as { turns: unknown[] }).turns[0] as object, id: "turn-disabled-all" }],
+        }),
+      );
+      assert.equal(disabledAllRes.pushed, false);
+      assert.equal(disabledAllRes.diagnostic.decision, "suppressed_disabled");
+    } finally {
+      await new Promise<void>((resolve) => wdSrv.close(() => resolve()));
+    }
+  } finally {
+    restorePush();
+    clearHealthMonitorState();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevStall === undefined) delete process.env.VSC_DISABLE_STALL_PUSH;
+    else process.env.VSC_DISABLE_STALL_PUSH = prevStall;
+    if (prevComplete === undefined) delete process.env.VSC_DISABLE_COMPLETE_PUSH;
+    else process.env.VSC_DISABLE_COMPLETE_PUSH = prevComplete;
+    if (prevInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
+    else process.env.VSC_DISABLE_INPUT_PUSH = prevInput;
+    if (prevPhone === undefined) delete process.env.VSC_DISABLE_PHONE_PUSH;
+    else process.env.VSC_DISABLE_PHONE_PUSH = prevPhone;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("Fix-Round-1 Finding #1: cold/cache-expired Paseo providers.listUsage() timeout surfaces progressive loading state without poisoning cache, deduplicates in-flight request, and resolves Copilot card on continuation", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-usage-cold-paseo-"));
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  let simNowMs = Date.parse("2026-12-02T03:00:00.000Z");
+  let listUsageCalls = 0;
+  let httpCalls = 0;
+  let releasePaseoUsage = null as ((val: unknown) => void) | null;
+
+  const sampleCopilotSdkResponse = {
+    requestId: "req-cold-1",
+    fetchedAt: "2026-12-02T03:00:08.000Z",
+    providers: [
+      {
+        providerId: "copilot",
+        displayName: "GitHub Copilot",
+        status: "available",
+        planLabel: "Enterprise",
+        windows: [
+          {
+            id: "premium_interactions",
+            label: "Premium interactions",
+            usedPct: 24.5,
+            remainingPct: 75.5,
+            durationSeconds: 2592000,
+            resetsAt: "2027-01-01T00:00:00Z",
+            tone: "ok",
+          },
+        ],
+        balances: [],
+        details: [],
+        error: null,
+      },
+    ],
+  };
+
+  const mockPaseoApi = {
+    providers: {
+      listUsage: () => {
+        listUsageCalls += 1;
+        return new Promise((resolve) => {
+          releasePaseoUsage = resolve;
+        });
+      },
+    },
+  };
+
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => simNowMs,
+    paseoUsageTimeoutMs: 35,
+    paseoUsageContinuationTimeoutMs: 250,
+    paseoUsageForceTimeoutMs: 300,
+    paseoUsageHardCeilingMs: 1_500,
+    readConfiguredSources: () => [
+      {
+        id: "ai-gateway-key",
+        title: "AI Gateway Key",
+        kind: "litellm_key_info",
+        url: "https://gateway.example.test/key/info",
+      },
+    ],
+    httpFetch: async () => {
+      httpCalls += 1;
+      return {
+        status: 200,
+        contentType: "application/json",
+        location: null,
+        bodyText: JSON.stringify({ info: { spend: 10, max_budget: 100, budget_duration: "30d" } }),
+      };
+    },
+    collectLocalTelemetry: async (period, _ws, nowMs) => ({
+      period,
+      periodLabel: "近 30 天",
+      hostConnected: true,
+      fallbackMode: false,
+      completeness: "complete",
+      targetSessions: 60,
+      scannedSessions: 60,
+      deferredSessions: 0,
+      matchedSessions: 60,
+      activeSessions: 0,
+      totalTurns: 120,
+      totalCredits: 12,
+      totalInputTokens: 10000,
+      totalOutputTokens: 2000,
+      totalCacheReadTokens: 0,
+      byModel: [],
+      byWorkspace: [],
+      observedAt: new Date(nowMs).toISOString(),
+      limitations: [],
+    }),
+  });
+
+  try {
+    clearUsageDashboardCache();
+
+    // 1. Cold first request (`forceRefresh: false`) exceeds soft timeout (35ms):
+    //    MUST NOT drop Paseo silently and MUST NOT poison cache with Copilot-less list!
+    const coldSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(coldSnap.sourcesCompleteness, "partial");
+    assert.ok(coldSnap.pendingSourcesMessage && coldSnap.pendingSourcesMessage.length > 0);
+    assert.equal(listUsageCalls, 1);
+    assert.equal(httpCalls, 1);
+    const pendingCard = coldSnap.sources.find((s) => s.id === "paseo-host-pending");
+    assert.ok(pendingCard, "cold soft-timeout must include explicit pending Paseo source card");
+    assert.equal(pendingCard!.status, "loading");
+    assert.ok(coldSnap.sources.some((s) => s.id === "ai-gateway-key"));
+
+    // 2. Immediate continuation call (`forceRefresh: false`) while listUsage is STILL in flight:
+    //    Reuses the single in-flight listUsage promise AND cached configured HTTP cards,
+    //    and resolves immediately once listUsage finishes!
+    setTimeout(() => {
+      simNowMs += 90;
+      releasePaseoUsage?.(sampleCopilotSdkResponse);
+    }, 45);
+    const contSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(listUsageCalls, 1, "continuation must deduplicate onto the single in-flight listUsage call");
+    assert.equal(httpCalls, 1, "continuation must reuse fresh configuredSourcesCache without re-probing HTTP");
+    assert.equal(contSnap.sourcesCompleteness, "complete");
+    assert.equal(contSnap.pendingSourcesMessage, null);
+    assert.equal(contSnap.sources.some((s) => s.id === "paseo-host-pending"), false);
+    const copilotCard = contSnap.sources.find((s) => s.id === "paseo-copilot");
+    assert.ok(copilotCard, "paseo-copilot must appear once in-flight listUsage resolves");
+    assert.equal(copilotCard!.status, "available");
+
+    // 3. Subsequent warm call within TTL serves full 2-card list from cache
+    const warmSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(listUsageCalls, 1);
+    assert.equal(warmSnap.sourcesCompleteness, "complete");
+    assert.ok(warmSnap.sources.some((s) => s.id === "paseo-copilot"));
+
+    // 4. After TTL expiry (>35s), slow refresh preserves lastKnownPaseoCards (`paseo-copilot` never vanishes)
+    //    while reporting `sourcesCompleteness: "partial"` and degraded `"stale"` status (preserving original `observedAt`)!
+    simNowMs += 40_000;
+    const expiredRefreshSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(listUsageCalls, 2);
+    assert.equal(expiredRefreshSnap.sourcesCompleteness, "partial");
+    const refreshingCopilotCard = expiredRefreshSnap.sources.find((s) => s.id === "paseo-copilot");
+    assert.ok(
+      refreshingCopilotCard,
+      "cache-expired slow refresh must retain lastKnownPaseoCards instead of dropping paseo-copilot",
+    );
+    assert.equal(
+      refreshingCopilotCard!.status,
+      "stale",
+      "expired cached Paseo card must not claim available while refresh is still pending",
+    );
+    assert.equal(
+      refreshingCopilotCard!.observedAt,
+      copilotCard!.observedAt,
+      "expired cached Paseo card must preserve its original observedAt timestamp",
+    );
+    releasePaseoUsage?.(sampleCopilotSdkResponse);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRead sync without socket echo, subchat InputNeeded->Idle completion drain, and dead parent agyRun with stale activeChildRunId", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix1-read-and-push-"));
+  const stateDir = path.join(tmp, "state");
+  const endpointsDir = path.join(tmp, "endpoints");
+  const runsDir = path.join(tmp, "agy-runs");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(endpointsDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevRuns = process.env.VSC_DELEGATED_RUNS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = endpointsDir;
+  process.env.VSC_DELEGATED_RUNS_DIR = runsDir;
+
+  writeConfig({ notifyOnComplete: true, notifyOnStall: true });
+  clearHealthMonitorState();
+  clearAgyRunsCache();
+
+  const capturedPushes: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport(async (req) => {
+    capturedPushes.push(req);
+    return { ok: true, status: "pushed", delivery: "delivered", message: `${req.title} — ${req.state}` };
+  });
+
+  // Part A: `status === 0` parity across `serializeSessionSummary`, `mapSessionSummary`, and `mapSessionDetail`
+  const zeroUri = "ahp-session:/00000000-0000-4000-8000-000000000091";
+  const serializedZero = serializeSessionSummary(
+    {
+      resource: zeroUri,
+      defaultChat: "ahp-chat:/zero-c1",
+      title: "Zero Status Session",
+      provider: "copilotcli",
+      status: 0,
+      chats: [],
+      workingDirectories: [],
+      createdAt: "2026-12-02T01:00:00.000Z",
+      modifiedAt: "2026-12-02T01:05:00.000Z",
+    },
+    0,
+    readUiState(),
+    { authoritativeHost: true },
+  );
+  const mappedZeroSummary = mapSessionSummary(serializedZero, []);
+  const mappedZeroDetail = mapSessionDetail({
+    resource: zeroUri,
+    defaultChat: "ahp-chat:/zero-c1",
+    chatUri: "ahp-chat:/zero-c1",
+    title: "Zero Status Session",
+    provider: "copilotcli",
+    status: 0,
+    statusLabel: "unknown(0)",
+    folder: "(workspaceless)",
+    workspaceless: true,
+    model: "claude-sonnet-4.5",
+    createdAt: "2026-12-02T01:00:00.000Z",
+    modifiedAt: "2026-12-02T01:05:00.000Z",
+    sessionModifiedAt: "2026-12-02T01:05:00.000Z",
+    chats: [],
+    activeClients: [],
+    inputNeeded: [],
+    turns: [],
+    totalTurns: 0,
+    turnOffset: 0,
+    source: "events.jsonl",
+  });
+  assert.equal(serializedZero.isRead, true);
+  assert.equal(mappedZeroSummary.isRead, true, "buildBaseSessionSummary must treat status===0 as Read matching serializeSessionSummary");
+  assert.equal(mappedZeroDetail.isRead, true, "mapSessionDetail must treat status===0 as Read matching serializeSessionSummary");
+
+  // Part B: Dead non-terminal parent `agyRun` (`alive: false, status: "dead"`) with stale `active_child_run_id`
+  const deadParentId = "synth-parent-20261202-0200";
+  const deadParentDir = path.join(runsDir, deadParentId);
+  fs.mkdirSync(deadParentDir, { recursive: true });
+  const oldIso = new Date(Date.now() - 20 * 60_000).toISOString();
+  fs.writeFileSync(
+    path.join(deadParentDir, "run_meta.json"),
+    JSON.stringify({
+      run_id: deadParentId,
+      pid: 99999991,
+      started_at: oldIso,
+      updated_at: oldIso,
+      active_stage: "verify",
+      active_child_run_id: `${deadParentId}-verify`,
+      session_uri: "ahp-session:/00000000-0000-4000-8000-000000000092",
+    }),
+    "utf8",
+  );
+  clearAgyRunsCache();
+  const scannedRuns = scanRecentAgyRuns(Date.now());
+  const deadParent = scannedRuns.find((r) => r.runId === deadParentId);
+  assert.ok(deadParent, "dead parent run should be scanned");
+  assert.equal(deadParent!.alive, false);
+  assert.equal(deadParent!.activeChildRunId, undefined, "dead parent with children.length===0 must not retain stale activeChildRunId");
+  assert.equal(deadParent!.activeStage, undefined, "dead parent with children.length===0 must not retain stale activeStage");
+
+  // Direct defense-in-depth: even if a synthetic dead AgyRunSummary carries `activeChildRunId`, it MUST NOT suppress final completion push!
+  const deadActiveChildPush = await notifyFinalTurnCompleteWithDiagnostic({
+    ...mappedZeroDetail,
+    resource: "ahp-session:/00000000-0000-4000-8000-000000000092",
+    status: SessionStatus.Idle | SessionStatus.IsRead,
+    statusKey: "idle",
+    statusLabel: "idle",
+    source: "ahp",
+    turns: [
+      {
+        id: "turn-dead-child-1",
+        turnNumber: 1,
+        startedAt: "2026-12-02T02:10:00.000Z",
+        userText: "Check status",
+        model: "claude-sonnet-4.5",
+        usage: null,
+        toolCalls: [],
+        assistantParts: ["Done."],
+        finalAssistantText: "Done.",
+        inputRequests: [],
+        errors: [],
+        state: "complete",
+      },
+    ],
+    totalTurns: 1,
+    health: {
+      state: "healthy",
+      label: "",
+      detail: null,
+      agyRun: {
+        runId: deadParentId,
+        alive: false,
+        status: "dead",
+        activeChildRunId: `${deadParentId}-verify`,
+        model: "claude-sonnet-4.5",
+        cwd: null,
+        startedAt: oldIso,
+        updatedAt: oldIso,
+        elapsedSeconds: 1200,
+        lastLine: null,
+        toolSteps: 0,
+        changesSummary: null,
+      },
+    },
+  });
+  assert.equal(deadActiveChildPush.pushed, true, "dead parent agyRun with stale activeChildRunId must NOT suppress root completion push");
+  assert.equal(capturedPushes.length, 1);
+
+  // Part C: Live `handleChatWatch` — (1) `offRead` sync when hostAcked:true WITHOUT watch socket echo, and
+  //         (2) subchat `InputNeeded` -> `Idle` drain delivers final completion push without starting a new root turn!
+  const watchSessionUri = "ahp-session:/00000000-0000-4000-8000-000000000093";
+  const watchRootChat = "ahp-chat:/watch-root";
+  const watchSubChat = "ahp-chat:/watch-sub";
+  const pipeName = `vsc-fix1-watch-${process.pid}-${Date.now()}`;
+  const pipePath =
+    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+  const authToken = "fix1-watch-tok";
+  fs.writeFileSync(
+    path.join(endpointsDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "fix1-watch-inst",
+      protocolVersion: "1.2.0",
+      connectionToken: authToken,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+    "utf8",
+  );
+
+  let hostSessionStatus = SessionStatus.Idle; // starts Unread!
+  let subChatStatus = SessionStatus.Idle;
+  let rootTurns: Array<Record<string, unknown>> = [];
+  let rootActiveTurn: Record<string, unknown> | undefined = undefined;
+  let watchSocketApi = null as MockClientApi | null;
+  const openApis = new Set<MockClientApi>();
+
+  const srv = createMockAhpServer(authToken, (api) => {
+    openApis.add(api);
+    api.onClose = () => openApis.delete(api);
+    let clientId = "mock-client";
+    let isWatchClient = false;
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        clientId = String(msg.params?.clientId || "mock-client");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: watchSessionUri,
+                  provider: "copilotcli",
+                  title: "Watch Reconcile Session",
+                  status: hostSessionStatus,
+                  createdAt: "2026-12-02T02:00:00.000Z",
+                  modifiedAt: "2026-12-02T02:05:00.000Z",
+                  workingDirectories: [],
+                  defaultChat: watchRootChat,
+                  chats: [
+                    { resource: watchRootChat, title: "(默认对话)", status: hostSessionStatus, modifiedAt: "2026-12-02T02:05:00.000Z" },
+                    { resource: watchSubChat, title: "Subagent", status: subChatStatus, modifiedAt: "2026-12-02T02:05:00.000Z" },
+                  ],
+                },
+              ],
+              nextCursor: null,
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const resUri = String(msg.params?.resource || msg.params?.channel || "");
+        const turnsReq = (
+          (msg.params?.view ?? (msg.params?.options as { view?: unknown } | undefined)?.view) as
+            | { turns?: number }
+            | undefined
+        )?.turns;
+        if (resUri === watchRootChat && typeof turnsReq === "number" && turnsReq > 0) {
+          isWatchClient = true;
+          watchSocketApi = api;
+        }
+        if (resUri === watchSessionUri) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: resUri,
+                  state: {
+                    title: "Watch Reconcile Session",
+                    status: hostSessionStatus,
+                    defaultChat: watchRootChat,
+                    chats: [
+                      { resource: watchRootChat, title: "(默认对话)", status: hostSessionStatus, modifiedAt: "2026-12-02T02:05:00.000Z" },
+                      { resource: watchSubChat, title: "Subagent", status: subChatStatus, modifiedAt: "2026-12-02T02:05:00.000Z" },
+                    ],
+                    inputNeeded: [],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                serverSeq: 1,
+                snapshot: {
+                  resource: resUri,
+                  state: {
+                    status: hostSessionStatus,
+                    modifiedAt: "2026-12-02T02:05:00.000Z",
+                    turns: rootTurns,
+                    ...(rootActiveTurn ? { activeTurn: rootActiveTurn } : {}),
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        if (typeof msg.id === "number") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        }
+      } else if (msg.method === "dispatchAction") {
+        const channel = String(msg.params?.channel || "");
+        const clientSeq = msg.params?.clientSeq;
+        const action = msg.params?.action as { type?: string; isRead?: boolean } | undefined;
+        if (action?.type === ActionType.SessionIsReadChanged && typeof action.isRead === "boolean") {
+          hostSessionStatus = action.isRead
+            ? (hostSessionStatus | SessionStatus.IsRead)
+            : (hostSessionStatus & ~SessionStatus.IsRead);
+        }
+        // Intentionally reply ONLY to the dispatching socket (`!isWatchClient`), NOT `watchSocketApi`,
+        // to reproduce `offRead` firing before `SessionIsReadChanged` reaches the watch socket!
+        if (!isWatchClient) {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "action",
+              params: { channel, serverSeq: 2, origin: { clientId, clientSeq }, action },
+            }),
+          );
+        }
+      }
+    };
+  });
+
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+  const watchEvents: ChatWatchEvent[] = [];
+  const abortCtl = new AbortController();
+  let watchPromise: Promise<void> | null = null;
+
+  try {
+    capturedPushes.length = 0;
+    watchPromise = handleChatWatch(
+      { sessionUri: watchSessionUri, maxTurns: 20 },
+      {
+        push: async (ev) => {
+          watchEvents.push(ev);
+        },
+        signal: abortCtl.signal,
+        paseo: {} as never,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const latestDetail = () => {
+      for (let i = watchEvents.length - 1; i >= 0; i -= 1) {
+        const ev = watchEvents[i];
+        if (ev.type === "snapshot") return ev.detail;
+      }
+      return null;
+    };
+
+    assert.equal(latestDetail()?.isRead, false, "initial watch snapshot starts Unread");
+
+    // 1. Mark Read via `handleSetSessionRead` (`hostAcked: true`), WITHOUT watch socket receiving SessionIsReadChanged!
+    const setRes = await handleSetSessionRead({ sessionUri: watchSessionUri, isRead: true });
+    assert.equal(setRes.ok, true);
+    assert.equal(setRes.hostSynced, true);
+    assert.equal(readUiState().readStateOverrides?.[watchSessionUri]?.hostAcked, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      latestDetail()?.isRead,
+      true,
+      "handleChatWatch offRead must update detail.isRead immediately even before SessionIsReadChanged arrives on watch socket",
+    );
+
+    // 2. Root turn starts, subchat enters InputNeeded, root turn finishes while subchat is STILL in InputNeeded!
+    subChatStatus = SessionStatus.InputNeeded;
+    hostSessionStatus = SessionStatus.InputNeeded | SessionStatus.IsRead;
+    rootActiveTurn = {
+      id: "turn-subdrain-1",
+      startedAt: "2026-12-02T02:06:00.000Z",
+      message: { text: "Run task", model: { id: "claude-sonnet-4.5" } },
+      responseParts: [{ kind: "markdown", content: "Root done, waiting on subchat." }],
+    };
+    watchSocketApi!.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: watchRootChat,
+          serverSeq: 10,
+          action: {
+            type: ActionType.ChatTurnStarted,
+            turnId: "turn-subdrain-1",
+            startedAt: "2026-12-02T02:06:00.000Z",
+            message: { text: "Run task", model: { id: "claude-sonnet-4.5" } },
+          },
+        },
+      }),
+    );
+    watchSocketApi!.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: watchSessionUri,
+          serverSeq: 11,
+          action: {
+            type: ActionType.SessionChatUpdated,
+            summary: {
+              resource: watchSubChat,
+              title: "Subagent",
+              status: SessionStatus.InputNeeded,
+              modifiedAt: "2026-12-02T02:06:05.000Z",
+            },
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Root turn completes while subchat is in InputNeeded -> suppressed_waiting_input (0 completion pushes)
+    rootTurns = [
+      {
+        id: "turn-subdrain-1",
+        startedAt: "2026-12-02T02:06:00.000Z",
+        state: "complete",
+        message: { text: "Run task", model: { id: "claude-sonnet-4.5" } },
+        responseParts: [{ kind: "markdown", content: "Root done, waiting on subchat." }],
+      },
+    ];
+    rootActiveTurn = undefined;
+    watchSocketApi!.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: watchRootChat,
+          serverSeq: 12,
+          action: { type: ActionType.ChatTurnComplete, turnId: "turn-subdrain-1" },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(capturedPushes.length, 0, "completion push must stay suppressed while live subchat is in InputNeeded");
+    assert.equal(latestDetail()?.isRead, true, "isRead must remain true across turn transitions");
+
+    // 3. Subchat finishes directly to Idle (`SessionChatUpdated`) WITHOUT starting a new root turn!
+    subChatStatus = SessionStatus.Idle | SessionStatus.IsRead;
+    hostSessionStatus = SessionStatus.Idle | SessionStatus.IsRead;
+    watchSocketApi!.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: watchSessionUri,
+          serverSeq: 13,
+          action: {
+            type: ActionType.SessionChatUpdated,
+            summary: {
+              resource: watchSubChat,
+              title: "Subagent",
+              status: SessionStatus.Idle | SessionStatus.IsRead,
+              modifiedAt: "2026-12-02T02:07:00.000Z",
+            },
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      capturedPushes.length,
+      1,
+      "final completion push must fire once when InputNeeded subchat drains to Idle without a new root turn",
+    );
+    assert.equal(capturedPushes[0].state, "已完成回复");
+    assert.equal(latestDetail()?.statusKey, "idle");
+  } finally {
+    abortCtl.abort();
+    closeAllActiveSubscriptions();
+    if (watchPromise) {
+      await Promise.allSettled([watchPromise]);
+    }
+    for (const api of [...openApis]) {
+      try {
+        api.close();
+      } catch {
+        // ignore
+      }
+    }
+    clearInFlightReadMutationsForTests();
+    restorePush();
+    clearHealthMonitorState();
+    clearAgyRunsCache();
+    try {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    } catch {
+      // ignore
+    }
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevRuns === undefined) delete process.env.VSC_DELEGATED_RUNS_DIR;
+    else process.env.VSC_DELEGATED_RUNS_DIR = prevRuns;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix-Round-2 Finding #1: Concurrent scanSdkTranscriptTelemetryIncremental 3+ caller race, mid-scan append, Turn 4 follow-up append, error/abort cleanup & retry, rotation/truncation, and multi-transcript parallel totals", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix2-telemetry-race-"));
+  const stateDir = path.join(tmp, "session-state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  clearTranscriptTelemetryCache();
+
+  const buildSyntheticTurnChunk = (params: {
+    turnId: string;
+    startedIso: string;
+    model: string;
+    credits: number;
+    inTok: number;
+    outTok: number;
+    cacheTok?: number;
+    fillerBytes: number;
+  }): string => {
+    const lines: string[] = [];
+    lines.push(
+      JSON.stringify({
+        type: "user.message",
+        id: `usr-${params.turnId}`,
+        timestamp: params.startedIso,
+        data: { turnId: params.turnId, model: params.model, content: "synthetic prompt" },
+      }),
+    );
+    // Multi-256KiB bulky tool output lines to force multi-chunk async reads & setImmediate yields
+    const perLinePad = "x".repeat(120_000);
+    let remaining = params.fillerBytes;
+    let idx = 0;
+    while (remaining > 0) {
+      idx += 1;
+      const chunkStr = perLinePad.slice(0, Math.min(perLinePad.length, remaining));
+      remaining -= chunkStr.length;
+      lines.push(
+        JSON.stringify({
+          type: "tool.execution_complete",
+          id: `tool-${params.turnId}-${idx}`,
+          data: { success: true, result: chunkStr },
+        }),
+      );
+    }
+    lines.push(
+      JSON.stringify({
+        type: "session.usage_record",
+        id: `usage-${params.turnId}`,
+        timestamp: params.startedIso,
+        data: {
+          usage: {
+            model: params.model,
+            credits: params.credits,
+            inputTokens: params.inTok,
+            outputTokens: params.outTok,
+            ...(params.cacheTok !== undefined ? { cacheReadTokens: params.cacheTok } : {}),
+          },
+        },
+      }),
+    );
+    return `${lines.join("\n")}\n`;
+  };
+
+  const sumSnapMetrics = (snap: Awaited<ReturnType<typeof scanSdkTranscriptTelemetryIncremental>>) => {
+    assert.ok(snap, "telemetry snapshot must not be null");
+    return {
+      turns: snap!.turns.length,
+      credits: Math.round(snap!.turns.reduce((acc, t) => acc + (t.credits ?? 0), 0) * 1000) / 1000,
+      inTok: snap!.turns.reduce((acc, t) => acc + (t.inputTokens ?? 0), 0),
+      outTok: snap!.turns.reduce((acc, t) => acc + (t.outputTokens ?? 0), 0),
+      cacheTok: snap!.turns.reduce((acc, t) => acc + (t.cacheReadTokens ?? 0), 0),
+      processedBytes: snap!.processedBytes,
+    };
+  };
+
+  try {
+    // ── 1. Exact reproduction of the verifier's 3+ caller concurrent growing-file race ──
+    const sdkRaceId = "00000000-0000-4000-8000-0000000000a1";
+    const raceDir = path.join(stateDir, sdkRaceId);
+    fs.mkdirSync(raceDir, { recursive: true });
+    const racePath = path.join(raceDir, "events.jsonl");
+
+    const initHeader = `${JSON.stringify({
+      type: "session.start",
+      timestamp: "2026-12-02T01:00:00.000Z",
+      data: { selectedModel: "claude-sonnet-4.5" },
+    })}\n`;
+    const turn1 = buildSyntheticTurnChunk({
+      turnId: "t1",
+      startedIso: "2026-12-02T01:01:00.000Z",
+      model: "claude-sonnet-4.5",
+      credits: 2,
+      inTok: 2000,
+      outTok: 400,
+      fillerBytes: 900_000,
+    });
+    const turn2 = buildSyntheticTurnChunk({
+      turnId: "t2",
+      startedIso: "2026-12-02T01:02:00.000Z",
+      model: "claude-sonnet-4.5",
+      credits: 2,
+      inTok: 2000,
+      outTok: 400,
+      fillerBytes: 900_000,
+    });
+    fs.writeFileSync(racePath, initHeader + turn1 + turn2, "utf8");
+
+    const turn3 = buildSyntheticTurnChunk({
+      turnId: "t3",
+      startedIso: "2026-12-02T01:03:00.000Z",
+      model: "gpt-4.1",
+      credits: 3,
+      inTok: 3000,
+      outTok: 600,
+      cacheTok: 150,
+      fillerBytes: 850_000,
+    });
+
+    let triggeredMidScanWave = false;
+    let wavePromises: Array<ReturnType<typeof scanSdkTranscriptTelemetryIncremental>> = [];
+
+    const p1 = scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: async () => {
+        if (!triggeredMidScanWave) {
+          triggeredMidScanWave = true;
+          // Append Turn 3 while p1 is mid-scan, then fire 3 concurrent callers (p2, p3, p4)
+          // that all queue behind p1 — previously p2 & p3 woke together and mutated cursor state concurrently!
+          fs.appendFileSync(racePath, turn3, "utf8");
+          wavePromises = [
+            scanSdkTranscriptTelemetryIncremental(sdkRaceId, { stateDir, yieldIntervalMs: 1 }),
+            scanSdkTranscriptTelemetryIncremental(sdkRaceId, { stateDir, yieldIntervalMs: 1 }),
+            scanSdkTranscriptTelemetryIncremental(sdkRaceId, { stateDir, yieldIntervalMs: 1 }),
+          ];
+        }
+      },
+    });
+
+    const r1 = await p1;
+    assert.equal(wavePromises.length, 3, "mid-scan wave of 3 callers must have launched");
+    const [r2, r3, r4] = await Promise.all(wavePromises);
+    const finalSizeAfterT3 = fs.statSync(racePath).size;
+
+    const m1 = sumSnapMetrics(r1);
+    assert.equal(m1.turns, 2);
+    assert.equal(m1.credits, 4);
+    assert.equal(m1.inTok, 4000);
+    assert.ok(m1.processedBytes <= finalSizeAfterT3, "p1 processedBytes must never exceed EOF");
+
+    for (const [idx, r] of [r2, r3, r4].entries()) {
+      const m = sumSnapMetrics(r);
+      assert.deepEqual(
+        m,
+        {
+          turns: 3,
+          credits: 7,
+          inTok: 7000,
+          outTok: 1400,
+          cacheTok: 150,
+          processedBytes: finalSizeAfterT3,
+        },
+        `concurrent caller #${idx + 2} must return exact 3-turn totals with processedBytes === EOF (no double count or cursor overshoot)`,
+      );
+    }
+    assert.equal(getInFlightTranscriptScanCount(), 0, "all in-flight scan locks must clean up");
+
+    // ── 2. Append Turn 4 afterwards and verify zero skipped/lost bytes ──
+    const turn4 = buildSyntheticTurnChunk({
+      turnId: "t4",
+      startedIso: "2026-12-02T01:04:00.000Z",
+      model: "gemini-2.5-pro",
+      credits: 5,
+      inTok: 5000,
+      outTok: 1000,
+      cacheTok: 250,
+      fillerBytes: 300_000,
+    });
+    fs.appendFileSync(racePath, turn4, "utf8");
+    const sizeAfterT4 = fs.statSync(racePath).size;
+    const rAfterT4 = await scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+      stateDir,
+      yieldIntervalMs: 1,
+    });
+    assert.deepEqual(sumSnapMetrics(rAfterT4), {
+      turns: 4,
+      credits: 12,
+      inTok: 12000,
+      outTok: 2400,
+      cacheTok: 400,
+      processedBytes: sizeAfterT4,
+    });
+
+    // ── 3. Mid-scan error & AbortSignal cancellation: copy-on-write leaves cursor clean for retry ──
+    const turn5 = buildSyntheticTurnChunk({
+      turnId: "t5",
+      startedIso: "2026-12-02T01:05:00.000Z",
+      model: "claude-sonnet-4.5",
+      credits: 4,
+      inTok: 4000,
+      outTok: 800,
+      fillerBytes: 700_000,
+    });
+    fs.appendFileSync(racePath, turn5, "utf8");
+    const sizeAfterT5 = fs.statSync(racePath).size;
+
+    let chunkReadsBeforeFail = 0;
+    await assert.rejects(
+      () =>
+        scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+          stateDir,
+          yieldIntervalMs: 1,
+          onChunkRead: () => {
+            chunkReadsBeforeFail += 1;
+            if (chunkReadsBeforeFail === 2) {
+              throw new Error("Simulated transient I/O failure mid-scan");
+            }
+          },
+        }),
+      /Simulated transient I\/O failure mid-scan/,
+    );
+    assert.equal(getInFlightTranscriptScanCount(), 0, "failed scan must release lock in finally");
+
+    // Abort a queued waiter while another scan is active, and verify a 3rd waiter behind it still succeeds!
+    const abortMid = new AbortController();
+    let releaseHolder: (() => void) | null = null;
+    const holderStarted = new Promise<void>((resolve) => {
+      void resolve;
+    });
+    void holderStarted;
+    let notifyChunk1: (() => void) | null = null;
+    const chunk1Reached = new Promise<void>((resolve) => {
+      notifyChunk1 = resolve;
+    });
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+
+    const pHolder = scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: async () => {
+        if (notifyChunk1) {
+          const fn = notifyChunk1;
+          notifyChunk1 = null;
+          fn();
+          await holderGate;
+        }
+      },
+    });
+    await chunk1Reached;
+
+    const pAbortedWaiter = scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+      stateDir,
+      signal: abortMid.signal,
+    });
+    const pTrailingWaiter = scanSdkTranscriptTelemetryIncremental(sdkRaceId, {
+      stateDir,
+    });
+
+    abortMid.abort();
+    await assert.rejects(() => pAbortedWaiter, /aborted|AbortError/i);
+    // Trailing waiter must STILL wait for pHolder (lock chain not split!)
+    releaseHolder!();
+
+    const [rHolder, rTrailing] = await Promise.all([pHolder, pTrailingWaiter]);
+    for (const r of [rHolder, rTrailing]) {
+      assert.deepEqual(sumSnapMetrics(r), {
+        turns: 5,
+        credits: 16,
+        inTok: 16000,
+        outTok: 3200,
+        cacheTok: 400,
+        processedBytes: sizeAfterT5,
+      });
+    }
+    assert.equal(getInFlightTranscriptScanCount(), 0, "locks must clean up after abort + retry");
+
+    // ── 4. Small (<256B) initial header growing past 256B + truncation & file rotation ──
+    const sdkRotId = "00000000-0000-4000-8000-0000000000a2";
+    const rotDir = path.join(stateDir, sdkRotId);
+    fs.mkdirSync(rotDir, { recursive: true });
+    const rotPath = path.join(rotDir, "events.jsonl");
+
+    // Start with <256B single line
+    const shortStart = `${JSON.stringify({
+      type: "session.start",
+      data: { selectedModel: "gpt-4.1" },
+    })}\n`;
+    assert.ok(Buffer.byteLength(shortStart) < 256);
+    fs.writeFileSync(rotPath, shortStart, "utf8");
+    const sShort1 = await scanSdkTranscriptTelemetryIncremental(sdkRotId, { stateDir });
+    assert.equal(sShort1?.turns.length, 0);
+    assert.equal(sShort1?.processedBytes, Buffer.byteLength(shortStart));
+
+    // Grow past 256B across two incremental appends -> cursor must stay valid without false header mismatch
+    fs.appendFileSync(
+      rotPath,
+      buildSyntheticTurnChunk({
+        turnId: "rot-1",
+        startedIso: "2026-12-02T01:10:00.000Z",
+        model: "gpt-4.1",
+        credits: 1.5,
+        inTok: 1500,
+        outTok: 300,
+        fillerBytes: 1000,
+      }),
+      "utf8",
+    );
+    const sShort2 = await scanSdkTranscriptTelemetryIncremental(sdkRotId, { stateDir });
+    assert.equal(sumSnapMetrics(sShort2).credits, 1.5);
+
+    fs.appendFileSync(
+      rotPath,
+      buildSyntheticTurnChunk({
+        turnId: "rot-2",
+        startedIso: "2026-12-02T01:11:00.000Z",
+        model: "gpt-4.1",
+        credits: 2.5,
+        inTok: 2500,
+        outTok: 500,
+        fillerBytes: 1000,
+      }),
+      "utf8",
+    );
+    const sShort3 = await scanSdkTranscriptTelemetryIncremental(sdkRotId, { stateDir });
+    assert.equal(sumSnapMetrics(sShort3).credits, 4);
+    assert.equal(sumSnapMetrics(sShort3).turns, 2);
+
+    // Rotate/replace with a brand-new larger transcript of different header -> must reset from 0!
+    const rotatedContent =
+      `${JSON.stringify({
+        type: "session.start",
+        timestamp: "2026-12-02T02:00:00.000Z",
+        data: { selectedModel: "gemini-2.5-pro" },
+      })}\n` +
+      buildSyntheticTurnChunk({
+        turnId: "rotated-only-1",
+        startedIso: "2026-12-02T02:01:00.000Z",
+        model: "gemini-2.5-pro",
+        credits: 9,
+        inTok: 9000,
+        outTok: 1800,
+        fillerBytes: 8000,
+      });
+    assert.ok(Buffer.byteLength(rotatedContent) > sShort3!.processedBytes);
+    fs.writeFileSync(rotPath, rotatedContent, "utf8");
+    const sRotated = await scanSdkTranscriptTelemetryIncremental(sdkRotId, { stateDir });
+    assert.deepEqual(sumSnapMetrics(sRotated), {
+      turns: 1,
+      credits: 9,
+      inTok: 9000,
+      outTok: 1800,
+      cacheTok: 0,
+      processedBytes: fs.statSync(rotPath).size,
+    });
+
+    // Truncate to a shorter 1-turn file -> must reset from 0 and keep processedBytes <= new EOF!
+    const truncatedContent = buildSyntheticTurnChunk({
+      turnId: "trunc-1",
+      startedIso: "2026-12-02T02:05:00.000Z",
+      model: "claude-sonnet-4.5",
+      credits: 1.25,
+      inTok: 1250,
+      outTok: 250,
+      fillerBytes: 500,
+    });
+    assert.ok(Buffer.byteLength(truncatedContent) < sRotated!.processedBytes);
+    fs.writeFileSync(rotPath, truncatedContent, "utf8");
+    const sTruncated = await scanSdkTranscriptTelemetryIncremental(sdkRotId, { stateDir });
+    assert.deepEqual(sumSnapMetrics(sTruncated), {
+      turns: 1,
+      credits: 1.25,
+      inTok: 1250,
+      outTok: 250,
+      cacheTok: 0,
+      processedBytes: fs.statSync(rotPath).size,
+    });
+
+    // ── 5. Concurrent scans of DIFFERENT transcripts proceed in parallel without blocking each other ──
+    const sdkParA = "00000000-0000-4000-8000-0000000000a3";
+    const sdkParB = "00000000-0000-4000-8000-0000000000a4";
+    for (const [id, cred] of [
+      [sdkParA, 3.5],
+      [sdkParB, 6.5],
+    ] as const) {
+      const d = path.join(stateDir, id);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(
+        path.join(d, "events.jsonl"),
+        buildSyntheticTurnChunk({
+          turnId: `par-${id}`,
+          startedIso: "2026-12-02T02:10:00.000Z",
+          model: "claude-sonnet-4.5",
+          credits: cred,
+          inTok: 1000,
+          outTok: 200,
+          fillerBytes: 600_000,
+        }),
+        "utf8",
+      );
+    }
+
+    const activeSet = new Set<string>();
+    let observedBothConcurrent = false;
+    const [parResA, parResB] = await Promise.all([
+      scanSdkTranscriptTelemetryIncremental(sdkParA, {
+        stateDir,
+        yieldIntervalMs: 1,
+        onChunkRead: async () => {
+          activeSet.add("A");
+          if (activeSet.has("B")) observedBothConcurrent = true;
+          await new Promise((r) => setTimeout(r, 15));
+          activeSet.delete("A");
+        },
+      }),
+      scanSdkTranscriptTelemetryIncremental(sdkParB, {
+        stateDir,
+        yieldIntervalMs: 1,
+        onChunkRead: async () => {
+          activeSet.add("B");
+          if (activeSet.has("A")) observedBothConcurrent = true;
+          await new Promise((r) => setTimeout(r, 15));
+          activeSet.delete("B");
+        },
+      }),
+    ]);
+    assert.equal(observedBothConcurrent, true, "distinct transcripts must scan concurrently");
+    assert.equal(sumSnapMetrics(parResA).credits, 3.5);
+    assert.equal(sumSnapMetrics(parResB).credits, 6.5);
+    assert.equal(getInFlightTranscriptScanCount(), 0);
+
+    // ── 6. Mid-scan atomic rename-rotation (shorter, exact same-size, larger) & in-place overwrite ──
+    const sdkMidRotId = "00000000-0000-4000-8000-0000000000a5";
+    const midRotDir = path.join(stateDir, sdkMidRotId);
+    fs.mkdirSync(midRotDir, { recursive: true });
+    const midRotPath = path.join(midRotDir, "events.jsonl");
+
+    const buildTranscriptWithExactFiller = (opts: {
+      sessionModel: string;
+      turnId: string;
+      credits: number;
+      inTok: number;
+      outTok: number;
+      fillerLen: number;
+    }) => {
+      const startLine = JSON.stringify({
+        type: "session.start",
+        timestamp: "2026-12-02T03:00:00.000Z",
+        data: { selectedModel: opts.sessionModel },
+      });
+      const turnStartLine = JSON.stringify({
+        type: "assistant.turn_start",
+        timestamp: "2026-12-02T03:01:00.000Z",
+        data: { turnId: opts.turnId },
+      });
+      const bigToolLine = JSON.stringify({
+        type: "tool.execution_complete",
+        timestamp: "2026-12-02T03:01:01.000Z",
+        data: { output: "x".repeat(opts.fillerLen) },
+      });
+      const usageLine = JSON.stringify({
+        type: "session.usage_record",
+        timestamp: "2026-12-02T03:01:02.000Z",
+        data: {
+          usage: {
+            model: opts.sessionModel,
+            credits: opts.credits,
+            inputTokens: opts.inTok,
+            outputTokens: opts.outTok,
+          },
+        },
+      });
+      const turnEndLine = JSON.stringify({
+        type: "assistant.turn_end",
+        timestamp: "2026-12-02T03:01:03.000Z",
+        data: { turnId: opts.turnId },
+      });
+      return `${[startLine, turnStartLine, bigToolLine, usageLine, turnEndLine].join("\n")}\n`;
+    };
+
+    // 6A. Shorter mid-scan rename-rotation (`postSt.size < offset`): must re-open `evPath` rather than reading `.bak`
+    const oldBeforeShortRot = buildTranscriptWithExactFiller({
+      sessionModel: "model-old-long",
+      turnId: "old-long-1",
+      credits: 10,
+      inTok: 1000,
+      outTok: 200,
+      fillerLen: 400_000,
+    });
+    const newShorterRotated = buildTranscriptWithExactFiller({
+      sessionModel: "model-new-short",
+      turnId: "new-short-1",
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      fillerLen: 50_000,
+    });
+    const newShorterBytes = Buffer.byteLength(newShorterRotated, "utf8");
+    assert.ok(newShorterBytes < 262_144, "shorter rotated file must be smaller than first chunk offset");
+
+    fs.writeFileSync(midRotPath, oldBeforeShortRot, "utf8");
+    clearTranscriptTelemetryCache();
+    let rotatedShortOnce = false;
+    const shortRotMidSnap = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: () => {
+        if (!rotatedShortOnce) {
+          rotatedShortOnce = true;
+          fs.renameSync(midRotPath, `${midRotPath}.bak1`);
+          fs.writeFileSync(midRotPath, newShorterRotated, "utf8");
+        }
+      },
+    });
+    assert.equal(rotatedShortOnce, true);
+    assert.equal(shortRotMidSnap?.model, "model-new-short");
+    assert.deepEqual(sumSnapMetrics(shortRotMidSnap), {
+      turns: 1,
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      cacheTok: 0,
+      processedBytes: newShorterBytes,
+    });
+    // Subsequent fast-path scan must also return the new shorter file cleanly
+    const shortRotFollowUp = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, { stateDir });
+    assert.equal(shortRotFollowUp?.model, "model-new-short");
+    assert.equal(sumSnapMetrics(shortRotFollowUp).credits, 99);
+
+    // 6B. Exact same-size mid-scan rename-rotation (`postSt.size === offset`): must NOT poison fast-path cursor cache!
+    const oldSameSizeBase = buildTranscriptWithExactFiller({
+      sessionModel: "model-old",
+      turnId: "turn-old-same",
+      credits: 10,
+      inTok: 1000,
+      outTok: 200,
+      fillerLen: 400_000,
+    });
+    let newSameSizeFiller = 400_000;
+    let newSameSizeRotated = buildTranscriptWithExactFiller({
+      sessionModel: "model-new",
+      turnId: "turn-new-same",
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      fillerLen: newSameSizeFiller,
+    });
+    const byteDelta =
+      Buffer.byteLength(oldSameSizeBase, "utf8") - Buffer.byteLength(newSameSizeRotated, "utf8");
+    newSameSizeFiller += byteDelta;
+    newSameSizeRotated = buildTranscriptWithExactFiller({
+      sessionModel: "model-new",
+      turnId: "turn-new-same",
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      fillerLen: newSameSizeFiller,
+    });
+    const exactSameBytes = Buffer.byteLength(oldSameSizeBase, "utf8");
+    assert.equal(
+      Buffer.byteLength(newSameSizeRotated, "utf8"),
+      exactSameBytes,
+      "old and new rotated files must have identical byte size",
+    );
+
+    fs.writeFileSync(midRotPath, oldSameSizeBase, "utf8");
+    clearTranscriptTelemetryCache();
+    let rotatedSameSizeOnce = false;
+    const sameSizeMidSnap = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: () => {
+        if (!rotatedSameSizeOnce) {
+          rotatedSameSizeOnce = true;
+          fs.renameSync(midRotPath, `${midRotPath}.bak2`);
+          fs.writeFileSync(midRotPath, newSameSizeRotated, "utf8");
+        }
+      },
+    });
+    assert.equal(rotatedSameSizeOnce, true);
+    assert.equal(sameSizeMidSnap?.model, "model-new");
+    assert.deepEqual(sumSnapMetrics(sameSizeMidSnap), {
+      turns: 1,
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      cacheTok: 0,
+      processedBytes: exactSameBytes,
+    });
+
+    // Fast-path follow-up scan MUST return `99` / `"model-new"` (never `10` / `"model-old"`!)
+    const sameSizeFastPathSnap = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, {
+      stateDir,
+    });
+    assert.equal(sameSizeFastPathSnap?.model, "model-new");
+    assert.deepEqual(sumSnapMetrics(sameSizeFastPathSnap), {
+      turns: 1,
+      credits: 99,
+      inTok: 9900,
+      outTok: 1980,
+      cacheTok: 0,
+      processedBytes: exactSameBytes,
+    });
+
+    // 6C. Larger mid-scan rename-rotation (`postSt.size > offset`) + mid-scan same-size in-place overwrite (`writeFileSync`)
+    const largerRotated = buildTranscriptWithExactFiller({
+      sessionModel: "model-new-larger",
+      turnId: "turn-new-larger",
+      credits: 150,
+      inTok: 15000,
+      outTok: 3000,
+      fillerLen: 550_000,
+    });
+    const largerBytes = Buffer.byteLength(largerRotated, "utf8");
+    assert.ok(largerBytes > exactSameBytes);
+    let rotatedLargerOnce = false;
+    clearTranscriptTelemetryCache();
+    const largerMidSnap = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: () => {
+        if (!rotatedLargerOnce) {
+          rotatedLargerOnce = true;
+          fs.renameSync(midRotPath, `${midRotPath}.bak3`);
+          fs.writeFileSync(midRotPath, largerRotated, "utf8");
+        }
+      },
+    });
+    assert.equal(rotatedLargerOnce, true);
+    assert.equal(largerMidSnap?.model, "model-new-larger");
+    assert.equal(sumSnapMetrics(largerMidSnap).credits, 150);
+    assert.equal(sumSnapMetrics(largerMidSnap).processedBytes, largerBytes);
+
+    let inPlaceSameFiller = 550_000;
+    let inPlaceSameContent = buildTranscriptWithExactFiller({
+      sessionModel: "model-inplace-same",
+      turnId: "turn-inplace-same",
+      credits: 77,
+      inTok: 7700,
+      outTok: 1540,
+      fillerLen: inPlaceSameFiller,
+    });
+    inPlaceSameFiller += largerBytes - Buffer.byteLength(inPlaceSameContent, "utf8");
+    inPlaceSameContent = buildTranscriptWithExactFiller({
+      sessionModel: "model-inplace-same",
+      turnId: "turn-inplace-same",
+      credits: 77,
+      inTok: 7700,
+      outTok: 1540,
+      fillerLen: inPlaceSameFiller,
+    });
+    assert.equal(Buffer.byteLength(inPlaceSameContent, "utf8"), largerBytes);
+
+    clearTranscriptTelemetryCache();
+    let overwroteInPlaceOnce = false;
+    const inPlaceMidSnap = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, {
+      stateDir,
+      yieldIntervalMs: 1,
+      onChunkRead: () => {
+        if (!overwroteInPlaceOnce) {
+          overwroteInPlaceOnce = true;
+          fs.writeFileSync(midRotPath, inPlaceSameContent, "utf8");
+        }
+      },
+    });
+    assert.equal(overwroteInPlaceOnce, true);
+    assert.equal(inPlaceMidSnap?.model, "model-inplace-same");
+    assert.equal(sumSnapMetrics(inPlaceMidSnap).credits, 77);
+    const inPlaceFastPath = await scanSdkTranscriptTelemetryIncremental(sdkMidRotId, { stateDir });
+    assert.equal(inPlaceFastPath?.model, "model-inplace-same");
+    assert.equal(sumSnapMetrics(inPlaceFastPath).credits, 77);
+    assert.equal(getInFlightTranscriptScanCount(), 0);
+  } finally {
+    clearTranscriptTelemetryCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix-Round-2 Finding #2: Fallback vs live authoritativeHost propagation across UsageDashboard, SessionDetail, PeerHealthContext, Watchdog, and Subscriptions with conversation isolation", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix2-read-fallback-"));
+  const stateDir = path.join(tmp, "state");
+  const endpointsDir = path.join(tmp, "endpoints");
+  const runsDir = path.join(tmp, "agy-runs");
+  const binDir = path.join(tmp, "bin");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(endpointsDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const s1Uri = "ahp-session:/00000000-0000-4000-8000-0000000000b1";
+  const s2Uri = "ahp-session:/00000000-0000-4000-8000-0000000000b2";
+  const s3OfflineUri = "ahp-session:/00000000-0000-4000-8000-0000000000b3";
+  const fixedModAt = "2026-12-02T01:00:00.000Z";
+
+  // Create cross-platform mock `code` CLI returning `status: 0` fallback summaries
+  const psOutputFile = path.join(tmp, "ps-sessions.json");
+  fs.writeFileSync(
+    psOutputFile,
+    JSON.stringify([
+      {
+        resource: s1Uri,
+        provider: "copilotcli",
+        title: "Fallback Unread Session",
+        status: 0, // Fallback `status: 0` defaults derivedHostIsRead -> true!
+        createdAt: fixedModAt,
+        modifiedAt: fixedModAt,
+        workingDirectories: ["file:///c%3A/work/proj-alpha"],
+        defaultChat: "ahp-chat:/fb-c1",
+        chats: [{ resource: "ahp-chat:/fb-c1", title: "Main", status: 0, modifiedAt: fixedModAt }],
+      },
+      {
+        resource: s2Uri,
+        provider: "copilotcli",
+        title: "Fallback Read Session",
+        status: 0,
+        createdAt: fixedModAt,
+        modifiedAt: fixedModAt,
+        workingDirectories: ["file:///c%3A/work/proj-alpha"],
+        defaultChat: "ahp-chat:/fb-c2",
+        chats: [{ resource: "ahp-chat:/fb-c2", title: "Main", status: 0, modifiedAt: fixedModAt }],
+      },
+      {
+        resource: s3OfflineUri,
+        provider: "copilotcli",
+        title: "Offline Unacked Session",
+        status: SessionStatus.Idle | SessionStatus.IsRead,
+        createdAt: fixedModAt,
+        modifiedAt: fixedModAt,
+        workingDirectories: ["file:///c%3A/work/proj-beta"],
+        defaultChat: "ahp-chat:/fb-c3",
+        chats: [
+          {
+            resource: "ahp-chat:/fb-c3",
+            title: "Main",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            modifiedAt: fixedModAt,
+          },
+        ],
+      },
+    ]),
+    "utf8",
+  );
+
+  const mockCodeNodeScript = path.join(binDir, "mock-code.mjs");
+  fs.writeFileSync(
+    mockCodeNodeScript,
+    [
+      "import fs from 'node:fs';",
+      "const args = process.argv.slice(2);",
+      "if (args.includes('--version')) { console.log('1.147.0\\nabcdef0\\nx64'); process.exit(0); }",
+      `if (args[0] === 'agent' && args[1] === 'ps') { console.log(fs.readFileSync(${JSON.stringify(psOutputFile)}, 'utf8')); process.exit(0); }`,
+      "process.exit(1);",
+    ].join("\n"),
+    "utf8",
+  );
+  let mockCodeCliPath: string;
+  if (process.platform === "win32") {
+    mockCodeCliPath = path.join(binDir, "code.cmd");
+    fs.writeFileSync(
+      mockCodeCliPath,
+      `@echo off\r\n"${process.execPath}" "${mockCodeNodeScript}" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    mockCodeCliPath = path.join(binDir, "code");
+    fs.writeFileSync(
+      mockCodeCliPath,
+      `#!/bin/sh\nexec "${process.execPath}" "${mockCodeNodeScript}" "$@"\n`,
+      "utf8",
+    );
+    fs.chmodSync(mockCodeCliPath, 0o755);
+  }
+
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevRuns = process.env.VSC_DELEGATED_RUNS_DIR;
+  const prevCode = process.env.VSC_CODE_CLI;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = endpointsDir;
+  process.env.VSC_DELEGATED_RUNS_DIR = runsDir;
+  process.env.VSC_CODE_CLI = mockCodeCliPath;
+
+  clearHealthMonitorState();
+  clearAgyRunsCache();
+  clearUsageDashboardCache();
+  clearInFlightReadMutationsForTests();
+
+  const pipeName = `vsc-fix2-read-${process.pid}-${Date.now()}`;
+  const pipePath =
+    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+  const authToken = "fix2-read-tok";
+
+  let s1LiveStatus = SessionStatus.Idle; // Unread on live host initially
+  let s2LiveStatus = SessionStatus.Idle | SessionStatus.IsRead; // Read on live host initially
+  let s3LiveStatus = SessionStatus.Idle | SessionStatus.IsRead; // Host thinks Read, local offline intent is Unread (`hostAcked: false`)
+  let s3LiveModAt = fixedModAt;
+  const openApis = new Set<MockClientApi>();
+
+  const srv = createMockAhpServer(authToken, (api) => {
+    openApis.add(api);
+    api.onClose = () => openApis.delete(api);
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as { id?: number; method?: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: s1Uri,
+                  provider: "copilotcli",
+                  title: "Fallback Unread Session",
+                  status: s1LiveStatus,
+                  createdAt: fixedModAt,
+                  modifiedAt: fixedModAt,
+                  workingDirectories: ["file:///c%3A/work/proj-alpha"],
+                  defaultChat: "ahp-chat:/fb-c1",
+                  chats: [{ resource: "ahp-chat:/fb-c1", title: "Main", status: s1LiveStatus, modifiedAt: fixedModAt }],
+                },
+                {
+                  resource: s2Uri,
+                  provider: "copilotcli",
+                  title: "Fallback Read Session",
+                  status: s2LiveStatus,
+                  createdAt: fixedModAt,
+                  modifiedAt: fixedModAt,
+                  workingDirectories: ["file:///c%3A/work/proj-alpha"],
+                  defaultChat: "ahp-chat:/fb-c2",
+                  chats: [{ resource: "ahp-chat:/fb-c2", title: "Main", status: s2LiveStatus, modifiedAt: fixedModAt }],
+                },
+                {
+                  resource: s3OfflineUri,
+                  provider: "copilotcli",
+                  title: "Offline Unacked Session",
+                  status: s3LiveStatus,
+                  createdAt: fixedModAt,
+                  modifiedAt: s3LiveModAt,
+                  workingDirectories: ["file:///c%3A/work/proj-beta"],
+                  defaultChat: "ahp-chat:/fb-c3",
+                  chats: [{ resource: "ahp-chat:/fb-c3", title: "Main", status: s3LiveStatus, modifiedAt: s3LiveModAt }],
+                },
+              ],
+              nextCursor: null,
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const resUri = String(msg.params?.resource || msg.params?.channel || "");
+        const stFor =
+          resUri === s1Uri || resUri === "ahp-chat:/fb-c1"
+            ? s1LiveStatus
+            : resUri === s2Uri || resUri === "ahp-chat:/fb-c2"
+              ? s2LiveStatus
+              : s3LiveStatus;
+        const modFor =
+          resUri === s3OfflineUri || resUri === "ahp-chat:/fb-c3" ? s3LiveModAt : fixedModAt;
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              serverSeq: 1,
+              snapshot: {
+                resource: resUri,
+                state: resUri.startsWith("ahp-session:/")
+                  ? {
+                      title: "Session",
+                      status: stFor,
+                      defaultChat: resUri === s1Uri ? "ahp-chat:/fb-c1" : resUri === s2Uri ? "ahp-chat:/fb-c2" : "ahp-chat:/fb-c3",
+                      chats: [],
+                      inputNeeded: [],
+                    }
+                  : {
+                      status: stFor,
+                      modifiedAt: modFor,
+                      turns: [],
+                    },
+              },
+            },
+          }),
+        );
+      } else if (msg.method === "unsubscribe") {
+        if (typeof msg.id === "number") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+        }
+      }
+    };
+  });
+  await new Promise<void>((resolve) => srv.listen(pipePath, resolve));
+
+  try {
+    // Seed persisted user intents:
+    // - s1: marked Unread while online (`isRead: false, hostAcked: true`)
+    // - s2: marked Read while online (`isRead: true, hostAcked: true`)
+    // - s3: marked Unread while offline (`isRead: false, hostAcked: false`)
+    updateUiState({
+      readStateOverride: {
+        sessionUri: s1Uri,
+        record: { isRead: false, hostModifiedAt: fixedModAt, hostAcked: true, updatedAt: fixedModAt },
+      },
+    });
+    updateUiState({
+      readStateOverride: {
+        sessionUri: s2Uri,
+        record: { isRead: true, hostModifiedAt: fixedModAt, hostAcked: true, updatedAt: fixedModAt },
+      },
+    });
+    updateUiState({
+      readStateOverride: {
+        sessionUri: s3OfflineUri,
+        record: { isRead: false, hostModifiedAt: fixedModAt, hostAcked: false, updatedAt: fixedModAt },
+      },
+    });
+
+    // ── Phase A: Fallback mode (`protocolVersion: "99.0.0"` -> `fallback: true`) ──
+    fs.writeFileSync(
+      path.join(endpointsDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "fix2-fb-inst",
+        protocolVersion: "99.0.0",
+        connectionToken: authToken,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+      "utf8",
+    );
+
+    const assertPersistedOverridesIntact = (contextLabel: string) => {
+      const ui = readUiState();
+      assert.equal(ui.readStateOverrides?.[s1Uri]?.isRead, false, `${contextLabel}: s1 unread override must NOT be overwritten`);
+      assert.equal(ui.readStateOverrides?.[s1Uri]?.hostAcked, true, `${contextLabel}: s1 hostAcked must stay intact`);
+      assert.equal(ui.readStateOverrides?.[s2Uri]?.isRead, true, `${contextLabel}: s2 read override must stay isolated`);
+      assert.equal(ui.readStateOverrides?.[s3OfflineUri]?.isRead, false, `${contextLabel}: s3 offline unread intent must NOT be overwritten`);
+      assert.equal(ui.readStateOverrides?.[s3OfflineUri]?.hostAcked, false, `${contextLabel}: s3 hostAcked:false must stay intact`);
+    };
+
+    // A1. Direct unit calls without explicit `{ authoritativeHost: true }` fail closed (`false`)
+    const rawFallbackSummaries = [
+      serializeSessionSummary({ resource: s1Uri, status: 0, modifiedAt: fixedModAt, chats: [], workingDirectories: [] }, 0),
+      serializeSessionSummary({ resource: s2Uri, status: 0, modifiedAt: fixedModAt, chats: [], workingDirectories: [] }, 1),
+      serializeSessionSummary({ resource: s3OfflineUri, status: SessionStatus.Idle | SessionStatus.IsRead, modifiedAt: fixedModAt, chats: [], workingDirectories: [] }, 2),
+    ];
+    const directMapped = mapSessionSummariesWithClaims(rawFallbackSummaries, [], Date.now());
+    assert.equal(directMapped.find((s) => s.resource === s1Uri)?.isRead, false);
+    computePeerSessionHealthContext(rawFallbackSummaries, { resource: s1Uri }, Date.now());
+    assertPersistedOverridesIntact("direct unannotated helpers");
+
+    // A2. Usage Dashboard / `collectLocalSessionTelemetry` in fallback mode
+    const fbTel = await collectLocalSessionTelemetry("30d", null, Date.now());
+    assert.equal(fbTel.fallbackMode, true);
+    assertPersistedOverridesIntact("collectLocalSessionTelemetry fallback");
+
+    // A3. `handleGetSessionDetail` in fallback mode (even with 0 turns where `detail.source === "fallback"`)
+    const fbDetailRes = await handleGetSessionDetail({ sessionUri: s1Uri, turns: 5 });
+    assert.equal(fbDetailRes.fallback, true);
+    assert.equal(fbDetailRes.detail.source, "fallback");
+    assert.equal(fbDetailRes.detail.isRead, false, "fallback detail must preserve s1 unread state");
+    assertPersistedOverridesIntact("handleGetSessionDetail fallback");
+
+    // A4. `runOneShotWatchdogCheck` in fallback mode
+    await runOneShotWatchdogCheck(s1Uri, null, undefined, { nowMs: Date.now() });
+    assertPersistedOverridesIntact("runOneShotWatchdogCheck fallback");
+
+    // A5. `handleSessionsWatch` & `handleChatWatch` in fallback mode
+    const fbListEvents: SessionsWatchEvent[] = [];
+    const fbListAbort = new AbortController();
+    const fbListP = handleSessionsWatch(
+      {},
+      {
+        paseo: {} as never,
+        signal: fbListAbort.signal,
+        push: async (ev) => {
+          fbListEvents.push(ev);
+          fbListAbort.abort();
+        },
+      },
+    );
+    await fbListP;
+    assert.equal(fbListEvents[0]?.type, "snapshot");
+    if (fbListEvents[0]?.type === "snapshot") {
+      assert.equal(fbListEvents[0].fallback, true);
+      assert.equal(fbListEvents[0].sessions.find((s) => s.resource === s1Uri)?.isRead, false);
+      assert.equal(fbListEvents[0].sessions.find((s) => s.resource === s2Uri)?.isRead, true);
+      assert.equal(fbListEvents[0].sessions.find((s) => s.resource === s3OfflineUri)?.isRead, false);
+    }
+    assertPersistedOverridesIntact("handleSessionsWatch fallback");
+
+    const fbChatEvents: ChatWatchEvent[] = [];
+    const fbChatAbort = new AbortController();
+    const fbChatP = handleChatWatch(
+      { sessionUri: s1Uri, maxTurns: 5 },
+      {
+        paseo: {} as never,
+        signal: fbChatAbort.signal,
+        push: async (ev) => {
+          fbChatEvents.push(ev);
+          fbChatAbort.abort();
+        },
+      },
+    );
+    await fbChatP;
+    assert.equal(fbChatEvents[0]?.type, "snapshot");
+    if (fbChatEvents[0]?.type === "snapshot") {
+      assert.equal(fbChatEvents[0].fallback, true);
+      assert.equal(fbChatEvents[0].detail.isRead, false);
+    }
+    assertPersistedOverridesIntact("handleChatWatch fallback");
+
+    // ── Phase B: Live authoritative AHP host (`protocolVersion: "1.2.0"`) ──
+    fs.writeFileSync(
+      path.join(endpointsDir, "ep.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        type: "editor",
+        pid: process.pid,
+        instanceId: "fix2-live-inst",
+        protocolVersion: "1.2.0",
+        connectionToken: authToken,
+        endpoint: { type: "socket", path: pipePath },
+      }),
+      "utf8",
+    );
+
+    // B1. In-flight mutation race: while an in-flight local mutation marks s1 Unread,
+    //     a concurrent live host snapshot showing s1 as Read must NOT overwrite s1!
+    s1LiveStatus = SessionStatus.Idle | SessionStatus.IsRead;
+    const endInFlightS1 = beginInFlightReadMutation(s1Uri, false, "mut-race-s1");
+    try {
+      const racedList = await handleListSessions({ active: false });
+      assert.equal(racedList.sessions.find((s) => s.resource === s1Uri)?.isRead, false);
+      assert.equal(readUiState().readStateOverrides?.[s1Uri]?.isRead, false);
+    } finally {
+      endInFlightS1();
+    }
+
+    // B2. Once in-flight mutation ends, native VS Code reading `s1` (`s1LiveStatus = Idle | IsRead`)
+    //     WITHOUT advancing `modifiedAt` reconciles `s1` to `true`, while keeping `s2` (`true`)
+    //     and `s3` (`hostAcked: false` offline intent -> stays `false`!) completely isolated!
+    const liveTel = await collectLocalSessionTelemetry("30d", null, Date.now());
+    assert.equal(liveTel.fallbackMode, false);
+    assert.equal(
+      readUiState().readStateOverrides?.[s1Uri]?.isRead,
+      true,
+      "live authoritative host read transition without modifiedAt advance must reconcile s1",
+    );
+    assert.equal(readUiState().readStateOverrides?.[s2Uri]?.isRead, true, "s2 must remain isolated");
+    assert.equal(
+      readUiState().readStateOverrides?.[s3OfflineUri]?.isRead,
+      false,
+      "s3 offline unacked unread intent must NOT be overwritten when modifiedAt has not advanced",
+    );
+
+    // B3. Native VS Code marks `s2` Unread (`Idle`) WITHOUT advancing `modifiedAt` -> reconciles `s2` only!
+    s2LiveStatus = SessionStatus.Idle;
+    const s2DetailRes = await handleGetSessionDetail({ sessionUri: s2Uri, turns: 5 });
+    assert.equal(s2DetailRes.fallback, false);
+    assert.equal(s2DetailRes.detail.isRead, false);
+    assert.equal(readUiState().readStateOverrides?.[s2Uri]?.isRead, false);
+    assert.equal(readUiState().readStateOverrides?.[s1Uri]?.isRead, true, "s1 must remain isolated from s2");
+    assert.equal(readUiState().readStateOverrides?.[s3OfflineUri]?.isRead, false, "s3 must remain isolated");
+
+    // B4. Once `s3` receives a genuinely newer unread/read host update (`s3LiveModAt` strictly advances),
+    //     `s3` yields cleanly to the newer authoritative host state!
+    s3LiveModAt = "2026-12-02T03:00:00.000Z";
+    s3LiveStatus = SessionStatus.Idle | SessionStatus.IsRead;
+    const afterNewTurnList = await handleListSessions({ active: false });
+    assert.equal(afterNewTurnList.sessions.find((s) => s.resource === s3OfflineUri)?.isRead, true);
+    assert.equal(readUiState().readStateOverrides?.[s3OfflineUri]?.isRead, true);
+  } finally {
+    closeAllActiveSubscriptions();
+    for (const api of [...openApis]) {
+      try {
+        api.close();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    } catch {
+      // ignore
+    }
+    clearInFlightReadMutationsForTests();
+    clearUsageDashboardCache();
+    clearHealthMonitorState();
+    clearAgyRunsCache();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevRuns === undefined) delete process.env.VSC_DELEGATED_RUNS_DIR;
+    else process.env.VSC_DELEGATED_RUNS_DIR = prevRuns;
+    if (prevCode === undefined) delete process.env.VSC_CODE_CLI;
+    else process.env.VSC_CODE_CLI = prevCode;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Fix-Round-2 Finding #3 Server: Stale Paseo cards never labeled fresh/available/complete after hard timeout or provider failure, preserve observedAt, and recover on refresh", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-fix2-stale-paseo-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+
+  let simNowMs = Date.parse("2026-12-02T03:00:00.000Z");
+  let mode: "ok_t0" | "hard_timeout" | "rpc_failure" | "ok_recovered" = "ok_t0";
+  let sdkCalls = 0;
+  const t0Iso = "2026-12-02T03:00:00.000Z";
+  const tRecoveredIso = "2026-12-02T03:06:00.000Z";
+
+  const mockPaseoApi = {
+    providers: {
+      listUsage: async (): Promise<unknown> => {
+        sdkCalls += 1;
+        if (mode === "hard_timeout") {
+          return new Promise(() => {
+            // Never resolves -> triggers hard ceiling timeout
+          });
+        }
+        if (mode === "rpc_failure") {
+          throw new Error("Provider host RPC unavailable");
+        }
+        const fetchedIso = mode === "ok_t0" ? t0Iso : tRecoveredIso;
+        const pctUsed = mode === "ok_t0" ? 25 : 28;
+        return {
+          requestId: `req-${sdkCalls}`,
+          fetchedAt: fetchedIso,
+          providers: [
+            {
+              providerId: "copilot",
+              displayName: "GitHub Copilot",
+              status: "available",
+              planLabel: "Enterprise",
+              sourceLabel: "GitHub API",
+              fetchedAt: fetchedIso,
+              windows: [
+                {
+                  id: "premium_interactions",
+                  label: "Premium requests",
+                  usedPct: pctUsed,
+                  remainingPct: 100 - pctUsed,
+                  resetsAt: "2027-01-01T00:00:00.000Z",
+                  tone: "ok",
+                },
+              ],
+              balances: [],
+              details: [],
+            },
+          ],
+        };
+      },
+    },
+  };
+
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => simNowMs,
+    paseoUsageTimeoutMs: 25,
+    paseoUsageContinuationTimeoutMs: 30,
+    paseoUsageForceTimeoutMs: 35,
+    paseoUsageHardCeilingMs: 35,
+    readConfiguredSources: () => [],
+    collectLocalTelemetry: async (period, _ws, nowMs) => ({
+      period,
+      periodLabel: "近 30 天",
+      hostConnected: true,
+      fallbackMode: false,
+      completeness: "complete",
+      targetSessions: 4,
+      scannedSessions: 4,
+      deferredSessions: 0,
+      matchedSessions: 4,
+      activeSessions: 0,
+      totalTurns: 10,
+      totalCredits: 5,
+      totalInputTokens: 5000,
+      totalOutputTokens: 1000,
+      totalCacheReadTokens: 0,
+      byModel: [],
+      byWorkspace: [],
+      observedAt: new Date(nowMs).toISOString(),
+      limitations: [],
+    }),
+  });
+
+  try {
+    // 1. Cold soft timeout -> continuation hitting hard ceiling (no prior `lastKnownPaseoState`):
+    //    First call hits soft budget (`"partial"` + `"loading"`), continuation hits hard ceiling (`"error"`, never `"complete"`)!
+    clearUsageDashboardCache();
+    mode = "hard_timeout";
+    const coldSoftSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(coldSoftSnap.sourcesCompleteness, "partial");
+    assert.equal(coldSoftSnap.sources.find((s) => s.id === "paseo-host-pending")?.status, "loading");
+    simNowMs += 25;
+    const coldTimeoutSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(coldTimeoutSnap.sourcesCompleteness, "error");
+    assert.ok(coldTimeoutSnap.pendingSourcesMessage);
+    const coldTimeoutCard = coldTimeoutSnap.sources.find((s) => s.id === "paseo-host-timeout");
+    assert.ok(coldTimeoutCard);
+    assert.equal(coldTimeoutCard!.status, "unavailable");
+
+    // 2. Cold provider RPC failure (no prior `lastKnownPaseoState`): must report `"error"` card + `"error"` completeness
+    clearUsageDashboardCache();
+    mode = "rpc_failure";
+    const coldFailSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(coldFailSnap.sourcesCompleteness, "error");
+    const coldErrCard = coldFailSnap.sources.find((s) => s.id === "paseo-host-error");
+    assert.ok(coldErrCard);
+    assert.equal(coldErrCard!.status, "error");
+
+    // 3. Initial load succeeds at t0 (`03:00:00Z`)
+    clearUsageDashboardCache();
+    simNowMs = Date.parse(t0Iso);
+    mode = "ok_t0";
+    const freshSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(freshSnap.sourcesCompleteness, "complete");
+    assert.equal(freshSnap.updatedAt, t0Iso);
+    const freshCard = freshSnap.sources.find((s) => s.id === "paseo-copilot")!;
+    assert.equal(freshCard.status, "available");
+    assert.equal(freshCard.statusLabel, "正常可用");
+    assert.equal(freshCard.observedAt, t0Iso);
+
+    // 4. Warm load within TTL (`+15s`) preserves actual `t0Iso` timestamp with 0 extra provider calls
+    const callsAfterFresh = sdkCalls;
+    simNowMs += 15_000;
+    const warmSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(sdkCalls, callsAfterFresh);
+    assert.equal(warmSnap.sourcesCompleteness, "complete");
+    assert.equal(warmSnap.updatedAt, t0Iso, "warm cache snapshot must preserve actual cache timestamp");
+    assert.equal(warmSnap.sources[0]?.observedAt, t0Iso);
+
+    // 5. Hard timeout on `forceRefresh: true` (`+120s`): MUST NOT label stale card as available/fresh/complete!
+    simNowMs = Date.parse("2026-12-02T03:02:00.000Z");
+    mode = "hard_timeout";
+    const hardTimeoutStaleSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: true },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(hardTimeoutStaleSnap.sourcesCompleteness, "stale");
+    assert.ok(hardTimeoutStaleSnap.pendingSourcesMessage?.includes("超时"));
+    assert.equal(
+      hardTimeoutStaleSnap.updatedAt,
+      t0Iso,
+      "stale fallback snapshot must preserve actual observedAt timestamp rather than nowIso",
+    );
+    const timeoutStaleCard = hardTimeoutStaleSnap.sources.find((s) => s.id === "paseo-copilot")!;
+    assert.equal(timeoutStaleCard.status, "stale");
+    assert.notEqual(timeoutStaleCard.statusLabel, "正常可用");
+    assert.match(timeoutStaleCard.statusLabel, /超时/);
+    assert.equal(timeoutStaleCard.observedAt, t0Iso);
+
+    // 6. Provider RPC failure after TTL (`+240s`): MUST NOT label stale card as available/fresh/complete!
+    simNowMs = Date.parse("2026-12-02T03:04:00.000Z");
+    mode = "rpc_failure";
+    const failStaleSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: false },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(failStaleSnap.sourcesCompleteness, "stale");
+    assert.ok(failStaleSnap.pendingSourcesMessage?.includes("失败"));
+    assert.equal(failStaleSnap.updatedAt, t0Iso);
+    const failStaleCard = failStaleSnap.sources.find((s) => s.id === "paseo-copilot")!;
+    assert.equal(failStaleCard.status, "stale");
+    assert.notEqual(failStaleCard.statusLabel, "正常可用");
+    assert.match(failStaleCard.statusLabel, /失败/);
+    assert.equal(failStaleCard.observedAt, t0Iso);
+
+    // 7. Recovery on subsequent refresh (`03:06:00Z`): returns to fresh `"complete"` + `"available"`!
+    simNowMs = Date.parse(tRecoveredIso);
+    mode = "ok_recovered";
+    const recoveredSnap = await handleGetUsageDashboard(
+      { period: "30d", forceRefresh: true },
+      { paseo: mockPaseoApi },
+    );
+    assert.equal(recoveredSnap.sourcesCompleteness, "complete");
+    assert.equal(recoveredSnap.pendingSourcesMessage, null);
+    assert.equal(recoveredSnap.updatedAt, tRecoveredIso);
+    const recoveredCard = recoveredSnap.sources.find((s) => s.id === "paseo-copilot")!;
+    assert.equal(recoveredCard.status, "available");
+    assert.equal(recoveredCard.statusLabel, "正常可用");
+    assert.equal(recoveredCard.observedAt, tRecoveredIso);
+    assert.equal(recoveredCard.windows[0]?.percentUsed, 28);
+
+    // 8. Real non-hermetic production subprocess (`isHermeticTestRuntime() === false`):
+    //    Verify `paseo.providers.listUsage()` failure neither wipes `lastKnownPaseoState` when CLI is absent
+    //    nor spawns unrefreshed `paseo usage ls --json` when CLI is present, and CLI-only mode passes `--refresh`!
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileP = promisify(execFile);
+
+    const mockCliCallsFile = path.join(tmp, "mock-paseo-calls.jsonl");
+    const mockPaseoNode = path.join(tmp, "mock-paseo.mjs");
+    fs.writeFileSync(
+      mockPaseoNode,
+      [
+        "import fs from 'node:fs';",
+        "const args = process.argv.slice(2);",
+        `fs.appendFileSync(${JSON.stringify(mockCliCallsFile)}, JSON.stringify(args) + '\\n', 'utf8');`,
+        "if (args.includes('--refresh')) { console.error('refresh failed'); process.exit(1); }",
+        `console.log(JSON.stringify({ requestId: 'cli-cached', fetchedAt: ${JSON.stringify(t0Iso)}, providers: [{ providerId: 'copilot', displayName: 'GitHub Copilot', status: 'available', fetchedAt: ${JSON.stringify(t0Iso)}, windows: [{ id: 'premium_interactions', label: 'Premium', usedPct: 25, remainingPct: 75 }] }] }));`,
+      ].join("\n"),
+      "utf8",
+    );
+    let mockPaseoBin: string;
+    if (process.platform === "win32") {
+      mockPaseoBin = path.join(tmp, "paseo.cmd");
+      fs.writeFileSync(
+        mockPaseoBin,
+        `@echo off\r\n"${process.execPath}" "${mockPaseoNode}" %*\r\n`,
+        "utf8",
+      );
+    } else {
+      mockPaseoBin = path.join(tmp, "paseo");
+      fs.writeFileSync(
+        mockPaseoBin,
+        `#!/bin/sh\nexec "${process.execPath}" "${mockPaseoNode}" "$@"\n`,
+        "utf8",
+      );
+      fs.chmodSync(mockPaseoBin, 0o755);
+    }
+
+    const compiledUsageModuleUrl = new URL("../server/usage-dashboard.js", import.meta.url).href;
+    const nonHermeticProbe = path.join(tmp, "non-hermetic-probe.mjs");
+    fs.writeFileSync(
+      nonHermeticProbe,
+      `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+delete process.env.VSC_TEST_HERMETIC;
+delete process.env.NODE_TEST_CONTEXT;
+const { isHermeticTestRuntime } = await import("#bridge/runtime");
+const { clearUsageDashboardCache, handleGetUsageDashboard, setUsageDashboardTestHooks } = await import(${JSON.stringify(compiledUsageModuleUrl)});
+
+assert.equal(isHermeticTestRuntime(), false, "child probe must run in real non-hermetic mode");
+
+const t0Iso = ${JSON.stringify(t0Iso)};
+let simNowMs = Date.parse(t0Iso);
+setUsageDashboardTestHooks({
+  now: () => simNowMs,
+  paseoUsageTimeoutMs: 2500,
+  paseoUsageForceTimeoutMs: 2500,
+  paseoUsageHardCeilingMs: 4000,
+  readConfiguredSources: () => [],
+  collectLocalTelemetry: async (period, _ws, nowMs) => ({
+    period,
+    periodLabel: "近 30 天",
+    hostConnected: true,
+    fallbackMode: false,
+    completeness: "complete",
+    targetSessions: 1,
+    scannedSessions: 1,
+    deferredSessions: 0,
+    matchedSessions: 1,
+    activeSessions: 0,
+    totalTurns: 1,
+    totalCredits: 1,
+    totalInputTokens: 100,
+    totalOutputTokens: 20,
+    totalCacheReadTokens: 0,
+    byModel: [],
+    byWorkspace: [],
+    observedAt: new Date(nowMs).toISOString(),
+    limitations: [],
+  }),
+});
+
+let shouldFailSdk = false;
+const sdkPaseo = {
+  providers: {
+    listUsage: async () => {
+      if (shouldFailSdk) throw new Error("SDK RPC failed");
+      return {
+        requestId: "r1",
+        fetchedAt: t0Iso,
+        providers: [{
+          providerId: "copilot",
+          displayName: "GitHub Copilot",
+          status: "available",
+          fetchedAt: t0Iso,
+          windows: [{ id: "premium_interactions", label: "Premium", usedPct: 25, remainingPct: 75 }],
+        }],
+      };
+    },
+  },
+};
+
+// Branch A: CLI absent -> SDK failure must NOT wipe lastKnownPaseoState to []!
+process.env.PASEO_CLI_PATH = "";
+process.env.PATH = "";
+process.env.Path = "";
+process.env.ProgramFiles = "";
+process.env["ProgramFiles(x86)"] = "";
+process.env.LOCALAPPDATA = ${JSON.stringify(tmp)};
+clearUsageDashboardCache();
+shouldFailSdk = false;
+await handleGetUsageDashboard({ period: "30d", forceRefresh: false }, { paseo: sdkPaseo });
+simNowMs += 120_000;
+shouldFailSdk = true;
+const branchA = await handleGetUsageDashboard({ period: "30d", forceRefresh: true }, { paseo: sdkPaseo });
+assert.equal(branchA.sourcesCompleteness, "stale");
+assert.equal(branchA.updatedAt, t0Iso);
+assert.equal(branchA.sources.length, 1);
+assert.equal(branchA.sources[0].id, "paseo-copilot");
+assert.equal(branchA.sources[0].status, "stale");
+assert.equal(branchA.sources[0].observedAt, t0Iso);
+
+// Branch B: CLI present with cached data -> SDK failure must NOT spawn CLI!
+process.env.PASEO_CLI_PATH = ${JSON.stringify(mockPaseoBin)};
+clearUsageDashboardCache();
+simNowMs = Date.parse(t0Iso);
+shouldFailSdk = false;
+await handleGetUsageDashboard({ period: "30d", forceRefresh: false }, { paseo: sdkPaseo });
+simNowMs += 120_000;
+shouldFailSdk = true;
+const branchB = await handleGetUsageDashboard({ period: "30d", forceRefresh: true }, { paseo: sdkPaseo });
+assert.equal(fs.existsSync(${JSON.stringify(mockCliCallsFile)}), false, "SDK failure must not fall through to Paseo CLI");
+assert.equal(branchB.sourcesCompleteness, "stale");
+assert.equal(branchB.updatedAt, t0Iso);
+assert.equal(branchB.sources[0].status, "stale");
+assert.equal(branchB.sources[0].observedAt, t0Iso);
+
+// Branch C: Legacy CLI-only mode (\`paseo: null\`) -> passes \`--refresh\` on post-TTL/forceRefresh!
+clearUsageDashboardCache();
+simNowMs = Date.parse(t0Iso);
+const cliInitial = await handleGetUsageDashboard({ period: "30d", forceRefresh: false }, { paseo: null });
+assert.equal(cliInitial.sourcesCompleteness, "complete");
+assert.equal(cliInitial.sources[0].status, "available");
+simNowMs += 120_000;
+const cliStale = await handleGetUsageDashboard({ period: "30d", forceRefresh: false }, { paseo: null });
+assert.equal(cliStale.sourcesCompleteness, "stale");
+assert.equal(cliStale.updatedAt, t0Iso);
+assert.equal(cliStale.sources[0].status, "stale");
+assert.equal(cliStale.sources[0].observedAt, t0Iso);
+const cliLogged = fs.readFileSync(${JSON.stringify(mockCliCallsFile)}, "utf8").trim().split(/\\r?\\n/).map((l) => JSON.parse(l));
+assert.equal(cliLogged.length, 2);
+assert.equal(cliLogged[1].includes("--refresh"), true, "post-TTL CLI refresh must pass --refresh");
+console.log("NON_HERMETIC_OK");
+`,
+      "utf8",
+    );
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, VSC_BRIDGE_STATE_DIR: tmp };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+    delete cleanEnv.VSC_TEST_HERMETIC;
+    const { stdout: nhStdout } = await execFileP(
+      process.execPath,
+      ["--import", "./tests/mock-env.mjs", nonHermeticProbe],
+      {
+        cwd: process.cwd(),
+        env: cleanEnv,
+        timeout: 15_000,
+      },
+    );
+    assert.match(nhStdout, /NON_HERMETIC_OK/);
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

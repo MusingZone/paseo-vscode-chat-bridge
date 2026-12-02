@@ -1586,7 +1586,11 @@ function rollupRootWithChildStages(
     return { status: root.status, entries: root.entries };
   }
   if (children.length === 0) {
-    if (!root.isTerminal && (root.metaActiveStage || root.metaActiveChildRunId)) {
+    if (
+      !root.isTerminal &&
+      root.status.alive &&
+      (root.metaActiveStage || root.metaActiveChildRunId)
+    ) {
       return {
         status: {
           ...root.status,

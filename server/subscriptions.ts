@@ -15,6 +15,7 @@ import {
   extractExplicitLaunchAgyRunIdsFromText,
   extractExplicitLaunchAgyRunIdsFromValue,
   extractStringOrMarkdown,
+  extractTurnThinkingInfo,
   extractTurnUsage,
   fullFolderForSession,
   isAgyCapableToolName,
@@ -32,7 +33,18 @@ import {
   type AhpChatSummary,
   type AhpClient,
 } from "#bridge/protocol";
-import { lookupSessionChatsReadOnly, readSdkTranscript, summarizeToolArgs } from "#bridge/store";
+import {
+  getInFlightReadMutation,
+  readUiState,
+  reconcileHostReadStateOverride,
+} from "#bridge/runtime";
+import {
+  extractToolDetail,
+  extractToolFileTarget,
+  lookupSessionChatsReadOnly,
+  readSdkTranscript,
+  summarizeToolArgs,
+} from "#bridge/store";
 import type {
   AgyRunStatus,
   chatWatchSub,
@@ -44,11 +56,16 @@ import type {
   Turn,
 } from "../shared/contracts";
 import {
+  computeSessionOngoing,
+  resolveEffectiveSessionReadState,
+} from "../shared/formatters";
+import {
   computePeerSessionHealthContext,
   computeSessionUsage,
   describeInputNeeded,
   isHostUnavailableError,
   mapChatSummary,
+  mapNormalizedToolCall,
   mapSessionDetail,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
@@ -62,14 +79,18 @@ import {
   DEFAULT_MAX_PUSH_ATTEMPTS,
   DEFAULT_PUSH_RETRY_COOLDOWN_MS,
   DEFAULT_STALL_THRESHOLD_MS,
+  emitReadStateChange,
   evaluateDetailHealth,
   getCachedSessionHealthAgeMs,
   getExcludedAgyRunIdsFromClaims,
   getObservedSameFolderActiveCount,
+  inspectNonArchivedSubchatActivity,
+  notifyFinalTurnCompleteWithDiagnostic,
   notifyHealthTransitionWithDiagnostic,
   notifyInputNeededWithDiagnostic,
   scanRecentAgyRuns,
   subscribeFailureAckChanges,
+  subscribeReadStateChanges,
   type HealthNotifyDiagnostic,
   type HealthNotifySource,
 } from "./health-monitor";
@@ -214,6 +235,7 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.title,
         s.status,
         s.active ? "1" : "0",
+        s.isRead === false ? "0" : "1",
         s.folder,
         s.workspaceless ? "1" : "0",
         s.modifiedAt ?? "",
@@ -294,15 +316,29 @@ function turnFingerprint(t: Turn): string {
     t.startedAt ?? "",
     t.state,
     t.model ?? "",
+    t.thinking ?? "",
+    t.thinkingSource ?? "",
     t.userText,
     t.finalAssistantText,
     t.assistantParts.join("\u0001"),
     (t.reasoningParts ?? []).join("\u0001"),
     (t.agyRunIds ?? []).join(","),
     t.toolCalls
-      .map(
-        (tc) =>
-          `${tc.id}:${tc.name}:${tc.displayName}:${tc.status}:${tc.arg}:${tc.contributorKind ?? ""}:${tc.contributorClientId ?? ""}:${tc.errorMessage ?? ""}`,
+      .map((tc) =>
+        [
+          tc.id,
+          tc.name,
+          tc.displayName,
+          tc.status,
+          tc.arg,
+          tc.contributorKind ?? "",
+          tc.contributorClientId ?? "",
+          tc.errorMessage ?? "",
+          tc.filePath ?? "",
+          tc.lineStart ?? "",
+          tc.lineEnd ?? "",
+          tc.detail ?? "",
+        ].join("\u0005"),
       )
       .join("\u0002"),
     t.inputRequests.join("\u0002"),
@@ -315,7 +351,7 @@ function turnFingerprint(t: Turn): string {
   return fp;
 }
 
-function detailSnapshotFingerprint(
+export function detailSnapshotFingerprint(
   detail: SessionDetail,
   fallback: boolean,
   versionWarning: string | null,
@@ -347,7 +383,11 @@ function detailSnapshotFingerprint(
     detail.provider,
     detail.status,
     detail.statusKey,
+    detail.active ? "1" : "0",
+    detail.isRead === false ? "0" : "1",
     detail.model ?? "",
+    detail.thinking ?? "",
+    detail.thinkingSource ?? "",
     detail.folder,
     detail.workspaceless ? "1" : "0",
     detail.totalTurns,
@@ -465,6 +505,8 @@ function cloneMutableRunningTurn(
     startedAt: new Date().toISOString(),
     userText: "",
     model: detail.model,
+    thinking: detail.thinking ?? null,
+    thinkingSource: detail.thinkingSource ?? "host_unexposed",
     usage: null,
     toolCalls: [],
     assistantParts: [],
@@ -489,11 +531,32 @@ function clearLastTurnInputRequests(detail: SessionDetail): void {
   detail.turns = turns;
 }
 
-function setDetailStatus(detail: SessionDetail, bits: number): void {
+function setDetailStatus(detail: SessionDetail, bits: number, chatChannelUri?: string | null): void {
   const st = classifyStatus(bits);
   detail.status = bits;
   detail.statusKey = st.key;
   detail.statusLabel = st.word;
+  if (chatChannelUri && detail.chats.length > 0) {
+    const idx = detail.chats.findIndex((c) => c.resource === chatChannelUri);
+    if (idx >= 0) {
+      const prev = detail.chats[idx];
+      const preservedChatFlags =
+        (prev.status ?? 0) & (SessionStatus.IsRead | SessionStatus.IsArchived);
+      const activityBits = bits & ~(SessionStatus.IsRead | SessionStatus.IsArchived);
+      const nextChatBits = preservedChatFlags | activityBits;
+      const nextChatSt = classifyStatus(nextChatBits);
+      if (prev.status !== nextChatBits || prev.statusKey !== nextChatSt.key) {
+        const cloned = detail.chats.slice();
+        cloned[idx] = {
+          ...prev,
+          status: nextChatBits,
+          statusKey: nextChatSt.key,
+          statusLabel: nextChatSt.word,
+        };
+        detail.chats = cloned;
+      }
+    }
+  }
 }
 
 function preservedStatusFlags(status: number): number {
@@ -578,6 +641,92 @@ function findOrCreateToolCall(turn: Turn, toolCallId: string, fallbackName: stri
   return created;
 }
 
+function applyStreamingToolCallMetadata(
+  tc: ToolCall,
+  opts: {
+    toolInput?: unknown;
+    commandLine?: unknown;
+    invocationMessage?: unknown;
+    intention?: unknown;
+    pastTenseMessage?: unknown;
+    preferStructured?: boolean;
+  },
+): void {
+  const inv = extractStringOrMarkdown(opts.invocationMessage);
+  const intention = typeof opts.intention === "string" ? opts.intention.trim() : "";
+  const past = extractStringOrMarkdown(opts.pastTenseMessage);
+  const hasToolInput =
+    (typeof opts.toolInput === "string" && opts.toolInput.trim().length > 0) ||
+    Boolean(opts.toolInput && typeof opts.toolInput === "object" && !Array.isArray(opts.toolInput));
+  const cmdLine = typeof opts.commandLine === "string" ? opts.commandLine.trim() : "";
+  const structuredInput: unknown = hasToolInput
+    ? opts.toolInput
+    : cmdLine
+      ? { command: cmdLine }
+      : null;
+  const fallbackMsg = inv || intention || past || "";
+  const preferStructured = Boolean(opts.preferStructured && structuredInput);
+
+  const candidateArg = structuredInput
+    ? summarizeToolArgs(structuredInput)
+    : fallbackMsg
+      ? summarizeToolArgs(fallbackMsg)
+      : "";
+  if (candidateArg && (!tc.arg || preferStructured)) {
+    tc.arg = candidateArg;
+  }
+
+  const target = extractToolFileTarget(structuredInput, inv || past || intention || "");
+  if (target.filePath && (!tc.filePath || preferStructured)) {
+    tc.filePath = target.filePath;
+  }
+  if (typeof target.lineStart === "number" && (tc.lineStart == null || preferStructured)) {
+    tc.lineStart = target.lineStart;
+    if (typeof target.lineEnd === "number") {
+      tc.lineEnd = target.lineEnd;
+    } else if (preferStructured) {
+      delete tc.lineEnd;
+    }
+  } else if (
+    typeof target.lineEnd === "number" &&
+    typeof tc.lineStart === "number" &&
+    target.lineEnd >= tc.lineStart &&
+    (tc.lineEnd == null || preferStructured)
+  ) {
+    tc.lineEnd = target.lineEnd;
+  }
+
+  const nextDetail = extractToolDetail(structuredInput, fallbackMsg);
+  if (nextDetail && nextDetail !== tc.arg) {
+    if (!tc.detail || preferStructured) {
+      tc.detail = nextDetail;
+    }
+  } else if (preferStructured && tc.detail && nextDetail === tc.arg) {
+    delete tc.detail;
+  }
+}
+
+function reconcileDetailStatusFromSubchatsWhenPrimaryIdle(detail: SessionDetail): void {
+  const lastTurn = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : undefined;
+  const primaryRunning = lastTurn?.state === "running";
+  const primaryHasInput = detail.inputNeeded.length > 0;
+  if (primaryRunning || primaryHasInput) return;
+
+  const subchats = inspectNonArchivedSubchatActivity(detail);
+  const keepRunningForBg =
+    (detail.backgroundWork?.length ?? 0) > 0 || subchats.hasRunningSubchat;
+  if (subchats.hasInputSubchat) {
+    setDetailStatus(detail, preservedStatusFlags(detail.status) | SessionStatus.InputNeeded);
+  } else if (keepRunningForBg) {
+    setDetailStatus(detail, preservedStatusFlags(detail.status) | SessionStatus.InProgress);
+  } else if (
+    lastTurn?.state === "complete" &&
+    (detail.statusKey === "input" || detail.statusKey === "running")
+  ) {
+    setDetailStatus(detail, preservedStatusFlags(detail.status) | SessionStatus.Idle);
+  }
+}
+
 /**
  * Purely applies an AHP `action` envelope onto a structurally shared `SessionDetail`.
  * Preserves object identity for unchanged turns so memoized UI rows never flicker.
@@ -625,6 +774,21 @@ export function applyAhpActionToDetail(
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
         }
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
+      case ActionType.SessionIsReadChanged: {
+        if (typeof action.isRead !== "boolean") {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        const baseBits = current.status === 0 && !action.isRead ? SessionStatus.Idle : current.status;
+        const nextBits = action.isRead
+          ? (baseBits | SessionStatus.IsRead)
+          : (baseBits & ~SessionStatus.IsRead);
+        if (nextBits === current.status && current.isRead === action.isRead) {
+          return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+        }
+        setDetailStatus(next, nextBits);
+        next.isRead = action.isRead;
+        return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
       }
       case ActionType.SessionActivityChanged: {
         const nextActivity =
@@ -803,6 +967,7 @@ export function applyAhpActionToDetail(
               prevChat.title === mapped.title &&
               prevChat.status === mapped.status &&
               prevChat.statusKey === mapped.statusKey &&
+              Boolean(prevChat.isArchived) === Boolean(mapped.isArchived) &&
               prevChat.modifiedAt === mapped.modifiedAt &&
               Boolean(prevChat.isDefault) === Boolean(mapped.isDefault) &&
               (prevChat.interactivity ?? null) === (mapped.interactivity ?? null) &&
@@ -816,6 +981,7 @@ export function applyAhpActionToDetail(
           next.chats = [...current.chats];
           if (idx >= 0) next.chats[idx] = mapped;
           else next.chats.push(mapped);
+          reconcileDetailStatusFromSubchatsWhenPrimaryIdle(next);
           next.modifiedAt = nowIso;
           return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
         }
@@ -837,6 +1003,7 @@ export function applyAhpActionToDetail(
           return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
         }
         next.chats = current.chats.filter((c) => c.resource !== removedUri);
+        reconcileDetailStatusFromSubchatsWhenPrimaryIdle(next);
         next.modifiedAt = nowIso;
         return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
       }
@@ -872,12 +1039,16 @@ export function applyAhpActionToDetail(
       }
       const modelObj = isRecord(msg.model) ? msg.model : null;
       const cfgObj = modelObj && isRecord(modelObj.config) ? modelObj.config : null;
+      const rawPendingThinking =
+        (typeof cfgObj?.thinkingLevel === "string" && cfgObj.thinkingLevel.trim()) ||
+        (typeof cfgObj?.reasoningEffort === "string" && cfgObj.reasoningEffort.trim()) ||
+        null;
       const item: PendingMessage = {
         id,
         kind,
         text: typeof msg.text === "string" ? msg.text : "",
         model: typeof modelObj?.id === "string" ? modelObj.id : null,
-        thinking: typeof cfgObj?.thinkingLevel === "string" ? cfgObj.thinkingLevel : null,
+        thinking: rawPendingThinking ? rawPendingThinking.trim().toLowerCase() : null,
       };
       // Deduplicate existing entries strictly by stable `id` (never by text),
       // matching VS Code AHP 1.2's ID-keyed upsert across both steering & queued items.
@@ -956,9 +1127,12 @@ export function applyAhpActionToDetail(
     }
 
     case ActionType.ChatTurnStarted: {
-      const message = action.message as { text?: string; model?: { id?: string } } | undefined;
+      const message = action.message as { text?: string; model?: { id?: string; config?: Record<string, unknown> } } | undefined;
       const modelId = message?.model?.id || next.model;
+      const turnThinking = extractTurnThinkingInfo({ message });
       if (modelId) next.model = modelId;
+      next.thinking = turnThinking.thinking;
+      next.thinkingSource = turnThinking.thinkingSource;
       const queuedMessageId = typeof action.queuedMessageId === "string" ? action.queuedMessageId : null;
       if (queuedMessageId && next.pendingMessages && next.pendingMessages.length > 0) {
         next.pendingMessages = next.pendingMessages.filter((x) => x.id !== queuedMessageId);
@@ -975,6 +1149,8 @@ export function applyAhpActionToDetail(
             startedAt: typeof action.startedAt === "string" ? action.startedAt : nowIso,
             userText: String(message?.text || "").replace(/\r\n/g, "\n"),
             model: modelId,
+            thinking: turnThinking.thinking,
+            thinkingSource: turnThinking.thinkingSource,
             usage: null,
             toolCalls: [],
             assistantParts: [],
@@ -986,7 +1162,7 @@ export function applyAhpActionToDetail(
         ];
       }
       next.activity = "正在思考…";
-      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress, channel);
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
     }
@@ -1102,9 +1278,13 @@ export function applyAhpActionToDetail(
         tc.contributorKind = typeof contrib.kind === "string" ? contrib.kind : tc.contributorKind ?? null;
         tc.contributorClientId = typeof contrib.clientId === "string" ? contrib.clientId : tc.contributorClientId ?? null;
       }
-      if (typeof action.intention === "string" && action.intention.trim()) {
-        tc.arg = summarizeToolArgs(action.intention);
-      }
+      applyStreamingToolCallMetadata(tc, {
+        toolInput: action.toolInput,
+        commandLine: action.commandLine,
+        invocationMessage: action.invocationMessage,
+        intention: action.intention,
+        preferStructured: false,
+      });
       // Start a fresh assistant text part after a tool call so CLI `finalAssistantText` separates cleanly
       if (turn.assistantParts.length > 0 && turn.assistantParts[turn.assistantParts.length - 1] !== "") {
         turn.assistantParts.push("");
@@ -1166,11 +1346,12 @@ export function applyAhpActionToDetail(
           }
         }
       }
-      if (typeof action.toolInput === "string" && action.toolInput.trim() && !tc.arg) {
-        tc.arg = summarizeToolArgs(action.toolInput);
-      } else if (inv && !tc.arg) {
-        tc.arg = summarizeToolArgs(inv);
-      }
+      applyStreamingToolCallMetadata(tc, {
+        toolInput: action.toolInput,
+        commandLine: action.commandLine,
+        invocationMessage: action.invocationMessage,
+        preferStructured: true,
+      });
       if (!action.confirmed) {
         tc.status = "pending-confirmation";
         const item = describeInputNeeded(
@@ -1254,7 +1435,13 @@ export function applyAhpActionToDetail(
         }
       }
       if (action.requiresResultConfirmation === true) {
-        if (tc) tc.status = "pending-result-confirmation";
+        if (tc) {
+          tc.status = "pending-result-confirmation";
+          applyStreamingToolCallMetadata(tc, {
+            pastTenseMessage: result?.pastTenseMessage,
+            preferStructured: false,
+          });
+        }
         const item = describeInputNeeded(
           {
             id: `toolConfirmation:${next.chatUri || ""}:${turn.id}:${id || tc?.name || "tool"}`,
@@ -1280,8 +1467,10 @@ export function applyAhpActionToDetail(
         if (result?.error?.message) {
           tc.errorMessage = String(result.error.message);
         }
-        const past = extractStringOrMarkdown(result?.pastTenseMessage);
-        if (past && !tc.arg) tc.arg = summarizeToolArgs(past);
+        applyStreamingToolCallMetadata(tc, {
+          pastTenseMessage: result?.pastTenseMessage,
+          preferStructured: false,
+        });
       }
       next.modifiedAt = nowIso;
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
@@ -1371,13 +1560,60 @@ export function applyAhpActionToDetail(
       return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
     }
 
+    case ActionType.ChatIsReadChanged: {
+      if (typeof action.isRead !== "boolean") {
+        return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
+      }
+      const nextChats = current.chats.map((c) => {
+        if (c.resource !== channel) return c;
+        const nextBits = action.isRead
+          ? (c.status | SessionStatus.IsRead)
+          : (c.status & ~SessionStatus.IsRead);
+        return { ...c, status: nextBits, isRead: Boolean(action.isRead) };
+      });
+      next.chats = nextChats;
+      return { detail: next, outcome: { changed: true, immediate: true, needsResync: false } };
+    }
+
     case ActionType.ChatTurnComplete: {
       const turn = cloneMutableRunningTurn(next, turnId);
       turn.state = "complete";
       recomputeAssistantFinal(turn);
       next.inputNeeded = [];
       next.activity = null;
-      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Idle);
+      const subchats = inspectNonArchivedSubchatActivity(next);
+      const keepRunningForBg =
+        (next.backgroundWork?.length ?? 0) > 0 || subchats.hasRunningSubchat;
+      const keepInputForSubchat = subchats.hasInputSubchat;
+      setDetailStatus(
+        next,
+        preservedStatusFlags(next.status) |
+          (keepInputForSubchat
+            ? SessionStatus.InputNeeded
+            : keepRunningForBg
+              ? SessionStatus.InProgress
+              : SessionStatus.Idle),
+      );
+      if (channel && next.chats.length > 0) {
+        const idx = next.chats.findIndex((c) => c.resource === channel);
+        if (idx >= 0) {
+          const prev = next.chats[idx];
+          const primaryChatBits =
+            ((prev.status ?? 0) & (SessionStatus.IsRead | SessionStatus.IsArchived)) |
+            ((next.backgroundWork?.length ?? 0) > 0 ? SessionStatus.InProgress : SessionStatus.Idle);
+          const primaryChatSt = classifyStatus(primaryChatBits);
+          if (prev.status !== primaryChatBits || prev.statusKey !== primaryChatSt.key) {
+            const cloned = next.chats.slice();
+            cloned[idx] = {
+              ...prev,
+              status: primaryChatBits,
+              statusKey: primaryChatSt.key,
+              statusLabel: primaryChatSt.word,
+            };
+            next.chats = cloned;
+          }
+        }
+      }
       next.modifiedAt = nowIso;
       if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
         next.sessionModifiedAt = nowIso;
@@ -1391,7 +1627,7 @@ export function applyAhpActionToDetail(
       recomputeAssistantFinal(turn);
       next.inputNeeded = [];
       next.activity = null;
-      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Idle);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Idle, channel);
       next.modifiedAt = nowIso;
       if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
         next.sessionModifiedAt = nowIso;
@@ -1408,7 +1644,7 @@ export function applyAhpActionToDetail(
       turn.inputRequests = [];
       next.inputNeeded = [];
       next.activity = null;
-      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Error);
+      setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.Error, channel);
       next.modifiedAt = nowIso;
       if (!next.chatUri || !next.defaultChat || next.chatUri === next.defaultChat) {
         next.sessionModifiedAt = nowIso;
@@ -1418,6 +1654,71 @@ export function applyAhpActionToDetail(
 
     default:
       if (action.type.startsWith("chat/backgroundWork")) {
+        const lowerType = action.type.toLowerCase();
+        const itemRec = isRecord(action.item)
+          ? action.item
+          : isRecord(action.work)
+            ? action.work
+            : action;
+        const rawId =
+          typeof itemRec.id === "string" && itemRec.id.trim()
+            ? itemRec.id.trim()
+            : typeof action.id === "string" && action.id.trim()
+              ? action.id.trim()
+              : "";
+        const prevBg = current.backgroundWork ?? [];
+        if (lowerType.endsWith("removed") || lowerType.endsWith("completed")) {
+          if (rawId) {
+            const filtered = prevBg.filter((bw) => bw.id !== rawId);
+            next.backgroundWork = filtered.length > 0 ? filtered : undefined;
+          }
+        } else {
+          const metaRec = isRecord(itemRec._meta) ? itemRec._meta : null;
+          const id = rawId || `live-bg-${prevBg.length + 1}`;
+          const kind =
+            typeof itemRec.kind === "string" && itemRec.kind.trim()
+              ? itemRec.kind.trim()
+              : "background";
+          const label =
+            typeof itemRec.label === "string" && itemRec.label.trim()
+              ? itemRec.label.trim().slice(0, 200)
+              : null;
+          const command =
+            typeof itemRec.command === "string" && itemRec.command.trim()
+              ? itemRec.command.trim().slice(0, 2000)
+              : null;
+          const startedAt =
+            typeof itemRec.startedAt === "string" && itemRec.startedAt.trim()
+              ? itemRec.startedAt.trim()
+              : nowIso;
+          const shellId =
+            typeof metaRec?.["vscode.copilot.shellId"] === "string" &&
+            metaRec["vscode.copilot.shellId"].trim()
+              ? metaRec["vscode.copilot.shellId"].trim()
+              : null;
+          const attachment =
+            typeof metaRec?.["vscode.copilot.shellAttachment"] === "string" &&
+            metaRec["vscode.copilot.shellAttachment"].trim()
+              ? metaRec["vscode.copilot.shellAttachment"].trim()
+              : null;
+          const nextBg = [...prevBg];
+          const existingIdx = nextBg.findIndex((bw) => bw.id === id);
+          const bgItem = {
+            id,
+            kind,
+            label,
+            command,
+            startedAt,
+            shellId,
+            attachment,
+          };
+          if (existingIdx >= 0) {
+            nextBg[existingIdx] = bgItem;
+          } else {
+            nextBg.push(bgItem);
+          }
+          next.backgroundWork = nextBg;
+        }
         next.modifiedAt = nowIso;
         return { detail: next, outcome: { changed: true, immediate: true, needsResync: true } };
       }
@@ -1525,16 +1826,7 @@ async function enrichRunningSessionsHealthOnClient(
           userText: norm.userText || "",
           model: norm.model ?? null,
           usage: norm.usage ?? null,
-          toolCalls: (norm.toolCalls || []).map((tc) => ({
-            id: tc.id || "",
-            name: tc.name || "tool",
-            displayName: tc.displayName || tc.name || "tool",
-            arg: tc.arg || "",
-            status: tc.status || "completed",
-            contributorKind: tc.contributorKind ?? null,
-            contributorClientId: tc.contributorClientId ?? null,
-            errorMessage: tc.errorMessage ?? null,
-          })),
+          toolCalls: (norm.toolCalls || []).map(mapNormalizedToolCall),
           assistantParts: norm.assistantParts || [],
           reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
           agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
@@ -1552,16 +1844,7 @@ async function enrichRunningSessionsHealthOnClient(
           userText: norm.userText || "",
           model: norm.model ?? null,
           usage: norm.usage ?? null,
-          toolCalls: (norm.toolCalls || []).map((tc) => ({
-            id: tc.id || "",
-            name: tc.name || "tool",
-            displayName: tc.displayName || tc.name || "tool",
-            arg: tc.arg || "",
-            status: tc.status || "completed",
-            contributorKind: tc.contributorKind ?? null,
-            contributorClientId: tc.contributorClientId ?? null,
-            errorMessage: tc.errorMessage ?? null,
-          })),
+          toolCalls: (norm.toolCalls || []).map(mapNormalizedToolCall),
           assistantParts: norm.assistantParts || [],
           reasoningParts: norm.reasoningParts && norm.reasoningParts.length > 0 ? norm.reasoningParts : undefined,
           agyRunIds: norm.agyRunIds && norm.agyRunIds.length > 0 ? norm.agyRunIds : undefined,
@@ -1608,9 +1891,22 @@ async function enrichRunningSessionsHealthOnClient(
         ...(typeof opts?.stallThresholdMs === "number" ? { stallThresholdMs: opts.stallThresholdMs } : {}),
         ...(typeof opts?.clientToolStallMs === "number" ? { clientToolStallMs: opts.clientToolStallMs } : {}),
       });
+      const nextHealth = h.state === "healthy" && !h.agyRun ? null : h;
+      const nextActive = computeSessionOngoing({
+        statusKey: session.statusKey,
+        chats: session.chats,
+        health: nextHealth,
+        hasBackgroundWork: backgroundWork.length > 0,
+        authoritativePrimaryChat: {
+          chatUri,
+          hasActiveTurn: Boolean(chatState.activeTurn),
+          lastTurnState: turns.length > 0 ? turns[turns.length - 1].state : null,
+        },
+      });
       enriched[idx] = {
         ...session,
-        health: h.state === "healthy" && !h.agyRun ? null : h,
+        active: nextActive,
+        health: nextHealth,
       };
     } catch {
       // Best-effort probe: keep summary-level health if evaluation fails
@@ -1699,7 +1995,9 @@ export async function handleSessionsWatch(
             fallback: true,
             versionWarning: res.versionWarning,
             totalCount: res.totalCount,
-            sessions: mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs),
+            sessions: mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs, {
+              authoritativeHost: false,
+            }),
             updatedAt: new Date().toISOString(),
           });
         }
@@ -1738,10 +2036,14 @@ export async function handleSessionsWatch(
         const ordered = orderSessionsForList(raw);
         const nowMs = options?.now ? options.now() : Date.now();
         const agyRuns = scanRecentAgyRuns(nowMs);
+        const uiState = readUiState();
         const baseMapped = mapSessionSummariesWithClaims(
-          ordered.map((s, i) => serializeSessionSummary(s, i)),
+          ordered.map((s, i) =>
+            serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
+          ),
           agyRuns,
           nowMs,
+          { authoritativeHost: true },
         );
         const mapped = await enrichRunningSessionsHealthOnClient(client, baseMapped, agyRuns, {
           ...(typeof options?.stallThresholdMs === "number" ? { stallThresholdMs: options.stallThresholdMs } : {}),
@@ -1794,6 +2096,7 @@ export async function handleSessionsWatch(
             if (settled) return;
             settled = true;
             offAck();
+            offRead();
             offNotif();
             offClose();
             signal.removeEventListener("abort", onAbort);
@@ -1820,8 +2123,20 @@ export async function handleSessionsWatch(
               }
             });
           });
+          const offRead = subscribeReadStateChanges(() => {
+            if (attemptClosed || signal.aborted) return;
+            void pushFreshList(false).catch((err) => {
+              if (!attemptClosed && !signal.aborted) {
+                finish(safeErrorMessage(err));
+              }
+            });
+          });
           const offNotif = client.onNotification((msg) => {
-            if (msg.method.startsWith("root/") || msg.method === "action") {
+            if (
+              msg.method.startsWith("root/") ||
+              msg.method === "action" ||
+              msg.method.startsWith("session")
+            ) {
               scheduleRefresh();
             }
           });
@@ -1946,6 +2261,8 @@ async function buildDetailSnapshotOnClient(
     folder: fullFolderForSession(summary),
     workspaceless: Boolean(summary._meta?.workspaceless),
     model: summary._meta?.["vscode.promptCache"]?.modelId || null,
+    thinking: null,
+    thinkingSource: "host_unexposed",
     modifiedAt: summary.modifiedAt,
     sessionModifiedAt: summary.modifiedAt ?? null,
     createdAt: summary.createdAt,
@@ -2028,17 +2345,10 @@ async function buildDetailSnapshotOnClient(
         startedAt: t.startedAt ?? null,
         userText: t.userText || "",
         model: t.model ?? null,
+        thinking: t.thinking ?? null,
+        thinkingSource: t.thinkingSource ?? "host_unexposed",
         usage: t.usage ?? null,
-        toolCalls: (t.toolCalls || []).map((tc) => ({
-          id: tc.id || "",
-          name: tc.name || "tool",
-          displayName: tc.displayName || tc.name || "tool",
-          arg: tc.arg || "",
-          status: tc.status || "completed",
-          contributorKind: tc.contributorKind ?? null,
-          contributorClientId: tc.contributorClientId ?? null,
-          errorMessage: tc.errorMessage ?? null,
-        })),
+        toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
         assistantParts: t.assistantParts || [],
         reasoningParts: t.reasoningParts && t.reasoningParts.length > 0 ? t.reasoningParts : undefined,
         agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
@@ -2060,6 +2370,8 @@ async function buildDetailSnapshotOnClient(
       for (let i = detail.turns.length - 1; i >= 0; i -= 1) {
         if (detail.turns[i].model) {
           detail.model = detail.turns[i].model;
+          detail.thinking = detail.turns[i].thinking ?? null;
+          detail.thinkingSource = detail.turns[i].thinkingSource ?? "host_unexposed";
           break;
         }
       }
@@ -2071,44 +2383,57 @@ async function buildDetailSnapshotOnClient(
     const dbRows = await lookupSessionChatsReadOnly(summary.resource);
     if (dbRows.length > 0) {
       const primaryRow = (targetChat && dbRows.find((r) => r.chatUri === targetChat)) || dbRows[0];
-      if (!detail.model && primaryRow.modelId) detail.model = primaryRow.modelId;
+      if (!detail.model && primaryRow.modelId) {
+        detail.model = primaryRow.modelId;
+        detail.thinking = null;
+        detail.thinkingSource = "host_unexposed";
+      }
       if (detail.turns.length === 0) {
         const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
         if (transcript) {
-          if (!detail.model && transcript.model) detail.model = transcript.model;
+          if (!detail.model && transcript.model) {
+            detail.model = transcript.model;
+            detail.thinking = transcript.thinking ?? null;
+            detail.thinkingSource = transcript.thinkingSource ?? "host_unexposed";
+          }
           if (transcript.turns.length > 0) {
             const totalTurns =
               typeof transcript.totalTurns === "number"
                 ? Math.max(transcript.totalTurns, transcript.turns.length)
                 : transcript.turns.length;
             const turnOffset = Math.max(0, totalTurns - transcript.turns.length);
+            const fallbackTurns: Turn[] = transcript.turns.map((t, idx) => ({
+              id: t.id,
+              turnNumber: turnOffset + idx + 1,
+              startedAt: t.startedAt ?? null,
+              userText: t.userText || "",
+              model: t.model ?? null,
+              thinking: t.thinking ?? null,
+              thinkingSource: t.thinkingSource ?? "host_unexposed",
+              usage: null,
+              toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
+              assistantParts: t.assistantParts || [],
+              agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
+              finalAssistantText: t.finalAssistantText || "",
+              inputRequests: t.inputRequests || [],
+              errors: t.errors || [],
+              state: t.state || "complete",
+            }));
             detail = {
               ...detail,
               source: "events.jsonl",
               totalTurns,
               turnOffset,
-              turns: transcript.turns.map((t, idx) => ({
-                id: t.id,
-                turnNumber: turnOffset + idx + 1,
-                startedAt: t.startedAt ?? null,
-                userText: t.userText || "",
-                model: t.model ?? null,
-                usage: null,
-                toolCalls: (t.toolCalls || []).map((tc) => ({
-                  id: tc.id || "",
-                  name: tc.name || "tool",
-                  displayName: tc.displayName || tc.name || "tool",
-                  arg: tc.arg || "",
-                  status: tc.status || "completed",
-                })),
-                assistantParts: t.assistantParts || [],
-                agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
-                finalAssistantText: t.finalAssistantText || "",
-                inputRequests: t.inputRequests || [],
-                errors: t.errors || [],
-                state: t.state || "complete",
-              })),
+              turns: fallbackTurns,
             };
+            for (let i = fallbackTurns.length - 1; i >= 0; i -= 1) {
+              if (fallbackTurns[i].model) {
+                detail.model = fallbackTurns[i].model;
+                detail.thinking = fallbackTurns[i].thinking ?? null;
+                detail.thinkingSource = fallbackTurns[i].thinkingSource ?? "host_unexposed";
+                break;
+              }
+            }
           }
         }
       }
@@ -2116,15 +2441,18 @@ async function buildDetailSnapshotOnClient(
   }
 
   const snapNowMs = evalHealthOpts?.nowMs ?? Date.now();
+  const snapUiState = readUiState();
   const peerCtx = computePeerSessionHealthContext(
-    sessions.map((s, i) => serializeSessionSummary(s, i)),
+    sessions.map((s, i) =>
+      serializeSessionSummary(s, i, snapUiState, { authoritativeHost: true }),
+    ),
     {
       resource: detail.resource,
       folder: detail.folder,
       workspaceless: detail.workspaceless,
     },
     snapNowMs,
-    evalHealthOpts,
+    { ...evalHealthOpts, authoritativeHost: true },
   );
   detail = {
     ...detail,
@@ -2250,13 +2578,14 @@ export async function handleChatWatch(
               workspaceless: res.detail.workspaceless,
             },
             fbNowMs,
-            healthEvalOpts,
+            { ...healthEvalOpts, authoritativeHost: false },
           );
           await push({
             type: "snapshot",
             detail: mapSessionDetail(res.detail, null, {
               ...healthEvalOpts,
               nowMs: fbNowMs,
+              authoritativeHost: false,
               agyRuns: fbPeerCtx.agyRuns,
               allowDirectDiskLookup: true,
               excludedAgyRunIds: fbPeerCtx.excludedAgyRunIds,
@@ -2278,6 +2607,7 @@ export async function handleChatWatch(
       let resyncNeeded = false;
       let healthTickTimer: ReturnType<typeof setInterval> | null = null;
       let inputRetryTimer: ReturnType<typeof setTimeout> | null = null;
+      let completeRetryTimer: ReturnType<typeof setTimeout> | null = null;
       let attemptClosed = false;
       let closedEarly = false;
       let liveMutationSeq = 0;
@@ -2287,6 +2617,13 @@ export async function handleChatWatch(
         if (inputRetryTimer !== null) {
           clearWatchTimer(inputRetryTimer);
           inputRetryTimer = null;
+        }
+      };
+
+      const clearCompleteRetryTimer = () => {
+        if (completeRetryTimer !== null) {
+          clearWatchTimer(completeRetryTimer);
+          completeRetryTimer = null;
         }
       };
 
@@ -2307,6 +2644,7 @@ export async function handleChatWatch(
           healthTickTimer = null;
         }
         clearInputRetryTimer();
+        clearCompleteRetryTimer();
         if (subscribedChatUri) {
           try { client.unsubscribe(subscribedChatUri); } catch {}
         }
@@ -2385,6 +2723,18 @@ export async function handleChatWatch(
               continue;
             }
           }
+          if (
+            env.channel === liveDetail.resource &&
+            env.action?.type === ActionType.SessionIsReadChanged &&
+            typeof env.action.isRead === "boolean" &&
+            !getInFlightReadMutation(liveDetail.resource)
+          ) {
+            reconcileHostReadStateOverride(
+              liveDetail.resource,
+              env.action.isRead,
+              liveDetail.sessionModifiedAt ?? liveDetail.modifiedAt ?? null,
+            );
+          }
           const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
           if (outcome.changed) {
             liveDetail = nextDetail;
@@ -2395,6 +2745,15 @@ export async function handleChatWatch(
         }
 
         let lastPushedSnapshotFp: string | null = null;
+        const initialLastTurn =
+          liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
+        const initialCompletedTurnId: string | null =
+          initialLastTurn && initialLastTurn.state === "complete" ? initialLastTurn.id : null;
+        let observedRunningTurnId: string | null =
+          initialLastTurn && initialLastTurn.state === "running" ? initialLastTurn.id : null;
+        let awaitingPostIntermediateTurn = false;
+        let suppressedIntermediateTurnId: string | null = null;
+        let inFlightCompleteTurnId: string | null = null;
 
         const refreshHealthTickBinding = () => {
           const needsTick =
@@ -2505,9 +2864,99 @@ export async function handleChatWatch(
           });
         };
 
+        const triggerTurnCompletePush = (source: HealthNotifySource, expectedTurnId: string) => {
+          clearCompleteRetryTimer();
+          if (attemptClosed || signal.aborted || resyncNeeded) return;
+          const curLastTurn =
+            liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
+          if (!curLastTurn || curLastTurn.id !== expectedTurnId || curLastTurn.state !== "complete") {
+            return;
+          }
+          if (inFlightCompleteTurnId === expectedTurnId) return;
+          inFlightCompleteTurnId = expectedTurnId;
+
+          const settleCompleteOutcome = (
+            decision: HealthNotifyDiagnostic["decision"],
+            attempts: number,
+          ) => {
+            if (inFlightCompleteTurnId === expectedTurnId) {
+              inFlightCompleteTurnId = null;
+            }
+            if (attemptClosed || signal.aborted) return;
+            const latestTurn =
+              liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
+            if (!latestTurn || latestTurn.id !== expectedTurnId || latestTurn.state !== "complete") {
+              return;
+            }
+            if (
+              decision === "suppressed_intermediate_stage" ||
+              decision === "suppressed_waiting_input" ||
+              decision === "suppressed_not_running"
+            ) {
+              // Keep observedRunningTurnId and arm post-intermediate wakeup tracking so the
+              // true final turn (or subchat input/work drain without a new root turn) still notifies reliably.
+              awaitingPostIntermediateTurn = true;
+              suppressedIntermediateTurnId = expectedTurnId;
+              return;
+            }
+            if (
+              (decision === "push_failed" || decision === "suppressed_retry_backoff") &&
+              attempts < inputMaxAttempts
+            ) {
+              clearCompleteRetryTimer();
+              const handle = setWatchTimer(() => {
+                completeRetryTimer = null;
+                triggerTurnCompletePush("live_tick", expectedTurnId);
+              }, inputRetryDelayMs);
+              (handle as { unref?: () => void })?.unref?.();
+              completeRetryTimer = handle;
+              return;
+            }
+            if (observedRunningTurnId === expectedTurnId) {
+              observedRunningTurnId = null;
+            }
+            awaitingPostIntermediateTurn = false;
+            suppressedIntermediateTurnId = null;
+          };
+
+          void notifyFinalTurnCompleteWithDiagnostic(liveDetail, {
+            source,
+            nowMs: nowFn(),
+            maxAttempts: inputMaxAttempts,
+            retryCooldownMs: inputRetryDelayMs,
+            onDiagnostic: options?.onDiagnostic,
+          }).then((res) => {
+            if (attemptClosed || signal.aborted) {
+              if (inFlightCompleteTurnId === expectedTurnId) {
+                inFlightCompleteTurnId = null;
+              }
+              return;
+            }
+            if (res.diagnostic.decision === "suppressed_in_flight" && res.inFlightPromise) {
+              void res.inFlightPromise.then((ownerRes) => {
+                settleCompleteOutcome(
+                  ownerRes.diagnostic.decision,
+                  ownerRes.diagnostic.attempt ?? 0,
+                );
+              });
+              return;
+            }
+            settleCompleteOutcome(res.diagnostic.decision, res.diagnostic.attempt ?? 0);
+          });
+        };
+
         const emitSnapshot = (reevalHealth = true, force = false, suppressNotify = false) => {
           if (attemptClosed || signal.aborted) return;
           const notifySource: HealthNotifySource = hasEmittedInitialSnapshot ? "live_transition" : "live_initial";
+          const uiState = readUiState();
+          const inFlightRead = getInFlightReadMutation(liveDetail.resource);
+          const effectiveIsRead = resolveEffectiveSessionReadState({
+            hostStatusBits: liveDetail.status,
+            modifiedAt: liveDetail.sessionModifiedAt ?? liveDetail.modifiedAt ?? null,
+            override: uiState?.readStateOverrides?.[liveDetail.resource] ?? null,
+            authoritativeHost: liveDetail.source === "ahp",
+            inFlightIsRead: inFlightRead ? inFlightRead.targetIsRead : null,
+          });
           if (reevalHealth) {
             const evalNowMs = nowFn();
             const nextHealth = evaluateDetailHealth(liveDetail, {
@@ -2516,11 +2965,61 @@ export async function handleChatWatch(
               excludedAgyRunIds: liveExcludedAgyRunIds,
               sameFolderActiveSessionCount: resolveEffectiveSameFolderCount(evalNowMs),
             });
-            liveDetail = { ...liveDetail, health: nextHealth };
-            // Cancel watchdog when the chat is no longer running (unless still waiting on attached background work)
+            const isPrimary =
+              !liveDetail.defaultChat || !liveDetail.chatUri || liveDetail.chatUri === liveDetail.defaultChat;
+            const nextActive = computeSessionOngoing({
+              statusKey: liveDetail.statusKey,
+              chats: liveDetail.chats,
+              health: nextHealth,
+              hasPendingInput: liveDetail.inputNeeded.length > 0,
+              hasBackgroundWork: (liveDetail.backgroundWork?.length ?? 0) > 0,
+              authoritativePrimaryChat: isPrimary
+                ? {
+                    chatUri: liveDetail.chatUri,
+                    hasActiveTurn: liveDetail.turns.some((t) => t.state === "running"),
+                    lastTurnState:
+                      liveDetail.turns.length > 0
+                        ? liveDetail.turns[liveDetail.turns.length - 1].state
+                        : null,
+                  }
+                : null,
+            });
+            liveDetail = {
+              ...liveDetail,
+              isRead: effectiveIsRead,
+              active: nextActive,
+              health: nextHealth,
+            };
+            // Cancel watchdog when the chat is no longer running (unless resync is pending or still waiting on attached background/delegated work)
             const lastTurn = liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
+            if (lastTurn?.state === "running") {
+              observedRunningTurnId = lastTurn.id;
+              suppressedIntermediateTurnId = null;
+              inFlightCompleteTurnId = null;
+              clearCompleteRetryTimer();
+            } else if (lastTurn?.state === "error" || lastTurn?.state === "cancelled") {
+              observedRunningTurnId = null;
+              awaitingPostIntermediateTurn = false;
+              suppressedIntermediateTurnId = null;
+              inFlightCompleteTurnId = null;
+              clearCompleteRetryTimer();
+            }
             const hasAttachedBg = (liveDetail.backgroundWork?.length ?? 0) > 0;
-            if (liveDetail.statusKey !== "running" || (lastTurn?.state !== "running" && !hasAttachedBg)) {
+            const hasQueuedPending = (liveDetail.pendingMessages?.length ?? 0) > 0;
+            const subchatActivity = inspectNonArchivedSubchatActivity(liveDetail);
+            const hasLiveDelegation =
+              nextHealth.state === "delegated_running" ||
+              nextHealth.state === "background_waiting" ||
+              Boolean(nextHealth.agyRun?.alive);
+            if (
+              !resyncNeeded &&
+              !hasAttachedBg &&
+              !hasQueuedPending &&
+              !hasLiveDelegation &&
+              !subchatActivity.hasRunningSubchat &&
+              !subchatActivity.hasInputSubchat &&
+              (liveDetail.statusKey !== "running" || lastTurn?.state !== "running")
+            ) {
               cancelTurnWatchdog(liveDetail.resource);
             }
             if (
@@ -2534,7 +3033,34 @@ export async function handleChatWatch(
                 nowMs: nowFn(),
                 onDiagnostic: options?.onDiagnostic,
               });
+            } else if (
+              !suppressNotify &&
+              notifySource === "live_transition" &&
+              !resyncNeeded &&
+              lastTurn?.state === "complete" &&
+              (observedRunningTurnId === lastTurn.id ||
+                (awaitingPostIntermediateTurn && lastTurn.id !== initialCompletedTurnId))
+            ) {
+              const isStillRunningSessionWithoutChatList =
+                liveDetail.chats.length === 0 && liveDetail.statusKey === "running";
+              const stillIntermediate =
+                hasAttachedBg ||
+                hasQueuedPending ||
+                hasLiveDelegation ||
+                subchatActivity.hasRunningSubchat ||
+                subchatActivity.hasInputSubchat ||
+                liveDetail.statusKey === "input" ||
+                liveDetail.inputNeeded.length > 0 ||
+                isStillRunningSessionWithoutChatList;
+              if (!stillIntermediate || suppressedIntermediateTurnId !== lastTurn.id) {
+                if (!stillIntermediate && suppressedIntermediateTurnId === lastTurn.id) {
+                  suppressedIntermediateTurnId = null;
+                }
+                triggerTurnCompletePush("live_transition", lastTurn.id);
+              }
             }
+          } else if (liveDetail.isRead !== effectiveIsRead) {
+            liveDetail = { ...liveDetail, isRead: effectiveIsRead };
           }
           // Push phone notification when a chat transitions into waiting-for-input
           // with bounded subscription-scoped retries on transient push failure.
@@ -2587,6 +3113,13 @@ export async function handleChatWatch(
             clearTimeout(resyncTimer);
             resyncTimer = null;
           }
+          const lastLiveTurn =
+            liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
+          const resyncDelayMs = fromRetry
+            ? 240
+            : lastLiveTurn?.state === "complete"
+              ? 40
+              : 180;
           resyncTimer = setTimeout(() => {
             resyncTimer = null;
             if (attemptClosed || signal.aborted || !resyncNeeded) return;
@@ -2630,13 +3163,39 @@ export async function handleChatWatch(
               .catch(() => {
                 // Keep existing live state if resync races with close
               });
-          }, fromRetry ? 240 : 180);
+          }, resyncDelayMs);
           resyncTimer.unref?.();
         };
 
         handleLiveEnvelope = (env: LiveAhpActionEnvelope) => {
+          let hostReadChanged: boolean | null = null;
+          if (
+            env.channel === liveDetail.resource &&
+            env.action?.type === ActionType.SessionIsReadChanged &&
+            typeof env.action.isRead === "boolean" &&
+            !env.rejectionReason &&
+            !getInFlightReadMutation(liveDetail.resource)
+          ) {
+            hostReadChanged = env.action.isRead;
+            reconcileHostReadStateOverride(
+              liveDetail.resource,
+              env.action.isRead,
+              liveDetail.sessionModifiedAt ?? liveDetail.modifiedAt ?? null,
+            );
+          }
           const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
+          if (hostReadChanged !== null) {
+            emitReadStateChange({
+              sessionUri: liveDetail.resource,
+              isRead: hostReadChanged,
+              hostSynced: true,
+            });
+          }
           if (!outcome.changed) {
+            if (hostReadChanged !== null && liveDetail.isRead !== hostReadChanged) {
+              liveDetail = { ...liveDetail, isRead: hostReadChanged };
+              emitSnapshot(false, true, true);
+            }
             if (outcome.needsResync) {
               resyncNeeded = true;
               scheduleAuthoritativeResync();
@@ -2645,6 +3204,9 @@ export async function handleChatWatch(
           }
           liveMutationSeq += 1;
           liveDetail = nextDetail;
+          if (outcome.needsResync) {
+            resyncNeeded = true;
+          }
           if (outcome.immediate) {
             if (deltaTimer) {
               clearTimeout(deltaTimer);
@@ -2654,18 +3216,17 @@ export async function handleChatWatch(
           } else {
             scheduleDeltaEmit();
           }
-          if (outcome.needsResync) {
-            resyncNeeded = true;
-          }
           if (resyncNeeded) {
             scheduleAuthoritativeResync();
           }
         };
         liveReady = true;
 
-        emitSnapshot(true, true);
         if (bufferedNeedsResync) {
           resyncNeeded = true;
+        }
+        emitSnapshot(true, true);
+        if (bufferedNeedsResync) {
           scheduleAuthoritativeResync();
         }
 
@@ -2683,6 +3244,7 @@ export async function handleChatWatch(
             if (settled) return;
             settled = true;
             offAck();
+            offRead();
             offClose();
             signal.removeEventListener("abort", onAbort);
             resolve(reason);
@@ -2692,6 +3254,28 @@ export async function handleChatWatch(
             if (attemptClosed || signal.aborted) return;
             if (ev.sessionUri !== liveDetail.resource) return;
             emitSnapshot(true, false, true);
+          });
+          const offRead = subscribeReadStateChanges((ev) => {
+            if (attemptClosed || signal.aborted) return;
+            if (ev.sessionUri !== liveDetail.resource) return;
+            if (
+              ev.hostSynced === true &&
+              typeof ev.isRead === "boolean" &&
+              liveDetail.source === "ahp"
+            ) {
+              const baseBits =
+                liveDetail.status === 0 && !ev.isRead ? SessionStatus.Idle : liveDetail.status;
+              const nextBits = ev.isRead
+                ? (baseBits | SessionStatus.IsRead)
+                : (baseBits & ~SessionStatus.IsRead);
+              if (nextBits !== liveDetail.status || liveDetail.isRead !== ev.isRead) {
+                const next = { ...liveDetail };
+                setDetailStatus(next, nextBits);
+                next.isRead = ev.isRead;
+                liveDetail = next;
+              }
+            }
+            emitSnapshot(false, false, true);
           });
           const offClose = client.onClose(() => {
             finish(signal.aborted ? null : "与 VS Code Agent Host 的连接已断开");

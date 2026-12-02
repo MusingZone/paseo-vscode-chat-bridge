@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.2.1';
+export const CLIENT_VERSION = '0.3.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'claude-sonnet-4.5';
@@ -45,6 +45,8 @@ export const ActionType = Object.freeze({
   SessionChatRemoved: 'session/chatRemoved',
   SessionChatUpdated: 'session/chatUpdated',
   SessionTitleChanged: 'session/titleChanged',
+  SessionIsReadChanged: 'session/isReadChanged',
+  SessionIsArchivedChanged: 'session/isArchivedChanged',
   SessionActivityChanged: 'session/activityChanged',
   SessionActiveClientSet: 'session/activeClientSet',
   SessionActiveClientRemoved: 'session/activeClientRemoved',
@@ -70,6 +72,8 @@ export const ActionType = Object.freeze({
   ChatPendingMessageSet: 'chat/pendingMessageSet',
   ChatPendingMessageRemoved: 'chat/pendingMessageRemoved',
   ChatQueuedMessagesReordered: 'chat/queuedMessagesReordered',
+  ChatIsReadChanged: 'chat/isReadChanged',
+  ChatIsArchivedChanged: 'chat/isArchivedChanged',
   ChatInputRequested: 'chat/inputRequested',
   ChatInputAnswerChanged: 'chat/inputAnswerChanged',
   ChatInputCompleted: 'chat/inputCompleted',
@@ -137,10 +141,15 @@ export function checkProtocolVersion(version) {
 
 // ─── Status classification ──────────────────────────────────────────────────
 
+/**
+ * Returns true strictly when a status bitset indicates live ongoing work
+ * (`InProgress = 8` or `InputNeeded = 24`), matching VS Code Agent Host's
+ * `_aggregateChatSummaries` semantics. Terminal `Error` (`2`) and `Idle` (`1`)
+ * have ended and are NOT ongoing.
+ */
 export function isStatusActive(status) {
   const bits = Number(status) || 0;
-  const passive = SessionStatus.IsRead | SessionStatus.IsArchived | SessionStatus.Idle;
-  return (bits & ~passive) !== 0;
+  return (bits & (SessionStatus.InProgress | SessionStatus.InputNeeded)) !== 0;
 }
 
 export function classifyStatus(status) {
@@ -155,12 +164,32 @@ export function classifyStatus(status) {
     return { key: 'running', word: 'running', shortWord: 'run', glyph: '●', isActive: true, isRead, isArchived, bits };
   }
   if ((bits & SessionStatus.Error) !== 0) {
-    return { key: 'error', word: 'error', shortWord: 'err', glyph: '✗', isActive: true, isRead, isArchived, bits };
+    return { key: 'error', word: 'error', shortWord: 'err', glyph: '✗', isActive: false, isRead, isArchived, bits };
   }
   if ((bits & SessionStatus.Idle) !== 0) {
     return { key: 'idle', word: 'idle', shortWord: 'idle', glyph: '○', isActive: false, isRead, isArchived, bits };
   }
   return { key: 'unknown', word: `unknown(${bits})`, shortWord: '?', glyph: '?', isActive: isStatusActive(bits), isRead, isArchived, bits };
+}
+
+export function supportsChatReadState(protocolVersion) {
+  const parsed = parseSemver(protocolVersion);
+  if (!parsed) return false;
+  return parsed.major > 0 || (parsed.major === 0 && parsed.minor >= 9);
+}
+
+export function buildSessionIsReadChangedAction(isRead) {
+  return {
+    type: ActionType.SessionIsReadChanged,
+    isRead: Boolean(isRead),
+  };
+}
+
+export function buildChatIsReadChangedAction(isRead) {
+  return {
+    type: ActionType.ChatIsReadChanged,
+    isRead: Boolean(isRead),
+  };
 }
 
 // ─── URI helpers (VS Code file:/// URI <-> native FS path) ──────────────────
@@ -803,7 +832,15 @@ export class AhpClient {
    * Dispatch a client action and wait for its authoritative server echo
    * (or rejection) on a subscribed channel.
    */
-  dispatchActionAndWait(channel, action, { timeoutMs = 10000 } = {}) {
+  dispatchActionAndWait(channel, action, optsOrTimeout = {}) {
+    const timeoutMs =
+      typeof optsOrTimeout === 'number' && Number.isFinite(optsOrTimeout) && optsOrTimeout > 0
+        ? optsOrTimeout
+        : typeof optsOrTimeout?.timeoutMs === 'number' &&
+            Number.isFinite(optsOrTimeout.timeoutMs) &&
+            optsOrTimeout.timeoutMs > 0
+          ? optsOrTimeout.timeoutMs
+          : 10000;
     if (this.closed) {
       return Promise.reject(
         new BridgeError('Connection to VS Code agent host closed', {
@@ -841,6 +878,19 @@ export class AhpClient {
       });
 
       const off = this.onNotification((msg) => {
+        if (msg.method === 'actionRejected') {
+          const rej = msg.params;
+          if (rej?.channel === channel && rej?.clientSeq === clientSeq) {
+            cleanup();
+            reject(
+              new BridgeError(`Action rejected by VS Code host: ${rej.reason || 'rejected'}`, {
+                code: 'ACTION_REJECTED',
+                details: { dispatched: true, rejected: true, actionType: action?.type },
+              })
+            );
+          }
+          return;
+        }
         if (msg.method !== 'action') return;
         const env = msg.params;
         if (env?.channel === channel && env?.origin?.clientId === this.clientId && env?.origin?.clientSeq === clientSeq) {
@@ -947,6 +997,75 @@ export function isModelEligible(model, blockedModels = []) {
 }
 
 /**
+ * Extract the model's advertised reasoning/thinking tiers from
+ * `configSchema.properties.thinkingLevel.enum` or `reasoningEffort.enum`.
+ */
+export function extractModelThinkingLevels(model) {
+  const props = model?.configSchema?.properties;
+  if (!props || typeof props !== 'object') return [];
+  const spec = props.thinkingLevel || props.reasoningEffort;
+  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.enum)) return [];
+  return spec.enum.filter((x) => typeof x === 'string' && x.trim().length > 0);
+}
+
+/**
+ * Extract the model's host-advertised native default reasoning tier (if any)
+ * from `configSchema.properties.thinkingLevel.default` / `reasoningEffort.default`.
+ * Returns `null` when the host does not advertise a default tier.
+ */
+export function extractModelDefaultThinking(model) {
+  const props = model?.configSchema?.properties;
+  if (!props || typeof props !== 'object') return null;
+  const spec = props.thinkingLevel || props.reasoningEffort;
+  if (!spec || typeof spec !== 'object') return null;
+  const raw = typeof spec.default === 'string' ? spec.default.trim().toLowerCase() : '';
+  if (!raw) return null;
+  if (Array.isArray(spec.enum) && spec.enum.length > 0) {
+    const allowed = spec.enum
+      .filter((x) => typeof x === 'string')
+      .map((x) => x.trim().toLowerCase());
+    return allowed.includes(raw) ? raw : null;
+  }
+  return raw;
+}
+
+function modelPolicyRank(policyState) {
+  const s = typeof policyState === 'string' ? policyState.trim().toLowerCase() : '';
+  if (s === 'enabled') return 3;
+  if (!s) return 2;
+  if (s === 'disabled') return 0;
+  return 1;
+}
+
+/**
+ * Dynamically find the best eligible default model advertised by the live host
+ * catalog without hardcoding or guessing any model ID.
+ * Prefers an eligible model flagged `isDefault` (or enabled policy), then the
+ * first eligible enabled model, then the first eligible model.
+ */
+export function findHostDefaultEligibleModel(models, blockedModels = []) {
+  if (!Array.isArray(models) || models.length === 0) return null;
+  const eligible = [];
+  for (let idx = 0; idx < models.length; idx += 1) {
+    const m = models[idx];
+    if (!isModelEligible(m, blockedModels)) continue;
+    eligible.push({
+      model: m,
+      isDefaultRank: m?.isDefault ? 1 : 0,
+      policyRank: modelPolicyRank(m?.policyState),
+      idx,
+    });
+  }
+  if (eligible.length === 0) return null;
+  eligible.sort((a, b) => {
+    if (a.isDefaultRank !== b.isDefaultRank) return b.isDefaultRank - a.isDefaultRank;
+    if (a.policyRank !== b.policyRank) return b.policyRank - a.policyRank;
+    return a.idx - b.idx;
+  });
+  return eligible[0].model;
+}
+
+/**
  * Validate a requested model ID against optional `blockedModels` patterns and
  * (when connected) the VS Code Agent Host's advertised model catalog.
  */
@@ -1004,8 +1123,9 @@ export function buildModelSelection(modelId, thinkingLevel = null, availableMode
   if (!entry) {
     throw new BridgeError(`Cannot validate thinking level: model "${modelId}" is not in the host catalog.`, { code: 'MODEL_UNAVAILABLE' });
   }
-  const allowed = entry.configSchema?.properties?.thinkingLevel?.enum;
-  if (!Array.isArray(allowed) || allowed.length === 0) {
+  const props = entry.configSchema?.properties;
+  const allowed = extractModelThinkingLevels(entry);
+  if (allowed.length === 0) {
     throw new BridgeError(`Model "${modelId}" has no thinking levels; omit --thinking.`, { code: 'THINKING_UNSUPPORTED' });
   }
   if (!allowed.includes(level)) {
@@ -1013,7 +1133,11 @@ export function buildModelSelection(modelId, thinkingLevel = null, availableMode
       code: 'THINKING_UNSUPPORTED',
     });
   }
-  return { id: modelId, config: { thinkingLevel: level } };
+  const configKey =
+    props && typeof props === 'object' && !props.thinkingLevel && props.reasoningEffort
+      ? 'reasoningEffort'
+      : 'thinkingLevel';
+  return { id: modelId, config: { [configKey]: level } };
 }
 
 // ─── Interactive input & tool-confirmation action builders ──────────────────

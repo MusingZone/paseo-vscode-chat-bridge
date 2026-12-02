@@ -1,5 +1,5 @@
 import type { AhpChatSummary, AhpClient, AhpModelEntry, AhpSessionSummary, EndpointEntry, ProtocolVersionCheck } from './protocol.js';
-import type { NormalizedTurn } from './format.js';
+import type { NormalizedTurn, TurnThinkingSource } from './format.js';
 
 export interface BridgeConnectionContext {
   codeVersion: { version: string; commit: string; arch: string } | null;
@@ -18,6 +18,8 @@ export interface SerializedSessionSummary {
   status?: number;
   statusLabel: string;
   active: boolean;
+  isRead?: boolean;
+  isArchived?: boolean;
   folder: string;
   folderName: string | null;
   workspaceless: boolean;
@@ -112,6 +114,8 @@ export interface BridgeSessionDetail {
   folder: string;
   workspaceless: boolean;
   model: string | null;
+  thinking?: string | null;
+  thinkingSource?: TurnThinkingSource;
   modifiedAt?: string;
   sessionModifiedAt?: string | null;
   createdAt?: string;
@@ -136,6 +140,8 @@ export interface BridgeSessionDetailResult {
 export interface BridgeModelsResult {
   provider: string;
   defaultModel: string | null;
+  defaultModelConfigured?: boolean;
+  recommendedDefaultModel?: string | null;
   defaultThinking: string | null;
   blockedModels?: string[];
   models: AhpModelEntry[];
@@ -237,12 +243,19 @@ export function connectWithVersionCheck(opts?: {
   requireKnownForWrite?: boolean;
   initialSubscriptions?: string[];
   endpointOptions?: Record<string, unknown>;
+  includeCodeVersion?: boolean;
 }): Promise<BridgeConnectionContext>;
 
-export function serializeSessionSummary(session: AhpSessionSummary, index?: number): SerializedSessionSummary;
+export function serializeSessionSummary(
+  session: AhpSessionSummary,
+  index?: number,
+  uiState?: unknown,
+  opts?: { authoritativeHost?: boolean },
+): SerializedSessionSummary;
 
 export function fetchBridgeSessions(opts?: {
   active?: boolean;
+  unread?: boolean;
   cwd?: string;
   limit?: number;
   all?: boolean;
@@ -367,3 +380,17 @@ export function stopBridgeChat(
   ref: string,
   opts?: { chat?: string; endpointOptions?: Record<string, unknown> }
 ): Promise<StopBridgeChatResult>;
+
+export interface SetBridgeSessionReadResult {
+  ok: boolean;
+  resource: string;
+  isRead: boolean;
+  hostSynced: boolean;
+  fallbackPersisted: boolean;
+}
+
+export function setBridgeSessionRead(
+  ref: string,
+  isRead: boolean,
+  opts?: { hostModifiedAt?: string | null; endpointOptions?: Record<string, unknown> }
+): Promise<SetBridgeSessionReadResult>;

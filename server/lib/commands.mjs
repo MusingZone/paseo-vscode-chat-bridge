@@ -12,16 +12,20 @@ import {
   AhpClient,
   BridgeError,
   buildActiveClientRemovedAction,
+  buildChatIsReadChangedAction,
   buildInputAnswerEntry,
   buildInputCompletedAction,
   buildModelSelection,
   buildPendingMessageRemovedAction,
   buildPendingMessageSetAction,
   buildQueuedMessagesReorderedAction,
+  buildSessionIsReadChangedAction,
   buildToolCallConfirmAction,
   checkProtocolVersion,
   classifyStatus,
   DEFAULT_MODEL_ID,
+  extractModelThinkingLevels,
+  findHostDefaultEligibleModel,
   fsPathToVscodeUri,
   isModelEligible,
   isStatusActive,
@@ -30,24 +34,34 @@ import {
   requireEndpoint,
   ROOT_CHANNEL,
   SessionStatus,
+  supportsChatReadState,
   validateModelPolicy,
   vscodeUriToFsPath,
 } from './protocol.mjs';
 import {
+  beginInFlightReadMutation,
   getBlockedModels,
   getCodeVersion,
   getConfigPath,
+  getInFlightReadMutation,
+  getLatestReadMutationSeq,
   readConfig,
   readLastLs,
+  readUiState,
+  reconcileHostReadStateOverride,
+  resolveSafePushSessionLabel,
   runCodeAgentPs,
   runCodeAgentStop,
+  sanitizeSessionUriParam,
   sendPhonePush,
   spawnCodeAgentLogs,
+  updateUiState,
   writeConfig,
   writeLastLs,
 } from './runtime.mjs';
 import { lookupSessionChatsReadOnly, readSdkTranscript, stripPowerShellHereStrings } from './store.mjs';
 import {
+  extractTurnThinkingInfo,
   folderLabelForSession,
   formatCreatedChat,
   formatFolderList,
@@ -70,12 +84,15 @@ const DEFAULT_LS_LIMIT = 15;
 
 // ─── Shared host & version-drift helper ─────────────────────────────────────
 
-export async function connectWithVersionCheck({ requireKnownForWrite = false, initialSubscriptions = [ROOT_CHANNEL], endpointOptions = {} } = {}) {
-  const [codeVersion, endpoint] = await Promise.all([
-    getCodeVersion(),
-    Promise.resolve().then(() => requireEndpoint(endpointOptions)),
-  ]);
+export async function connectWithVersionCheck({
+  requireKnownForWrite = false,
+  initialSubscriptions = [ROOT_CHANNEL],
+  endpointOptions = {},
+  includeCodeVersion = true,
+} = {}) {
+  const endpoint = requireEndpoint(endpointOptions);
   const versionCheck = checkProtocolVersion(endpoint.protocolVersion);
+  const codeVersion = includeCodeVersion || !versionCheck.known ? await getCodeVersion() : null;
 
   if (!versionCheck.known && requireKnownForWrite) {
     const codeVerStr = codeVersion ? `VS Code ${codeVersion.version}` : 'VS Code';
@@ -146,10 +163,67 @@ function readPromptOption({ prompt, promptFile }) {
   throw new BridgeError('Prompt is required (use --prompt TEXT or --prompt-file FILE).', { code: 'PROMPT_REQUIRED' });
 }
 
-function filterSessions(sessions, { active = false, cwd } = {}) {
+function isRawSessionOngoing(s) {
+  if (isStatusActive(s.status)) return true;
+  if (Array.isArray(s.chats)) {
+    for (const c of s.chats) {
+      if (((c?.status ?? 0) & SessionStatus.IsArchived) !== 0) continue;
+      if (isStatusActive(c?.status)) return true;
+    }
+  }
+  return false;
+}
+
+function resolveStoredSessionIsRead(
+  sessionUri,
+  statusBits,
+  modifiedAt,
+  uiState = null,
+  { authoritativeHost = false } = {},
+) {
+  const inFlight = typeof sessionUri === 'string' ? getInFlightReadMutation(sessionUri) : null;
+  if (inFlight) {
+    return inFlight.targetIsRead;
+  }
+  const bits = Number(statusBits) || 0;
+  const hostIsRead = bits === 0 ? true : (bits & SessionStatus.IsRead) !== 0;
+  const overrides = uiState?.readStateOverrides;
+  const ov = overrides && typeof sessionUri === 'string' ? overrides[sessionUri] : null;
+  if (!ov) return hostIsRead;
+  if (hostIsRead === ov.isRead) return ov.isRead;
+  if (authoritativeHost && ov.hostAcked === true) {
+    reconcileHostReadStateOverride(sessionUri, hostIsRead, modifiedAt);
+    return hostIsRead;
+  }
+  const modMs = modifiedAt ? Date.parse(modifiedAt) : NaN;
+  if (!Number.isFinite(modMs)) return ov.isRead;
+  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
+  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
+  if (Number.isFinite(refHostMs) && modMs <= refHostMs + 1000) return ov.isRead;
+  if (Number.isFinite(ovUpdatedMs) && modMs <= ovUpdatedMs + 1000) return ov.isRead;
+  if (authoritativeHost) {
+    reconcileHostReadStateOverride(sessionUri, hostIsRead, modifiedAt);
+  }
+  return hostIsRead;
+}
+
+function filterSessions(
+  sessions,
+  { active = false, unread = false, cwd, authoritativeHost = false } = {},
+  uiState = null,
+) {
   let out = sessions;
   if (active) {
-    out = out.filter((s) => isStatusActive(s.status));
+    out = out.filter((s) => isRawSessionOngoing(s));
+  }
+  if (unread) {
+    const state = uiState || readUiState();
+    out = out.filter(
+      (s) =>
+        !resolveStoredSessionIsRead(s.resource, s.status, s.modifiedAt, state, {
+          authoritativeHost,
+        }),
+    );
   }
   if (cwd) {
     const hasSep = /[\\/]/.test(cwd);
@@ -169,8 +243,11 @@ function filterSessions(sessions, { active = false, cwd } = {}) {
 
 // ─── `vsc ls` & reusable session-list API ───────────────────────────────────
 
-export function serializeSessionSummary(s, index = 0) {
+export function serializeSessionSummary(s, index = 0, uiState = null, { authoritativeHost = false } = {}) {
   const st = classifyStatus(s.status);
+  const isRead = resolveStoredSessionIsRead(s.resource, s.status, s.modifiedAt, uiState, {
+    authoritativeHost,
+  });
   return {
     index: index + 1,
     resource: s.resource,
@@ -179,7 +256,9 @@ export function serializeSessionSummary(s, index = 0) {
     provider: s.provider,
     status: s.status,
     statusLabel: st.word,
-    active: isStatusActive(s.status),
+    active: isRawSessionOngoing(s),
+    isRead,
+    isArchived: st.isArchived,
     folder: fullFolderForSession(s),
     folderName: folderLabelForSession(s) || null,
     workspaceless: Boolean(s._meta?.workspaceless),
@@ -200,8 +279,16 @@ export async function fetchBridgeSessions(opts = {}) {
     endpointOptions: opts.endpointOptions || {},
   });
   try {
+    const uiState = readUiState();
     const allSessions = await fetchAllSessions(ctx);
-    const filtered = orderSessionsForList(filterSessions(allSessions, { active: opts.active, cwd: opts.cwd }));
+    const authoritativeHost = !ctx.fallback;
+    const filtered = orderSessionsForList(
+      filterSessions(
+        allSessions,
+        { active: opts.active, unread: opts.unread, cwd: opts.cwd, authoritativeHost },
+        uiState,
+      ),
+    );
     const limit = opts.all ? filtered.length : (opts.limit || DEFAULT_LS_LIMIT);
     const shown = filtered.slice(0, limit);
     if (opts.updateLastLs && shown.length > 0) {
@@ -214,7 +301,9 @@ export async function fetchBridgeSessions(opts = {}) {
       versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
       count: shown.length,
       totalCount: filtered.length,
-      sessions: shown.map((s, i) => serializeSessionSummary(s, i)),
+      sessions: shown.map((s, i) =>
+        serializeSessionSummary(s, i, uiState, { authoritativeHost }),
+      ),
       rawShown: shown,
     };
   } finally {
@@ -346,7 +435,11 @@ export function extractPendingMessages(chatState) {
     const text = typeof pm.message?.text === 'string' ? pm.message.text : '';
     const kind = pm.kind === 'steering' || pm.kind === 'queued' ? pm.kind : fallbackKind;
     const model = pm.message?.model?.id || null;
-    const thinking = pm.message?.model?.config?.thinkingLevel || null;
+    const rawThinking =
+      (typeof pm.message?.model?.config?.thinkingLevel === 'string' && pm.message.model.config.thinkingLevel.trim()) ||
+      (typeof pm.message?.model?.config?.reasoningEffort === 'string' && pm.message.model.config.reasoningEffort.trim()) ||
+      null;
+    const thinking = rawThinking ? rawThinking.trim().toLowerCase() : null;
     out.push({ id: pm.id, kind, text, model, thinking });
   };
   if (chatState?.steeringMessage) pushOne(chatState.steeringMessage, 'steering');
@@ -402,9 +495,9 @@ export function resolveOptionalConfigThinking(resolvedModel, explicitThinking, c
   if (explicitThinking) return explicitThinking;
   if (!configDefaultThinking) return null;
   const entry = Array.isArray(availableModels) ? availableModels.find((m) => m.id === resolvedModel) : null;
-  const allowed = entry?.configSchema?.properties?.thinkingLevel?.enum;
+  const allowed = extractModelThinkingLevels(entry);
   const level = String(configDefaultThinking).trim().toLowerCase();
-  if (Array.isArray(allowed) && allowed.includes(level)) return level;
+  if (allowed.includes(level)) return level;
   return null;
 }
 
@@ -431,6 +524,8 @@ export async function fetchSessionDetail(ref, opts = {}) {
       folder: fullFolderForSession(summary),
       workspaceless: Boolean(summary._meta?.workspaceless),
       model: summary._meta?.['vscode.promptCache']?.modelId || null,
+      thinking: null,
+      thinkingSource: 'host_unexposed',
       modifiedAt: summary.modifiedAt,
       sessionModifiedAt: summary.modifiedAt || null,
       createdAt: summary.createdAt,
@@ -442,7 +537,7 @@ export async function fetchSessionDetail(ref, opts = {}) {
       turns: [],
       totalTurns: 0,
       turnOffset: 0,
-      source: 'ahp',
+      source: ctx.fallback ? 'fallback' : 'ahp',
     };
 
     if (ctx.client && !ctx.fallback) {
@@ -507,10 +602,12 @@ export async function fetchSessionDetail(ref, opts = {}) {
             detail.turns = normalized;
             detail.totalTurns = totalTurns;
             detail.turnOffset = hostOffset !== null ? Math.max(0, hostOffset) : Math.max(0, totalTurns - normalized.length);
-            // Infer model from most recent turn if not in promptCache
+            // Infer model AND reasoning tier truthfully from the most recent turn with a model
             for (let i = normalized.length - 1; i >= 0; i--) {
               if (normalized[i].model) {
                 detail.model = normalized[i].model;
+                detail.thinking = normalized[i].thinking ?? null;
+                detail.thinkingSource = normalized[i].thinkingSource ?? 'host_unexposed';
                 break;
               }
             }
@@ -526,11 +623,19 @@ export async function fetchSessionDetail(ref, opts = {}) {
       const dbRows = await lookupSessionChatsReadOnly(summary.resource);
       if (dbRows.length > 0) {
         const primaryRow = (detail.chatUri && dbRows.find((r) => r.chatUri === detail.chatUri)) || dbRows[0];
-        if (!detail.model && primaryRow.modelId) detail.model = primaryRow.modelId;
+        if (!detail.model && primaryRow.modelId) {
+          detail.model = primaryRow.modelId;
+          detail.thinking = null;
+          detail.thinkingSource = 'host_unexposed';
+        }
         if (ctx.fallback || detail.turns.length === 0) {
           const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
           if (transcript) {
-            if (!detail.model && transcript.model) detail.model = transcript.model;
+            if (!detail.model && transcript.model) {
+              detail.model = transcript.model;
+              detail.thinking = transcript.thinking ?? null;
+              detail.thinkingSource = transcript.thinkingSource ?? 'host_unexposed';
+            }
             if (detail.turns.length === 0 && transcript.turns.length > 0) {
               detail.turns = transcript.turns;
               detail.totalTurns = typeof transcript.totalTurns === 'number'
@@ -538,15 +643,27 @@ export async function fetchSessionDetail(ref, opts = {}) {
                 : transcript.turns.length;
               detail.turnOffset = Math.max(0, detail.totalTurns - transcript.turns.length);
               detail.source = 'events.jsonl';
+              for (let i = transcript.turns.length - 1; i >= 0; i--) {
+                if (transcript.turns[i].model) {
+                  detail.model = transcript.turns[i].model;
+                  detail.thinking = transcript.turns[i].thinking ?? null;
+                  detail.thinkingSource = transcript.turns[i].thinkingSource ?? 'host_unexposed';
+                  break;
+                }
+              }
             }
           }
         }
       }
     }
 
+    const uiState = readUiState();
+    const authoritativeHost = !ctx.fallback;
     return {
       detail,
-      sessions: sessions.map((s, i) => serializeSessionSummary(s, i)),
+      sessions: sessions.map((s, i) =>
+        serializeSessionSummary(s, i, uiState, { authoritativeHost }),
+      ),
       fallback: ctx.fallback,
       versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
     };
@@ -751,8 +868,9 @@ export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, 
   const maybePush = async (stateLabel) => {
     if (!push || pushed) return null;
     pushed = true;
+    const safePushTitle = resolveSafePushSessionLabel(sessionUri);
     const res = await sendPhonePush({
-      title: currentTitle,
+      title: safePushTitle,
       state: stateLabel,
       sessionUri,
       guideKind: stateLabel === 'needs input' ? 'input' : stateLabel,
@@ -790,6 +908,23 @@ export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, 
       timer = setTimeout(() => finish(124, 'timeout'), timeoutSec * 1000);
     }
 
+    let watchedTurnId = turnId || null;
+    let awaitingSubchatDrain = false;
+    const inspectPeerSubchats = (sessStateObj) => {
+      let hasInput = false;
+      let hasRunning = false;
+      for (const c of sessStateObj?.chats || []) {
+        if (!c?.resource || c.resource === targetChat) continue;
+        const bits = Number(c.status) || 0;
+        if ((bits & SessionStatus.IsArchived) !== 0) continue;
+        if ((bits & SessionStatus.InputNeeded) === SessionStatus.InputNeeded) {
+          hasInput = true;
+        } else if (isStatusActive(bits)) {
+          hasRunning = true;
+        }
+      }
+      return { hasInput, hasRunning };
+    };
     const offClose = client.onClose(() => finish(1, 'disconnected'));
     const offNotif = client.onNotification((msg) => {
       if (msg.method === 'root/sessionSummaryChanged') {
@@ -817,16 +952,89 @@ export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, 
           currentTitle = action.title;
         } else if (action.type === ActionType.SessionInputNeededSet && action.request?.kind !== 'toolClientExecution') {
           finish(2, 'needs input');
+        } else if (
+          awaitingSubchatDrain &&
+          (action.type === ActionType.SessionChatUpdated || action.type === ActionType.SessionChatRemoved)
+        ) {
+          Promise.resolve()
+            .then(async () => {
+              if (settled || !awaitingSubchatDrain) return;
+              const sessSnap = await client.subscribe(sessionUri);
+              const peer = inspectPeerSubchats(sessSnap?.snapshot?.state);
+              if (peer.hasInput) {
+                await finish(2, 'needs input');
+                return;
+              }
+              if (peer.hasRunning) return;
+              if (targetChat) {
+                const chatSnap = await client.subscribe(targetChat, { view: { turns: 1 } });
+                const cst = chatSnap?.snapshot?.state;
+                if (cst?.activeTurn) {
+                  awaitingSubchatDrain = false;
+                  watchedTurnId = cst.activeTurn.id;
+                  return;
+                }
+                if (extractBackgroundWork(cst).length > 0 || extractPendingMessages(cst).length > 0) {
+                  return;
+                }
+              }
+              awaitingSubchatDrain = false;
+              await finish(0, 'done');
+            })
+            .catch(() => {});
         }
         return;
       }
 
       if (!targetChat || env.channel !== targetChat) return;
-      if (turnId && action.turnId && action.turnId !== turnId) return;
+      if (watchedTurnId && action.turnId && action.turnId !== watchedTurnId) return;
 
       switch (action.type) {
         case ActionType.ChatTurnComplete:
-          finish(0, 'done');
+          if (targetChat) {
+            // Suppress intermediate completion when backgroundWork, queued messages, or live non-archived
+            // subchats remain on the session. Once the initial turn finishes as an intermediate stage,
+            // release `watchedTurnId` so the follow-up wakeup turn is tracked to completion.
+            Promise.resolve()
+              .then(async () => {
+                if (settled) return;
+                try {
+                  const [snap, sessSnap] = await Promise.all([
+                    client.subscribe(targetChat, { view: { turns: 1 } }),
+                    client.subscribe(sessionUri),
+                  ]);
+                  const cst = snap?.snapshot?.state;
+                  const peer = inspectPeerSubchats(sessSnap?.snapshot?.state);
+                  if (peer.hasInput) {
+                    await finish(2, 'needs input');
+                    return;
+                  }
+                  const bg = extractBackgroundWork(cst);
+                  const pending = extractPendingMessages(cst);
+                  if ((bg.length > 0 || pending.length > 0 || peer.hasRunning) && !cst?.activeTurn) {
+                    if (watchedTurnId && (!action.turnId || action.turnId === watchedTurnId)) {
+                      watchedTurnId = null;
+                    }
+                    if (peer.hasRunning) {
+                      awaitingSubchatDrain = true;
+                    }
+                    return;
+                  }
+                  if (cst?.activeTurn && (!watchedTurnId || cst.activeTurn.id !== watchedTurnId)) {
+                    awaitingSubchatDrain = false;
+                    watchedTurnId = cst.activeTurn.id;
+                    return;
+                  }
+                } catch {
+                  // Fall through to finish if re-check fails
+                }
+                awaitingSubchatDrain = false;
+                await finish(0, 'done');
+              })
+              .catch(() => {});
+          } else {
+            finish(0, 'done');
+          }
           break;
         case ActionType.ChatTurnCancelled:
           finish(0, 'cancelled');
@@ -870,7 +1078,7 @@ export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, 
         const chatState = chatSub?.snapshot?.state;
         if (!chatState) throw new BridgeError('Chat subscription returned no state.', { code: 'INVALID_SNAPSHOT' });
         const active = chatState?.activeTurn;
-        if (active && (!turnId || active.id === turnId)) {
+        if (active && (!watchedTurnId || active.id === watchedTurnId)) {
           for (const p of active.responseParts || []) {
             if ((p.kind === 'inputRequest' && !p.response) ||
                 (p.kind === 'toolCall' && (p.toolCall?.status === 'pending-confirmation' || p.toolCall?.status === 'pending-result-confirmation'))) {
@@ -881,16 +1089,40 @@ export async function waitForTurnOnClient(client, { sessionUri, chatUri, title, 
           return;
         }
 
+        const peerOnInit = inspectPeerSubchats(sessState);
+        if (peerOnInit.hasInput) {
+          await finish(2, 'needs input');
+          return;
+        }
+
         const lastTurn = chatState?.turns?.at(-1);
-        if (lastTurn && (!turnId || lastTurn.id === turnId)) {
+        if (lastTurn && (!watchedTurnId || lastTurn.id === watchedTurnId)) {
           if (!['complete', 'cancelled', 'error'].includes(lastTurn.state)) {
             throw new BridgeError(`Unknown completed turn state "${lastTurn.state}".`, { code: 'INVALID_SNAPSHOT' });
+          }
+          if (
+            lastTurn.state === 'complete' &&
+            (extractBackgroundWork(chatState).length > 0 ||
+              extractPendingMessages(chatState).length > 0 ||
+              peerOnInit.hasRunning)
+          ) {
+            if (watchedTurnId && lastTurn.id === watchedTurnId) {
+              watchedTurnId = null;
+            }
+            if (peerOnInit.hasRunning) {
+              awaitingSubchatDrain = true;
+            }
+            return;
           }
           const state = lastTurn.state === 'error' ? 'error' : lastTurn.state === 'cancelled' ? 'cancelled' : 'done';
           await finish(state === 'error' ? 1 : 0, state);
           return;
         }
         if (expectTurnStart) return;
+        if (peerOnInit.hasRunning) {
+          awaitingSubchatDrain = true;
+          return;
+        }
         const status = chatState?.status ?? sessState?.status;
         const st = classifyStatus(status);
         if (st.key === 'error') await finish(1, 'error');
@@ -950,8 +1182,9 @@ export async function cmdWait(ref, opts = {}, io = { stdout: process.stdout, std
         else if (Date.now() >= deadline) result = { exitCode: 124, state: 'timeout', title };
         if (result) {
           if (opts.push && result.exitCode !== 124) {
+            const safePushTitle = resolveSafePushSessionLabel(summary.resource);
             const pushResult = await sendPhonePush({
-              title,
+              title: safePushTitle,
               state: result.state,
               sessionUri: summary.resource,
               guideKind: result.state === 'needs input' ? 'input' : result.state,
@@ -1108,8 +1341,11 @@ export async function createBridgeChat(opts = {}) {
   const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
   const config = readConfig();
   const blockedModels = getBlockedModels(config);
-  const requestedModel = opts.model || config.defaultModel || DEFAULT_MODEL_ID;
-  validateModelPolicy(requestedModel, null, { blockedModels });
+  const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
+  const explicitRequestedModel = opts.model || config.defaultModel || envDefaultModel || null;
+  if (explicitRequestedModel) {
+    validateModelPolicy(explicitRequestedModel, null, { blockedModels });
+  }
 
   const provider = opts.provider || config.provider || DEFAULT_PROVIDER;
 
@@ -1122,13 +1358,21 @@ export async function createBridgeChat(opts = {}) {
   try {
     const client = ctx.client;
     const availableModels = client.getProviderModels(provider);
+    const dynamicFallbackModel =
+      findHostDefaultEligibleModel(availableModels, blockedModels)?.id ||
+      availableModels.find((m) => m.id.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase() && isModelEligible(m, blockedModels))?.id ||
+      DEFAULT_MODEL_ID;
+    const requestedModel = explicitRequestedModel || dynamicFallbackModel;
     const resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
-    const thinking = resolveOptionalConfigThinking(
-      resolvedModel,
-      opts.thinking || null,
-      opts.model ? null : config.defaultThinking,
-      availableModels
-    );
+    const thinking =
+      opts.thinking !== undefined
+        ? (opts.thinking ? String(opts.thinking).trim().toLowerCase() : null)
+        : resolveOptionalConfigThinking(
+            resolvedModel,
+            null,
+            !opts.model ? config.defaultThinking : null,
+            availableModels
+          );
     const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
 
     const sessionId = crypto.randomUUID();
@@ -1294,6 +1538,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
       requireKnownForWrite: true,
       initialSubscriptions: [ROOT_CHANNEL],
       endpointOptions: opts.endpointOptions || {},
+      includeCodeVersion: false,
     });
 
     const client = ctx.client;
@@ -1326,23 +1571,96 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
       );
     }
 
-    const lastTurnModelRaw = chatState?.turns?.at(-1)?.usage?.model
-      || chatState?.turns?.at(-1)?.message?.model?.id
-      || summary._meta?.['vscode.promptCache']?.modelId;
-    const lastTurnModel =
-      lastTurnModelRaw && isModelEligible({ id: lastTurnModelRaw }, blockedModels)
-        ? lastTurnModelRaw
-        : null;
-    const requestedModel = opts.model || config.defaultModel || lastTurnModel || DEFAULT_MODEL_ID;
     const provider = summary.provider || DEFAULT_PROVIDER;
     const availableModels = client.getProviderModels(provider);
-    const resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
-    const thinking = resolveOptionalConfigThinking(
-      resolvedModel,
-      opts.thinking || null,
-      !opts.model && config.defaultModel ? config.defaultThinking : null,
-      availableModels
-    );
+
+    // Find the most recent turn that reported a model so follow-ups inherit THIS
+    // specific conversation's last-used model AND reasoning tier.
+    const recentTurns = Array.isArray(chatState?.turns) ? [...chatState.turns] : [];
+    if (chatState?.activeTurn) recentTurns.push(chatState.activeTurn);
+    let lastModelTurn = null;
+    for (let i = recentTurns.length - 1; i >= 0; i -= 1) {
+      const t = recentTurns[i];
+      if (t?.usage?.model || t?.message?.model?.id) {
+        lastModelTurn = t;
+        break;
+      }
+    }
+    const lastTurnModelRaw =
+      lastModelTurn?.usage?.model ||
+      lastModelTurn?.message?.model?.id ||
+      summary._meta?.['vscode.promptCache']?.modelId ||
+      null;
+    const lastTurnThinkingInfo = lastModelTurn
+      ? extractTurnThinkingInfo(lastModelTurn)
+      : { thinking: null, thinkingSource: 'host_unexposed' };
+
+    const findEligibleInCatalog = (id) => {
+      if (!id || typeof id !== 'string' || !id.trim()) return null;
+      const lower = id.trim().toLowerCase();
+      const matched = availableModels.find((m) => m.id.toLowerCase() === lower) || null;
+      return matched && isModelEligible(matched, blockedModels) ? matched : null;
+    };
+
+    let resolvedModel;
+    let thinking;
+    const inheritedModelEntry = findEligibleInCatalog(lastTurnModelRaw);
+    if (opts.model) {
+      resolvedModel = validateModelPolicy(opts.model, availableModels, { blockedModels });
+      if (opts.thinking !== undefined) {
+        thinking = opts.thinking ? String(opts.thinking).trim().toLowerCase() : null;
+      } else if (
+        inheritedModelEntry &&
+        inheritedModelEntry.id.toLowerCase() === resolvedModel.toLowerCase()
+      ) {
+        thinking = resolveOptionalConfigThinking(
+          resolvedModel,
+          null,
+          lastTurnThinkingInfo.thinking,
+          availableModels
+        );
+      } else {
+        thinking = null;
+      }
+    } else {
+      if (inheritedModelEntry) {
+        resolvedModel = inheritedModelEntry.id;
+        if (opts.thinking !== undefined) {
+          thinking = opts.thinking ? String(opts.thinking).trim().toLowerCase() : null;
+        } else {
+          // Inherit this conversation's last-used reasoning tier ONLY when the host
+          // exposed one and the model advertises support for it; never invent a tier.
+          thinking = resolveOptionalConfigThinking(
+            resolvedModel,
+            null,
+            lastTurnThinkingInfo.thinking,
+            availableModels
+          );
+        }
+      } else {
+        const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
+        const fallbackEntry =
+          findEligibleInCatalog(config.defaultModel) ||
+          findEligibleInCatalog(envDefaultModel) ||
+          findHostDefaultEligibleModel(availableModels, blockedModels) ||
+          findEligibleInCatalog(DEFAULT_MODEL_ID) ||
+          null;
+        const fallbackId = fallbackEntry?.id || config.defaultModel || envDefaultModel || DEFAULT_MODEL_ID;
+        resolvedModel = validateModelPolicy(fallbackId, availableModels, { blockedModels });
+        const fellBackFromConfiguredDefault =
+          Boolean(config.defaultModel) &&
+          !findEligibleInCatalog(config.defaultModel);
+        thinking =
+          opts.thinking !== undefined
+            ? (opts.thinking ? String(opts.thinking).trim().toLowerCase() : null)
+            : resolveOptionalConfigThinking(
+                resolvedModel,
+                null,
+                !fellBackFromConfiguredDefault ? config.defaultThinking : null,
+                availableModels
+              );
+      }
+    }
     const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
 
     let turnId = '';
@@ -1376,6 +1694,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
           requireKnownForWrite: false,
           initialSubscriptions: [],
           endpointOptions: opts.endpointOptions || {},
+          includeCodeVersion: false,
         });
         if (reconCtx?.client && !reconCtx.fallback) {
           const checkSub = await reconCtx.client.subscribe(chatUri, { view: { turns: 5 } });
@@ -2122,9 +2441,16 @@ export async function fetchEligibleModels(opts = {}) {
     const blockedModels = getBlockedModels(cfg);
     const provider = opts.provider || DEFAULT_PROVIDER;
     const allowed = ctx.client.getProviderModels(provider).filter((m) => isModelEligible(m, blockedModels));
+    const recommendedDefaultModel = findHostDefaultEligibleModel(allowed, blockedModels)?.id || null;
+    const defaultModelConfigured = Boolean(
+      (typeof cfg.defaultModel === 'string' && cfg.defaultModel.trim()) ||
+        (process.env.VSC_DEFAULT_MODEL && process.env.VSC_DEFAULT_MODEL.trim())
+    );
     return {
       provider,
-      defaultModel: cfg.defaultModel || DEFAULT_MODEL_ID,
+      defaultModel: cfg.defaultModel || process.env.VSC_DEFAULT_MODEL?.trim() || recommendedDefaultModel || DEFAULT_MODEL_ID,
+      defaultModelConfigured,
+      recommendedDefaultModel,
       defaultThinking: cfg.defaultThinking || null,
       blockedModels,
       models: allowed,
@@ -2180,6 +2506,178 @@ export async function fetchKnownFolders(opts = {}) {
   } finally {
     ctx.client?.close();
   }
+}
+
+// ─── `vsc read` / `vsc unread` & reusable read-state API ────────────────────
+
+export async function setBridgeSessionRead(ref, isRead, opts = {}) {
+  const targetIsRead = Boolean(isRead);
+  const directUri = sanitizeSessionUriParam(ref);
+  const mutationId = `readmut-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const endDirectInFlight = directUri
+    ? beginInFlightReadMutation(directUri, targetIsRead, mutationId)
+    : null;
+  let endResolvedInFlight = null;
+  let trackedSeqUri = directUri || null;
+  let trackedSeq = directUri ? getLatestReadMutationSeq(directUri) : 0;
+
+  let ctx = null;
+  let hostSynced = false;
+  let hostAcked = false;
+  let resolvedUri = directUri;
+  let resolvedModifiedAt =
+    typeof opts.hostModifiedAt === 'string' && opts.hostModifiedAt.trim()
+      ? opts.hostModifiedAt.trim()
+      : null;
+
+  try {
+    try {
+      ctx = await connectWithVersionCheck({
+        requireKnownForWrite: false,
+        initialSubscriptions: [ROOT_CHANNEL],
+        endpointOptions: opts.endpointOptions || {},
+        includeCodeVersion: false,
+      });
+      const sessions = await fetchAllSessions(ctx);
+      const resolved = resolveSessionRef(ref, sessions, readLastLs());
+      const summary = resolved.session;
+      resolvedUri = summary.resource;
+      if (resolvedUri && resolvedUri !== directUri) {
+        endResolvedInFlight = beginInFlightReadMutation(resolvedUri, targetIsRead, mutationId);
+        trackedSeqUri = resolvedUri;
+        trackedSeq = getLatestReadMutationSeq(resolvedUri);
+      }
+      if (summary.modifiedAt) {
+        resolvedModifiedAt =
+          typeof summary.modifiedAt === 'number'
+            ? new Date(summary.modifiedAt).toISOString()
+            : String(summary.modifiedAt);
+      }
+
+      if (ctx.client && !ctx.fallback) {
+        const canSetChatRead = supportsChatReadState(
+          ctx.client.initResult?.protocolVersion || ctx.endpoint.protocolVersion,
+        );
+        let sessSubscribed = false;
+        let sessStateChats = null;
+        try {
+          const sessSub = await ctx.client.subscribe(summary.resource);
+          sessSubscribed = true;
+          sessStateChats = sessSub?.snapshot?.state?.chats || null;
+        } catch {
+          sessSubscribed = false;
+        }
+        const rawChats =
+          Array.isArray(sessStateChats) && sessStateChats.length > 0
+            ? sessStateChats
+            : summary.chats || [];
+        const interactiveChats = rawChats.filter(
+          (c) =>
+            c?.resource &&
+            ((c.status ?? 0) & SessionStatus.IsArchived) === 0 &&
+            c.origin?.kind !== 'tool' &&
+            c.interactivity !== 'read-only',
+        );
+        if (canSetChatRead && interactiveChats.length >= 1) {
+          for (const c of interactiveChats) {
+            const chatReadNow =
+              typeof c.status === 'number'
+                ? (c.status & SessionStatus.IsRead) !== 0
+                : !targetIsRead;
+            if (chatReadNow !== targetIsRead) {
+              try {
+                await ctx.client.subscribe(c.resource, { view: { turns: 0 } });
+                await ctx.client.dispatchActionAndWait(
+                  c.resource,
+                  buildChatIsReadChangedAction(targetIsRead),
+                  { timeoutMs: 1500 },
+                );
+              } catch {
+                // Best-effort per-chat sync; session-level dispatch below determines hostSynced
+              }
+            }
+          }
+        }
+        if (sessSubscribed) {
+          try {
+            await ctx.client.dispatchActionAndWait(
+              summary.resource,
+              buildSessionIsReadChangedAction(targetIsRead),
+              { timeoutMs: 1500 },
+            );
+            hostSynced = true;
+            try {
+              const postSessions = await fetchAllSessions(ctx);
+              const postSummary = postSessions.find((item) => item.resource === summary.resource);
+              if (postSummary) {
+                const postBits = Number(postSummary.status) || 0;
+                const postHostIsRead =
+                  postBits === 0 ? true : (postBits & SessionStatus.IsRead) !== 0;
+                hostAcked = postHostIsRead === targetIsRead;
+              }
+            } catch {
+              hostAcked = false;
+            }
+          } catch {
+            hostSynced = false;
+            hostAcked = false;
+          }
+        }
+      }
+    } catch (err) {
+      if (!directUri) {
+        throw err;
+      }
+    } finally {
+      ctx?.client?.close();
+    }
+
+    if (!resolvedUri) {
+      throw new BridgeError(`Session not found: ${ref}`, { code: 'SESSION_NOT_FOUND' });
+    }
+
+    if (!trackedSeqUri || getLatestReadMutationSeq(trackedSeqUri) === trackedSeq) {
+      const nowIso = new Date().toISOString();
+      updateUiState({
+        readStateOverride: {
+          sessionUri: resolvedUri,
+          record: {
+            isRead: targetIsRead,
+            ...(resolvedModifiedAt ? { hostModifiedAt: resolvedModifiedAt } : {}),
+            hostAcked,
+            updatedAt: nowIso,
+          },
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      resource: resolvedUri,
+      isRead: targetIsRead,
+      hostSynced,
+      fallbackPersisted: true,
+    };
+  } finally {
+    endResolvedInFlight?.();
+    endDirectInFlight?.();
+  }
+}
+
+export async function cmdRead(ref, opts = {}, io = { stdout: process.stdout }) {
+  if (!ref || !String(ref).trim()) {
+    throw new BridgeError('Usage: vsc read <REF> | vsc unread <REF>', { code: 'REF_REQUIRED' });
+  }
+  const targetIsRead = opts.unread ? false : true;
+  const res = await setBridgeSessionRead(ref, targetIsRead, opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    io.stdout.write(
+      `Marked ${res.resource} as ${res.isRead ? 'read' : 'unread'}${res.hostSynced ? '' : ' (saved locally)'}.\n`,
+    );
+  }
+  return 0;
 }
 
 export async function cmdFolders(opts = {}, io = { stdout: process.stdout }) {

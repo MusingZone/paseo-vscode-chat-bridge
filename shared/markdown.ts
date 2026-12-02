@@ -30,6 +30,8 @@ const MAX_FENCE_LEN = 20;
 const MAX_PAREN_DEPTH = 32;
 /** Maximum recursive link-label sanitization depth. */
 const MAX_LINK_DEPTH = 4;
+/** CommonMark §4.7 link-label length cap (999 chars, with slight whitespace margin). */
+const MAX_REF_LABEL_CHARS = 1024;
 
 const UNSAFE_SCHEMES = new Set<string>(["javascript", "vbscript", "data", "file", "blob"]);
 
@@ -850,14 +852,13 @@ function sanitizeBlockImagesAndLinks(
       flushPlain(i);
       const closeBracket = matchingClose.get(i);
       if (closeBracket !== undefined) {
-        const rawAlt = block.slice(i + 2, closeBracket);
-        const safeAlt = sanitizeAltLabel(rawAlt);
         const afterClose = closeBracket + 1;
 
         // 1a. Inline image: ![alt](dest "opt title")
         if (afterClose < block.length && block.charCodeAt(afterClose) === 0x28 /* ( */) {
           const parsed = parseLinkDestination(block, afterClose, destCache);
           if (parsed) {
+            const safeAlt = sanitizeAltLabel(block.slice(i + 2, closeBracket));
             if (!insideLink && hasHttpScheme(parsed.url)) {
               parts.push(`[图片: ${safeAlt}](${parsed.url})`);
             } else if (insideLink) {
@@ -875,6 +876,7 @@ function sanitizeBlockImagesAndLinks(
         if (afterClose < block.length && block.charCodeAt(afterClose) === 0x5b /* [ */) {
           const refClose = matchingClose.get(afterClose);
           if (refClose !== undefined) {
+            const safeAlt = sanitizeAltLabel(block.slice(i + 2, closeBracket));
             parts.push(insideLink ? `图片: ${safeAlt}` : `[图片: ${safeAlt}]`);
             i = refClose + 1;
             chunkStart = i;
@@ -883,11 +885,15 @@ function sanitizeBlockImagesAndLinks(
         }
 
         // 1c. Shortcut reference image: ![alt] paired with a reference definition [alt]: url
-        if (refDefs.has(normalizeRefLabel(rawAlt))) {
-          parts.push(insideLink ? `图片: ${safeAlt}` : `[图片: ${safeAlt}]`);
-          i = afterClose;
-          chunkStart = i;
-          continue;
+        if (refDefs.size > 0 && closeBracket - (i + 2) <= MAX_REF_LABEL_CHARS) {
+          const rawAlt = block.slice(i + 2, closeBracket);
+          if (refDefs.has(normalizeRefLabel(rawAlt))) {
+            const safeAlt = sanitizeAltLabel(rawAlt);
+            parts.push(insideLink ? `图片: ${safeAlt}` : `[图片: ${safeAlt}]`);
+            i = afterClose;
+            chunkStart = i;
+            continue;
+          }
         }
       }
 
@@ -969,7 +975,7 @@ function parseAndSanitizeRefLinkDef(
     if (c === 0x5d /* ] */) break;
     q += 1;
   }
-  if (q <= p + 1 || q + 1 >= line.length || line.charCodeAt(q + 1) !== 0x3a /* : */) {
+  if (q <= p + 1 || q - (p + 1) > MAX_REF_LABEL_CHARS || q + 1 >= line.length || line.charCodeAt(q + 1) !== 0x3a /* : */) {
     return;
   }
 

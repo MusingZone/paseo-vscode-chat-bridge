@@ -1,0 +1,1144 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fetchSessionDetail, type BridgeSessionDetail, type InputNeededRecord } from "#bridge/commands";
+import { extractStringOrMarkdown } from "#bridge/format";
+import type { FilePreviewDirectoryEntry, FilePreviewResult } from "../shared/contracts";
+import {
+  extractFileLinksFromMarkdown,
+  extractPromptFileLinks,
+  fileBasenameCrossPlatform,
+  fileExtensionLower,
+  inferToolCallFileTarget,
+  isAbsoluteFilePath,
+  isHomeRelativePath,
+  isUncPath,
+  normalizeComparablePath,
+  parseFileLinkTarget,
+} from "../shared/file-links";
+
+const DEFAULT_MAX_LINES = 400;
+const HARD_MAX_LINES = 2000;
+const DEFAULT_MAX_BYTES = 262_144; // 256 KiB output content cap
+const HARD_MAX_BYTES = 1_048_576; // 1 MiB output content cap
+const MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB on-disk cap for line-windowed reading
+const MAX_IMAGE_BYTES = 512 * 1024; // 512 KiB for explicit user-tapped raster images
+const MAX_DIRECTORY_ENTRIES = 100;
+
+const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
+
+const RASTER_IMAGE_MIMES: Readonly<Record<string, string>> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+};
+
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  "exe", "dll", "so", "dylib", "bin", "obj", "o", "a", "lib", "pdb", "wasm",
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "vsix", "asar", "jar", "whl",
+  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+  "db", "sqlite", "sqlite3", "vscdb", "ico", "icns", "ttf", "otf", "woff", "woff2",
+  "mp3", "mp4", "mov", "avi", "mkv", "wav", "flac", "ogg", "webm",
+]);
+
+const ALLOWED_ENV_EXAMPLES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+]);
+
+const SENSITIVE_BASENAMES = new Set([
+  ".netrc",
+  "_netrc",
+  ".npmrc",
+  ".pypirc",
+  "credentials",
+  "credentials.json",
+  "push-tokens.json",
+  "daemon-keypair.json",
+  "local-credential",
+  ".privacy-denylist",
+  "agent-host.db",
+  "agent-host.db-wal",
+  "agent-host.db-shm",
+  "state.vscdb",
+  "hosts.yml",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+]);
+
+const SENSITIVE_EXTENSIONS = new Set(["pem", "key", "p12", "pfx", "jks", "kdbx"]);
+
+const SENSITIVE_PATH_SEGMENTS = [
+  "/.ssh/",
+  "/.aws/",
+  "/.gnupg/",
+  "/.kube/",
+  "/agent-host/local-endpoint/",
+  "/github cli/",
+];
+
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export interface SessionPreviewContext {
+  workspaceRoots: string[];
+  referencedPaths: string[];
+}
+
+export interface FilePreviewInput {
+  sessionUri: string;
+  chatUri?: string | null;
+  rawPath: string;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  windowStartLine?: number | null;
+  maxLines?: number;
+  maxBytes?: number;
+  workspaceHint?: string | null;
+}
+
+export interface FilePreviewOptions {
+  homeDir?: string;
+  resolveSessionContext?: (
+    sessionUri: string,
+    chatUri?: string | null,
+  ) => Promise<SessionPreviewContext>;
+}
+
+function isSensitiveFilePath(targetPath: string): boolean {
+  const norm = targetPath.replaceAll("\\", "/");
+  const lower = norm.toLowerCase();
+  const base = fileBasenameCrossPlatform(norm).toLowerCase();
+  const ext = fileExtensionLower(norm);
+
+  if (SENSITIVE_BASENAMES.has(base)) return true;
+  if (SENSITIVE_EXTENSIONS.has(ext)) return true;
+  if (base === ".env" || (base.startsWith(".env.") && !ALLOWED_ENV_EXAMPLES.has(base))) {
+    return true;
+  }
+  if (/^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)/.test(base)) {
+    return true;
+  }
+  const padded = `${lower.startsWith("/") ? "" : "/"}${lower}${lower.endsWith("/") ? "" : "/"}`;
+  for (const seg of SENSITIVE_PATH_SEGMENTS) {
+    if (padded.includes(seg)) return true;
+  }
+  return false;
+}
+
+function isWindowsDevicePath(raw: string): boolean {
+  const norm = raw.replaceAll("/", "\\");
+  if (norm.startsWith("\\\\.\\") || norm.startsWith("\\\\?\\")) return true;
+  const base = fileBasenameCrossPlatform(norm);
+  return WINDOWS_RESERVED_DEVICE_RE.test(base);
+}
+
+const BROAD_SYSTEM_ROOTS = new Set([
+  "/",
+  "/etc",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/var",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/system",
+  "/library",
+  "/users",
+  "/home",
+  "/root",
+]);
+
+const BROAD_HOME_SUBDIRS = new Set([
+  "documents",
+  "desktop",
+  "downloads",
+  "appdata",
+  "pictures",
+  "videos",
+  "music",
+  "library",
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".copilot",
+  ".gemini",
+  ".config",
+  ".paseo",
+  ".vscode",
+]);
+
+function isBroadSystemOrRootDir(targetPath: string, homeDir: string): boolean {
+  const norm = normalizeComparablePath(targetPath);
+  if (!norm || norm === "/" || /^[a-z]:\/?$/.test(norm)) return true;
+  if (BROAD_SYSTEM_ROOTS.has(norm)) return true;
+  if (/^[a-z]:\/(?:windows|program files|program files \(x86\)|programdata|users)(?:\/.*)?$/.test(norm)) {
+    // Block top-level Windows OS dirs & C:/Users itself (allow deep subdirs under Users/<name>/...)
+    const segs = norm.split("/").filter(Boolean);
+    if (segs.length <= 2) return true;
+    if (segs[1] === "windows" || segs[1] === "programdata") return true;
+  }
+  // Block homeDir itself, any ancestor of homeDir (e.g. `/Users`, `C:/Users`, `C:/Users/<user>`),
+  // and top-level broad user-profile / cloud-sync / dotfile folders directly under homeDir.
+  const normHome = normalizeComparablePath(tryRealpath(homeDir));
+  if (normHome) {
+    if (isPathInsideRoot(norm, normHome)) {
+      return true;
+    }
+    const homePrefix = normHome.endsWith("/") ? normHome : `${normHome}/`;
+    if (norm.startsWith(homePrefix)) {
+      const rest = norm.slice(homePrefix.length);
+      if (rest && !rest.includes("/")) {
+        const restLower = rest.toLowerCase();
+        if (BROAD_HOME_SUBDIRS.has(restLower) || restLower.startsWith("onedrive")) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function tryRealpath(p: string): string {
+  try {
+    return typeof fs.realpathSync.native === "function"
+      ? fs.realpathSync.native(p)
+      : fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function isPathInsideRoot(rootDir: string, candidatePath: string): boolean {
+  const normRoot = normalizeComparablePath(rootDir);
+  const normCand = normalizeComparablePath(candidatePath);
+  if (!normRoot || !normCand) return false;
+  if (normCand === normRoot) return true;
+  const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
+  return normCand.startsWith(prefix);
+}
+
+function computeRelativeDisplayPath(rootDir: string, candidatePath: string): string | null {
+  if (!isPathInsideRoot(rootDir, candidatePath)) return null;
+  const normRoot = rootDir.replaceAll("\\", "/").replace(/\/+$/, "");
+  const normCand = candidatePath.replaceAll("\\", "/");
+  if (normCand.length <= normRoot.length) return ".";
+  return normCand.slice(normRoot.length).replace(/^\/+/, "");
+}
+
+function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isBufferBinary(buf: Buffer): boolean {
+  if (buf.length === 0) return false;
+  let suspicious = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i];
+    if (b === 0) return true;
+    if (b < 0x07 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      suspicious += 1;
+    }
+  }
+  return suspicious / buf.length > 0.3;
+}
+
+function buildErrorResult(
+  partial: Partial<FilePreviewResult> & {
+    kind: FilePreviewResult["kind"];
+    displayPath: string;
+    fileName: string;
+    scope: FilePreviewResult["scope"];
+    error: string;
+    errorCode: string;
+  },
+): FilePreviewResult {
+  return {
+    ok: false,
+    resolvedPath: null,
+    relativePath: null,
+    extension: "",
+    mimeType: null,
+    sizeBytes: null,
+    modifiedAt: null,
+    encoding: null,
+    totalLines: null,
+    startLine: null,
+    endLine: null,
+    highlightStartLine: null,
+    highlightEndLine: null,
+    truncated: false,
+    content: null,
+    imageDataUrl: null,
+    ...partial,
+  };
+}
+
+const INITIAL_CONTEXT_TURNS = 200;
+const MAX_CONTEXT_TURNS = 2000;
+
+interface FlatInputNeededLike {
+  label?: string | null;
+  title?: string | null;
+  message?: string | null;
+  description?: string | null;
+  url?: string | null;
+  planReview?: {
+    title?: string | null;
+    content?: string | null;
+    planUri?: string | null;
+  } | null;
+  questions?: Array<{
+    title?: string | null;
+    message?: string | null;
+    description?: string | null;
+    options?: Array<{
+      label?: string | null;
+      description?: string | null;
+    }>;
+  }>;
+  toolName?: string | null;
+  toolInput?: unknown;
+  confirmationTitle?: string | null;
+  confirmationMessage?: string | null;
+  invocationMessage?: string | null;
+  disclaimer?: string | null;
+  riskAssessment?: string | null;
+}
+
+type InputNeededContextEntry = InputNeededRecord | FlatInputNeededLike;
+
+interface DetailLikeForPreviewContext {
+  workspaceless?: boolean;
+  folder?: string | null;
+  totalTurns?: number;
+  turns?: Array<{
+    userText?: string | null;
+    finalAssistantText?: string | null;
+    assistantParts?: Array<string | null | undefined>;
+    reasoningParts?: Array<string | null | undefined>;
+    inputRequests?: Array<string | null | undefined>;
+    errors?: Array<string | null | undefined>;
+    toolCalls?: Array<{
+      name: string;
+      arg?: string | null;
+      filePath?: string | null;
+      lineStart?: number | null;
+      lineEnd?: number | null;
+    }>;
+  }>;
+  inputNeeded?: InputNeededContextEntry[];
+}
+
+function extractFilePathsFromToolInput(rawToolInput: unknown): string[] {
+  if (!rawToolInput) return [];
+  let obj: Record<string, unknown> | null = null;
+  if (typeof rawToolInput === "string") {
+    if (rawToolInput.length > 65_536) return [];
+    const trimmed = rawToolInput.trim();
+    if (!trimmed.startsWith("{")) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return [];
+    }
+  } else if (typeof rawToolInput === "object" && !Array.isArray(rawToolInput)) {
+    obj = rawToolInput as Record<string, unknown>;
+  }
+  if (!obj) return [];
+  const out: string[] = [];
+  for (const key of ["filePath", "path", "file", "targetFile", "target_file", "uri", "fileName"]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      out.push(val.trim());
+    }
+  }
+  return out;
+}
+
+export function collectSessionPreviewContextFromDetail(
+  detail: BridgeSessionDetail | DetailLikeForPreviewContext | null | undefined,
+): SessionPreviewContext {
+  const workspaceRoots: string[] = [];
+  const referencedPaths: string[] = [];
+  const seenRefs = new Set<string>();
+
+  const addRef = (p: string | null | undefined) => {
+    if (!p || !p.trim()) return;
+    const key = normalizeComparablePath(p);
+    if (!key || seenRefs.has(key)) return;
+    seenRefs.add(key);
+    referencedPaths.push(p.trim());
+  };
+
+  const addExplicitLinkRef = (raw: unknown) => {
+    const txt = extractStringOrMarkdown(raw);
+    if (!txt || !txt.trim()) return;
+    const parsed = parseFileLinkTarget(txt.trim(), { explicitLink: true });
+    if (parsed?.path) addRef(parsed.path);
+  };
+
+  const scanMarkdown = (raw: unknown) => {
+    const txt = extractStringOrMarkdown(raw);
+    if (!txt) return;
+    for (const ref of extractFileLinksFromMarkdown(txt)) {
+      addRef(ref.path);
+    }
+  };
+
+  if (!detail) {
+    return { workspaceRoots, referencedPaths };
+  }
+
+  if (!detail.workspaceless && detail.folder && detail.folder !== "(workspaceless)") {
+    workspaceRoots.push(detail.folder);
+  }
+
+  for (const turn of detail.turns || []) {
+    if (typeof turn.userText === "string" && turn.userText) {
+      for (const ref of extractPromptFileLinks(turn.userText)) {
+        addRef(ref.path);
+      }
+    }
+    const texts = [
+      turn.finalAssistantText,
+      ...(turn.assistantParts || []),
+      ...(turn.reasoningParts || []),
+      ...(turn.inputRequests || []),
+      ...(turn.errors || []),
+    ];
+    for (const txt of texts) {
+      scanMarkdown(txt);
+    }
+    for (const tc of turn.toolCalls || []) {
+      const target = inferToolCallFileTarget(tc);
+      if (target) addRef(target.path);
+      if (tc.filePath) addRef(tc.filePath);
+    }
+  }
+
+  for (const rawItem of detail.inputNeeded || []) {
+    const rec = rawItem as Record<string, unknown>;
+    // Support both flat normalized InputNeededItem fields and raw AHP InputNeededRecord (`request` / `toolCall`)
+    const reqObj = rec.request && typeof rec.request === "object" ? (rec.request as Record<string, unknown>) : null;
+    const tcObj = rec.toolCall && typeof rec.toolCall === "object" ? (rec.toolCall as Record<string, unknown>) : null;
+
+    scanMarkdown(rec.label);
+    for (const src of [rec, reqObj]) {
+      if (!src) continue;
+      scanMarkdown(src.title);
+      scanMarkdown(src.message);
+      scanMarkdown(src.description);
+      scanMarkdown(src.subtitle);
+      addExplicitLinkRef(src.url);
+
+      const pr = src.planReview && typeof src.planReview === "object" ? (src.planReview as Record<string, unknown>) : null;
+      if (pr) {
+        scanMarkdown(pr.title);
+        scanMarkdown(pr.content);
+        addExplicitLinkRef(pr.planUri);
+      }
+
+      const qs = Array.isArray(src.questions) ? (src.questions as Array<Record<string, unknown>>) : [];
+      for (const q of qs) {
+        if (!q || typeof q !== "object") continue;
+        scanMarkdown(q.title);
+        scanMarkdown(q.message);
+        scanMarkdown(q.description);
+        const opts = Array.isArray(q.options) ? (q.options as Array<Record<string, unknown>>) : [];
+        for (const opt of opts) {
+          if (!opt || typeof opt !== "object") continue;
+          scanMarkdown(opt.label);
+          scanMarkdown(opt.description);
+        }
+      }
+    }
+
+    for (const tcSrc of [rec, tcObj]) {
+      if (!tcSrc) continue;
+      scanMarkdown(tcSrc.confirmationTitle);
+      scanMarkdown(tcSrc.confirmationMessage);
+      if (tcSrc === tcObj) scanMarkdown(tcSrc.message);
+      scanMarkdown(tcSrc.invocationMessage);
+      scanMarkdown(tcSrc.disclaimer);
+      scanMarkdown(tcSrc.riskAssessment);
+      for (const toolPath of extractFilePathsFromToolInput(tcSrc.toolInput)) {
+        addExplicitLinkRef(toolPath);
+      }
+    }
+  }
+
+  return { workspaceRoots, referencedPaths };
+}
+
+async function defaultResolveSessionContext(
+  sessionUri: string,
+  chatUri?: string | null,
+): Promise<SessionPreviewContext> {
+  try {
+    let res = await fetchSessionDetail(sessionUri, {
+      turns: INITIAL_CONTEXT_TURNS,
+      ...(chatUri ? { chat: chatUri } : {}),
+    });
+    const firstDetail = res?.detail;
+    if (
+      firstDetail &&
+      typeof firstDetail.totalTurns === "number" &&
+      firstDetail.totalTurns > (firstDetail.turns?.length ?? 0) &&
+      INITIAL_CONTEXT_TURNS < MAX_CONTEXT_TURNS
+    ) {
+      const neededTurns = Math.min(MAX_CONTEXT_TURNS, firstDetail.totalTurns);
+      if (neededTurns > INITIAL_CONTEXT_TURNS) {
+        const wider = await fetchSessionDetail(sessionUri, {
+          turns: neededTurns,
+          ...(chatUri ? { chat: chatUri } : {}),
+        });
+        if (wider?.detail) {
+          res = wider;
+        }
+      }
+    }
+    return collectSessionPreviewContextFromDetail(res?.detail);
+  } catch {
+    // Session detail fetch may fail if host is offline and no local transcript exists.
+    return { workspaceRoots: [], referencedPaths: [] };
+  }
+}
+
+function expandHomePath(p: string, homeDir: string): string {
+  if (p === "~") return homeDir;
+  if (p.startsWith("~/") || p.startsWith("~\\")) {
+    return path.join(homeDir, p.slice(2));
+  }
+  return p;
+}
+
+export async function handleFilePreview(
+  input: FilePreviewInput,
+  options: FilePreviewOptions = {},
+): Promise<FilePreviewResult> {
+  const homeDir = options.homeDir ?? os.homedir();
+  const resolveContext = options.resolveSessionContext ?? defaultResolveSessionContext;
+
+  const rawTrimmed = (input.rawPath || "").trim();
+  if (!rawTrimmed || hasControlChars(rawTrimmed)) {
+    return buildErrorResult({
+      kind: "error",
+      displayPath: rawTrimmed || "(空路径)",
+      fileName: "",
+      scope: "unknown",
+      error: "无效的文件路径",
+      errorCode: "INVALID_PATH",
+    });
+  }
+
+  let parsed = parseFileLinkTarget(rawTrimmed, { explicitLink: true });
+  if (!parsed && !/^[a-z][a-z0-9+.-]{1,15}:/i.test(rawTrimmed)) {
+    // Allow explicit single-segment relative workspace targets (e.g. `.`, `docs`, `Makefile`, `id_rsa`)
+    // directly on the preview RPC so every security/scope/sensitive check runs on them uniformly.
+    const cleanRel = rawTrimmed.replace(/^<(.+)>$/, "$1").trim();
+    if (cleanRel) {
+      parsed = {
+        raw: rawTrimmed,
+        displayLabel: fileBasenameCrossPlatform(cleanRel) || cleanRel,
+        path: cleanRel,
+        lineStart: null,
+        lineEnd: null,
+        isAbsolute: isAbsoluteFilePath(cleanRel),
+        isFileUrl: false,
+        isHomeRelative: isHomeRelativePath(cleanRel),
+        sourceType: "bare",
+      };
+    }
+  }
+  if (!parsed || !parsed.path) {
+    return buildErrorResult({
+      kind: "error",
+      displayPath: rawTrimmed,
+      fileName: fileBasenameCrossPlatform(rawTrimmed),
+      scope: "unknown",
+      error: "无法解析该文件链接格式（仅支持本地文件路径或 file:// 链接）",
+      errorCode: "UNSUPPORTED_LINK",
+    });
+  }
+
+  const targetLineStart = input.lineStart ?? parsed.lineStart ?? null;
+  const targetLineEnd =
+    input.lineEnd ??
+    parsed.lineEnd ??
+    (targetLineStart !== null && input.lineEnd === undefined ? parsed.lineEnd : null);
+
+  if (isWindowsDevicePath(parsed.path) || isUncPath(parsed.path)) {
+    const isDev = isWindowsDevicePath(parsed.path);
+    return buildErrorResult({
+      kind: "access_denied",
+      displayPath: parsed.path,
+      fileName: fileBasenameCrossPlatform(parsed.path),
+      scope: "external_blocked",
+      error: "出于安全限制，不支持预览网络共享路径 (UNC) 或系统设备路径",
+      errorCode: isDev ? "DEVICE_PATH_BLOCKED" : "UNC_BLOCKED",
+    });
+  }
+
+  const ctx = await resolveContext(input.sessionUri, input.chatUri);
+  const canonicalRoots: string[] = [];
+  for (const r of ctx.workspaceRoots) {
+    if (r && r.trim() && r !== "(workspaceless)") {
+      canonicalRoots.push(tryRealpath(r));
+    }
+  }
+
+  // Resolve requested path against workspace root (when relative) or expand home
+  let candidateFsPath = parsed.path;
+  let wasRelative = false;
+  if (isHomeRelativePath(candidateFsPath)) {
+    candidateFsPath = expandHomePath(candidateFsPath, homeDir);
+  } else if (!isAbsoluteFilePath(candidateFsPath)) {
+    wasRelative = true;
+    const baseRoot = canonicalRoots[0];
+    if (!baseRoot) {
+      return buildErrorResult({
+        kind: "not_found",
+        displayPath: parsed.path,
+        fileName: fileBasenameCrossPlatform(parsed.path),
+        scope: "unknown",
+        error: "当前对话没有关联工作区目录，无法定位相对路径文件",
+        errorCode: "NO_WORKSPACE_FOR_RELATIVE_PATH",
+      });
+    }
+    candidateFsPath = path.resolve(baseRoot, candidateFsPath);
+  } else {
+    candidateFsPath = path.resolve(candidateFsPath);
+  }
+
+  // Re-check device & UNC namespaces AFTER `path.resolve()` and BEFORE touching `fs.statSync()`
+  // so mixed-slash forms (`/\\host/share`, `\\/./pipe/...`, `/\\?/C:/...`) can never probe SMB/pipes.
+  if (isWindowsDevicePath(candidateFsPath) || isUncPath(candidateFsPath)) {
+    const isDev = isWindowsDevicePath(candidateFsPath);
+    return buildErrorResult({
+      kind: "access_denied",
+      displayPath: fileBasenameCrossPlatform(parsed.path) || parsed.path,
+      fileName: fileBasenameCrossPlatform(parsed.path),
+      scope: "external_blocked",
+      error: "出于安全限制，不支持预览网络共享路径 (UNC) 或系统设备路径",
+      errorCode: isDev ? "DEVICE_PATH_BLOCKED" : "UNC_BLOCKED",
+    });
+  }
+
+  // Fail-closed sensitive-file check BEFORE touching the filesystem
+  if (isSensitiveFilePath(candidateFsPath)) {
+    return buildErrorResult({
+      kind: "access_denied",
+      displayPath: fileBasenameCrossPlatform(candidateFsPath) || parsed.path,
+      fileName: fileBasenameCrossPlatform(candidateFsPath),
+      scope: "external_blocked",
+      error: "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
+      errorCode: "SENSITIVE_FILE_BLOCKED",
+    });
+  }
+
+  // Resolve symlinks to canonical path before scope & sensitive checks (defer permission
+  // and post-realpath sensitive checks until after authorization scope so external paths never leak).
+  let exists = false;
+  let stat: fs.Stats | null = null;
+  let statDenied = false;
+  try {
+    stat = fs.statSync(candidateFsPath);
+    exists = true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EACCES" || code === "EPERM") {
+      statDenied = true;
+    }
+    exists = false;
+  }
+
+  const canonicalTarget = exists ? tryRealpath(candidateFsPath) : candidateFsPath;
+
+  // Check authorization scope: (1) inside workspace root, or (2) explicitly referenced in session
+  let matchedWorkspaceRoot: string | null = null;
+  for (const root of canonicalRoots) {
+    if (isPathInsideRoot(root, canonicalTarget)) {
+      matchedWorkspaceRoot = root;
+      break;
+    }
+  }
+
+  let scope: FilePreviewResult["scope"] = "external_blocked";
+  if (matchedWorkspaceRoot) {
+    scope = "workspace";
+  } else {
+    // External (outside-workspace) authorization is STRICTLY exact-file match only:
+    // - Never recursively expand a mentioned external directory into arbitrary unmentioned children.
+    // - Never allow directory enumeration outside the session's workspace root.
+    const targetIsDir = Boolean(exists && stat?.isDirectory());
+    if (!targetIsDir) {
+      const normTarget = normalizeComparablePath(canonicalTarget);
+      const normCand = normalizeComparablePath(candidateFsPath);
+      for (const rawRef of ctx.referencedPaths) {
+        if (!rawRef || isWindowsDevicePath(rawRef) || isUncPath(rawRef)) continue;
+        let refFs = rawRef;
+        let refWasRelative = false;
+        if (isHomeRelativePath(refFs)) {
+          refFs = expandHomePath(refFs, homeDir);
+        } else if (!isAbsoluteFilePath(refFs)) {
+          if (!canonicalRoots[0]) continue;
+          refWasRelative = true;
+          refFs = path.resolve(canonicalRoots[0], refFs);
+        } else {
+          refFs = path.resolve(refFs);
+        }
+        if (isWindowsDevicePath(refFs) || isUncPath(refFs)) continue;
+        // Relative references extracted from chat prose MUST NOT escape the workspace root via `../..`
+        if (refWasRelative && !isPathInsideRoot(canonicalRoots[0], refFs)) continue;
+        const refCanonical = tryRealpath(refFs);
+        if (refWasRelative && !isPathInsideRoot(canonicalRoots[0], refCanonical)) continue;
+        if (isBroadSystemOrRootDir(refCanonical, homeDir)) continue;
+
+        const normRef = normalizeComparablePath(refCanonical);
+        if (normRef === normTarget || normRef === normCand) {
+          scope = "session_referenced";
+          break;
+        }
+      }
+    }
+  }
+
+  if (scope === "external_blocked") {
+    const isTraversal = wasRelative && canonicalRoots.length > 0;
+    return buildErrorResult({
+      kind: "access_denied",
+      resolvedPath: null,
+      displayPath: fileBasenameCrossPlatform(parsed.path) || parsed.path,
+      fileName: fileBasenameCrossPlatform(parsed.path),
+      scope: "external_blocked",
+      error: isTraversal
+        ? "路径越界：相对路径不能访问当前工作区之外的文件"
+        : "该路径不在当前对话工作区或对话引用范围内，已阻止访问",
+      errorCode: isTraversal ? "PATH_TRAVERSAL_BLOCKED" : "OUTSIDE_WORKSPACE",
+    });
+  }
+
+  // Post-realpath sensitive-file check runs AFTER scope validation (so external symlinks never act as an oracle)
+  if (isSensitiveFilePath(canonicalTarget)) {
+    return buildErrorResult({
+      kind: "access_denied",
+      displayPath: fileBasenameCrossPlatform(candidateFsPath) || parsed.path,
+      fileName: fileBasenameCrossPlatform(candidateFsPath),
+      scope: "external_blocked",
+      error: "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
+      errorCode: "SENSITIVE_FILE_BLOCKED",
+    });
+  }
+
+  const relativePath = matchedWorkspaceRoot
+    ? computeRelativeDisplayPath(matchedWorkspaceRoot, canonicalTarget)
+    : null;
+  const fileName = fileBasenameCrossPlatform(canonicalTarget) || canonicalTarget;
+  const displayPath = relativePath || canonicalTarget;
+  const ext = fileExtensionLower(canonicalTarget);
+
+  if (statDenied) {
+    return buildErrorResult({
+      kind: "access_denied",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      scope,
+      error: "没有读取该文件的权限",
+      errorCode: "PERMISSION_DENIED",
+    });
+  }
+
+  if (!exists || !stat) {
+    return buildErrorResult({
+      kind: "not_found",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      scope,
+      error: "文件不存在或已被移动、删除",
+      errorCode: "FILE_NOT_FOUND",
+    });
+  }
+
+  const modifiedAt = stat.mtime ? stat.mtime.toISOString() : null;
+
+  // Directory listing (read-only, capped, sensitive files omitted)
+  if (stat.isDirectory()) {
+    try {
+      const dirents = fs.readdirSync(canonicalTarget, { withFileTypes: true });
+      const entries: FilePreviewDirectoryEntry[] = [];
+      for (const d of dirents) {
+        const childPath = path.join(canonicalTarget, d.name);
+        if (isSensitiveFilePath(childPath)) continue;
+        const childCanonical = tryRealpath(childPath);
+        if (isSensitiveFilePath(childCanonical)) continue;
+        if (matchedWorkspaceRoot && !isPathInsideRoot(matchedWorkspaceRoot, childCanonical)) continue;
+        let isDir = d.isDirectory();
+        let sizeBytes: number | null = null;
+        try {
+          const cst = fs.statSync(childPath);
+          isDir = cst.isDirectory();
+          sizeBytes = isDir ? null : cst.size;
+        } catch {
+          // keep dirent info
+        }
+        entries.push({
+          name: d.name,
+          isDirectory: isDir,
+          path: childPath,
+          sizeBytes,
+        });
+      }
+      entries.sort((a, b) => {
+        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      const truncated = entries.length > MAX_DIRECTORY_ENTRIES;
+      return {
+        ok: true,
+        kind: "directory",
+        resolvedPath: canonicalTarget,
+        displayPath,
+        relativePath,
+        fileName,
+        extension: "",
+        mimeType: "inode/directory",
+        sizeBytes: entries.length,
+        modifiedAt,
+        encoding: null,
+        totalLines: null,
+        startLine: null,
+        endLine: null,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated,
+        content: null,
+        imageDataUrl: null,
+        entries: entries.slice(0, MAX_DIRECTORY_ENTRIES),
+        scope,
+        error: null,
+        errorCode: null,
+      };
+    } catch (err: unknown) {
+      return buildErrorResult({
+        kind: "access_denied",
+        resolvedPath: canonicalTarget,
+        displayPath,
+        relativePath,
+        fileName,
+        extension: "",
+        scope,
+        error: `无法读取目录内容：${err instanceof Error ? err.message : String(err)}`,
+        errorCode: "DIRECTORY_READ_ERROR",
+      });
+    }
+  }
+
+  if (!stat.isFile()) {
+    return buildErrorResult({
+      kind: "error",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      scope,
+      error: "目标不是普通文件或目录，无法预览",
+      errorCode: "UNSUPPORTED_FILE_TYPE",
+    });
+  }
+
+  // Explicit user-tapped raster image preview (bounded to 512 KiB)
+  const imageMime = RASTER_IMAGE_MIMES[ext];
+  if (imageMime) {
+    if (stat.size > MAX_IMAGE_BYTES) {
+      return {
+        ok: true,
+        kind: "too_large",
+        resolvedPath: canonicalTarget,
+        displayPath,
+        relativePath,
+        fileName,
+        extension: ext,
+        mimeType: imageMime,
+        sizeBytes: stat.size,
+        modifiedAt,
+        encoding: null,
+        totalLines: null,
+        startLine: null,
+        endLine: null,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated: true,
+        content: null,
+        imageDataUrl: null,
+        scope,
+        error: `图片体积过大（${(stat.size / 1024).toFixed(0)} KB），超过手机端 512 KB 预览上限`,
+        errorCode: "IMAGE_TOO_LARGE",
+      };
+    }
+    try {
+      const bytes = fs.readFileSync(canonicalTarget);
+      return {
+        ok: true,
+        kind: "image",
+        resolvedPath: canonicalTarget,
+        displayPath,
+        relativePath,
+        fileName,
+        extension: ext,
+        mimeType: imageMime,
+        sizeBytes: bytes.length,
+        modifiedAt,
+        encoding: "base64",
+        totalLines: null,
+        startLine: null,
+        endLine: null,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated: false,
+        content: null,
+        imageDataUrl: `data:${imageMime};base64,${bytes.toString("base64")}`,
+        scope,
+        error: null,
+        errorCode: null,
+      };
+    } catch (err: unknown) {
+      return buildErrorResult({
+        kind: "access_denied",
+        resolvedPath: canonicalTarget,
+        displayPath,
+        relativePath,
+        fileName,
+        extension: ext,
+        scope,
+        error: `读取图片失败：${err instanceof Error ? err.message : String(err)}`,
+        errorCode: "READ_ERROR",
+      });
+    }
+  }
+
+  if (KNOWN_BINARY_EXTENSIONS.has(ext)) {
+    return {
+      ok: true,
+      kind: "binary",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      mimeType: "application/octet-stream",
+      sizeBytes: stat.size,
+      modifiedAt,
+      encoding: null,
+      totalLines: null,
+      startLine: null,
+      endLine: null,
+      highlightStartLine: null,
+      highlightEndLine: null,
+      truncated: false,
+      content: null,
+      imageDataUrl: null,
+      scope,
+      error: `二进制文件（.${ext}）不支持文本预览`,
+      errorCode: "BINARY_FILE",
+    };
+  }
+
+  // Probe first 8 KiB for binary bytes before deciding large/text
+  let probeBuf = Buffer.alloc(0);
+  try {
+    const probeLen = Math.min(8192, stat.size);
+    if (probeLen > 0) {
+      const fd = fs.openSync(canonicalTarget, "r");
+      try {
+        probeBuf = Buffer.alloc(probeLen);
+        const bytesRead = fs.readSync(fd, probeBuf, 0, probeLen, 0);
+        probeBuf = probeBuf.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch (err: unknown) {
+    return buildErrorResult({
+      kind: "access_denied",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      scope,
+      error: `无法读取文件：${err instanceof Error ? err.message : String(err)}`,
+      errorCode: "READ_ERROR",
+    });
+  }
+
+  if (isBufferBinary(probeBuf)) {
+    return {
+      ok: true,
+      kind: "binary",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      mimeType: "application/octet-stream",
+      sizeBytes: stat.size,
+      modifiedAt,
+      encoding: null,
+      totalLines: null,
+      startLine: null,
+      endLine: null,
+      highlightStartLine: null,
+      highlightEndLine: null,
+      truncated: false,
+      content: null,
+      imageDataUrl: null,
+      scope,
+      error: "检测到二进制内容，不支持文本预览",
+      errorCode: "BINARY_FILE",
+    };
+  }
+
+  if (stat.size > MAX_TEXT_SCAN_BYTES) {
+    return {
+      ok: true,
+      kind: "too_large",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      mimeType: "text/plain",
+      sizeBytes: stat.size,
+      modifiedAt,
+      encoding: "utf-8",
+      totalLines: null,
+      startLine: null,
+      endLine: null,
+      highlightStartLine: targetLineStart,
+      highlightEndLine: targetLineEnd,
+      truncated: true,
+      content: null,
+      imageDataUrl: null,
+      scope,
+      error: `文件过大（${(stat.size / (1024 * 1024)).toFixed(2)} MB），超出 4 MB 预览上限`,
+      errorCode: "FILE_TOO_LARGE",
+    };
+  }
+
+  // Read UTF-8 text and slice the requested line window within line & byte caps
+  let rawText = "";
+  try {
+    rawText = fs.readFileSync(canonicalTarget, "utf8");
+  } catch (err: unknown) {
+    return buildErrorResult({
+      kind: "access_denied",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: ext,
+      scope,
+      error: `读取文本文件失败：${err instanceof Error ? err.message : String(err)}`,
+      errorCode: "READ_ERROR",
+    });
+  }
+
+  if (rawText.charCodeAt(0) === 0xfeff) {
+    rawText = rawText.slice(1);
+  }
+  const normalized = rawText.replaceAll("\r\n", "\n");
+  const allLines = normalized.length === 0 ? [] : normalized.split("\n");
+  const totalLines = allLines.length;
+
+  const maxLines = Math.max(1, Math.min(HARD_MAX_LINES, input.maxLines ?? DEFAULT_MAX_LINES));
+  const maxBytes = Math.max(1024, Math.min(HARD_MAX_BYTES, input.maxBytes ?? DEFAULT_MAX_BYTES));
+
+  const clampedHighlightStart =
+    targetLineStart !== null && totalLines > 0
+      ? Math.max(1, Math.min(totalLines, targetLineStart))
+      : null;
+  const clampedHighlightEnd =
+    clampedHighlightStart !== null && targetLineEnd !== null
+      ? Math.max(clampedHighlightStart, Math.min(totalLines, targetLineEnd))
+      : clampedHighlightStart;
+
+  let startLine = 1;
+  if (totalLines === 0) {
+    startLine = 1;
+  } else if (typeof input.windowStartLine === "number" && input.windowStartLine > 0) {
+    startLine = Math.max(1, Math.min(totalLines, Math.floor(input.windowStartLine)));
+  } else if (clampedHighlightStart !== null && totalLines > maxLines) {
+    startLine = Math.max(1, Math.min(totalLines - Math.min(maxLines, totalLines) + 1, clampedHighlightStart - 15));
+  }
+
+  const outLines: string[] = [];
+  let usedBytes = 0;
+  let endLine = totalLines === 0 ? 1 : startLine - 1;
+  for (let idx = startLine - 1; idx < totalLines && outLines.length < maxLines; idx += 1) {
+    const line = allLines[idx];
+    const lineBytes = Buffer.byteLength(line, "utf8") + (outLines.length > 0 ? 1 : 0);
+    if (outLines.length > 0 && usedBytes + lineBytes > maxBytes) {
+      break;
+    }
+    if (outLines.length === 0 && lineBytes > maxBytes) {
+      // Single ultra-long minified line: slice safely on code-unit boundary
+      outLines.push(`${line.slice(0, Math.min(line.length, Math.floor(maxBytes / 2)))}…`);
+      endLine = idx + 1;
+      break;
+    }
+    outLines.push(line);
+    usedBytes += lineBytes;
+    endLine = idx + 1;
+  }
+
+  const truncated = totalLines > 0 && (startLine > 1 || endLine < totalLines);
+  const kind: FilePreviewResult["kind"] = MARKDOWN_EXTENSIONS.has(ext) ? "markdown" : "text";
+
+  return {
+    ok: true,
+    kind,
+    resolvedPath: canonicalTarget,
+    displayPath,
+    relativePath,
+    fileName,
+    extension: ext,
+    mimeType: kind === "markdown" ? "text/markdown" : "text/plain",
+    sizeBytes: stat.size,
+    modifiedAt,
+    encoding: "utf-8",
+    totalLines,
+    startLine: totalLines > 0 ? startLine : null,
+    endLine: totalLines > 0 ? endLine : null,
+    highlightStartLine: clampedHighlightStart,
+    highlightEndLine: clampedHighlightEnd,
+    truncated,
+    content: outLines.join("\n"),
+    imageDataUrl: null,
+    scope,
+    error: null,
+    errorCode: null,
+  };
+}

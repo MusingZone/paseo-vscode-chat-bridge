@@ -1,8 +1,10 @@
 import type { SessionDetail, SessionSummary } from "../shared/contracts";
+import { computeSessionOngoing } from "../shared/formatters";
 
-// SessionStatus bitmask constants matching protocol.mjs (InProgress = 1 << 3, InputNeeded = (1 << 3) | (1 << 4))
+// SessionStatus bitmask constants matching protocol.mjs (InProgress = 1 << 3, InputNeeded = (1 << 3) | (1 << 4), IsRead = 1 << 5)
 const SESSION_STATUS_IN_PROGRESS = 1 << 3;
 const SESSION_STATUS_INPUT_NEEDED_BIT = 1 << 4;
+const SESSION_STATUS_IS_READ = 1 << 5;
 
 export interface CachedListSnapshot {
   sessions: SessionSummary[];
@@ -30,6 +32,11 @@ export interface ClientLocalAckOverride extends ClientFailureAckRef {
   acknowledged: boolean;
 }
 
+export interface ClientLocalReadOverride {
+  isRead: boolean;
+  modifiedAt?: string | null;
+}
+
 export type ClientListSyncEvent =
   | {
       kind: "ack_failure";
@@ -38,6 +45,14 @@ export type ClientListSyncEvent =
       summaryModifiedAt?: string | null;
       chatModifiedAt?: string | null;
       acknowledged: boolean;
+      rollback?: boolean;
+    }
+  | {
+      kind: "read_state";
+      sessionUri: string;
+      isRead: boolean;
+      modifiedAt?: string | null;
+      inFlight?: boolean;
       rollback?: boolean;
     }
   | {
@@ -267,6 +282,29 @@ export function applyInputResolvedPatchToSessions(
   return changed ? next : (sessions as SessionSummary[]);
 }
 
+export function applyReadStatePatchToSessions(
+  sessions: readonly SessionSummary[],
+  event: Extract<ClientListSyncEvent, { kind: "read_state" }>,
+): SessionSummary[] {
+  let changed = false;
+  const next = sessions.map((s) => {
+    if (s.resource !== event.sessionUri) return s;
+    const nextBits = event.isRead
+      ? (s.status | SESSION_STATUS_IS_READ)
+      : (s.status & ~SESSION_STATUS_IS_READ);
+    if (s.isRead === event.isRead && s.status === nextBits) {
+      return s;
+    }
+    changed = true;
+    return {
+      ...s,
+      status: nextBits,
+      isRead: event.isRead,
+    };
+  });
+  return changed ? next : (sessions as SessionSummary[]);
+}
+
 /**
  * Patches the warm list snapshot cache immediately (preventing stale red error
  * or `需要输入` banner flashes on compact Back navigation) and notifies mounted
@@ -278,7 +316,9 @@ export function emitClientListSync(event: ClientListSyncEvent): void {
     const patched =
       event.kind === "ack_failure"
         ? applyAckPatchToSessions(cachedListSnapshot.sessions, event)
-        : applyInputResolvedPatchToSessions(cachedListSnapshot.sessions, event.sessionUri);
+        : event.kind === "read_state"
+          ? applyReadStatePatchToSessions(cachedListSnapshot.sessions, event)
+          : applyInputResolvedPatchToSessions(cachedListSnapshot.sessions, event.sessionUri);
     if (patched !== cachedListSnapshot.sessions) {
       cachedListSnapshot = {
         ...cachedListSnapshot,
@@ -298,11 +338,13 @@ export function emitClientListSync(event: ClientListSyncEvent): void {
 /**
  * Keeps the unmounted compact warm list cache aligned with the latest authoritative
  * primary-chat `SessionDetail` snapshot (e.g. when a pending input prompt was
- * answered or an error's acknowledgement state changed while inside `ChatDetail`).
+ * answered, a turn finished/errored, read state toggled, or an error's acknowledgement
+ * state changed while inside `ChatDetail`).
  */
 export function syncCachedListSnapshotFromPrimaryDetail(
   detail: SessionDetail,
   ackOverride?: ClientLocalAckOverride | null,
+  readOverride?: ClientLocalReadOverride | null,
 ): void {
   if (!cachedListSnapshot || cachedListSnapshot.sessions.length === 0) return;
   let changed = false;
@@ -310,7 +352,6 @@ export function syncCachedListSnapshotFromPrimaryDetail(
   const detailChatModAt = detail.modifiedAt ?? null;
   const nextSessions = cachedListSnapshot.sessions.map((s) => {
     if (s.resource !== detail.resource) return s;
-    const nextActive = detail.statusKey === "running" || detail.statusKey === "input";
     let nextHealth = detail.health ?? null;
     if (nextHealth && nextHealth.state === "healthy" && !nextHealth.agyRun) {
       nextHealth = null;
@@ -333,13 +374,39 @@ export function syncCachedListSnapshotFromPrimaryDetail(
         acknowledged: ackOverride.acknowledged,
       };
     }
+    const nextActive =
+      typeof detail.active === "boolean"
+        ? detail.active
+        : computeSessionOngoing({
+            statusKey: detail.statusKey,
+            chats: detail.chats,
+            health: nextHealth,
+            hasPendingInput: detail.inputNeeded.length > 0,
+            hasBackgroundWork: (detail.backgroundWork?.length ?? 0) > 0,
+            authoritativePrimaryChat: {
+              chatUri: detail.chatUri,
+              hasActiveTurn: detail.turns.some((t) => t.state === "running"),
+              lastTurnState:
+                detail.turns.length > 0 ? detail.turns[detail.turns.length - 1].state : null,
+            },
+          });
+    const nextIsRead =
+      readOverride !== undefined && readOverride !== null
+        ? readOverride.isRead
+        : typeof detail.isRead === "boolean"
+          ? detail.isRead
+          : (s.isRead ?? ((detail.status & SESSION_STATUS_IS_READ) !== 0));
+    const nextStatus = nextIsRead
+      ? (detail.status | SESSION_STATUS_IS_READ)
+      : (detail.status & ~SESSION_STATUS_IS_READ);
     const nextModifiedAt = detailSummaryModAt ?? s.modifiedAt;
     const sameRow =
       s.title === detail.title &&
-      s.status === detail.status &&
+      s.status === nextStatus &&
       s.statusKey === detail.statusKey &&
       s.statusLabel === detail.statusLabel &&
       s.active === nextActive &&
+      s.isRead === nextIsRead &&
       s.modifiedAt === nextModifiedAt &&
       (s.health?.state ?? "") === (nextHealth?.state ?? "") &&
       (s.health?.failureKey ?? "") === (nextHealth?.failureKey ?? "") &&
@@ -349,10 +416,13 @@ export function syncCachedListSnapshotFromPrimaryDetail(
     return {
       ...s,
       title: detail.title,
-      status: detail.status,
+      status: nextStatus,
       statusKey: detail.statusKey,
       statusLabel: detail.statusLabel,
       active: nextActive,
+      isRead: nextIsRead,
+      chats: detail.chats.length > 0 ? detail.chats : s.chats,
+      chatCount: detail.chats.length > 0 ? detail.chats.length : s.chatCount,
       modifiedAt: nextModifiedAt,
       health: nextHealth,
     };

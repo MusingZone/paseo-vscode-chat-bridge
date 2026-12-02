@@ -29,6 +29,7 @@ const IGNORED_DIRS = new Set([
   ".compiled",
   "dist",
   "coverage",
+  ".local-archive",
 ]);
 
 const IGNORED_ROOT_FILES = new Set([
@@ -227,7 +228,12 @@ function checkGitTrackedPrivateFiles() {
     const violations = [];
     for (const file of tracked) {
       const base = path.posix.basename(file);
-      if (IGNORED_ROOT_FILES.has(base) || file.startsWith("tests/.compiled/") || file.startsWith("node_modules/")) {
+      if (
+        IGNORED_ROOT_FILES.has(base) ||
+        file.startsWith(".local-archive/") ||
+        file.startsWith("tests/.compiled/") ||
+        file.startsWith("node_modules/")
+      ) {
         violations.push({
           rel: file,
           line: 0,
