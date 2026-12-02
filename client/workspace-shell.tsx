@@ -646,7 +646,6 @@ export function VscodeChatsShell({
           theme={theme}
           compact={compact}
           bottomInset={bottomInset}
-          workspaceDirectory={workspaceDirectory}
           onBack={() => setUsageOpen(false)}
           onRegisterBackHandler={registerChildBackHandler}
         />

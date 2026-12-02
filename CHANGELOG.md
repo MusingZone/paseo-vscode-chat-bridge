@@ -5,6 +5,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- **Local helper snapshot source (`card_file` in `usage-sources.json`):** A script you control can write a snapshot JSON of ready-made cards (quota windows, key facts and ranked `breakdowns` bar lists) for portals that need your own sign-in flow; the plugin only reads the file, starts the configured `refreshCommand` hidden in the background when the snapshot is older than `refreshAfterSeconds`, waits up to `refreshWaitMs` on a manual refresh, and labels snapshots older than `staleAfterSeconds` as stale.
+- **Card `order` and `absorbProviders`:** Configured and snapshot cards can be ordered explicitly, and a richer card can replace Paseo's built-in quota card for the same provider while it has data, so each provider appears once with one figure; the built-in card returns whenever the snapshot is unavailable.
+
+### Changed
+- **Usage & Allowance dashboard redesign (`client/usage-dashboard.tsx`, `vsc.usage.dashboard`):** Always shows the current calendar month, drops the period selector, source filter and local VS Code session telemetry section (`includeLocalTelemetry: false`), shows a large headline figure with limit and percentage per quota window, lists key facts as a compact label and value list, renders breakdowns as lighter ranked bar lists that highlight your own row, and collapses de-duplicated source notes at the bottom.
+
+### Fixed
+- **Cross-platform test stability:** POSIX `file://` URL preview cases and Unix socket paths in the plugin tests no longer fail on Linux and macOS runners.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
@@ -63,7 +75,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/50e5bb5...v0.2.0

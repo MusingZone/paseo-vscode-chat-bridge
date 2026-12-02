@@ -38,7 +38,7 @@
 | **一键回答与审批** | 在手机上回答 Agent 的提问（单选、多选、自由文本、布尔、数值、计划审阅）并允许或拒绝工具调用。 |
 | **手机阅读与文件预览** | 安全的 Markdown、支持一键**复制代码**的代码块与表格预览；聊天正文与工具调用里的本地文件链接可直接点击预览（按工作区或对话精确引用范围校验，支持 Markdown 渲染 / 带行号源码 / `#L` 行高亮 / 目录浏览 / 限额图片预览 / 复制路径与引用到追问）；支持引用回复、复制提示词、展开完整工具详情，以及收纳在顶部 `⋯` 菜单中的**搜索本对话**与预览/**源码**切换。 |
 | **新建、插队、设置与模型选择** | 可选择近期目录或无工作区直接新建对话，提供响应式模型选择器并修复电脑/网页端输入光标定位与框选体验；新建对话默认使用已配置的默认模型（或实时可用的宿主默认模型）及其原生思考档位，已有对话的追问仅沿用该对话上次使用的模型与思考档位，不跨对话串味；可在 Paseo **设置 → VS Code 对话设置** 或 `vsc config` 中管理默认模型、`blockedModels` 与通知；运行中支持插队（Steer）与排队（Queue），并提供低打扰的 10 分钟找回条。 |
-| **渐进式用量与额度看板** | 仅在打开或手动刷新时拉取（零后台轮询），汇总 Paseo 提供商配额、可选本机 API 密钥预算/外部配额探测（`usage-sources.json`，同时注册至 Paseo 原生用量源）及本机 VS Code 会话/模型/工作区统计，如实标注缓存过期、令牌失效（`401`）与 SSO 拦截（`302`），不伪造汇总。 |
+| **用量与额度看板** | 仅在打开或手动刷新时拉取（零后台轮询），固定展示当前自然月；每个线上数据源一张卡片：Paseo 提供商配额、可选本机 API 密钥预算、外部配额探测与助手快照（`usage-sources.json`，同时注册至 Paseo 原生用量源），如实标注缓存过期、令牌失效（`401`）与 SSO 拦截（`302`），不伪造汇总；各源说明去重后收在页面底部的折叠区。 |
 | **草稿保护与双份保留** | 返回或切后台时未发送的草稿自动保存；两台设备同时编辑会弹出冲突卡片提供「保留两份」恢复，避免静默覆盖。 |
 | **回合健康、历史已阅与脱敏推送** | 自动区分正常工具执行、异步后台脚本及可选的[后台委派任务](docs/HEALTH-MATRIX.md#what-is-a-delegated-run)与真正的卡死；支持对已结束的历史报错点击「已知晓」消除持久红标（不删历史、不掩盖新错误）；支持通过自备推送脚本发送脱敏提醒（`notifyOnStall` 及可选最终回复 `notifyOnComplete`，自动抑制子阶段与中间轮次，仅发送 `#短ID` 或用户自设非敏感别名）。 |
 | **零依赖 `vsc` 命令行** | 纯 Node.js 内置模块实现（`cli/vsc.mjs`），自动适配手机窄屏终端与中文宽字符对齐，支持 `--json` 供脚本和 AI 助手调用。 |
@@ -68,7 +68,7 @@
 paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
 
 # 或固定到指定版本 tag
-paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.3.0
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.4.0
 
 paseo plugin ls
 ```
@@ -107,7 +107,7 @@ paseo plugin ls
 | `enablePaseoDesktopNotifications` | `false` | 是否同时启用 Paseo 0.18+ 原生 `server.notifications.send` 桌面/网页通知（默认关闭，避免与自备 `pushScript` 在离开电脑时重复触发手机推送）。 |
 | `VSC_DISABLE_STALL_PUSH` | 未设置 | 在守护进程环境变量中设为 `"1"` 可关闭卡顿自动推送（保留待输入与可选最终回复推送）。 |
 | `VSC_DISABLE_PHONE_PUSH` | 未设置 | 在守护进程环境变量中设为 `"1"` 可关闭全部自动插件手机推送通道（卡顿、待输入与完成）。 |
-| `VSC_USAGE_SOURCES_FILE` | `<stateDir>/usage-sources.json` | 可选 JSON 文件，用于为用量与额度看板配置本机 API 预算（`litellm_key_info`）或外部配额探测源（`http_json`）。 |
+| `VSC_USAGE_SOURCES_FILE` | `<stateDir>/usage-sources.json` | 可选 JSON 文件，用于为用量与额度看板配置本机 API 预算（`litellm_key_info`）或外部配额探测源（`http_json`）、本机助手快照（`card_file`）。 |
 | `VSC_CODE_CLI` | 自动探测 | 当 VS Code 的 `code` / `code.cmd` 不在常规安装目录或 `PATH` 中时显式指定路径。 |
 
 </details>
@@ -146,7 +146,7 @@ paseo plugin ls
 
 #### 3. 用量与额度数据源（`usage-sources.json`）
 
-用量与额度看板开箱即可展示 Paseo 提供商配额与本机 VS Code 会话统计。如需额外接入兼容 LiteLLM 的 API 密钥预算（`litellm_key_info`，同时注册到 Paseo 原生 `configured-api-budgets` 用量源）或带认证的 JSON 配额接口（`http_json`），可在状态目录创建 `usage-sources.json`（Windows 为 `%LOCALAPPDATA%\vscode-chat-bridge\usage-sources.json`，macOS/Linux 为 `${XDG_STATE_HOME:-~/.local/state}/vscode-chat-bridge/usage-sources.json`）：
+用量与额度看板开箱即可展示 Paseo 提供商配额。如需额外接入兼容 LiteLLM 的 API 密钥预算（`litellm_key_info`，同时注册到 Paseo 原生 `configured-api-budgets` 用量源）或带认证的 JSON 配额接口（`http_json`），可在状态目录创建 `usage-sources.json`（Windows 为 `%LOCALAPPDATA%\vscode-chat-bridge\usage-sources.json`，macOS/Linux 为 `${XDG_STATE_HOME:-~/.local/state}/vscode-chat-bridge/usage-sources.json`）：
 
 ```json
 {
@@ -165,6 +165,8 @@ paseo plugin ls
 ```
 
 - 所有外部源严格仅在打开页面或点击手动刷新时请求（无后台轮询），支持系统根证书（`tls.getCACertificates("system")`）与 `keyFile` / `keyEnv` 鉴权且不记录凭据，绝不提取浏览器 Cookie 或模拟交互式 SSO 登录。
+- **`card_file`（本机助手快照）**：需要你本人登录流程的门户，可由你自己控制的脚本写出快照 JSON（`{"generatedAt": "...", "cards": [{"id", "title", "status?", "windows?", "facts?", "breakdowns?", ...}]}`），再用 `"kind": "card_file", "file": "...", "refreshCommand": ["/path/to/node", "helper.mjs", "refresh"]` 指向它。插件只读文件：打开面板时若快照早于 `refreshAfterSeconds`（默认 1800）就在后台隐藏启动 `refreshCommand`，手动刷新最多等待 `refreshWaitMs`（默认 15000）。早于 `staleAfterSeconds`（默认 21600）的快照标为“缓存已过期”。每张卡片的 id 为 `<源 id>:<卡片 id>`；`breakdowns` 渲染为排行条形列表（`rows: [{id, label, sublabel?, value, valueLabel, share 0..1, highlight?}]`）。卡片可设置 `absorbProviders`（如 `["copilot"]`），在有数据时替代 Paseo 内置的同一提供商配额卡，同一提供商只显示一个口径的数字；快照不可用时内置卡片自动恢复显示。
+- **卡片顺序**：任意数据源或快照卡片可设置数字 `order`，按升序排列；未设置的卡片排在其后并保持原有相对顺序。
 
 </details>
 
@@ -175,7 +177,7 @@ paseo plugin ls
 - **侧边栏**：打开 Paseo 左侧边栏，点击顶部的 **VS Code 对话**（英文版为 **VS Code Chats**）或 **用量与额度**（英文版为 **Usage & Allowance**）。
 - **插件设置页**：打开 **设置 → VS Code 对话设置**（或点击对话列表顶部的 **设置** 按钮），管理新建对话默认模型与思考档位、`blockedModels` 屏蔽规则与通知开关（`notifyOnStall`、`notifyOnComplete`、桌面通知）。
 - **命令中心（`Ctrl+K` / `⌘K`）**：运行 **打开 VS Code 对话**、**新建 VS Code 对话**、**打开用量与额度看板**、**打开 VS Code 对话设置**，或在工作区内运行 **在标签页打开 VS Code 对话** / **在标签页打开用量与额度看板**（英文版分别为 **Open VS Code Chats**、**New VS Code Chat**、**Open Usage & Allowance Dashboard**、**VS Code Chat Bridge Settings**、**Open VS Code Chats in Tab**、**Open Usage & Allowance in Tab**）。
-- **工作区标签页**：在任意 Paseo 工作区中添加 **VS Code 对话**（**VS Code Chats**）或 **用量与额度**（**Usage & Allowance**）标签，可按当前目录筛选对话或用量统计。
+- **工作区标签页**：在任意 Paseo 工作区中添加 **VS Code 对话**（**VS Code Chats**）或 **用量与额度**（**Usage & Allowance**）标签；对话标签页按当前目录筛选。
 
 ### 独立 `vsc` 命令行
 
@@ -240,7 +242,7 @@ vsc stop 1
 <summary><b>限制与已知问题</b></summary>
 
 - **电脑上的 VS Code 需保持运行（Windows 可选静默后台宿主）**：Windows 上关闭最后一个 VS Code 窗口时，Electron 会触发 `window-all-closed` 退出整个进程并终止内置 Agent Host。如需像 Paseo 一样关闭全部可见窗口后仍保持后台任务继续运行并在重开窗口时无缝续接，可使用 [`tools/vscode-bg-host.ps1`](tools/vscode-bg-host.ps1) 与无黑框包装脚本 [`tools/Start-VSCodeBgHost.vbs`](tools/Start-VSCodeBgHost.vbs)（隐藏锚点会打开独立空目录避免被默认目录打开复用；建议在 VS Code 设置中同时开启 `"window.openFilesInNewWindow": "on"` 与 `"window.openFoldersInNewWindow": "on"`，且在 0 个可见窗口时通过 `-Action open` 或 `code -n` 重开前台窗口）。与 Paseo 独立 Node 守护进程不同，该方案仍需常驻一份 VS Code 进程，以管理员权限运行的 VS Code 需要同权限调用助手，且执行 `File -> Exit`（`Ctrl+Q`）或重启系统会退出。
-- **实体 iPhone 真机验证状态**：`v0.3.0` 界面组件、响应式布局与 Paseo `0.18.1` 编译产物已通过自动化 React Test Renderer 测试、无头 Chromium 移动/桌面视口检查与本机守护进程 RPC 验证，但本轮发布未在实体 iPhone 硬件上直接测试；升级后请在真机上验证触控手势、输入法与点击推送直达行为。
+- **实体 iPhone 真机验证状态**：`v0.4.0` 界面组件与用量看板已通过自动化 React Test Renderer 测试与本机 Paseo `0.18.1` 守护进程实测验证，但本轮发布未在实体 iPhone 硬件上直接测试；升级后请在真机上验证触控手势、输入法与点击推送直达行为。
 - **用量看板鉴权与 SSO 边界**：`usage-sources.json` 中配置的外部数据源需要有效的本机令牌（`keyFile`/`keyEnv`）；返回 HTTP `401`（`expired_auth`）的接口需要用户重新认证或刷新令牌，受浏览器交互式 SSO 保护的门户（`302` 重定向或 HTML 登录页，`sso_required`）无法自动读取，因为插件有意不提取浏览器 Cookie 也不模拟 SSO 登录。
 - **多模型路由（Copilot `auto` / Fusion）与 `blockedModels`**：AHP 1.2.0 未向多模型路由（如 Copilot `auto` / Fusion）提供按请求排除特定模型的客户端参数，因此经由 Fusion 路由无法保证排除受禁模型；若需严格排除特定模型，请在 `blockedModels` 中保持屏蔽路由规则（如 `^auto`）。
 - **独立外部推送调用方边界**：本插件内部会自动抑制中间阶段与子代理推送，但若独立外部脚本直接调用共享本机推送脚本且未传阶段参数，本插件无法保证抑制其中间通知。

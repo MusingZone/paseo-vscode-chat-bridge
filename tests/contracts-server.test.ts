@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   ActionType,
   BridgeError,
@@ -134,7 +135,9 @@ import {
   buildConfiguredBudgetUsageSource,
   clearUsageDashboardCache,
   collectLocalSessionTelemetry,
+  evaluateCardFileSource,
   handleGetUsageDashboard,
+  mergeAndOrderSourceCards,
   setUsageDashboardTestHooks,
 } from "../server/usage-dashboard";
 import { inferToolCallFileTarget } from "../shared/file-links";
@@ -149,6 +152,7 @@ import {
   type SessionDetail,
   type SessionSummary,
   type SessionsWatchEvent,
+  type UsageSourceCard,
 } from "../shared/contracts";
 import {
   areChatDraftContentsEquivalent,
@@ -16095,14 +16099,9 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.match(rMd.content ?? "", /第二行内容/);
 
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
-    const encodedUnicodeUrl =
-      "file:///" +
-      unicodePath
-        .replaceAll("\\", "/")
-        .split("/")
-        .map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-        .join("/") +
-      "#L1";
+    //    Use `pathToFileURL` so POSIX paths produce canonical `file:///tmp/...` (3 slashes),
+    //    not `file:////tmp/...` (4 slashes, which is intentionally rejected as UNC).
+    const encodedUnicodeUrl = `${pathToFileURL(unicodePath).href}#L1`;
     const rUni = FilePreviewResultSchema.parse(
       await handleFilePreview(
         { sessionUri: "ahp-session:/fp-1", rawPath: encodedUnicodeUrl },
@@ -16262,6 +16261,15 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     );
     assert.equal(rUnc.ok, false);
     assert.equal(rUnc.errorCode, "UNC_BLOCKED");
+
+    const rUncFileUrl = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "file:////fileserver/share/secret.txt" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rUncFileUrl.ok, false);
+    assert.equal(rUncFileUrl.errorCode, "UNC_BLOCKED");
 
     const rDev = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -16431,7 +16439,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       userText: i === 0 ? `Check [turn-1-report.md](${olderTurnFile})` : `turn ${i + 1}`,
       finalAssistantText:
         i === 64
-          ? `![diagram \\] v1](file:///${leakedImagePath.replaceAll("\\", "/")}) and \`~/Documents\``
+          ? `![diagram \\] v1](${pathToFileURL(leakedImagePath).href}) and \`~/Documents\``
           : "ok",
       assistantParts: [],
       reasoningParts: [],
@@ -16451,7 +16459,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
             planReview: {
               title: "Migration Plan",
               content: { value: "Details in `docs/guide.md`" },
-              planUri: `file:///${planFilePath.replaceAll("\\", "/")}`,
+              planUri: pathToFileURL(planFilePath).href,
             },
             questions: [{ message: "Proceed?", description: { value: `Check \`${externalReferenced}\`` } }],
           },
@@ -16656,7 +16664,7 @@ test("Finding #1 & #3 regression: vsc.chat.watch live snapshot, streaming update
   const prevCopilot = process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
 
   const pipeName = `paseo-vsc-watch-meta-${process.pid}-${Date.now()}`;
-  const pipePath = process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+  const pipePath = process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, "watch-meta.sock");
   const sessionLive = "ahp-session:/00000000-0000-0000-0000-0000000000a1";
   const chatLive = "ahp-chat:/00000000-0000-0000-0000-0000000000b1";
   const sessionFallback = "ahp-session:/00000000-0000-0000-0000-0000000000a2";
@@ -18255,10 +18263,10 @@ test("Workstream 5 server regressions: UsageDashboard aggregates Paseo reports, 
     assert.equal(byId.get("portal-offline")!.status, "offline", "network error must classify as offline");
 
     // Host disconnected -> localTelemetry reports hostConnected: false and null token/credit totals (never fake 0s)
-    assert.equal(snap.localTelemetry.hostConnected, false);
-    assert.equal(snap.localTelemetry.totalCredits, null);
-    assert.equal(snap.localTelemetry.totalInputTokens, null);
-    assert.equal(snap.localTelemetry.totalOutputTokens, null);
+    assert.equal(snap.localTelemetry!.hostConnected, false);
+    assert.equal(snap.localTelemetry!.totalCredits, null);
+    assert.equal(snap.localTelemetry!.totalInputTokens, null);
+    assert.equal(snap.localTelemetry!.totalOutputTokens, null);
 
     // Verify Paseo UsageSourceRegistration (`configured-api-budgets`) discovers & fetches litellm_key_info cleanly
     const usageSource = buildConfiguredBudgetUsageSource();
@@ -18976,18 +18984,18 @@ test("Fix Round 1 UsageDashboard Server: supports Paseo SDK providers.listUsage(
     assert.equal(sourceMap.get("invalid-ftp-source")!.status, "error");
 
     // 3. Absent token fields stay `null` (never fabricated as `0`)
-    assert.equal(snap.localTelemetry.totalInputTokens, 2400);
-    assert.equal(snap.localTelemetry.totalOutputTokens, null, "absent outputTokens must remain null, not 0");
-    assert.equal(snap.localTelemetry.totalCacheReadTokens, null, "absent cacheReadTokens must remain null, not 0");
-    assert.equal(snap.localTelemetry.byModel[0].inputTokens, 2400);
-    assert.equal(snap.localTelemetry.byModel[0].outputTokens, null);
-    assert.equal(snap.localTelemetry.byModel[0].cacheReadTokens, null);
+    assert.equal(snap.localTelemetry!.totalInputTokens, 2400);
+    assert.equal(snap.localTelemetry!.totalOutputTokens, null, "absent outputTokens must remain null, not 0");
+    assert.equal(snap.localTelemetry!.totalCacheReadTokens, null, "absent cacheReadTokens must remain null, not 0");
+    assert.equal(snap.localTelemetry!.byModel[0].inputTokens, 2400);
+    assert.equal(snap.localTelemetry!.byModel[0].outputTokens, null);
+    assert.equal(snap.localTelemetry!.byModel[0].cacheReadTokens, null);
 
     // 4. Two distinct directories with identical basename (`service`) remain 2 distinct workspace rows
-    assert.equal(snap.localTelemetry.byWorkspace.length, 2, "same-basename folders must not collide");
-    const wsLabels = snap.localTelemetry.byWorkspace.map((w) => w.workspaceLabel).sort();
+    assert.equal(snap.localTelemetry!.byWorkspace.length, 2, "same-basename folders must not collide");
+    const wsLabels = snap.localTelemetry!.byWorkspace.map((w) => w.workspaceLabel).sort();
     assert.deepEqual(wsLabels, ["team-a/service", "team-b/service"]);
-    assert.equal(snap.localTelemetry.byWorkspace[0].outputTokens, null);
+    assert.equal(snap.localTelemetry!.byWorkspace[0].outputTokens, null);
   } finally {
     restoreHooks();
     clearUsageDashboardCache();
@@ -19225,15 +19233,15 @@ test("Round-2 Fix #1: cold usage dashboard over 60 synthetic multi-MB sessions (
     );
     assert.equal(unrelated.count, 60);
     assert.equal(unrelated.hasUi, true);
-    assert.equal(snap1.localTelemetry.completeness, "complete");
-    assert.equal(snap1.localTelemetry.scannedSessions, 60);
-    assert.equal(snap1.localTelemetry.deferredSessions, 0);
+    assert.equal(snap1.localTelemetry!.completeness, "complete");
+    assert.equal(snap1.localTelemetry!.scannedSessions, 60);
+    assert.equal(snap1.localTelemetry!.deferredSessions, 0);
     // 60 sessions * 1.0 credit + 6 fusion sessions * 0.5 credit = 63.0 credits
-    assert.equal(snap1.localTelemetry.totalCredits, 63);
+    assert.equal(snap1.localTelemetry!.totalCredits, 63);
     // 60 * 1000 + 6 * 500 = 63,000 inputTokens
-    assert.equal(snap1.localTelemetry.totalInputTokens, 63_000);
-    assert.equal(snap2.localTelemetry.totalCredits, 63);
-    assert.equal(snap3.localTelemetry.totalCredits, 63);
+    assert.equal(snap1.localTelemetry!.totalInputTokens, 63_000);
+    assert.equal(snap2.localTelemetry!.totalCredits, 63);
+    assert.equal(snap3.localTelemetry!.totalCredits, 63);
 
     // Append a new usage_record to ongoing session #0001 and forceRefresh -> incremental tail cursor reads ONLY new bytes!
     const ongoingFile = path.join(copilotDir, "00000000-0000-4000-8000-000000000001", "events.jsonl");
@@ -19250,8 +19258,8 @@ test("Round-2 Fix #1: cold usage dashboard over 60 synthetic multi-MB sessions (
     const warmSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
     const warmMs = performance.now() - tWarm0;
     assert.ok(warmMs < 600, `incremental refresh with ongoing session took ${warmMs.toFixed(1)} ms (expected < 600 ms)`);
-    assert.equal(warmSnap.localTelemetry.totalCredits, 65);
-    assert.equal(warmSnap.localTelemetry.totalInputTokens, 65_000);
+    assert.equal(warmSnap.localTelemetry!.totalCredits, 65);
+    assert.equal(warmSnap.localTelemetry!.totalInputTokens, 65_000);
 
     // Progressive budget mode: coldScanBudgetMs returns truthful partial completeness, then completes on continuation!
     restoreHooks();
@@ -19265,11 +19273,11 @@ test("Round-2 Fix #1: cold usage dashboard over 60 synthetic multi-MB sessions (
     clearTranscriptTelemetryCache();
 
     const partialSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
-    assert.equal(partialSnap.localTelemetry.completeness, "partial");
-    assert.equal(partialSnap.localTelemetry.targetSessions, 60);
-    assert.ok((partialSnap.localTelemetry.deferredSessions ?? 0) > 0);
-    assert.ok(partialSnap.localTelemetry.coveredRangeStartAt);
-    assert.ok(partialSnap.localTelemetry.coveredRangeEndAt);
+    assert.equal(partialSnap.localTelemetry!.completeness, "partial");
+    assert.equal(partialSnap.localTelemetry!.targetSessions, 60);
+    assert.ok((partialSnap.localTelemetry!.deferredSessions ?? 0) > 0);
+    assert.ok(partialSnap.localTelemetry!.coveredRangeStartAt);
+    assert.ok(partialSnap.localTelemetry!.coveredRangeEndAt);
 
     // Increase budget for follow-up pass -> finishes remaining deferred sessions using cached first batch!
     restoreHooks();
@@ -19279,10 +19287,10 @@ test("Round-2 Fix #1: cold usage dashboard over 60 synthetic multi-MB sessions (
       coldScanBudgetMs: 5_000,
     });
     const completedSnap = await handleGetUsageDashboard({ period: "30d", forceRefresh: true });
-    assert.equal(completedSnap.localTelemetry.completeness, "complete");
-    assert.equal(completedSnap.localTelemetry.scannedSessions, 60);
-    assert.equal(completedSnap.localTelemetry.deferredSessions, 0);
-    assert.equal(completedSnap.localTelemetry.totalCredits, 65);
+    assert.equal(completedSnap.localTelemetry!.completeness, "complete");
+    assert.equal(completedSnap.localTelemetry!.scannedSessions, 60);
+    assert.equal(completedSnap.localTelemetry!.deferredSessions, 0);
+    assert.equal(completedSnap.localTelemetry!.totalCredits, 65);
   } finally {
     restoreHooks();
     clearUsageDashboardCache();
@@ -20319,6 +20327,72 @@ test("Fix-Round-1 Finding #1: cold/cache-expired Paseo providers.listUsage() tim
     );
     releasePaseoUsage?.(sampleCopilotSdkResponse);
     await new Promise((r) => setTimeout(r, 20));
+
+    // 5. Event-loop liveness regression: awaiting `handleGetUsageDashboard` against a handle-less
+    //    unresolved `listUsage()` promise MUST keep the Node event loop alive until the bounded
+    //    soft-timeout settles (catches `.unref()` regressions on both Node 22 and Node 26).
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileP = promisify(execFile);
+    const compiledUsageModuleUrl = new URL("../server/usage-dashboard.js", import.meta.url).href;
+    const timeoutLivenessProbe = path.join(tmp, "timeout-liveness-probe.mjs");
+    fs.writeFileSync(
+      timeoutLivenessProbe,
+      `
+import assert from "node:assert/strict";
+const { clearUsageDashboardCache, handleGetUsageDashboard, setUsageDashboardTestHooks } = await import(${JSON.stringify(compiledUsageModuleUrl)});
+clearUsageDashboardCache();
+const restore = setUsageDashboardTestHooks({
+  paseoUsageTimeoutMs: 35,
+  paseoUsageHardCeilingMs: 1500,
+  readConfiguredSources: () => [],
+  collectLocalTelemetry: async (period, _ws, nowMs) => ({
+    period,
+    periodLabel: "近 30 天",
+    hostConnected: true,
+    fallbackMode: false,
+    completeness: "complete",
+    targetSessions: 0,
+    scannedSessions: 0,
+    deferredSessions: 0,
+    matchedSessions: 0,
+    activeSessions: 0,
+    totalTurns: 0,
+    totalCredits: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCacheReadTokens: 0,
+    byModel: [],
+    byWorkspace: [],
+    observedAt: new Date(nowMs).toISOString(),
+    limitations: [],
+  }),
+});
+try {
+  const snap = await handleGetUsageDashboard(
+    { period: "30d", forceRefresh: false },
+    { paseo: { providers: { listUsage: () => new Promise(() => {}) } } },
+  );
+  assert.equal(snap.sourcesCompleteness, "partial");
+  assert.equal(snap.sources.find((s) => s.id === "paseo-host-pending")?.status, "loading");
+  console.log("TIMEOUT_LIVENESS_OK");
+} finally {
+  restore();
+  clearUsageDashboardCache();
+}
+`,
+      "utf8",
+    );
+    const { stdout: livenessStdout } = await execFileP(
+      process.execPath,
+      ["--import", "./tests/mock-env.mjs", timeoutLivenessProbe],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, VSC_BRIDGE_STATE_DIR: stateDir },
+        timeout: 15_000,
+      },
+    );
+    assert.match(livenessStdout, /TIMEOUT_LIVENESS_OK/);
   } finally {
     restoreHooks();
     clearUsageDashboardCache();
@@ -20480,7 +20554,7 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
   const watchSubChat = "ahp-chat:/watch-sub";
   const pipeName = `vsc-fix1-watch-${process.pid}-${Date.now()}`;
   const pipePath =
-    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, "fix1-watch.sock");
   const authToken = "fix1-watch-tok";
   fs.writeFileSync(
     path.join(endpointsDir, "ep.json"),
@@ -20644,7 +20718,6 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
         paseo: {} as never,
       },
     );
-    await new Promise((r) => setTimeout(r, 80));
     const latestDetail = () => {
       for (let i = watchEvents.length - 1; i >= 0; i -= 1) {
         const ev = watchEvents[i];
@@ -20652,6 +20725,13 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
       }
       return null;
     };
+    const waitUntil = async (pred: () => boolean, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    await waitUntil(() => latestDetail() !== null && watchSocketApi !== null, 2000);
 
     assert.equal(latestDetail()?.isRead, false, "initial watch snapshot starts Unread");
 
@@ -20660,7 +20740,7 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
     assert.equal(setRes.ok, true);
     assert.equal(setRes.hostSynced, true);
     assert.equal(readUiState().readStateOverrides?.[watchSessionUri]?.hostAcked, true);
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntil(() => latestDetail()?.isRead === true, 1500);
     assert.equal(
       latestDetail()?.isRead,
       true,
@@ -20711,7 +20791,12 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () =>
+        latestDetail()?.turns?.some((t) => t.id === "turn-subdrain-1") === true &&
+        latestDetail()?.chats?.some((c) => c.resource === watchSubChat && c.statusKey === "input") === true,
+      1500,
+    );
 
     // Root turn completes while subchat is in InputNeeded -> suppressed_waiting_input (0 completion pushes)
     rootTurns = [
@@ -20761,7 +20846,7 @@ test("Fix-Round-1 Finding #2 & #4: status===0 read parity, handleChatWatch offRe
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(() => capturedPushes.length >= 1 && latestDetail()?.statusKey === "idle", 2000);
     assert.equal(
       capturedPushes.length,
       1,
@@ -21588,7 +21673,7 @@ test("Fix-Round-2 Finding #2: Fallback vs live authoritativeHost propagation acr
 
   const pipeName = `vsc-fix2-read-${process.pid}-${Date.now()}`;
   const pipePath =
-    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, `${pipeName}.sock`);
+    process.platform === "win32" ? `\\\\.\\pipe\\${pipeName}` : path.join(tmp, "fix2-read.sock");
   const authToken = "fix2-read-tok";
 
   let s1LiveStatus = SessionStatus.Idle; // Unread on live host initially
@@ -22217,6 +22302,7 @@ process.env.Path = "";
 process.env.ProgramFiles = "";
 process.env["ProgramFiles(x86)"] = "";
 process.env.LOCALAPPDATA = ${JSON.stringify(tmp)};
+process.env.HOME = ${JSON.stringify(tmp)};
 clearUsageDashboardCache();
 shouldFailSdk = false;
 await handleGetUsageDashboard({ period: "30d", forceRefresh: false }, { paseo: sdkPaseo });
@@ -22284,5 +22370,145 @@ console.log("NON_HERMETIC_OK");
     if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("card_file usage sources expand helper snapshots into prefixed cards with breakdowns and mark stale snapshots", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-card-file-"));
+  const file = path.join(tmp, "snapshot.json");
+  const nowIso = "2026-12-02T08:00:00.000Z";
+  const spec = {
+    id: "portal",
+    title: "Portal",
+    kind: "card_file" as const,
+    file,
+    refreshCommand: ["node", "helper.mjs"],
+    staleAfterSeconds: 3600,
+    limitations: ["spec limitation"],
+  };
+  const snapshot = (generatedAt: string, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      generatedAt,
+      ...extra,
+      cards: [
+        {
+          id: "budget",
+          title: "Budget",
+          windows: [
+            { id: "cap", label: "Cap", used: 40, limit: 100, remaining: 60, percentUsed: 40, percentRemaining: 60, unit: "USD", periodLabel: null, resetsAt: null },
+          ],
+          facts: [{ id: "f", label: "Fact", value: "1" }],
+          breakdowns: [
+            { id: "teams", title: "Teams", rows: [{ id: "a", label: "Team A", value: 10, valueLabel: "$10", share: 1, highlight: true }] },
+          ],
+        },
+        { id: "quota", title: "Quota", status: "expired_auth", statusMessage: "login needed" },
+      ],
+    });
+  try {
+    const missing = await evaluateCardFileSource(spec, nowIso);
+    assert.equal(missing.length, 1);
+    assert.equal(missing[0].id, "portal");
+    assert.equal(missing[0].status, "unavailable");
+
+    fs.writeFileSync(file, "{not json");
+    assert.equal((await evaluateCardFileSource(spec, nowIso))[0].status, "error");
+
+    fs.writeFileSync(file, snapshot("2026-12-02T07:50:00.000Z"));
+    const fresh = await evaluateCardFileSource(spec, nowIso);
+    assert.deepEqual(fresh.map((c) => c.id), ["portal:budget", "portal:quota"]);
+    assert.equal(fresh[0].status, "available");
+    assert.equal(fresh[0].category, "enterprise_portal");
+    assert.equal(fresh[0].breakdowns?.[0].rows[0].label, "Team A");
+    assert.deepEqual(fresh[0].limitations, ["spec limitation"]);
+    assert.equal(fresh[1].status, "expired_auth");
+    assert.equal(fresh[1].breakdowns, undefined);
+
+    fs.writeFileSync(file, snapshot("2026-12-02T05:00:00.000Z", { lastError: "sso timeout" }));
+    const stale = await evaluateCardFileSource(spec, nowIso);
+    assert.equal(stale[0].status, "stale");
+    assert.match(stale[0].statusMessage ?? "", /sso timeout/);
+    assert.equal(stale[1].status, "expired_auth", "non-available helper statuses are preserved");
+
+    clearUsageDashboardCache();
+    fs.writeFileSync(file, snapshot("2026-12-02T07:50:00.000Z"));
+    const restoreHooks = setUsageDashboardTestHooks({
+      now: () => Date.parse(nowIso),
+      readConfiguredSources: () => [spec],
+    });
+    try {
+      const snap = await handleGetUsageDashboard({ period: "30d" }, { paseo: null });
+      const ids = snap.sources.map((s) => s.id);
+      assert.ok(ids.includes("portal:budget") && ids.includes("portal:quota"));
+      const onlineOnly = await handleGetUsageDashboard(
+        { period: "30d", forceRefresh: true, includeLocalTelemetry: false },
+        { paseo: null },
+      );
+      assert.equal(onlineOnly.localTelemetry, null, "includeLocalTelemetry:false skips the local session scan");
+    } finally {
+      restoreHooks();
+      clearUsageDashboardCache();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in quota card and orders cards", () => {
+  const card = (over: Partial<UsageSourceCard>): UsageSourceCard => ({
+    id: "x",
+    title: "X",
+    subtitle: null,
+    category: "allowance",
+    provider: null,
+    status: "available",
+    statusLabel: "ok",
+    statusMessage: null,
+    observedAt: "2026-12-02T08:00:00.000Z",
+    sourceLabel: "test",
+    limitations: [],
+    windows: [],
+    facts: [],
+    ...over,
+  });
+  const builtIn = card({
+    id: "paseo-copilot:default",
+    title: "GitHub Copilot",
+    provider: "copilot",
+    windows: [
+      {
+        id: "premium",
+        label: "Premium",
+        used: 30,
+        limit: 300,
+        remaining: 270,
+        percentUsed: 10,
+        percentRemaining: 90,
+        unit: "requests",
+        periodLabel: null,
+        resetsAt: null,
+        tone: "ok",
+      },
+    ],
+  });
+  const other = card({ id: "paseo-claude:default", title: "Claude", provider: "claude" });
+  const gateway = card({ id: "gateway", title: "Gateway", category: "gateway_budget", order: 20 });
+  const team = card({ id: "portal:team", title: "Team", order: 40 });
+  const budget = card({ id: "portal:budget", title: "Budget", absorbProviders: ["copilot"], order: 10 });
+
+  const merged = mergeAndOrderSourceCards([builtIn, other, team, gateway, budget]);
+  assert.deepEqual(
+    merged.map((c) => c.id),
+    ["portal:budget", "gateway", "portal:team", "paseo-claude:default"],
+    "absorbed card disappears; ordered cards first, unordered keep their relative order",
+  );
+  assert.deepEqual(merged[0].facts, budget.facts, "absorber keeps its own figures only");
+
+  for (const status of ["error", "expired_auth", "sso_required"] as const) {
+    const fallback = mergeAndOrderSourceCards([builtIn, { ...budget, status }]);
+    assert.ok(
+      fallback.some((c) => c.id === "paseo-copilot:default"),
+      `built-in card stays when the absorber is ${status}`,
+    );
   }
 });

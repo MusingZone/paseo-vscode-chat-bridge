@@ -38,7 +38,7 @@
 | **Answer & approve** | Reply to agent questions (single/multi-select, free text, boolean, numbers, plan review) and allow or deny tool calls on your phone. |
 | **Readable on a phone & file preview** | Clean sanitized Markdown, code blocks with one-tap **复制代码** (*Copy Code*), GFM tables, tappable in-chat & tool-call file links (with workspace/session-scoped Markdown/line-numbered Source preview, `#L` line highlighting, directory browsing, bounded raster image preview, and copy/quote/insert-to-composer actions), per-chat reading position restoration, and in-chat turn search plus Preview/**源码** (*Raw*) switching inside the `⋯` overflow menu. |
 | **Start, steer, settings & pickers** | Start a chat in any recent folder or without a folder with responsive model pickers and stable desktop web/PC input selection. New chats default to your configured default model (or the live eligible host default) with the model's native reasoning tier, while follow-ups inherit the model and reasoning tier last used in that specific conversation without cross-conversation leaks. Manage defaults, `blockedModels`, and notifications in Paseo **Settings → VS Code Chat Bridge** or `vsc config`; steer or queue follow-ups mid-turn with unobtrusive 10-minute undo recovery. |
-| **Usage & allowance dashboard** | Progressive, strictly on-demand dashboard (zero background pollers) showing Paseo provider quotas, optional local API key budgets / external endpoint probes (`usage-sources.json`, also registered with Paseo's usage source API), and local VS Code session/model/workspace telemetry—labeling stale caches, expired tokens (`401`), and browser-SSO gates (`302`) honestly without fabricating totals. |
+| **Usage & allowance dashboard** | Strictly on-demand dashboard (zero background pollers) for the current calendar month: one card per online source—Paseo provider quotas, optional local API key budgets, external endpoint probes and helper snapshots (`usage-sources.json`, also registered with Paseo's usage source API)—labeling stale caches, expired tokens (`401`), and browser-SSO gates (`302`) honestly without fabricating totals. Source notes are collected once in a collapsed section at the bottom. |
 | **Drafts protected** | Unsent prompts save automatically on Back or app switch; concurrent edits from two devices surface a conflict card with side-by-side "Keep Both" recovery instead of silent overwrites. |
 | **Turn health, history errors & pushes** | Distinguishes normal tool calls, async shells, and optional [delegated background runs](docs/HEALTH-MATRIX.md#what-is-a-delegated-run) from stalled turns, lets you acknowledge past ended failures to clear persistent red emphasis without hiding new errors or deleting history, and supports optional privacy-safe phone pushes (`notifyOnStall` and opt-in final-answer `notifyOnComplete` with stage/intermediate suppression, sending only `#<shortId>` or an explicit user-set alias). |
 | **Standalone `vsc` CLI** | Zero-dependency Node.js CLI (`cli/vsc.mjs`) with narrow-screen CJK formatting and `--json` output for scripts and AI agents. |
@@ -68,7 +68,7 @@ Design & health rules: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/HE
 paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
 
 # Or pin a release tag
-paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.3.0
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.4.0
 
 paseo plugin ls
 ```
@@ -107,7 +107,7 @@ Machine-local settings are stored outside the repository in `%LOCALAPPDATA%\vsco
 | `enablePaseoDesktopNotifications` | `false` | Opt in to Paseo 0.18+ `server.notifications.send` desktop/web toasts (kept `false` by default to avoid duplicate away-mode mobile pushes when `pushScript` is used). |
 | `VSC_DISABLE_STALL_PUSH` | Unset | Set to `"1"` in the daemon environment to disable stall alerts while leaving input and opt-in completion notifications intact. |
 | `VSC_DISABLE_PHONE_PUSH` | Unset | Set to `"1"` in the daemon environment to disable all automatic plugin phone push channels (stall, input, and completion). |
-| `VSC_USAGE_SOURCES_FILE` | `<stateDir>/usage-sources.json` | Optional JSON file configuring local API key budgets (`litellm_key_info`) or external quota probes (`http_json`) for the Usage & Allowance dashboard. |
+| `VSC_USAGE_SOURCES_FILE` | `<stateDir>/usage-sources.json` | Optional JSON file configuring local API key budgets (`litellm_key_info`) or external quota probes (`http_json`) or local helper snapshots (`card_file`) for the Usage & Allowance dashboard. |
 | `VSC_CODE_CLI` | Auto-detected | Explicit path to VS Code's `code` / `code.cmd` binary if it is not in standard install locations or `PATH`. |
 
 </details>
@@ -146,7 +146,7 @@ If your workflow delegates long-running tasks from Copilot to an external CLI ru
 
 #### 3. Usage & Allowance sources (`usage-sources.json`)
 
-The Usage & Allowance dashboard works out of the box with Paseo provider quotas and local VS Code session telemetry. To also display LiteLLM-compatible API key budgets (`litellm_key_info`, also registered with Paseo's native `configured-api-budgets` usage source) or authenticated JSON quota endpoints (`http_json`), create `usage-sources.json` inside your state directory (`%LOCALAPPDATA%\vscode-chat-bridge\usage-sources.json` on Windows or `${XDG_STATE_HOME:-~/.local/state}/vscode-chat-bridge/usage-sources.json` on macOS/Linux):
+The Usage & Allowance dashboard works out of the box with Paseo provider quotas. To also display LiteLLM-compatible API key budgets (`litellm_key_info`, also registered with Paseo's native `configured-api-budgets` usage source) or authenticated JSON quota endpoints (`http_json`), create `usage-sources.json` inside your state directory (`%LOCALAPPDATA%\vscode-chat-bridge\usage-sources.json` on Windows or `${XDG_STATE_HOME:-~/.local/state}/vscode-chat-bridge/usage-sources.json` on macOS/Linux):
 
 ```json
 {
@@ -165,6 +165,8 @@ The Usage & Allowance dashboard works out of the box with Paseo provider quotas 
 ```
 
 - Sources are fetched strictly on open or manual refresh (zero background pollers), use OS root CAs when available (`tls.getCACertificates("system")`), support `keyFile` or `keyEnv` without logging secrets, and never extract browser cookies or automate interactive SSO logins.
+- **`card_file` (local helper snapshots):** for portals that need your own sign-in flow, let a script you control write a snapshot JSON (`{"generatedAt": "...", "cards": [{"id", "title", "status?", "windows?", "facts?", "breakdowns?", ...}]}`) and point a source at it with `"kind": "card_file", "file": "...", "refreshCommand": ["/path/to/node", "helper.mjs", "refresh"]`. The plugin only reads the file; when the panel is opened and the snapshot is older than `refreshAfterSeconds` (default 1800) it starts `refreshCommand` hidden in the background, and a manual refresh waits up to `refreshWaitMs` (default 15000) for it. Snapshots older than `staleAfterSeconds` (default 21600) are shown as stale. Each card becomes `<source id>:<card id>`; `breakdowns` render as ranked bar lists (`rows: [{id, label, sublabel?, value, valueLabel, share 0..1, highlight?}]`). A card may set `absorbProviders` (for example `["copilot"]`) to replace Paseo's built-in quota card for that provider while it has data, so the provider appears once with one figure; the built-in card returns whenever the snapshot is unavailable.
+- **Card order:** any source or snapshot card may set a numeric `order`; cards are sorted ascending, and cards without one keep their position after the ordered ones.
 
 </details>
 
@@ -175,7 +177,7 @@ The Usage & Allowance dashboard works out of the box with Paseo provider quotas 
 - **Sidebar:** Tap **VS Code Chats** (**VS Code 对话**) or **Usage & Allowance** (**用量与额度**) in the top sidebar header.
 - **Settings:** Open **Settings → VS Code Chat Bridge** (or tap the **Settings** button in the chat list header) to configure new-chat default model & reasoning tier, `blockedModels`, and notification toggles (`notifyOnStall`, `notifyOnComplete`, desktop toasts).
 - **Command Center (`Ctrl+K` / `⌘K`):** Run **Open VS Code Chats**, **New VS Code Chat**, **Open Usage & Allowance Dashboard**, **VS Code Chat Bridge Settings**, or—inside a workspace—**Open VS Code Chats in Tab** / **Open Usage & Allowance in Tab** (Chinese: **打开 VS Code 对话**, **新建 VS Code 对话**, **打开用量与额度看板**, **打开 VS Code 对话设置**, **在标签页打开 VS Code 对话**, **在标签页打开用量与额度看板**).
-- **Workspace Panel:** Add the **VS Code Chats** (**VS Code 对话**) or **Usage & Allowance** (**用量与额度**) tab inside any Paseo workspace to scope chats or telemetry to that folder.
+- **Workspace Panel:** Add the **VS Code Chats** (**VS Code 对话**) or **Usage & Allowance** (**用量与额度**) tab inside any Paseo workspace; the chats tab is scoped to that folder.
 
 ### Standalone `vsc` CLI
 
@@ -240,7 +242,7 @@ Full details: [SECURITY.md](SECURITY.md).
 <summary><b>Limitations &amp; known issues</b></summary>
 
 - **Desktop VS Code must be running (optional Windows silent background host).** On Windows, closing the last VS Code window normally exits Electron (`window-all-closed`) and stops its embedded Agent Host. For hands-free local persistence where UI windows act as front ends and closing all windows keeps running tasks alive, see [`tools/vscode-bg-host.ps1`](tools/vscode-bg-host.ps1) and [`tools/Start-VSCodeBgHost.vbs`](tools/Start-VSCodeBgHost.vbs) (uses a dedicated hidden anchor folder so default folder opens do not reuse it; set `"window.openFilesInNewWindow": "on"` and `"window.openFoldersInNewWindow": "on"` in VS Code settings for full isolation, and reopen UI windows via `-Action open` or `code -n` when 0 visible windows remain). Note: unlike Paseo's standalone Node daemon, desktop VS Code stays resident in memory, elevated VS Code instances require running the helper at matching elevation, and `File -> Exit` (`Ctrl+Q`) or OS reboot still exits it.
-- **Physical iPhone verification status.** Release `v0.3.0` UI components, responsive layouts, and Paseo `0.18.1` served bundles were verified via automated React Test Renderer suites, headless Chromium mobile/desktop viewport checks, and live daemon RPC checks, not on a physical iPhone during this release cycle; verify touch gestures, IME behavior, and push-tap routing on-device after updating.
+- **Physical iPhone verification status.** Release `v0.4.0` UI components and the usage dashboard were verified via automated React Test Renderer suites and live Paseo `0.18.1` daemon checks, not on a physical iPhone during this release cycle; verify touch gestures, IME behavior, and push-tap routing on-device after updating.
 - **Usage Dashboard authentication & SSO boundaries.** External sources configured in `usage-sources.json` require valid user-maintained tokens (`keyFile`/`keyEnv`): endpoints returning HTTP `401` (`expired_auth`) need reauthentication/token refresh, and portals gated by interactive browser SSO (`302` redirect or HTML login page, `sso_required`) cannot be queried automatically because the plugin intentionally never extracts browser cookies or automates SSO sign-in.
 - **Multi-model routers (Copilot `auto` / Fusion) & `blockedModels`.** AHP 1.2.0 does not expose a per-request client-side model exclusion flag on multi-model routers such as Copilot `auto` / Fusion, so routing through Fusion cannot guarantee exclusion of specific models; keep router IDs blocked in `blockedModels` (for example `^auto`) whenever strict model exclusion is required.
 - **Standalone push-helper callers.** While this plugin suppresses intermediate/stage notifications internally, independent external scripts that invoke a shared local push helper directly without stage metadata cannot be prevented by this plugin from emitting intermediate alerts.

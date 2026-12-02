@@ -1138,6 +1138,28 @@ export const UsageDetailFactSchema = z.object({
 });
 export type UsageDetailFact = z.infer<typeof UsageDetailFactSchema>;
 
+export const UsageBreakdownRowSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  sublabel: z.string().nullable().optional(),
+  value: z.number().nullable(),
+  valueLabel: z.string(),
+  /** Bar length relative to the largest row, 0..1. */
+  share: z.number().min(0).max(1).nullable().optional(),
+  highlight: z.boolean().optional(),
+  tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+});
+export type UsageBreakdownRow = z.infer<typeof UsageBreakdownRowSchema>;
+
+export const UsageBreakdownSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  note: z.string().nullable().optional(),
+  unit: z.string().nullable().optional(),
+  rows: z.array(UsageBreakdownRowSchema).max(40),
+});
+export type UsageBreakdown = z.infer<typeof UsageBreakdownSchema>;
+
 export const UsageSourceCardSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -1153,6 +1175,11 @@ export const UsageSourceCardSchema = z.object({
   limitations: z.array(z.string()),
   windows: z.array(UsageQuotaWindowSchema),
   facts: z.array(UsageDetailFactSchema),
+  breakdowns: z.array(UsageBreakdownSchema).max(12).optional(),
+  /** Paseo provider ids whose built-in quota card this card replaces (their live figures are merged in as a fact). */
+  absorbProviders: z.array(z.string().max(80)).max(8).optional(),
+  /** Display order; lower first. Cards without an order keep their relative position after ordered ones. */
+  order: z.number().optional(),
 });
 export type UsageSourceCard = z.infer<typeof UsageSourceCardSchema>;
 
@@ -1214,7 +1241,7 @@ export const UsageDashboardSnapshotSchema = z.object({
   sourcesCompleteness: z.enum(["complete", "partial", "stale", "error"]).optional(),
   pendingSourcesMessage: z.string().nullable().optional(),
   sources: z.array(UsageSourceCardSchema),
-  localTelemetry: LocalSessionTelemetrySummarySchema,
+  localTelemetry: LocalSessionTelemetrySummarySchema.nullable(),
 });
 export type UsageDashboardSnapshot = z.infer<typeof UsageDashboardSnapshotSchema>;
 
@@ -1224,6 +1251,8 @@ export const getUsageDashboardRpc = defineRpc({
     period: UsagePeriodFilterSchema.optional(),
     forceRefresh: z.boolean().optional(),
     workspacePath: z.string().max(1024).nullable().optional(),
+    /** Defaults to true; the dashboard UI sends false because it only shows online sources. */
+    includeLocalTelemetry: z.boolean().optional(),
   }),
   output: UsageDashboardSnapshotSchema,
 });

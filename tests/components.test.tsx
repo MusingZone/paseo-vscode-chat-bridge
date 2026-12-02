@@ -107,6 +107,7 @@ import { parseBlockedModelsInput, VscodeBridgeSettingsScreen } from "../client/s
 import {
   formatQuotaWindowMetricsText,
   formatUsageMetricNumber,
+  UsageBreakdownBlock,
   UsageDashboardPanel,
   UsageDashboardScreen,
   UsageDashboardView,
@@ -14473,13 +14474,19 @@ test("Rework3-T6 (Low-2, Low-3, Low-4): fallback exits pending-edit losslessly, 
     text: "即将满 10 分钟的已移除消息",
     model: null,
     thinking: null,
-    removedAtMs: Date.now() - REMOVED_PENDING_RETENTION_MS + 45,
+    removedAtMs: Date.now() - REMOVED_PENDING_RETENTION_MS + 400,
     source: "manual",
   });
   const vExp = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriExp }));
-  await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  await act(async () => { await Promise.resolve(); });
   assert.ok(vExp.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length > 0, "Low-4: banner visible before 10m expiry");
-  await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+  const low4Deadline = Date.now() + 2000;
+  while (
+    vExp.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length > 0 &&
+    Date.now() < low4Deadline
+  ) {
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+  }
   assert.equal(vExp.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length, 0, "Low-4: banner MUST auto-prune once 10m expiry timer fires");
   act(() => { vExp.renderer.unmount(); });
 });
@@ -15608,11 +15615,11 @@ test("Rework4-T4 (Medium-1 B7 Low-4 timer survives stage visit + Medium-2 B4 old
       text: "访问子阶段后仍须自动过期的撤回项",
       model: null,
       thinking: null,
-      removedAtMs: Date.now() - REMOVED_PENDING_RETENTION_MS + 110,
+      removedAtMs: Date.now() - REMOVED_PENDING_RETENTION_MS + 500,
       source: "manual",
     });
     const v = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri }));
-    await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+    await act(async () => { await Promise.resolve(); });
     assert.ok(v.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length > 0, "B7: banner visible initially");
     // Open stages drawer via ⋯ -> 阶段 -> enter stageChat -> return to mainChat (bumps scopeGen 1->2->3!)
     act(() => { v.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress(); });
@@ -15631,8 +15638,14 @@ test("Rework4-T4 (Medium-1 B7 Low-4 timer survives stage visit + Medium-2 B4 old
       returnMain!.props.onPress();
       await new Promise((r) => setTimeout(r, 15));
     });
-    // Wait past expiry (150ms > remaining ~65ms) -> timer MUST fire and remove banner!
-    await act(async () => { await new Promise((r) => setTimeout(r, 160)); });
+    // Wait until the surviving 10m expiry timer fires and removes the banner
+    const b7Deadline = Date.now() + 2000;
+    while (
+      v.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length > 0 &&
+      Date.now() < b7Deadline
+    ) {
+      await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    }
     assert.equal(
       v.renderer.root.findAllByProps({ testID: "vsc-removed-pending-banner" }).length,
       0,
@@ -31643,7 +31656,7 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
 
   // 2. Render UsageDashboardView & VscodeChatsShell across mobile dark + desktop light
   const usageCalls: Array<Record<string, unknown>> = [];
-  const makeSnapshot = (period: string, hasTokens: boolean): UsageDashboardSnapshot => ({
+  const makeSnapshot = (period: string, _hasTokens: boolean): UsageDashboardSnapshot => ({
     period: (period as UsageDashboardSnapshot["period"]) || "30d",
     updatedAt: "2026-12-01T12:10:00Z",
     configHintPath: "usage-sources.json",
@@ -31710,59 +31723,7 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
         facts: [],
       },
     ],
-    localTelemetry: {
-      period: (period as UsageDashboardSnapshot["period"]) || "30d",
-      periodLabel: period === "today" ? "今日" : "近 30 天",
-      hostConnected: true,
-      fallbackMode: false,
-      scannedSessions: 12,
-      matchedSessions: 5,
-      activeSessions: 1,
-      totalTurns: 18,
-      totalCredits: hasTokens ? 6.5 : null,
-      totalInputTokens: hasTokens ? 12400 : null,
-      totalOutputTokens: hasTokens ? 3100 : null,
-      totalCacheReadTokens: hasTokens ? 4000 : null,
-      byModel: [
-        {
-          model: "claude-sonnet-4.5",
-          provider: "copilotcli",
-          sessionCount: 3,
-          turnCount: 12,
-          credits: hasTokens ? 4.5 : null,
-          inputTokens: hasTokens ? 8400 : null,
-          outputTokens: hasTokens ? 2100 : null,
-          cacheReadTokens: hasTokens ? 4000 : null,
-          lastUsedAt: "2026-12-01T12:05:00Z",
-        },
-        {
-          model: "gpt-4.1",
-          provider: "copilotcli",
-          sessionCount: 2,
-          turnCount: 6,
-          credits: hasTokens ? 2.0 : null,
-          inputTokens: hasTokens ? 4000 : null,
-          outputTokens: hasTokens ? 1000 : null,
-          cacheReadTokens: null,
-          lastUsedAt: "2026-12-01T11:20:00Z",
-        },
-      ],
-      byWorkspace: [
-        {
-          workspaceLabel: "demo-app",
-          workspaceless: false,
-          sessionCount: 4,
-          activeCount: 1,
-          turnCount: 15,
-          credits: hasTokens ? 5.5 : null,
-          inputTokens: hasTokens ? 10000 : null,
-          outputTokens: hasTokens ? 2500 : null,
-          lastUsedAt: "2026-12-01T12:05:00Z",
-        },
-      ],
-      observedAt: "2026-12-01T12:10:00Z",
-      limitations: ["仅汇总本机 VS Code Agent Host 记录的轮次，不代表云端账单总额。"],
-    },
+    localTelemetry: null,
   });
 
   setHarness({
@@ -31824,37 +31785,30 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
       );
     }
 
-    // Filter to attention-only -> shows 401 expired_auth & 302 sso_required cards, hides copilot:default
-    act(() => {
-      shell.renderer.root.findByProps({ testID: "vsc-usage-status-filter-attention" }).props.onPress();
+    // No period selector, source filter or local-session section any more: every card is listed directly.
+    for (const gone of ["vsc-usage-filters", "vsc-usage-period-30d", "vsc-usage-status-filter-all", "vsc-usage-local-telemetry"]) {
+      assert.equal(shell.renderer.root.findAllByProps({ testID: gone }).length, 0, `${gone} must be removed`);
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
     });
-    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-copilot:default" }).length, 0);
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-copilot:default" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-tokens" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-copa" }));
+    assert.ok(usageCalls.length > 0 && usageCalls.every((c) => c.includeLocalTelemetry === false && c.period === undefined));
+    assert.match(collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-freshness" })), /\d{4} 年 \d{1,2} 月 · 更新于 \d{2}:\d{2}/);
+    // Healthy cards carry no status pill; attention cards keep theirs.
+    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-copilot:default" }).length, 0);
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-tokens" }));
 
-    // Switch period to `today` (where token/credit fields are null) -> honest note shown, KPI credit/token tiles omitted!
+    // Notes live once, collapsed, at the bottom.
+    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-notes-list" }).length, 0);
     act(() => {
-      shell.renderer.root.findByProps({ testID: "vsc-usage-period-today" }).props.onPress();
+      shell.renderer.root.findByProps({ testID: "vsc-usage-notes-toggle" }).props.onPress();
     });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-kpi-credits" }).length, 0);
-    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-kpi-tokens" }).length, 0);
-    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-no-token-fields-note" }));
-
-    // Switch breakdown tab to Workspaces & toggle workspace scope + manual refresh
-    act(() => {
-      shell.renderer.root.findByProps({ testID: "vsc-usage-tab-workspaces" }).props.onPress();
-    });
-    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-workspace-row-0" }));
-    act(() => {
-      shell.renderer.root.findByProps({ testID: "vsc-usage-workspace-scope" }).props.onPress();
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    assert.ok(usageCalls.some((c) => c.workspacePath === "/workspace/demo-app"));
+    const notesText = collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-notes-list" }));
+    assert.ok(notesText.includes("受交互式 SSO 保护。"));
+    assert.ok(notesText.includes("usage-sources.json"));
 
     await act(async () => {
       shell.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
@@ -31908,8 +31862,8 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     });
     assertAllTextThemed(panelView.renderer.root, LIGHT_THEME);
     assertAllTextThemed(screenView.renderer.root, LIGHT_THEME);
-    assert.ok(panelView.renderer.root.findByProps({ testID: "vsc-usage-kpi-credits" }));
-    assert.ok(panelView.renderer.root.findByProps({ testID: "vsc-usage-kpi-tokens" }));
+    assert.ok(panelView.renderer.root.findByProps({ testID: "vsc-usage-source-copilot:default" }));
+    assert.equal(panelView.renderer.root.findAllByProps({ testID: "vsc-usage-local-telemetry" }).length, 0);
   } finally {
     act(() => {
       panelView.renderer.unmount();
@@ -32355,13 +32309,8 @@ test("Fix Round 1 UsageDashboard UI: surfaces manual-refresh RPC failure alert +
     const card0Narrow = flattenStyle(
       panel.renderer.root.findByProps({ testID: "vsc-usage-source-paseo-copilot" }).props.style,
     );
-    const kpiTokNarrow = flattenStyle(
-      panel.renderer.root.findByProps({ testID: "vsc-usage-kpi-tokens" }).props.style,
-    );
     assert.equal(card0Narrow.minWidth, 0, "narrow Explorer pane sourceCard must not force 340px minWidth");
     assert.equal(card0Narrow.maxWidth, "100%");
-    assert.equal(kpiTokNarrow.minWidth, 0, "ultra-narrow Explorer pane KPI tile must shrink cleanly");
-    assert.equal(kpiTokNarrow.maxWidth, "100%");
 
     // Wide container (`width: 920`) -> engages 2-column grid cleanly while keeping maxWidth: "100%"
     act(() => {
@@ -32568,84 +32517,6 @@ test("Round-2 UI Regressions: desktop split-view ChatList + ChatDetail preserves
     });
   }
 
-  // Part B: UsageDashboardPanel progressive partial -> complete telemetry banner & foreground continuation
-  let dashboardCalls = 0;
-  setHarness({
-    locale: "zh-CN",
-    windowWidth: 960,
-    windowHeight: 800,
-    rpc: async (method) => {
-      if (method === "vsc.usage.dashboard") {
-        dashboardCalls += 1;
-        const isPartial = dashboardCalls === 1;
-        return {
-          generatedAt: "2026-12-02T01:10:00.000Z",
-          period: "30d",
-          sources: [],
-          localTelemetry: {
-            period: "30d",
-            totalSessions: 60,
-            scannedSessions: isPartial ? 18 : 60,
-            completeness: isPartial ? "partial" : "complete",
-            targetSessions: 60,
-            deferredSessions: isPartial ? 42 : 0,
-            coveredRangeStartAt: "2026-11-28T00:00:00.000Z",
-            coveredRangeEndAt: "2026-12-02T01:00:00.000Z",
-            sessionsWithUsage: isPartial ? 18 : 60,
-            totalTurnsInPeriod: isPartial ? 36 : 120,
-            totalCredits: isPartial ? 18 : 60,
-            totalInputTokens: isPartial ? 18000 : 60000,
-            totalOutputTokens: isPartial ? 4500 : 15000,
-            totalCacheReadTokens: 0,
-            byModel: [],
-            byWorkspace: [],
-            dailyBuckets: [],
-            source: "ahp_and_transcript",
-            observedAt: "2026-12-02T01:10:00.000Z",
-            limitations: [],
-          },
-        };
-      }
-      return {};
-    },
-  });
-
-  const progPanel = renderWithQuery(
-    React.createElement(UsageDashboardPanel, {
-      theme: DARK_THEME,
-      layout: { compact: false } as never,
-      host: {} as never,
-      navigation: {} as never,
-    } as never),
-  );
-
-  try {
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 40));
-    });
-    const banner = progPanel.renderer.root.findByProps({ testID: "vsc-usage-telemetry-progress" });
-    const bannerText = collectNodeText(banner);
-    assert.match(bannerText, /18\s*\/\s*60/);
-    assert.match(bannerText, /42/);
-    const contBtn = progPanel.renderer.root.findByProps({ testID: "vsc-usage-continue-scan" });
-    assert.ok((flattenStyle(contBtn.props.style).minHeight as number) >= 44);
-    assertAllTextThemed(progPanel.renderer.root, DARK_THEME);
-
-    // Bounded foreground continuation automatically settles to complete and clears progress banner!
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 320));
-    });
-    assert.ok(dashboardCalls >= 2, "foreground progressive continuation must request remaining batch");
-    assert.equal(
-      progPanel.renderer.root.findAllByProps({ testID: "vsc-usage-telemetry-progress" }).length,
-      0,
-      "progress banner must clear once completeness === complete",
-    );
-  } finally {
-    act(() => {
-      progPanel.renderer.unmount();
-    });
-  }
 });
 
 
@@ -32961,14 +32832,6 @@ test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideSta
     assert.ok(extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-source-paseo-host-pending" }));
     const contSrcBtn = extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-continue-sources" });
     assert.ok((flattenStyle(contSrcBtn.props.style).minHeight as number) >= 44);
-    const attentionFilterBtn = extProgPanel.renderer.root.findByProps({
-      testID: "vsc-usage-status-filter-attention",
-    });
-    assert.match(
-      collectNodeText(attentionFilterBtn),
-      /\(0\)/,
-      "loading status must not be miscounted as 受限/待认证 attention",
-    );
     assertAllTextThemed(extProgPanel.renderer.root, DARK_THEME);
 
     // Automatic progressive continuation resolves `paseo-copilot` even though localTelemetry was already complete!
@@ -32995,7 +32858,7 @@ test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideSta
   }
 });
 
-test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recovery, period & workspace continuation races, genuine active error alerting, and unmount lifetime guards", async () => {
+test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recovery, genuine continuation error alerting, and unmount lifetime guards", async () => {
   const toasts: Array<{ level: string; msg: string }> = [];
 
   // ── Part A: Stale Paseo source banner (`sourcesCompleteness: "stale"`), non-available counts, no spin loop, and retry recovery ──
@@ -33115,15 +32978,6 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
     assert.doesNotMatch(collectNodeText(statusPill), /正常可用/);
     assert.match(collectNodeText(statusPill), /缓存已过期/);
 
-    const availFilter = stalePanel.renderer.root.findByProps({
-      testID: "vsc-usage-status-filter-available",
-    });
-    const attnFilter = stalePanel.renderer.root.findByProps({
-      testID: "vsc-usage-status-filter-attention",
-    });
-    assert.match(collectNodeText(availFilter), /\(0\)/, "stale card must NOT count as 已就绪 available");
-    assert.match(collectNodeText(attnFilter), /\(1\)/, "stale card MUST count in 受限/待认证 attention");
-
     // Wait >150ms to verify `"stale"` completeness does NOT trigger auto-continuation spin loops!
     const callsBeforeIdleWait = staleRpcCalls;
     await act(async () => {
@@ -33148,11 +33002,10 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
       stalePanel.renderer.root.findAllByProps({ testID: "vsc-usage-sources-stale-banner" }).length,
       0,
     );
-    assert.match(
-      collectNodeText(
-        stalePanel.renderer.root.findByProps({ testID: "vsc-usage-source-status-paseo-copilot" }),
-      ),
-      /正常可用/,
+    assert.equal(
+      stalePanel.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-paseo-copilot" }).length,
+      0,
+      "a recovered, healthy card no longer needs a status pill",
     );
   } finally {
     act(() => {
@@ -33160,256 +33013,76 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
     });
   }
 
-  // ── Part B: Period switch race, workspace switch race, genuine active error, and unmount lifetime guard ──
-  const buildTelSnap = (
-    period: "today" | "7d" | "30d" | "all",
-    completeness: "partial" | "complete",
-    turns: number,
-  ) => ({
-    period,
+  // ── Part B: genuine continuation error surfaces, and nothing settles into an unmounted view ──
+  const partialSnap = {
+    period: "30d",
     updatedAt: "2026-12-02T03:40:00.000Z",
     configHintPath: "usage-sources.json",
-    sourcesCompleteness: "complete" as const,
-    pendingSourcesMessage: null,
+    sourcesCompleteness: "partial" as const,
+    pendingSourcesMessage: "GitHub Copilot",
     sources: [],
-    localTelemetry: {
-      period,
-      periodLabel: period,
-      hostConnected: true,
-      fallbackMode: false,
-      completeness,
-      targetSessions: 20,
-      scannedSessions: completeness === "partial" ? 10 : 20,
-      deferredSessions: completeness === "partial" ? 10 : 0,
-      matchedSessions: completeness === "partial" ? 10 : 20,
-      activeSessions: 0,
-      totalTurns: turns,
-      totalCredits: turns * 0.5,
-      totalInputTokens: turns * 100,
-      totalOutputTokens: turns * 20,
-      totalCacheReadTokens: 0,
-      byModel: [],
-      byWorkspace: [],
-      observedAt: "2026-12-02T03:40:00.000Z",
-      limitations: [],
-    },
-  });
-
-  const callCountByKey = new Map<string, number>();
-  let rejectInFlight30dCont: ((err: Error) => void) | null = null;
-  let resolveInFlight7dExtraCont: ((snap: unknown) => void) | null = null;
-  let rejectInFlightAllWsCont: ((err: Error) => void) | null = null;
-  let shouldFailActiveTodayCont = false;
-  let rejectUnmountCont: ((err: Error) => void) | null = null;
-  let rejectUnmountManual: ((err: Error) => void) | null = null;
-  let holdUnmountRequests = false;
-
+    localTelemetry: null,
+  };
+  let contCalls = 0;
+  let holdRequests = false;
+  let rejectHeldManual: ((err: Error) => void) | null = null;
   toasts.length = 0;
   setHarness({
     locale: "zh-CN",
     windowWidth: 960,
     windowHeight: 800,
-    workspaces: { "ws-race": { directory: "/workspace/proj-race" } },
     onToast: (t) => {
       toasts.push({ level: t.level, msg: String(t.msg) });
     },
     rpc: async (method, input) => {
       if (method !== "vsc.usage.dashboard") return {};
-      const req = input as {
-        period?: "today" | "7d" | "30d" | "all";
-        workspacePath?: string | null;
-        forceRefresh?: boolean;
-      };
-      const p = req?.period ?? "30d";
-      const ws = req?.workspacePath ?? "__all__";
-      const key = `${p}::${ws}`;
-      const n = (callCountByKey.get(key) ?? 0) + 1;
-      callCountByKey.set(key, n);
-
-      if (holdUnmountRequests) {
+      const req = input as { forceRefresh?: boolean };
+      if (holdRequests) {
         return new Promise((_resolve, reject) => {
-          if (req?.forceRefresh) {
-            rejectUnmountManual = reject;
-          } else {
-            rejectUnmountCont = reject;
-          }
+          if (req?.forceRefresh) rejectHeldManual = reject;
         });
       }
-
-      if (key === "30d::__all__") {
-        if (n === 1) return buildTelSnap("30d", "partial", 30);
-        if (n === 2) {
-          // Hold 30d's first continuation in flight so user can switch to 7d before it rejects!
-          return new Promise((_resolve, reject) => {
-            rejectInFlight30dCont = reject;
-          });
-        }
-        return buildTelSnap("30d", "complete", 60);
-      }
-
-      if (key === "7d::__all__") {
-        if (n === 1) return buildTelSnap("7d", "partial", 35);
-        if (n === 2) return buildTelSnap("7d", "partial", 55);
-        if (n === 3) {
-          return new Promise((resolve) => {
-            resolveInFlight7dExtraCont = resolve;
-          });
-        }
-        return buildTelSnap("7d", "complete", 77);
-      }
-
-      if (key === "today::__all__") {
-        if (n === 1) return buildTelSnap("today", "partial", 5);
-        if (shouldFailActiveTodayCont) {
-          throw new Error("Genuine active-period continuation failure");
-        }
-        return buildTelSnap("today", "complete", 11);
-      }
-
-      if (key === "all::__all__") {
-        if (n === 1) return buildTelSnap("all", "partial", 100);
-        if (n === 2) {
-          return new Promise((_resolve, reject) => {
-            rejectInFlightAllWsCont = reject;
-          });
-        }
-        return buildTelSnap("all", "complete", 200);
-      }
-
-      if (key === "all::/workspace/proj-race") {
-        if (n === 1) return buildTelSnap("all", "partial", 12);
-        return buildTelSnap("all", "complete", 24);
-      }
-
-      return buildTelSnap(p, "complete", 1);
+      contCalls += 1;
+      if (contCalls === 1) return partialSnap;
+      throw new Error("Genuine continuation failure");
     },
   });
 
-  const racePanel = renderWithQuery(
+  const contPanel = renderWithQuery(
     React.createElement(UsageDashboardPanel, {
       theme: DARK_THEME,
       layout: { compact: false } as never,
-      workspaceId: "ws-race",
       host: {} as never,
       navigation: {} as never,
     } as never),
   );
 
   try {
-    // 1. Wait for `"30d"` initial partial render + its 80ms auto-continuation (`n === 2`) to enter flight
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 130));
+      await new Promise((r) => setTimeout(r, 160));
     });
-    assert.ok(rejectInFlight30dCont, "30d continuation must be in flight");
-
-    // Switch period from `"30d"` to `"7d"` WHILE `"30d"` continuation is in flight!
+    const contErr = contPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh-error" });
+    assert.equal(contErr.props.accessibilityRole, "alert");
+    assert.match(collectNodeText(contErr), /Genuine continuation failure/);
+    const callsAfterError = contCalls;
     await act(async () => {
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-period-7d" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 180));
     });
+    assert.equal(contCalls, callsAfterError, "a continuation error must stop automatic re-asking");
+    assertAllTextThemed(contPanel.renderer.root, DARK_THEME);
 
-    // Now reject `"30d"`'s stale in-flight continuation!
-    // Previously this set `refreshError` on `"7d"` and suppressed `"7d"`'s auto-continuation!
+    holdRequests = true;
     await act(async () => {
-      rejectInFlight30dCont!(new Error("30d stale continuation error must not leak"));
-      await new Promise((r) => setTimeout(r, 120));
-    });
-
-    assert.equal(
-      racePanel.renderer.root.findAllByProps({ testID: "vsc-usage-refresh-error" }).length,
-      0,
-      "stale 30d continuation failure MUST NOT leak error banner into newly selected 7d period",
-    );
-    assert.ok(
-      (callCountByKey.get("7d::__all__") ?? 0) >= 2,
-      "7d auto-continuation MUST NOT be suppressed by 30d's stale continuation failure",
-    );
-
-    // 2. Wait for 7d's 2nd continuation (`n === 3`) to enter flight, then switch to `"today"`
-    //    (with `shouldFailActiveTodayCont = true` to ALSO verify genuine active errors ARE shown!)
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 110));
-    });
-    assert.ok(resolveInFlight7dExtraCont, "7d continuation n===3 must be in flight");
-
-    shouldFailActiveTodayCont = true;
-    await act(async () => {
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-period-today" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 25));
-    });
-
-    // Resolve stale 7d continuation late with 7d data (`totalTurns: 999`) -> must NOT overwrite `"today"` (`totalTurns: 5`)!
-    await act(async () => {
-      resolveInFlight7dExtraCont!(buildTelSnap("7d", "complete", 999));
-      await new Promise((r) => setTimeout(r, 130));
-    });
-
-    const todayTurnsText = collectNodeText(
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" }),
-    );
-    assert.doesNotMatch(todayTurnsText, /999/, "late 7d continuation data must never overwrite today");
-    assert.match(todayTurnsText, /5/);
-
-    // Genuine error on `"today"`'s OWN active continuation MUST surface (no silent catch!)
-    const activeErrBanner = racePanel.renderer.root.findByProps({
-      testID: "vsc-usage-refresh-error",
-    });
-    assert.equal(activeErrBanner.props.accessibilityRole, "alert");
-    assert.match(collectNodeText(activeErrBanner), /Genuine active-period continuation failure/);
-    assertAllTextThemed(racePanel.renderer.root, DARK_THEME);
-
-    // 3. Switch from `"today"` (which has an active `refreshError`!) to `"all"` (`全部工作区`),
-    //    and verify `"today"`'s error does NOT leak to `"all"`, then toggle workspace scope mid-continuation!
-    await act(async () => {
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-period-all" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    assert.equal(
-      racePanel.renderer.root.findAllByProps({ testID: "vsc-usage-refresh-error" }).length,
-      0,
-      "switching away from an errored period must clear scoped error immediately for the new period",
-    );
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 130));
-    });
-    assert.ok(rejectInFlightAllWsCont, "all::__all__ continuation must be in flight");
-
-    // Toggle `全部工作区` -> `当前工作区` while `all::__all__` continuation is in flight, then reject the old continuation!
-    await act(async () => {
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-workspace-scope" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    await act(async () => {
-      rejectInFlightAllWsCont!(new Error("Stale all-workspaces continuation failed"));
-      await new Promise((r) => setTimeout(r, 150));
-    });
-    assert.equal(
-      racePanel.renderer.root.findAllByProps({ testID: "vsc-usage-refresh-error" }).length,
-      0,
-      "stale workspace-scope continuation error must not leak into Current Workspace view",
-    );
-    assert.match(
-      collectNodeText(racePanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /24/,
-      "Current Workspace auto-continuation must complete to 24 turns cleanly",
-    );
-
-    // 4. Unmount lifetime guard: trigger in-flight continuation + manual refresh, unmount, then reject both!
-    holdUnmountRequests = true;
-    await act(async () => {
-      racePanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
+      contPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
       await new Promise((r) => setTimeout(r, 20));
     });
-    assert.ok(rejectUnmountManual, "manual refresh must be in flight before unmount");
-
+    assert.ok(rejectHeldManual, "manual refresh must be in flight before unmount");
     const toastsBeforeUnmount = toasts.length;
     act(() => {
-      racePanel.renderer.unmount();
+      contPanel.renderer.unmount();
     });
-
     await act(async () => {
-      rejectUnmountManual?.(new Error("Post-unmount manual refresh failure"));
-      rejectUnmountCont?.(new Error("Post-unmount continuation failure"));
+      rejectHeldManual?.(new Error("Post-unmount manual refresh failure"));
       await new Promise((r) => setTimeout(r, 30));
     });
     assert.equal(
@@ -33420,373 +33093,50 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
   } finally {
     try {
       act(() => {
-        racePanel.renderer.unmount();
+        contPanel.renderer.unmount();
       });
     } catch {
-      // already unmounted in step 4
+      // already unmounted
     }
   }
 });
 
-test("Fix-Round-3 UI Regressions: UsageDashboardView round-trip switches (30d -> 7d -> 30d and workspace round-trips) never latch progressiveContinuing or manualRefreshing to abandoned prior-epoch requests", async () => {
-  const toasts: Array<{ level: string; msg: string }> = [];
-
-  const buildRoundTripSnap = (
-    period: "today" | "7d" | "30d" | "all",
-    completeness: "partial" | "complete",
-    turns: number,
-  ) => ({
-    period,
-    updatedAt: "2026-12-02T04:00:00.000Z",
-    configHintPath: "usage-sources.json",
-    sourcesCompleteness: "complete" as const,
-    pendingSourcesMessage: null,
-    sources: [],
-    localTelemetry: {
-      period,
-      periodLabel: period,
-      hostConnected: true,
-      fallbackMode: false,
-      completeness,
-      targetSessions: 20,
-      scannedSessions: completeness === "partial" ? 10 : 20,
-      deferredSessions: completeness === "partial" ? 10 : 0,
-      matchedSessions: completeness === "partial" ? 10 : 20,
-      activeSessions: 0,
-      totalTurns: turns,
-      totalCredits: turns * 0.5,
-      totalInputTokens: turns * 100,
-      totalOutputTokens: turns * 20,
-      totalCacheReadTokens: 0,
-      byModel: [],
-      byWorkspace: [],
-      observedAt: "2026-12-02T04:00:00.000Z",
-      limitations: [],
-    },
+test("UsageBreakdownBlock renders ranked bars, highlights the user's row and collapses long lists", async () => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({
+    id: `r${i}`,
+    label: `Team ${i}`,
+    sublabel: i === 0 ? "14 people" : null,
+    value: 70 - i * 10,
+    valueLabel: `$${70 - i * 10}`,
+    share: (70 - i * 10) / 70,
+    highlight: i === 1,
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      <UsageBreakdownBlock
+        breakdown={{ id: "teams", title: "Sibling teams", note: "this month", rows }}
+        cardId="portal:team"
+        theme={DARK_THEME}
+      />,
+    );
   });
-
-  const calls: Record<string, number> = {};
-  let settleAbandoned30dCont: {
-    resolve: (v: unknown) => void;
-    reject: (e: Error) => void;
-  } | null = null;
-  let settleAbandoned30dForce: {
-    resolve: (v: unknown) => void;
-    reject: (e: Error) => void;
-  } | null = null;
-  let settleAbandonedWsCont: {
-    resolve: (v: unknown) => void;
-    reject: (e: Error) => void;
-  } | null = null;
-  let settleAbandonedPropWsForce: {
-    resolve: (v: unknown) => void;
-    reject: (e: Error) => void;
-  } | null = null;
-
-  setHarness({
-    locale: "zh-CN",
-    windowWidth: 960,
-    windowHeight: 800,
-    workspaces: {
-      "ws-rt": { directory: "/workspace/proj-roundtrip" },
-      "ws-rt-2": { directory: "/workspace/proj-other" },
-    },
-    onToast: (t) => {
-      toasts.push({ level: t.level, msg: String(t.msg) });
-    },
-    rpc: async (method, input) => {
-      if (method !== "vsc.usage.dashboard") return {};
-      const req = input as {
-        period?: "today" | "7d" | "30d" | "all";
-        workspacePath?: string | null;
-        forceRefresh?: boolean;
-      };
-      const p = req?.period ?? "30d";
-      const ws = req?.workspacePath ?? "__all__";
-      const bucket = req?.forceRefresh ? `${p}::${ws}:force` : `${p}::${ws}`;
-      calls[bucket] = (calls[bucket] ?? 0) + 1;
-      const count = calls[bucket];
-
-      if (bucket === "30d::__all__") {
-        if (count === 1) return buildRoundTripSnap("30d", "partial", 30);
-        if (count === 2) {
-          return new Promise((resolve, reject) => {
-            settleAbandoned30dCont = { resolve, reject };
-          });
-        }
-        return buildRoundTripSnap("30d", "complete", 60);
-      }
-
-      if (bucket === "30d::__all__:force") {
-        if (count === 1) {
-          return new Promise((resolve, reject) => {
-            settleAbandoned30dForce = { resolve, reject };
-          });
-        }
-        return buildRoundTripSnap("30d", "complete", 88);
-      }
-
-      if (bucket === "7d::__all__") {
-        return buildRoundTripSnap("7d", "complete", 42);
-      }
-
-      if (bucket === "30d::/workspace/proj-roundtrip") {
-        if (count === 1) return buildRoundTripSnap("30d", "partial", 15);
-        if (count === 2) {
-          return new Promise((resolve, reject) => {
-            settleAbandonedWsCont = { resolve, reject };
-          });
-        }
-        return buildRoundTripSnap("30d", "complete", 25);
-      }
-
-      if (bucket === "30d::/workspace/proj-roundtrip:force") {
-        if (count === 1) {
-          return new Promise((resolve, reject) => {
-            settleAbandonedPropWsForce = { resolve, reject };
-          });
-        }
-        return buildRoundTripSnap("30d", "complete", 33);
-      }
-
-      return buildRoundTripSnap(p, "complete", 10);
-    },
+  const root = renderer.root;
+  const texts = () => root.findAllByType(Text).map((t) => [].concat(t.props.children).join(""));
+  assert.ok(texts().includes("Sibling teams"));
+  assert.ok(texts().includes("Team 1"));
+  const highlighted = root.findAll((n) => n.type === Text && [].concat(n.props.children).join("") === "Team 1")[0];
+  assert.equal(flattenStyle(highlighted.props.style).color, DARK_THEME.colors.accent, "highlighted row uses the accent colour");
+  assert.ok(texts().includes("14 people"));
+  const collapsedCount = new Set(root.findAll((n) => /-row-r\d$/.test(String(n.props.testID ?? ""))).map((n) => n.props.testID)).size;
+  assert.equal(collapsedCount, 5);
+  const toggle = root.find((n) => n.props.testID === "vsc-usage-breakdown-portal:team-teams-toggle" && typeof n.props.onPress === "function");
+  assert.ok(texts().some((t) => t.includes("展开全部 7 项")));
+  await act(async () => {
+    toggle.props.onPress();
   });
-
-  const rtPanel = renderWithQuery(
-    React.createElement(UsageDashboardPanel, {
-      theme: DARK_THEME,
-      layout: { compact: false } as never,
-      workspaceId: "ws-rt",
-      host: {} as never,
-      navigation: {} as never,
-    } as never),
-  );
-
-  try {
-    // ── 1. `30d -> 7d -> 30d` while prior-epoch `30d` continuation (`count === 2`) is still in flight ──
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 130));
-    });
-    assert.equal(calls["30d::__all__"], 2, "initial 30d load + epoch-0 auto-continuation must be in flight");
-    assert.ok(settleAbandoned30dCont, "epoch-0 30d continuation promise must be held open");
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-continue-scan" })),
-      /正在补齐…/,
-    );
-
-    // Switch `30d -> 7d`, then immediately back `7d -> 30d` while epoch-0 continuation is STILL in flight!
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-period-7d" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-period-30d" }).props.onPress();
-    });
-
-    // Immediately after revisiting `30d`, `progressiveContinuing` MUST be false (NOT latched to `正在补齐…`)!
-    const continueBtnOnRevisit = rtPanel.renderer.root.findByProps({
-      testID: "vsc-usage-continue-scan",
-    });
-    assert.match(
-      collectNodeText(continueBtnOnRevisit),
-      /继续补齐剩余会话/,
-      "revisited 30d must NOT latch progressiveContinuing to abandoned prior-epoch continuation",
-    );
-
-    // Clicking `继续补齐剩余会话` immediately dispatches a new continuation (`calls === 3`) and completes to `60` turns!
-    await act(async () => {
-      continueBtnOnRevisit.props.onPress();
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    assert.equal(
-      calls["30d::__all__"],
-      3,
-      "clicking continue on revisited 30d must dispatch a fresh continuation instead of being ignored",
-    );
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /60/,
-    );
-
-    // Settling the abandoned epoch-0 continuation with stale/wrong data or an error MUST be ignored!
-    await act(async () => {
-      settleAbandoned30dCont!.reject(new Error("Abandoned epoch-0 30d continuation error"));
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    assert.equal(rtPanel.renderer.root.findAllByProps({ testID: "vsc-usage-refresh-error" }).length, 0);
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /60/,
-    );
-
-    // ── 2. `30d -> 7d -> 30d` while prior-epoch `30d` manual refresh (`forceRefresh: true`) is still in flight ──
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    assert.equal(calls["30d::__all__:force"], 1);
-    assert.ok(settleAbandoned30dForce, "epoch-2 manual refresh must be held open");
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" })),
-      /刷新中…/,
-    );
-
-    // Round-trip `30d -> 7d -> 30d` while the manual refresh is still in flight!
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-period-7d" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-period-30d" }).props.onPress();
-    });
-
-    const refreshBtnOnRevisit = rtPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
-    assert.doesNotMatch(
-      collectNodeText(refreshBtnOnRevisit),
-      /刷新中…/,
-      "revisited 30d must NOT stay stuck on 刷新中… from abandoned prior-epoch manual refresh",
-    );
-
-    // Clicking `刷新` on revisited 30d dispatches `30d:force` #2 and updates to `88` turns!
-    await act(async () => {
-      refreshBtnOnRevisit.props.onPress();
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    assert.equal(
-      calls["30d::__all__:force"],
-      2,
-      "clicking refresh on revisited 30d must dispatch a fresh forceRefresh request",
-    );
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /88/,
-    );
-
-    // Resolving the abandoned manual refresh #1 (`999` turns) MUST NOT overwrite `88` turns!
-    await act(async () => {
-      settleAbandoned30dForce!.resolve(buildRoundTripSnap("30d", "complete", 999));
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    const turnsAfterAbandonedForce = collectNodeText(
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" }),
-    );
-    assert.doesNotMatch(turnsAfterAbandonedForce, /999/);
-    assert.match(turnsAfterAbandonedForce, /88/);
-
-    // ── 3. Workspace-scope round-trip (`当前工作区 -> 全部工作区 -> 当前工作区`) auto-continues cleanly without click ──
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-workspace-scope" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 130));
-    });
-    assert.equal(calls["30d::/workspace/proj-roundtrip"], 2);
-    assert.ok(settleAbandonedWsCont, "workspace-scoped continuation must be held open");
-
-    // Round-trip `当前工作区 -> 全部工作区 -> 当前工作区` while `count === 2` is still open
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-workspace-scope" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-workspace-scope" }).props.onPress();
-    });
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-continue-scan" })),
-      /继续补齐剩余会话/,
-    );
-
-    // Without manual click, 80ms auto-continuation MUST fire on the revisited workspace scope (`count === 3` -> `25` turns)!
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 130));
-    });
-    assert.equal(
-      calls["30d::/workspace/proj-roundtrip"],
-      3,
-      "revisited workspace scope must auto-schedule fresh continuation without latching",
-    );
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /25/,
-    );
-
-    await act(async () => {
-      settleAbandonedWsCont!.reject(new Error("Abandoned workspace continuation error"));
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    assert.equal(rtPanel.renderer.root.findAllByProps({ testID: "vsc-usage-refresh-error" }).length, 0);
-
-    // ── 4. External `workspaceId` / `workspaceDirectory` prop round-trip (`ws-rt -> ws-rt-2 -> ws-rt`) via `useLayoutEffect([selectionKey])` ──
-    await act(async () => {
-      rtPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    assert.equal(calls["30d::/workspace/proj-roundtrip:force"], 1);
-    assert.ok(settleAbandonedPropWsForce, "prop-roundtrip manual refresh must be held open");
-
-    await act(async () => {
-      rtPanel.renderer.update(
-        React.createElement(
-          QueryClientProvider,
-          { client: rtPanel.qc },
-          React.createElement(UsageDashboardPanel, {
-            theme: DARK_THEME,
-            layout: { compact: false } as never,
-            workspaceId: "ws-rt-2",
-            host: {} as never,
-            navigation: {} as never,
-          } as never),
-        ),
-      );
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    await act(async () => {
-      rtPanel.renderer.update(
-        React.createElement(
-          QueryClientProvider,
-          { client: rtPanel.qc },
-          React.createElement(UsageDashboardPanel, {
-            theme: DARK_THEME,
-            layout: { compact: false } as never,
-            workspaceId: "ws-rt",
-            host: {} as never,
-            navigation: {} as never,
-          } as never),
-        ),
-      );
-    });
-
-    const propRefreshBtn = rtPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
-    assert.doesNotMatch(
-      collectNodeText(propRefreshBtn),
-      /刷新中…/,
-      "prop-driven workspaceDirectory round-trip must also clear manualRefreshing",
-    );
-    await act(async () => {
-      propRefreshBtn.props.onPress();
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    assert.equal(calls["30d::/workspace/proj-roundtrip:force"], 2);
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /33/,
-    );
-    await act(async () => {
-      settleAbandonedPropWsForce!.resolve(buildRoundTripSnap("30d", "complete", 777));
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    assert.match(
-      collectNodeText(rtPanel.renderer.root.findByProps({ testID: "vsc-usage-kpi-turns" })),
-      /33/,
-    );
-
-    assert.equal(toasts.length, 0);
-    assertAllTextThemed(rtPanel.renderer.root, DARK_THEME);
-  } finally {
-    act(() => {
-      rtPanel.renderer.unmount();
-    });
-  }
+  const expandedCount = new Set(root.findAll((n) => /-row-r\d$/.test(String(n.props.testID ?? ""))).map((n) => n.props.testID)).size;
+  assert.equal(expandedCount, 7);
+  assertAllTextThemed(root, DARK_THEME);
+  await act(async () => renderer.unmount());
 });

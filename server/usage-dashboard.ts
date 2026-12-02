@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
@@ -26,6 +27,7 @@ import type {
   LocalModelUsageRow,
   LocalSessionTelemetrySummary,
   LocalWorkspaceUsageRow,
+  UsageBreakdown,
   UsageDashboardSnapshot,
   UsageDetailFact,
   UsagePeriodFilter,
@@ -33,6 +35,12 @@ import type {
   UsageSourceCard,
   UsageSourceCategory,
   UsageSourceStatus,
+} from "../shared/contracts";
+import {
+  UsageBreakdownSchema,
+  UsageDetailFactSchema,
+  UsageQuotaWindowSchema,
+  UsageSourceStatusSchema,
 } from "../shared/contracts";
 import {
   computeSessionOngoing,
@@ -68,8 +76,16 @@ export interface ConfiguredUsageSourceSpec {
   subtitle?: string | null;
   category?: UsageSourceCategory;
   provider?: string | null;
-  kind: "litellm_key_info" | "http_json";
-  url: string;
+  kind: "litellm_key_info" | "http_json" | "card_file";
+  /** Required for `litellm_key_info` / `http_json`. */
+  url?: string;
+  /** `card_file`: snapshot JSON (`{generatedAt, cards: [...]}`) written by a local helper. */
+  file?: string | null;
+  /** `card_file`: argv that rewrites `file`; spawned hidden when the snapshot is stale or on manual refresh. */
+  refreshCommand?: string[] | null;
+  refreshAfterSeconds?: number;
+  staleAfterSeconds?: number;
+  refreshWaitMs?: number;
   keyFile?: string | null;
   keyEnv?: string | null;
   authScheme?: "Bearer" | "x-api-key" | "Authorization";
@@ -79,6 +95,8 @@ export interface ConfiguredUsageSourceSpec {
   limitations?: string[];
   actionHint?: string | null;
   enabled?: boolean;
+  /** Display order among all cards (lower first); unordered cards follow ordered ones. */
+  order?: number;
 }
 
 export interface HttpProbeResponse {
@@ -258,8 +276,13 @@ const ConfiguredSourceSchema = z.object({
     .enum(["allowance", "gateway_budget", "enterprise_portal", "local_telemetry"])
     .optional(),
   provider: z.string().max(80).nullable().optional(),
-  kind: z.enum(["litellm_key_info", "http_json"]),
-  url: z.string().url().max(512),
+  kind: z.enum(["litellm_key_info", "http_json", "card_file"]),
+  url: z.string().url().max(512).optional(),
+  file: z.string().max(512).nullable().optional(),
+  refreshCommand: z.array(z.string().max(1024)).min(1).max(32).nullable().optional(),
+  refreshAfterSeconds: z.number().int().min(60).max(7 * 86400).optional(),
+  staleAfterSeconds: z.number().int().min(60).max(30 * 86400).optional(),
+  refreshWaitMs: z.number().int().min(0).max(60_000).optional(),
   keyFile: z.string().max(512).nullable().optional(),
   keyEnv: z.string().max(120).nullable().optional(),
   authScheme: z.enum(["Bearer", "x-api-key", "Authorization"]).optional(),
@@ -269,6 +292,9 @@ const ConfiguredSourceSchema = z.object({
   limitations: z.array(z.string().max(240)).max(8).optional(),
   actionHint: z.string().max(300).nullable().optional(),
   enabled: z.boolean().optional(),
+  order: z.number().finite().optional(),
+}).refine((spec) => (spec.kind === "card_file" ? Boolean(spec.file?.trim()) : Boolean(spec.url)), {
+  message: "card_file sources need `file`; HTTP sources need `url`.",
 });
 
 const ConfiguredSourcesFileSchema = z.union([
@@ -520,6 +546,213 @@ function statusDisplayLabelForSource(status: UsageSourceStatus): string {
   }
 }
 
+// ─── card_file sources: cards precomputed by a local helper (e.g. SSO-backed portals) ───
+
+const CARD_FILE_DEFAULT_REFRESH_AFTER_S = 30 * 60;
+const CARD_FILE_DEFAULT_STALE_AFTER_S = 6 * 3600;
+const CARD_FILE_DEFAULT_REFRESH_WAIT_MS = 15_000;
+const CARD_FILE_MIN_SPAWN_INTERVAL_MS = 60_000;
+const CARD_FILE_MAX_BYTES = 512 * 1024;
+
+const SnapshotCardSchema = z.object({
+  id: z.string().min(1).max(80),
+  title: z.string().min(1).max(120),
+  subtitle: z.string().max(200).nullable().optional(),
+  provider: z.string().max(80).nullable().optional(),
+  status: UsageSourceStatusSchema.optional(),
+  statusMessage: z.string().max(600).nullable().optional(),
+  actionHint: z.string().max(400).nullable().optional(),
+  observedAt: z.string().nullable().optional(),
+  sourceLabel: z.string().max(200).nullable().optional(),
+  limitations: z.array(z.string().max(300)).max(8).optional(),
+  windows: z.array(UsageQuotaWindowSchema).max(12).optional(),
+  facts: z.array(UsageDetailFactSchema).max(24).optional(),
+  breakdowns: z.array(UsageBreakdownSchema).max(12).optional(),
+  absorbProviders: z.array(z.string().max(80)).max(8).optional(),
+  order: z.number().finite().optional(),
+});
+const CardSnapshotFileSchema = z.object({
+  generatedAt: z.string().nullable().optional(),
+  lastError: z.string().max(400).nullable().optional(),
+  cards: z.array(SnapshotCardSchema).max(12),
+});
+
+interface CardFileRefreshState {
+  child: ReturnType<typeof spawn> | null;
+  done: Promise<void> | null;
+  lastSpawnMs: number;
+}
+const cardFileRefreshStates = new Map<string, CardFileRefreshState>();
+
+function startCardFileRefresh(spec: ConfiguredUsageSourceSpec, nowMs: number, force: boolean): Promise<void> | null {
+  const argv = spec.refreshCommand;
+  if (!argv?.length || isHermeticTestRuntime()) return null;
+  const state = cardFileRefreshStates.get(spec.id) ?? { child: null, done: null, lastSpawnMs: 0 };
+  cardFileRefreshStates.set(spec.id, state);
+  if (state.child && state.done) return state.done;
+  if (!force && nowMs - state.lastSpawnMs < CARD_FILE_MIN_SPAWN_INTERVAL_MS) return null;
+  state.lastSpawnMs = nowMs;
+  try {
+    const [bin, ...args] = argv.map((part, index) => (index === 0 ? expandHomePath(part) : part));
+    const child = spawn(bin, args, { windowsHide: true, stdio: "ignore", env: process.env });
+    state.child = child;
+    state.done = new Promise<void>((resolve) => {
+      const finish = () => {
+        state.child = null;
+        state.done = null;
+        resolve();
+      };
+      child.once("exit", finish);
+      child.once("error", finish);
+    });
+    return state.done;
+  } catch {
+    state.child = null;
+    state.done = null;
+    return null;
+  }
+}
+
+function readCardSnapshot(filePath: string): z.infer<typeof CardSnapshotFileSchema> | "missing" | "invalid" {
+  try {
+    if (!fs.existsSync(filePath)) return "missing";
+    if (fs.statSync(filePath).size > CARD_FILE_MAX_BYTES) return "invalid";
+    const parsed = CardSnapshotFileSchema.safeParse(JSON.parse(fs.readFileSync(filePath, "utf8")));
+    return parsed.success ? parsed.data : "invalid";
+  } catch {
+    return "invalid";
+  }
+}
+
+export async function evaluateCardFileSource(
+  spec: ConfiguredUsageSourceSpec,
+  nowIso: string,
+  forceRefresh = false,
+): Promise<UsageSourceCard[]> {
+  const nowMs = Date.parse(nowIso);
+  const filePath = expandHomePath(spec.file ?? "");
+  const category: UsageSourceCategory = spec.category ?? "enterprise_portal";
+  const refreshAfterMs = (spec.refreshAfterSeconds ?? CARD_FILE_DEFAULT_REFRESH_AFTER_S) * 1000;
+  const staleAfterMs = (spec.staleAfterSeconds ?? CARD_FILE_DEFAULT_STALE_AFTER_S) * 1000;
+
+  let snapshot = readCardSnapshot(filePath);
+  const generatedMs = (s: typeof snapshot) =>
+    typeof s === "object" && s.generatedAt ? Date.parse(s.generatedAt) : Number.NaN;
+  const ageMs = nowMs - generatedMs(snapshot);
+  const needsRefresh = forceRefresh || typeof snapshot !== "object" || !(ageMs < refreshAfterMs);
+  if (needsRefresh) {
+    const done = startCardFileRefresh(spec, nowMs, forceRefresh);
+    const waitMs = spec.refreshWaitMs ?? CARD_FILE_DEFAULT_REFRESH_WAIT_MS;
+    if (done && (forceRefresh || typeof snapshot !== "object") && waitMs > 0) {
+      await Promise.race([done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+      snapshot = readCardSnapshot(filePath);
+    }
+  }
+
+  const baseLimitations = Array.isArray(spec.limitations) ? [...spec.limitations] : [];
+  const sourceLabel = spec.sourceLabel?.trim() || "本机助手快照";
+  if (typeof snapshot !== "object" || snapshot.cards.length === 0) {
+    const refreshing = cardFileRefreshStates.get(spec.id)?.child != null;
+    const status: UsageSourceStatus = refreshing ? "loading" : snapshot === "invalid" ? "error" : "unavailable";
+    return [
+      {
+        id: spec.id,
+        title: spec.title,
+        subtitle: spec.subtitle ?? null,
+        category,
+        provider: spec.provider ?? null,
+        status,
+        statusLabel: statusDisplayLabelForSource(status),
+        statusMessage: refreshing
+          ? "正在后台登录并拉取数据，稍后点「刷新」查看。"
+          : typeof snapshot === "object" && snapshot.lastError
+            ? `本机助手上次刷新失败：${snapshot.lastError}`
+            : snapshot === "invalid"
+              ? "本机助手生成的快照文件格式无效。"
+              : "本机助手尚未生成数据快照。",
+        actionHint: spec.actionHint ?? null,
+        observedAt: null,
+        sourceLabel,
+        limitations: baseLimitations,
+        windows: [],
+        facts: [],
+      },
+    ];
+  }
+
+  const snapshotAgeMs = nowMs - generatedMs(snapshot);
+  const isStale = !(snapshotAgeMs < staleAfterMs);
+  const lastError = snapshot.lastError ?? null;
+  return snapshot.cards.map((card): UsageSourceCard => {
+    let status: UsageSourceStatus = card.status ?? "available";
+    let statusMessage = card.statusMessage ?? null;
+    if (status === "available" && isStale) {
+      status = "stale";
+      statusMessage = [lastError ? `最近一次刷新失败：${lastError}` : null, statusMessage]
+        .filter(Boolean)
+        .join("\n") || "数据快照已过期，正在后台刷新。";
+    }
+    const breakdowns: UsageBreakdown[] | undefined = card.breakdowns?.length ? card.breakdowns : undefined;
+    return {
+      id: `${spec.id}:${card.id}`,
+      title: card.title,
+      subtitle: card.subtitle ?? null,
+      category,
+      provider: card.provider ?? spec.provider ?? null,
+      status,
+      statusLabel: statusDisplayLabelForSource(status),
+      statusMessage,
+      actionHint: card.actionHint ?? (status === "available" ? null : spec.actionHint ?? null),
+      observedAt: card.observedAt ?? snapshot.generatedAt ?? null,
+      sourceLabel: card.sourceLabel?.trim() || sourceLabel,
+      limitations: [...(card.limitations ?? []), ...baseLimitations].slice(0, 8),
+      windows: card.windows ?? [],
+      facts: card.facts ?? [],
+      ...(breakdowns ? { breakdowns } : {}),
+      ...(card.absorbProviders?.length ? { absorbProviders: card.absorbProviders } : {}),
+      ...(card.order !== undefined || spec.order !== undefined ? { order: card.order ?? spec.order } : {}),
+    };
+  });
+}
+
+async function evaluateConfiguredSourceCards(
+  spec: ConfiguredUsageSourceSpec,
+  nowIso: string,
+  httpTimeoutMs: number,
+  forceRefresh: boolean,
+): Promise<UsageSourceCard[]> {
+  if (spec.kind === "card_file") return evaluateCardFileSource(spec, nowIso, forceRefresh);
+  const card = await evaluateConfiguredSource(spec, nowIso, httpTimeoutMs);
+  return [spec.order !== undefined ? { ...card, order: spec.order } : card];
+}
+
+const ABSORBABLE_STATUSES: ReadonlySet<UsageSourceStatus> = new Set(["available", "stale"]);
+
+/**
+ * Lets a richer card (e.g. an enterprise portal snapshot) replace Paseo's built-in quota card for
+ * the same provider, so the provider is shown once with a single figure. Falls back to the built-in
+ * card whenever the absorbing card has no usable data. Then applies the optional `order`.
+ */
+export function mergeAndOrderSourceCards(cards: UsageSourceCard[]): UsageSourceCard[] {
+  let result = [...cards];
+  for (const absorber of cards) {
+    if (!absorber.absorbProviders?.length || !ABSORBABLE_STATUSES.has(absorber.status)) continue;
+    const absorbed = result.filter(
+      (c) => c !== absorber && c.id.startsWith("paseo-") && c.provider !== null && absorber.absorbProviders!.includes(c.provider),
+    );
+    if (absorbed.length === 0) continue;
+    result = result.filter((c) => !absorbed.includes(c));
+  }
+  return result
+    .map((card, index) => ({ card, index }))
+    .sort((a, b) => {
+      const ao = a.card.order ?? Number.POSITIVE_INFINITY;
+      const bo = b.card.order ?? Number.POSITIVE_INFINITY;
+      return ao === bo ? a.index - b.index : ao - bo;
+    })
+    .map(({ card }) => card);
+}
+
 async function evaluateConfiguredSource(
   spec: ConfiguredUsageSourceSpec,
   nowIso: string,
@@ -569,14 +802,14 @@ async function evaluateConfiguredSource(
 
   let resp: HttpProbeResponse;
   try {
-    resp = await performSingleHttpGet(spec.url, headers, httpTimeoutMs);
+    resp = await performSingleHttpGet(spec.url ?? "", headers, httpTimeoutMs);
     // Follow at most 1 same-host HTTPS trailing-slash canonicalization redirect (never cross-host or SSO)
     if (
       (resp.status === 301 || resp.status === 308) &&
       resp.location &&
       !isSsoRedirectLocation(resp.location)
     ) {
-      const orig = new URL(spec.url);
+      const orig = new URL(spec.url ?? "");
       const nextUrl = new URL(resp.location, orig);
       if (nextUrl.hostname === orig.hostname && nextUrl.protocol === "https:") {
         resp = await performSingleHttpGet(nextUrl.toString(), headers, httpTimeoutMs);
@@ -1308,16 +1541,22 @@ async function fetchRawPaseoUsageReports(
     const remainingHardMs = Math.max(1, hardCeilingMs - Math.max(0, nowMs - active.startedAtMs));
     const effectiveWaitMs = Math.max(1, Math.min(timeoutMs, remainingHardMs));
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const raced = await Promise.race([
-      active.promise,
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => {
-          resolve("timeout");
-        }, effectiveWaitMs);
-        timer.unref?.();
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
+    let raced: { entries: PaseoUsageReportWireEntry[]; failed: boolean } | "timeout";
+    try {
+      raced = await Promise.race([
+        active.promise,
+        new Promise<"timeout">((resolve) => {
+          // Keep this short, bounded race timer ref'd while actively awaited:
+          // `clearTimeout` always runs in `finally`, and calling `.unref()` allows
+          // Node's event loop to drain prematurely when `active.promise` has no OS handle.
+          timer = setTimeout(() => {
+            resolve("timeout");
+          }, effectiveWaitMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
 
     if (raced === "timeout") {
       const currentMs = testHooks?.now ? testHooks.now() : Date.now();
@@ -2278,8 +2517,11 @@ export async function handleGetUsageDashboard(
       freshConfiguredCache
         ? Promise.resolve(freshConfiguredCache.cards)
         : Promise.all(
-            configuredSpecs.map((spec) => evaluateConfiguredSource(spec, nowIso, httpTimeout)),
-          ).then((evaluated) => {
+            configuredSpecs.map((spec) =>
+              evaluateConfiguredSourceCards(spec, nowIso, httpTimeout, forceRefresh),
+            ),
+          ).then((evaluatedLists) => {
+            const evaluated = evaluatedLists.flat();
             configuredSourcesCache = {
               atMs: nowMs,
               specsKey,
@@ -2377,7 +2619,9 @@ export async function handleGetUsageDashboard(
 
   const [sourcesBundle, localTelemetry] = await Promise.all([
     resolveSourcesPromise,
-    collectLocalSessionTelemetry(period, workspacePath, nowMs, opts?.endpointOptions),
+    input?.includeLocalTelemetry === false
+      ? Promise.resolve(null)
+      : collectLocalSessionTelemetry(period, workspacePath, nowMs, opts?.endpointOptions),
   ]);
 
   const snapshot: UsageDashboardSnapshot = {
@@ -2386,7 +2630,7 @@ export async function handleGetUsageDashboard(
     configHintPath: USAGE_SOURCES_FILENAME,
     sourcesCompleteness: sourcesBundle.completeness,
     pendingSourcesMessage: sourcesBundle.pendingMessage,
-    sources: sourcesBundle.cards,
+    sources: mergeAndOrderSourceCards(sourcesBundle.cards),
     localTelemetry,
   };
   return snapshot;
