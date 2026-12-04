@@ -10,7 +10,10 @@ import {
   removeBridgePendingMessage,
   sendBridgeFollowUp,
   serializeSessionSummary,
+  setBridgeSessionArchived,
+  setBridgeSessionPinned,
   setBridgeSessionRead,
+  setBridgeSessionTitle,
   stopBridgeChat,
   updateBridgePendingMessage,
   type BridgeSessionDetail,
@@ -70,12 +73,15 @@ import {
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
+  renameSessionRpc,
   saveBridgeSettingsRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
   setSessionReadRpc,
+  setSessionArchivedRpc,
+  setSessionPinnedRpc,
   stopChatRpc,
   type BridgeSettingsPushStatus,
   type BridgeSettingsSnapshot,
@@ -109,6 +115,7 @@ import {
   computeNextWatchdogDelayMs,
   countSameFolderActiveSessions,
   emitFailureAckChange,
+  emitPinStateChange,
   emitReadStateChange,
   evaluateDetailHealth,
   evaluateSummaryHealth,
@@ -674,6 +681,13 @@ function buildBaseSessionSummary(
     active: computeSessionOngoing({ statusKey: st.key, chats }),
     isRead,
     isArchived: st.isArchived,
+    isPinned:
+      uiState?.pinStateOverrides?.[s.resource]?.isPinned ??
+      Boolean(s.isPinned),
+    pinSource:
+      uiState?.pinStateOverrides?.[s.resource]
+        ? "local"
+        : s.pinSource ?? (s.isPinned ? "vscode" : null),
     folder: s.folder || "(workspaceless)",
     folderName: s.folderName ?? null,
     workspaceless: s.workspaceless,
@@ -905,6 +919,14 @@ export function mapSessionDetail(
     statusKey: st.key,
     statusLabel: st.word,
     isRead,
+    isArchived: st.isArchived,
+    isPinned:
+      uiState?.pinStateOverrides?.[detail.resource]?.isPinned ??
+      Boolean(detail.isPinned),
+    pinSource:
+      uiState?.pinStateOverrides?.[detail.resource]
+        ? "local"
+        : detail.pinSource ?? (detail.isPinned ? "vscode" : null),
     folder,
     folderName,
     workspaceless: detail.workspaceless,
@@ -1177,7 +1199,9 @@ export async function handleListSessions(
     const res = await fetchBridgeSessions({
       active: false,
       cwd: input.cwd,
+      archived: input.archived,
       all: true,
+      includeArchived: true,
       updateLastLs: false,
       endpointOptions,
     });
@@ -1256,7 +1280,7 @@ export async function handleListSessions(
       mapped = reconcileListWeakAgyMatches(mapped, agyRuns, nowMs);
     }
     if (input.active) {
-      mapped = mapped.filter((s) => s.active);
+      mapped = mapped.filter((s) => s.active && !s.isArchived);
     }
     return {
       connected: true,
@@ -2976,6 +3000,9 @@ export async function handleSaveUiState(
       ...(input.readStateOverride !== undefined
         ? { readStateOverride: input.readStateOverride }
         : {}),
+      ...(input.pinStateOverride !== undefined
+        ? { pinStateOverride: input.pinStateOverride }
+        : {}),
       ...(input.sessionAlias !== undefined ? { sessionAlias: input.sessionAlias } : {}),
     });
     if (input.acknowledgedFailure !== undefined) {
@@ -2996,6 +3023,14 @@ export async function handleSaveUiState(
       emitReadStateChange({
         sessionUri: input.readStateOverride.sessionUri.trim(),
         isRead: input.readStateOverride.record?.isRead ?? null,
+      });
+    }
+    if (input.pinStateOverride !== undefined) {
+      const record = input.pinStateOverride.record;
+      emitPinStateChange({
+        sessionUri: input.pinStateOverride.sessionUri.trim(),
+        isPinned: record?.isPinned ?? false,
+        pinSource: record ? "local" : null,
       });
     }
     return { saved: true, error: null };
@@ -3036,6 +3071,72 @@ export async function handleSetSessionRead(
       isRead: input.isRead,
       hostSynced: false,
       fallbackPersisted: false,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
+export async function handleRenameSession(
+  input: RpcInput<typeof renameSessionRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof renameSessionRpc>> {
+  try {
+    const res = await setBridgeSessionTitle(input.sessionUri, input.title, {
+      endpointOptions,
+    });
+    return { ...res, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      resource: input.sessionUri.trim(),
+      title: input.title,
+      hostSynced: false,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
+export async function handleSetSessionPinned(
+  input: RpcInput<typeof setSessionPinnedRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof setSessionPinnedRpc>> {
+  try {
+    const res = await setBridgeSessionPinned(input.sessionUri, input.isPinned, {
+      endpointOptions,
+    });
+    emitPinStateChange({
+      sessionUri: res.resource,
+      isPinned: res.isPinned,
+      pinSource: res.pinSource,
+    });
+    return { ...res, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      resource: input.sessionUri.trim(),
+      isPinned: input.isPinned,
+      pinSource: "local",
+      hostSynced: false,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
+export async function handleSetSessionArchived(
+  input: RpcInput<typeof setSessionArchivedRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof setSessionArchivedRpc>> {
+  try {
+    const res = await setBridgeSessionArchived(input.sessionUri, input.isArchived, {
+      endpointOptions,
+    });
+    return { ...res, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      resource: input.sessionUri.trim(),
+      isArchived: input.isArchived,
+      hostSynced: false,
       error: safeErrorMessage(err),
     };
   }

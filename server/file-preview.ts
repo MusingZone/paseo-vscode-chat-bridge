@@ -26,6 +26,7 @@ const MAX_IMAGE_BYTES = 512 * 1024; // 512 KiB for explicit user-tapped raster i
 const MAX_DIRECTORY_ENTRIES = 100;
 
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
+const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
 
 const RASTER_IMAGE_MIMES: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -101,6 +102,7 @@ export interface FilePreviewInput {
   maxLines?: number;
   maxBytes?: number;
   workspaceHint?: string | null;
+  allowExternalAbsolute?: boolean;
 }
 
 export interface FilePreviewOptions {
@@ -595,10 +597,27 @@ export async function handleFilePreview(
     });
   }
 
-  const ctx = await resolveContext(input.sessionUri, input.chatUri);
+  const explicitAbsoluteOpen =
+    input.allowExternalAbsolute === true &&
+    (parsed.isAbsolute || parsed.isHomeRelative || parsed.isFileUrl);
+  const ctx: SessionPreviewContext = explicitAbsoluteOpen
+    ? {
+        workspaceRoots:
+          input.workspaceHint && input.workspaceHint !== "(workspaceless)"
+            ? [input.workspaceHint]
+            : [],
+        referencedPaths: [],
+      }
+    : await resolveContext(input.sessionUri, input.chatUri);
   const canonicalRoots: string[] = [];
   for (const r of ctx.workspaceRoots) {
-    if (r && r.trim() && r !== "(workspaceless)") {
+    if (
+      r &&
+      r.trim() &&
+      r !== "(workspaceless)" &&
+      !isWindowsDevicePath(r) &&
+      !isUncPath(r)
+    ) {
       canonicalRoots.push(tryRealpath(r));
     }
   }
@@ -658,7 +677,7 @@ export async function handleFilePreview(
   let stat: fs.Stats | null = null;
   let statDenied = false;
   try {
-    stat = fs.statSync(candidateFsPath);
+    stat = await fs.promises.stat(candidateFsPath);
     exists = true;
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -716,6 +735,19 @@ export async function handleFilePreview(
           break;
         }
       }
+    }
+    if (
+      scope === "external_blocked" &&
+      !wasRelative &&
+      input.allowExternalAbsolute === true &&
+      (parsed.isAbsolute || parsed.isHomeRelative || parsed.isFileUrl) &&
+      !isBroadSystemOrRootDir(canonicalTarget, homeDir)
+    ) {
+      // The file picker is an explicit user action. Do not require an absolute
+      // path to be repeated in the current transcript merely because it lives
+      // outside the chat's workspace; sensitive paths and device/UNC roots are
+      // still denied above, while external directory traversal remains blocked.
+      scope = "external";
     }
   }
 
@@ -783,10 +815,24 @@ export async function handleFilePreview(
 
   const modifiedAt = stat.mtime ? stat.mtime.toISOString() : null;
 
+  if (stat.isDirectory() && scope === "external") {
+    return buildErrorResult({
+      kind: "access_denied",
+      resolvedPath: canonicalTarget,
+      displayPath,
+      relativePath,
+      fileName,
+      extension: "",
+      scope: "external_blocked",
+      error: "外部目录不支持目录枚举，请直接打开其中的具体文件",
+      errorCode: "EXTERNAL_DIRECTORY_BLOCKED",
+    });
+  }
+
   // Directory listing (read-only, capped, sensitive files omitted)
   if (stat.isDirectory()) {
     try {
-      const dirents = fs.readdirSync(canonicalTarget, { withFileTypes: true });
+      const dirents = await fs.promises.readdir(canonicalTarget, { withFileTypes: true });
       const entries: FilePreviewDirectoryEntry[] = [];
       for (const d of dirents) {
         const childPath = path.join(canonicalTarget, d.name);
@@ -797,7 +843,7 @@ export async function handleFilePreview(
         let isDir = d.isDirectory();
         let sizeBytes: number | null = null;
         try {
-          const cst = fs.statSync(childPath);
+          const cst = await fs.promises.stat(childPath);
           isDir = cst.isDirectory();
           sizeBytes = isDir ? null : cst.size;
         } catch {
@@ -899,7 +945,7 @@ export async function handleFilePreview(
       };
     }
     try {
-      const bytes = fs.readFileSync(canonicalTarget);
+      const bytes = await fs.promises.readFile(canonicalTarget);
       return {
         ok: true,
         kind: "image",
@@ -971,13 +1017,13 @@ export async function handleFilePreview(
   try {
     const probeLen = Math.min(8192, stat.size);
     if (probeLen > 0) {
-      const fd = fs.openSync(canonicalTarget, "r");
+      const fd = await fs.promises.open(canonicalTarget, "r");
       try {
         probeBuf = Buffer.alloc(probeLen);
-        const bytesRead = fs.readSync(fd, probeBuf, 0, probeLen, 0);
+        const { bytesRead } = await fd.read(probeBuf, 0, probeLen, 0);
         probeBuf = probeBuf.subarray(0, bytesRead);
       } finally {
-        fs.closeSync(fd);
+        await fd.close();
       }
     }
   } catch (err: unknown) {
@@ -1051,7 +1097,7 @@ export async function handleFilePreview(
   // Read UTF-8 text and slice the requested line window within line & byte caps
   let rawText = "";
   try {
-    rawText = fs.readFileSync(canonicalTarget, "utf8");
+    rawText = await fs.promises.readFile(canonicalTarget, "utf8");
   } catch (err: unknown) {
     return buildErrorResult({
       kind: "access_denied",
@@ -1115,7 +1161,11 @@ export async function handleFilePreview(
   }
 
   const truncated = totalLines > 0 && (startLine > 1 || endLine < totalLines);
-  const kind: FilePreviewResult["kind"] = MARKDOWN_EXTENSIONS.has(ext) ? "markdown" : "text";
+  const kind: FilePreviewResult["kind"] = MARKDOWN_EXTENSIONS.has(ext)
+    ? "markdown"
+    : HTML_EXTENSIONS.has(ext)
+      ? "html"
+      : "text";
 
   return {
     ok: true,
@@ -1125,7 +1175,12 @@ export async function handleFilePreview(
     relativePath,
     fileName,
     extension: ext,
-    mimeType: kind === "markdown" ? "text/markdown" : "text/plain",
+    mimeType:
+      kind === "markdown"
+        ? "text/markdown"
+        : kind === "html"
+          ? "text/html"
+          : "text/plain",
     sizeBytes: stat.size,
     modifiedAt,
     encoding: "utf-8",

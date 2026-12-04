@@ -272,6 +272,41 @@ export function normalizeComparablePath(p: string | null | undefined): string {
   return winDrive || unc ? s.toLowerCase() : s;
 }
 
+export function resolveFileLinkPathFromBase(
+  baseFilePath: string | null | undefined,
+  relativePath: string,
+): string | null {
+  const base = normalizeComparablePath(baseFilePath);
+  const raw = relativePath.trim();
+  if (!base || !raw || isAbsoluteFilePath(raw) || isHomeRelativePath(raw)) return null;
+  const slashBase = base.replaceAll("\\", "/");
+  const baseSlash = slashBase.lastIndexOf("/");
+  if (baseSlash < 0) return null;
+  const directory = slashBase.slice(0, baseSlash);
+  const prefix =
+    isWindowsDrivePath(slashBase) && directory.length >= 2
+      ? directory.slice(0, 2)
+      : slashBase.startsWith("/")
+        ? "/"
+        : "";
+  const tail =
+    prefix && directory.toLowerCase().startsWith(prefix.toLowerCase())
+      ? directory.slice(prefix.length).replace(/^\/+/, "")
+      : directory.replace(/^\/+/, "");
+  const parts = tail ? tail.split("/").filter(Boolean) : [];
+  for (const seg of raw.replaceAll("\\", "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  const joined = parts.join("/");
+  if (prefix === "/") return `/${joined}`;
+  return joined ? `${prefix}${prefix ? "/" : ""}${joined}` : prefix;
+}
+
 export function fileBasenameCrossPlatform(filePath: string): string {
   const clean = stripTrailingForwardSlashes(filePath.replaceAll("\\", "/"));
   if (!clean) return filePath;

@@ -5,6 +5,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- **Session metadata parity:** Paseo and the standalone CLI can now rename, archive, restore, pin, and copy native VS Code session links. Rename/archive use AHP `session/titleChanged` and `session/isArchivedChanged`, while archived chats move into a dedicated list filter and archive marks all interactive chats read first.
+- **Pinned session ordering and VS Code pin import:** Locally pinned chats sort before ordinary recents, persist in `ui-state.json`, and import `agentSessions.state.cache` pin markers read-only from VS Code profile storage when that cache has flushed to disk. Mounted list/detail subscriptions also reconcile later cross-process pin-file changes without changing VS Code's database.
+- **Touch-first chat row actions:** Long-press reveals compact quick actions; right-swipe toggles read/unread and left-swipe toggles pin without intercepting vertical scrolling.
+- **Safe mobile HTML preview (`shared/html-preview.ts`):** Render `.html` files and fenced `html` blocks as inert readable Markdown while removing scripts, styles, iframes, objects, templates, SVG/canvas, and remote image execution.
+- **Plugin liveness diagnostics:** Daemon-side handlers log sanitized slow-RPC and event-loop lag timings without recording prompts, paths, tokens, or payloads.
+
+### Changed
+- **Pin write boundary:** VS Code Agents owns pin state in its in-memory UI storage and AHP 1.2 exposes no pin mutation, so Paseo pin/unpin remains local and is labeled honestly rather than writing `state.vscdb` behind the running editor.
+- **Compact overflow actions:** The chat `⋯` menu now mounts immediately (no height/opacity animation), keeps common session actions in a compact primary row, and folds secondary tools behind an explicit details toggle.
+- **Usage dashboard semantic separation:** Team budget consumption is separated from per-person absolute spend; explanatory denominators, headcounts, prior-month values, and caveats move into the collapsed bottom notes.
+- **File preview permissions & defaults:** Markdown opens in Preview by default; explicit taps may authorize one absolute/home/file URL outside the workspace, while sensitive files, external directory enumeration, UNC/device paths, and symlink escapes remain blocked.
+- **Push identity and source ordering:** Pushes and UI consistently show `#<shortId>` / approved aliases; richer Intel cards retain explicit order and absorb the matching Paseo Copilot card when valid.
+
+### Fixed
+- **Enterprise usage freshness and overflow handling:** Over-100% Antigravity `usedShare` ratios are preserved exactly (the visual bar alone is capped at 100%), cards use real upstream `observedAt` / `placedAsOf` cutoffs for staleness instead of refresh time, and partial portal failures become explicit `partial` cards without pretending a refresh updated stale data.
+- **Snapshot schema and relay resilience:** Team explanatory notes can exceed the old 8-item snapshot limit without invalidating every Intel card; retryable relay/draft liveness failures retain the newest in-memory draft, and helper refresh waits remain below Paseo's liveness deadline.
+- **Archived activity and helper termination:** Archived sessions can no longer leak into active input-needed prompts. Card-file helpers now record non-zero exits, enforce a 30-second hard lifetime, terminate hung children, and surface visible `partial` or `error` states on later reads instead of silently presenting the previous snapshot as a successful refresh.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
@@ -75,7 +96,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.0...v0.2.1

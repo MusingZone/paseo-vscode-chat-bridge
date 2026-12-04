@@ -13,6 +13,7 @@ import {
   handleGetSessionDetail,
   handleGetUiState,
   handleListSessions,
+  handleRenameSession,
   handleReleaseActiveClient,
   handleRemovePendingMessage,
   handleSaveBridgeSettings,
@@ -20,6 +21,8 @@ import {
   handleSaveComposeDraft,
   handleSaveUiState,
   handleSendFollowUp,
+  handleSetSessionArchived,
+  handleSetSessionPinned,
   handleSetSessionRead,
   handleStopChat,
 } from "./server/bridge-handlers";
@@ -57,12 +60,15 @@ import {
   listSessionsRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
+  renameSessionRpc,
   saveBridgeSettingsRpc,
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
   sessionsWatchSub,
+  setSessionArchivedRpc,
+  setSessionPinnedRpc,
   setSessionReadRpc,
   stopChatRpc,
 } from "./shared/contracts";
@@ -73,6 +79,52 @@ interface PluginServerContext018 extends PluginServerContext {
   };
 }
 
+const RPC_SLOW_WARN_MS = 1_000;
+const EVENT_LOOP_LAG_WARN_MS = 500;
+const EVENT_LOOP_MONITOR_MS = 5_000;
+
+function errorCodeForLog(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = String((err as { code?: unknown }).code ?? "").replace(/[^A-Za-z0-9_.-]/g, "");
+    if (code) return code.slice(0, 80);
+  }
+  return err instanceof Error ? err.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80) : "unknown";
+}
+
+async function instrumentRpc<T>(name: string, operation: () => T | Promise<T>): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    const result = await operation();
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs >= RPC_SLOW_WARN_MS) {
+      console.warn(`[vscode-chat-bridge] rpc_slow name=${name} duration_ms=${elapsedMs}`);
+    }
+    return result;
+  } catch (err) {
+    console.warn(
+      `[vscode-chat-bridge] rpc_error name=${name} code=${errorCodeForLog(err)} duration_ms=${Date.now() - startedAt}`,
+    );
+    throw err;
+  }
+}
+
+function startEventLoopLagMonitor(): () => void {
+  if (process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === "test") return () => {};
+  let expectedAt = Date.now() + EVENT_LOOP_MONITOR_MS;
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const lagMs = Math.max(0, now - expectedAt);
+    if (lagMs >= EVENT_LOOP_LAG_WARN_MS) {
+      console.warn(
+        `[vscode-chat-bridge] event_loop_lag duration_ms=${Math.round(lagMs)} threshold_ms=${EVENT_LOOP_LAG_WARN_MS}`,
+      );
+    }
+    expectedAt = now + EVENT_LOOP_MONITOR_MS;
+  }, EVENT_LOOP_MONITOR_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export default function contribute(server: PluginServerContext) {
   const server018 = server as PluginServerContext018;
   const nativeSend =
@@ -80,33 +132,64 @@ export default function contribute(server: PluginServerContext) {
       ? server018.notifications.send.bind(server018.notifications)
       : null;
   const restoreNotificationSender = setPaseoPluginNotificationSender(nativeSend);
+  const stopEventLoopLagMonitor = startEventLoopLagMonitor();
 
-  server.handle(listSessionsRpc, (input) => handleListSessions(input));
-  server.handle(getSessionDetailRpc, (input) => handleGetSessionDetail(input));
-  server.handle(getAgyRunProgressRpc, (input) => handleGetAgyRunProgress(input));
-  server.handle(getComposeOptionsRpc, (input) => handleGetComposeOptions(input));
-  server.handle(createChatRpc, (input) => handleCreateChat(input));
-  server.handle(sendFollowUpRpc, (input) => handleSendFollowUp(input));
-  server.handle(editPendingMessageRpc, (input) => handleEditPendingMessage(input));
-  server.handle(removePendingMessageRpc, (input) => handleRemovePendingMessage(input));
-  server.handle(releaseActiveClientRpc, (input) => handleReleaseActiveClient(input));
-  server.handle(stopChatRpc, (input) => handleStopChat(input));
-  server.handle(answerInputRpc, (input) => handleAnswerInput(input));
-  server.handle(confirmToolRpc, (input) => handleConfirmTool(input));
-  server.handle(getComposeDraftRpc, () => handleGetComposeDraft());
-  server.handle(saveComposeDraftRpc, (input) => handleSaveComposeDraft(input));
-  server.handle(getChatDraftRpc, (input) => handleGetChatDraft(input));
-  server.handle(saveChatDraftRpc, (input) => handleSaveChatDraft(input));
-  server.handle(getUiStateRpc, (input) => handleGetUiState(input));
-  server.handle(saveUiStateRpc, (input) => handleSaveUiState(input));
-  server.handle(setSessionReadRpc, (input) => handleSetSessionRead(input));
-  server.handle(getBridgeSettingsRpc, (input) => handleGetBridgeSettings(input));
-  server.handle(saveBridgeSettingsRpc, (input) => handleSaveBridgeSettings(input));
-  server.handle(filePreviewRpc, (input) => handleFilePreview(input));
+  server.handle(listSessionsRpc, (input) =>
+    instrumentRpc("sessions.list", () => handleListSessions(input)));
+  server.handle(getSessionDetailRpc, (input) =>
+    instrumentRpc("session.detail", () => handleGetSessionDetail(input)));
+  server.handle(getAgyRunProgressRpc, (input) =>
+    instrumentRpc("agy.progress", () => handleGetAgyRunProgress(input)));
+  server.handle(getComposeOptionsRpc, (input) =>
+    instrumentRpc("compose.options", () => handleGetComposeOptions(input)));
+  server.handle(createChatRpc, (input) =>
+    instrumentRpc("chat.create", () => handleCreateChat(input)));
+  server.handle(sendFollowUpRpc, (input) =>
+    instrumentRpc("chat.send", () => handleSendFollowUp(input)));
+  server.handle(editPendingMessageRpc, (input) =>
+    instrumentRpc("pending.edit", () => handleEditPendingMessage(input)));
+  server.handle(removePendingMessageRpc, (input) =>
+    instrumentRpc("pending.remove", () => handleRemovePendingMessage(input)));
+  server.handle(releaseActiveClientRpc, (input) =>
+    instrumentRpc("client.release", () => handleReleaseActiveClient(input)));
+  server.handle(stopChatRpc, (input) =>
+    instrumentRpc("chat.stop", () => handleStopChat(input)));
+  server.handle(answerInputRpc, (input) =>
+    instrumentRpc("input.answer", () => handleAnswerInput(input)));
+  server.handle(confirmToolRpc, (input) =>
+    instrumentRpc("tool.confirm", () => handleConfirmTool(input)));
+  server.handle(getComposeDraftRpc, () =>
+    instrumentRpc("compose_draft.get", () => handleGetComposeDraft()));
+  server.handle(saveComposeDraftRpc, (input) =>
+    instrumentRpc("compose_draft.save", () => handleSaveComposeDraft(input)));
+  server.handle(getChatDraftRpc, (input) =>
+    instrumentRpc("chat_draft.get", () => handleGetChatDraft(input)));
+  server.handle(saveChatDraftRpc, (input) =>
+    instrumentRpc("chat_draft.save", () => handleSaveChatDraft(input)));
+  server.handle(getUiStateRpc, (input) =>
+    instrumentRpc("ui_state.get", () => handleGetUiState(input)));
+  server.handle(saveUiStateRpc, (input) =>
+    instrumentRpc("ui_state.save", () => handleSaveUiState(input)));
+  server.handle(setSessionReadRpc, (input) =>
+    instrumentRpc("session.set_read", () => handleSetSessionRead(input)));
+  server.handle(renameSessionRpc, (input) =>
+    instrumentRpc("session.rename", () => handleRenameSession(input)));
+  server.handle(setSessionPinnedRpc, (input) =>
+    instrumentRpc("session.set_pinned", () => handleSetSessionPinned(input)));
+  server.handle(setSessionArchivedRpc, (input) =>
+    instrumentRpc("session.set_archived", () => handleSetSessionArchived(input)));
+  server.handle(getBridgeSettingsRpc, (input) =>
+    instrumentRpc("settings.get", () => handleGetBridgeSettings(input)));
+  server.handle(saveBridgeSettingsRpc, (input) =>
+    instrumentRpc("settings.save", () => handleSaveBridgeSettings(input)));
+  server.handle(filePreviewRpc, (input) =>
+    instrumentRpc("file.preview", () => handleFilePreview(input)));
   server.handle(getUsageDashboardRpc, (input, ctx) =>
-    handleGetUsageDashboard(input, {
-      paseo: ctx?.paseo ?? null,
-    }),
+    instrumentRpc("usage.dashboard", () =>
+      handleGetUsageDashboard(input, {
+        paseo: ctx?.paseo ?? null,
+      }),
+    ),
   );
 
   if (typeof server.registerUsageSource === "function") {
@@ -117,6 +200,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(chatWatchSub, (input, ctx) => handleChatWatch(input, ctx));
 
   return () => {
+    stopEventLoopLagMonitor();
     restoreNotificationSender();
     closeAllActiveSubscriptions();
     clearServerDedupeState();

@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { defaultUserDataDir } from './protocol.mjs';
-import { getDelegatedLaunchers, getDelegatedRunsDir, locatePython, runSilent } from './runtime.mjs';
+import { getDelegatedLaunchers, getDelegatedRunsDir, isHermeticTestRuntime, locatePython, runSilent } from './runtime.mjs';
 
 const AGY_RUN_ID_VALID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 
@@ -421,6 +421,38 @@ export function defaultAgentHostDbPath() {
   return userData ? path.join(userData, 'User', 'globalStorage', 'agent-host.db') : '';
 }
 
+export function defaultVscodeUiStateDbPaths() {
+  const envSingle = process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB?.trim();
+  const envMany = process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS?.trim();
+  if (envSingle || envMany) {
+    return [
+      ...(envSingle ? [envSingle] : []),
+      ...(envMany ? envMany.split(path.delimiter).map((item) => item.trim()).filter(Boolean) : []),
+    ];
+  }
+  if (isHermeticTestRuntime()) return [];
+  const userData = defaultUserDataDir();
+  if (!userData) return [];
+  const userDir = path.join(userData, 'User');
+  const paths = [path.join(userDir, 'globalStorage', 'state.vscdb')];
+  const profilesDir = path.join(userDir, 'profiles');
+  try {
+    for (const entry of fs.readdirSync(profilesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const profileDir = path.join(profilesDir, entry.name);
+      paths.push(path.join(profileDir, 'globalStorage', 'state.vscdb'));
+      if (entry.name !== 'builtin') continue;
+      for (const builtin of fs.readdirSync(profileDir, { withFileTypes: true })) {
+        if (!builtin.isDirectory()) continue;
+        paths.push(path.join(profileDir, builtin.name, 'globalStorage', 'state.vscdb'));
+      }
+    }
+  } catch {
+    // Profiles are optional.
+  }
+  return [...new Set(paths)];
+}
+
 export function defaultCopilotSessionStateDir() {
   if (process.env.VSC_BRIDGE_COPILOT_STATE_DIR) {
     return process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
@@ -447,6 +479,10 @@ let sessionChatsBatchCache = {
   byUuid: new Map(),
   byOwnerUri: new Map(),
   byChatUri: new Map(),
+};
+let vscodePinnedSessionsCache = {
+  signature: '',
+  pinned: new Set(),
 };
 const MAX_TRANSCRIPT_TELEMETRY_CURSORS = 256;
 const TRANSCRIPT_SCAN_CHUNK_BYTES = 256 * 1024;
@@ -522,6 +558,67 @@ export function clearSessionIdentityAliasCache() {
     byOwnerUri: new Map(),
     byChatUri: new Map(),
   };
+  vscodePinnedSessionsCache = {
+    signature: '',
+    pinned: new Set(),
+  };
+}
+
+export function readVscodeAgentPinnedSessionsReadOnly({
+  dbPaths = defaultVscodeUiStateDbPaths(),
+} = {}) {
+  const candidates = Array.from(new Set(
+    Array.isArray(dbPaths)
+      ? dbPaths.filter((item) => typeof item === 'string' && item.trim()).map((item) => path.resolve(item))
+      : [],
+  ));
+  const signature = candidates
+    .map((dbPath) => `${dbPath}:${computeSqliteDbSignature(dbPath) || 'missing'}`)
+    .join('|');
+  if (signature === vscodePinnedSessionsCache.signature) {
+    return new Set(vscodePinnedSessionsCache.pinned);
+  }
+  const sqlite = getSyncSqliteModule();
+  const pinned = new Set();
+  if (sqlite?.DatabaseSync) {
+    for (const dbPath of candidates) {
+      if (!computeSqliteDbSignature(dbPath)) continue;
+      try {
+        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const row = db
+            .prepare('SELECT value FROM ItemTable WHERE key = ?')
+            .get('agentSessions.state.cache');
+          const raw = row?.value;
+          const text =
+            typeof raw === 'string'
+              ? raw
+              : raw !== undefined && raw !== null
+                ? Buffer.from(raw).toString('utf8')
+                : '';
+          if (!text) continue;
+          const parsed = JSON.parse(text);
+          if (!Array.isArray(parsed)) continue;
+          for (const entry of parsed) {
+            if (
+              entry &&
+              entry.pinned === true &&
+              typeof entry.resource === 'string' &&
+              entry.resource.length <= 512
+            ) {
+              pinned.add(entry.resource);
+            }
+          }
+        } finally {
+          db.close();
+        }
+      } catch {
+        // Pinning is UI storage owned by VS Code and is therefore best-effort.
+      }
+    }
+  }
+  vscodePinnedSessionsCache = { signature, pinned };
+  return new Set(pinned);
 }
 
 export function clearTranscriptTelemetryCache() {

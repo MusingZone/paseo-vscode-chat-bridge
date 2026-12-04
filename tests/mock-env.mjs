@@ -56,6 +56,19 @@ const STUBS = new Map([
         return React.createElement("View", props, props.children);
       });
       export const KeyboardAvoidingView = make("KeyboardAvoidingView");
+      export const PanResponder = {
+        create(config) {
+          return {
+            panHandlers: {
+              onStartShouldSetResponder: (event) => config.onStartShouldSetPanResponder?.(event, event?.gestureState || {}) || false,
+              onMoveShouldSetResponder: (event) => config.onMoveShouldSetPanResponder?.(event, event?.gestureState || {}) || false,
+              onResponderMove: (event) => config.onPanResponderMove?.(event, event?.gestureState || {}),
+              onResponderRelease: (event) => config.onPanResponderRelease?.(event, event?.gestureState || {}),
+              onResponderTerminate: (event) => config.onPanResponderTerminate?.(event, event?.gestureState || {}),
+            },
+          };
+        },
+      };
       export const LayoutAnimation = {
         Types: { easeInEaseOut: "easeInEaseOut", linear: "linear", spring: "spring", keyboard: "keyboard" },
         Properties: { opacity: "opacity", scaleXY: "scaleXY", scaleY: "scaleY" },

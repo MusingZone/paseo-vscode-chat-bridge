@@ -129,9 +129,11 @@ import {
   detailSnapshotFingerprint,
   handleChatWatch,
   handleSessionsWatch,
+  resolveSessionPinState,
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
 import {
+  boundCardFileRefreshWaitMs,
   buildConfiguredBudgetUsageSource,
   clearUsageDashboardCache,
   collectLocalSessionTelemetry,
@@ -528,9 +530,32 @@ test("filterSessionSummaries and model policy helpers behave accurately", () => 
       createdAt: null,
       modifiedAt: "2026-11-25T11:00:00Z",
     },
+    {
+      resource: "ahp-session:/cccc0003",
+      defaultChat: null,
+      title: "已经归档的记录",
+      provider: "copilotcli",
+      status: SessionStatus.Idle | SessionStatus.IsArchived,
+      statusKey: "idle" as const,
+      statusLabel: "idle",
+      active: false,
+      isArchived: true,
+      folder: "C:\\work\\gamma",
+      folderName: "gamma",
+      workspaceless: false,
+      workingDirectories: [],
+      chatCount: 1,
+      chats: [],
+      model: "claude-haiku-4.5",
+      external: false,
+      createdAt: null,
+      modifiedAt: "2026-11-25T10:00:00Z",
+    },
   ];
 
   assert.equal(filterSessionSummaries(sessions, { query: "", filter: "input" }).length, 1);
+  assert.equal(filterSessionSummaries(sessions, { query: "", filter: "all" }).length, 2);
+  assert.equal(filterSessionSummaries(sessions, { query: "", filter: "archived" }).length, 1);
   assert.equal(filterSessionSummaries(sessions, { query: "bbbb", filter: "all" }).length, 1);
   assert.equal(
     filterSessionSummaries(sessions, { query: "", filter: "all", folderPath: "C:\\work\\alpha\\" }).length,
@@ -6634,7 +6659,7 @@ test("Paseo 0.18+ server notification routing attaches pluginData to direct push
       notificationId: "vsc-bound-1",
     });
     assert.ok(nativePayload.key && nativePayload.key.length <= 128, "notification key must never exceed Paseo 128-char limit");
-    assert.equal(nativePayload.title, "VS Code");
+    assert.equal(nativePayload.title, "VS Code · 长键测试");
     assert.equal(nativePayload.body, "长键测试 — 等待你的回答");
     assert.deepEqual(nativePayload.open, {
       type: "screen",
@@ -6696,7 +6721,7 @@ test("Paseo 0.18+ server notification routing attaches pluginData to direct push
       assert.equal(r2.pushed, true);
       assert.equal(capturedPush.length, 2);
       assert.equal(capturedNative.length, 1);
-      assert.equal(capturedNative[0].title, "VS Code");
+      assert.equal(capturedNative[0].title, "VS Code · 对话 #01810000");
       assert.equal(capturedNative[0].body, "对话 #01810000 — 等待你的回答");
       assert.ok(!capturedNative[0].body.includes("Paseo 0.18 通知测试"));
       assert.ok(capturedNative[0].key && capturedNative[0].key.length <= 128);
@@ -11833,6 +11858,13 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
         thinking: "max",
         updatedAt: "2026-11-29T12:00:01Z",
       },
+      pinStateOverride: {
+        sessionUri: "ahp-session:/chat-a",
+        record: {
+          isPinned: true,
+          updatedAt: "2026-11-29T12:00:01Z",
+        },
+      },
     });
     assert.equal(saved1.saved, true);
 
@@ -11844,6 +11876,7 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
     assert.equal(gotA.state.lastComposerSelection?.model, "claude-opus-4.5");
     assert.equal(gotA.state.lastComposerSelection?.thinking, "max");
     assert.equal(gotA.state.thinkingByModel["claude-opus-4.5"], "max");
+    assert.equal(gotA.state.pinStateOverrides?.["ahp-session:/chat-a"]?.isPinned, true);
 
     // 3. Explicit thinking: null ("默认档") clears model's remembered thinking while keeping model
     await handleSaveUiState({
@@ -11876,10 +11909,15 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
         position: { mode: "offset", offsetY: 100, contentHeight: 1000, layoutHeight: 600, updatedAt: "2026-11-29T12:00:03Z" },
       },
       thinkingForModel: { model: "constructor", thinking: "high" },
+      pinStateOverride: {
+        sessionUri: "__proto__",
+        record: { isPinned: true, updatedAt: "2026-11-29T12:00:03Z" },
+      },
     });
     const protoCheck = readUiState();
     assert.equal(Object.prototype.hasOwnProperty.call(protoCheck.readingPositions, "__proto__"), false);
     assert.equal(Object.prototype.hasOwnProperty.call(protoCheck.thinkingByModel, "constructor"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(protoCheck.pinStateOverrides, "__proto__"), false);
 
     for (let i = 0; i < 210; i += 1) {
       updateUiState({
@@ -16025,6 +16063,11 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
 
   const guidePath = path.join(workspaceDir, "docs", "guide.md");
   fs.writeFileSync(guidePath, "# 标题\n第二行内容\n第三行内容\n第四行\n", "utf8");
+  fs.writeFileSync(
+    path.join(workspaceDir, "docs", "guide.html"),
+    "<!doctype html><h1>HTML 报告</h1><p><a href=\"https://paseo.sh\">Paseo</a></p>",
+    "utf8",
+  );
 
   const unicodePath = path.join(workspaceDir, "笔记 目录", "测试 笔记.md");
   fs.writeFileSync(unicodePath, "第一行中文\n第二行中文\n", "utf8");
@@ -16097,6 +16140,17 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rMd.highlightStartLine, 2);
     assert.equal(rMd.highlightEndLine, 3);
     assert.match(rMd.content ?? "", /第二行内容/);
+
+    const rHtml = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/guide.html" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rHtml.ok, true);
+    assert.equal(rHtml.kind, "html");
+    assert.equal(rHtml.mimeType, "text/html");
+    assert.match(rHtml.content ?? "", /HTML 报告/);
 
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
     //    Use `pathToFileURL` so POSIX paths produce canonical `file:///tmp/...` (3 slashes),
@@ -16253,6 +16307,20 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rOutside.kind, "access_denied");
     assert.equal(rOutside.errorCode, "OUTSIDE_WORKSPACE");
 
+    const rOutsideExplicit = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: externalSecret,
+          allowExternalAbsolute: true,
+        },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rOutsideExplicit.ok, true);
+    assert.equal(rOutsideExplicit.scope, "external");
+    assert.equal(rOutsideExplicit.content, "DO NOT READ EXTERNAL\n");
+
     const rUnc = FilePreviewResultSchema.parse(
       await handleFilePreview(
         { sessionUri: "ahp-session:/fp-1", rawPath: "\\\\fileserver\\share\\secret.txt" },
@@ -16280,13 +16348,13 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rDev.ok, false);
     assert.equal(rDev.errorCode, "DEVICE_PATH_BLOCKED");
 
-    // 8b. Adversarial mixed-slash UNC & device-namespace bypasses MUST be blocked BEFORE touching fs.statSync!
-    const origStatSync = fs.statSync;
+    // 8b. Adversarial mixed-slash UNC & device-namespace bypasses MUST be blocked BEFORE any filesystem stat.
+    const origStat = fs.promises.stat;
     const probedPaths: string[] = [];
-    (fs as unknown as { statSync: typeof fs.statSync }).statSync = ((p: fs.PathLike, ...rest: unknown[]) => {
+    (fs.promises as unknown as { stat: typeof fs.promises.stat }).stat = ((p: fs.PathLike, ...rest: unknown[]) => {
       probedPaths.push(String(p));
-      return (origStatSync as unknown as (...a: unknown[]) => fs.Stats)(p, ...rest);
-    }) as typeof fs.statSync;
+      return (origStat as unknown as (...a: unknown[]) => Promise<fs.Stats>)(p, ...rest);
+    }) as typeof fs.promises.stat;
     try {
       for (const mixed of [
         { raw: "/\\attacker-host/share/secret.txt", code: "UNC_BLOCKED" },
@@ -16308,9 +16376,9 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
         assert.equal(resMixed.ok, false, `mixed-slash path must be blocked: ${mixed.raw}`);
         assert.equal(resMixed.errorCode, mixed.code, `mixed-slash errorCode mismatch for ${mixed.raw}`);
       }
-      assert.equal(probedPaths.length, 0, `mixed-slash UNC/device paths MUST NOT invoke fs.statSync (probed: ${probedPaths.join(", ")})`);
+      assert.equal(probedPaths.length, 0, `mixed-slash UNC/device paths MUST NOT stat the filesystem (probed: ${probedPaths.join(", ")})`);
     } finally {
-      (fs as unknown as { statSync: typeof fs.statSync }).statSync = origStatSync;
+      (fs.promises as unknown as { stat: typeof fs.promises.stat }).stat = origStat;
     }
 
     // 8c. session_referenced scope escalation guards: relative `../..`, drive/root/home dirs, and sensitive dir without trailing slash
@@ -16413,6 +16481,19 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     );
     assert.equal(rExtDirList.ok, false, "external directory listing outside workspace must be blocked");
     assert.equal(rExtDirList.errorCode, "OUTSIDE_WORKSPACE");
+
+    const rExplicitExtDirList = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-dir-bypass",
+          rawPath: externalDir,
+          allowExternalAbsolute: true,
+        },
+        { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+      ),
+    );
+    assert.equal(rExplicitExtDirList.ok, false);
+    assert.equal(rExplicitExtDirList.errorCode, "EXTERNAL_DIRECTORY_BLOCKED");
 
     const rHomeDocsChild = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -17711,6 +17792,7 @@ test("Workstream 1 & 2 server regressions: ongoing status precedence (ended/ackn
   const sAckErr = "ahp-session:/aaaa0001-0000-0000-0000-000000000001";
   const sActiveWithOldAck = "ahp-session:/aaaa0002-0000-0000-0000-000000000002";
   const sSubchatRun = "ahp-session:/aaaa0003-0000-0000-0000-000000000003";
+  const sArchivedInput = "ahp-session:/aaaa0004-0000-0000-0000-000000000004";
   let sAckErrStatus = SessionStatus.Error | SessionStatus.IsRead;
   let sAckErrModAt = "2026-12-01T10:00:00Z";
 
@@ -17759,6 +17841,22 @@ test("Workstream 1 & 2 server regressions: ongoing status precedence (ended/ackn
                   chats: [
                     { resource: "ahp-chat:/c3-main", title: "Main", status: SessionStatus.Idle | SessionStatus.IsRead },
                     { resource: "ahp-chat:/c3-sub", title: "Worker", status: SessionStatus.InputNeeded },
+                  ],
+                },
+                {
+                  resource: sArchivedInput,
+                  defaultChat: "ahp-chat:/c4",
+                  provider: "copilotcli",
+                  title: "Synthetic Archived Input",
+                  status: SessionStatus.InputNeeded | SessionStatus.IsArchived,
+                  modifiedAt: "2026-12-01T10:07:00Z",
+                  workingDirectories: [],
+                  chats: [
+                    {
+                      resource: "ahp-chat:/c4",
+                      title: "Main",
+                      status: SessionStatus.InputNeeded | SessionStatus.IsArchived,
+                    },
                   ],
                 },
               ],
@@ -17835,6 +17933,10 @@ test("Workstream 1 & 2 server regressions: ongoing status precedence (ended/ackn
     assert.ok(!activeIds.includes(sAckErr), "finished acknowledged error session MUST NOT appear in active filter");
     assert.ok(activeIds.includes(sActiveWithOldAck), "genuinely active session MUST remain in active filter despite old ack");
     assert.ok(activeIds.includes(sSubchatRun), "session with InputNeeded subchat MUST appear in active filter");
+    assert.ok(
+      !activeIds.includes(sArchivedInput),
+      "archived sessions must not leak into foreground active-session prompts",
+    );
 
     // Mark sAckErr unread while leaving sActiveWithOldAck read -> isolated per session!
     const unreadRes = await handleSetSessionRead({
@@ -22374,6 +22476,10 @@ console.log("NON_HERMETIC_OK");
 });
 
 test("card_file usage sources expand helper snapshots into prefixed cards with breakdowns and mark stale snapshots", async () => {
+  assert.equal(boundCardFileRefreshWaitMs(undefined), 5_000);
+  assert.equal(boundCardFileRefreshWaitMs(15_000), 8_000);
+  assert.equal(boundCardFileRefreshWaitMs(2_500), 2_500);
+  assert.equal(boundCardFileRefreshWaitMs(-1), 0);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-card-file-"));
   const file = path.join(tmp, "snapshot.json");
   const nowIso = "2026-12-02T08:00:00.000Z";
@@ -22424,6 +22530,46 @@ test("card_file usage sources expand helper snapshots into prefixed cards with b
     assert.equal(fresh[1].status, "expired_auth");
     assert.equal(fresh[1].breakdowns, undefined);
 
+    const manyNotesSnapshot = JSON.parse(snapshot("2026-12-02T07:50:00.000Z"));
+    manyNotesSnapshot.cards[0].limitations = Array.from(
+      { length: 12 },
+      (_, index) => `Team note ${index + 1}`,
+    );
+    fs.writeFileSync(file, JSON.stringify(manyNotesSnapshot));
+    const manyNotes = await evaluateCardFileSource(spec, nowIso);
+    assert.equal(
+      manyNotes[0].status,
+      "available",
+      "detailed Team explanations must not invalidate the entire portal snapshot",
+    );
+    assert.equal(manyNotes[0].limitations.length, 13);
+
+    fs.writeFileSync(
+      file,
+      snapshot("2026-12-02T07:50:00.000Z", { lastError: "team metric timeout" }),
+    );
+    const partial = await evaluateCardFileSource(spec, nowIso);
+    assert.equal(partial[0].status, "partial");
+    assert.match(partial[0].statusMessage ?? "", /team metric timeout/);
+    assert.equal(partial[1].status, "expired_auth", "non-available helper statuses stay distinct");
+
+    const freshGeneratedButOldData = JSON.parse(snapshot("2026-12-02T07:50:00.000Z"));
+    freshGeneratedButOldData.cards[0].observedAt = "2026-12-01T08:00:00.000Z";
+    fs.writeFileSync(file, JSON.stringify(freshGeneratedButOldData));
+    const oldData = await evaluateCardFileSource(spec, nowIso);
+    assert.equal(oldData[0].status, "stale");
+    assert.match(oldData[0].statusMessage ?? "", /数据截至 2026-12-01/);
+    assert.match(oldData[0].statusMessage ?? "", /不代表上游门户数据已经更新/);
+
+    const dateOnlyToday = JSON.parse(snapshot("2026-12-02T07:50:00.000Z"));
+    dateOnlyToday.cards[0].observedAt = "2026-12-02";
+    fs.writeFileSync(file, JSON.stringify(dateOnlyToday));
+    assert.equal(
+      (await evaluateCardFileSource(spec, nowIso))[0].status,
+      "available",
+      "a date-only cutoff is fresh through the end of that upstream day",
+    );
+
     fs.writeFileSync(file, snapshot("2026-12-02T05:00:00.000Z", { lastError: "sso timeout" }));
     const stale = await evaluateCardFileSource(spec, nowIso);
     assert.equal(stale[0].status, "stale");
@@ -22450,6 +22596,78 @@ test("card_file usage sources expand helper snapshots into prefixed cards with b
       clearUsageDashboardCache();
     }
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("card_file helper exits and hangs reach explicit terminal states without blocking future requests", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-card-file-refresh-"));
+  const nowIso = "2026-12-04T12:00:00.000Z";
+  const snapshot = JSON.stringify({
+    generatedAt: nowIso,
+    cards: [
+      {
+        id: "budget",
+        title: "Budget",
+        windows: [
+          {
+            id: "cap",
+            label: "Cap",
+            used: 4,
+            limit: 10,
+            remaining: 6,
+            percentUsed: 40,
+            percentRemaining: 60,
+            unit: "requests",
+            periodLabel: null,
+            resetsAt: null,
+          },
+        ],
+      },
+    ],
+  });
+  const restoreHooks = setUsageDashboardTestHooks({
+    allowCardFileRefresh: true,
+    cardFileRefreshHardTimeoutMs: 500,
+  });
+  try {
+    const failedFile = path.join(tmp, "failed.json");
+    fs.writeFileSync(failedFile, snapshot);
+    const failed = await evaluateCardFileSource(
+      {
+        id: "refresh-exit",
+        title: "Refresh exit",
+        kind: "card_file",
+        file: failedFile,
+        refreshCommand: [process.execPath, "-e", "process.exit(7)"],
+        refreshWaitMs: 500,
+      },
+      nowIso,
+      true,
+    );
+    assert.equal(failed[0].status, "partial");
+    assert.match(failed[0].statusMessage ?? "", /退出码 7/);
+
+    const hungFile = path.join(tmp, "hung.json");
+    fs.writeFileSync(hungFile, snapshot);
+    const hangingSpec = {
+      id: "refresh-timeout",
+      title: "Refresh timeout",
+      kind: "card_file" as const,
+      file: hungFile,
+      refreshCommand: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+      refreshWaitMs: 5,
+    };
+    const pending = await evaluateCardFileSource(hangingSpec, nowIso, true);
+    assert.equal(pending[0].status, "stale");
+    assert.match(pending[0].statusMessage ?? "", /仍在后台执行/);
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    const timedOut = await evaluateCardFileSource(hangingSpec, nowIso);
+    assert.equal(timedOut[0].status, "partial");
+    assert.match(timedOut[0].statusMessage ?? "", /超时.*终止/);
+  } finally {
+    restoreHooks();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -22494,7 +22712,13 @@ test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in q
   const other = card({ id: "paseo-claude:default", title: "Claude", provider: "claude" });
   const gateway = card({ id: "gateway", title: "Gateway", category: "gateway_budget", order: 20 });
   const team = card({ id: "portal:team", title: "Team", order: 40 });
-  const budget = card({ id: "portal:budget", title: "Budget", absorbProviders: ["copilot"], order: 10 });
+  const budget = card({
+    id: "portal:budget",
+    title: "Budget",
+    absorbProviders: ["copilot"],
+    order: 10,
+    facts: [{ id: "used", label: "Used", value: "30" }],
+  });
 
   const merged = mergeAndOrderSourceCards([builtIn, other, team, gateway, budget]);
   assert.deepEqual(
@@ -22510,5 +22734,264 @@ test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in q
       fallback.some((c) => c.id === "paseo-copilot:default"),
       `built-in card stays when the absorber is ${status}`,
     );
+  }
+
+  for (const status of ["available", "stale", "partial"] as const) {
+    const emptyAbsorber = card({
+      ...budget,
+      status,
+      windows: [],
+      facts: [],
+      breakdowns: [],
+    });
+    const fallback = mergeAndOrderSourceCards([builtIn, emptyAbsorber]);
+    assert.ok(
+      fallback.some((c) => c.id === "paseo-copilot:default"),
+      `built-in card stays when a ${status} absorber has no usable data`,
+    );
+  }
+});
+
+test("resolveSessionPinState keeps local overrides authoritative and imports VS Code pins for details", () => {
+  const resource = "ahp-session:/pin-parity";
+  const emptyState: NonNullable<Parameters<typeof resolveSessionPinState>[1]> = {
+    version: 1,
+    lastComposerSelection: null,
+    thinkingByModel: {},
+    readingPositions: {},
+    pinStateOverrides: {},
+  };
+  const localPinned: NonNullable<Parameters<typeof resolveSessionPinState>[1]> = {
+    ...emptyState,
+    pinStateOverrides: {
+      [resource]: {
+        isPinned: true,
+        updatedAt: "2026-12-04T12:00:00Z",
+      },
+    },
+  };
+  const localUnpinned: NonNullable<Parameters<typeof resolveSessionPinState>[1]> = {
+    ...emptyState,
+    pinStateOverrides: {
+      [resource]: {
+        isPinned: false,
+        updatedAt: "2026-12-04T12:00:00Z",
+      },
+    },
+  };
+
+  assert.deepEqual(resolveSessionPinState(resource, emptyState, new Set([resource])), {
+    isPinned: true,
+    pinSource: "vscode",
+  });
+  assert.deepEqual(resolveSessionPinState(resource, localUnpinned, new Set([resource])), {
+    isPinned: false,
+    pinSource: "local",
+  });
+  assert.deepEqual(resolveSessionPinState(resource, localPinned, new Set()), {
+    isPinned: true,
+    pinSource: "local",
+  });
+});
+
+test("live list and detail subscriptions detect cross-process pin-file changes without a daemon RPC", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-pin-sync-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const sessionUri = "ahp-session:/pin-external-sync";
+  const chatUri = "ahp-chat:/pin-external-sync-chat";
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-pin-sync-${process.pid}-${Date.now()}`
+      : path.join(tmp, "pin-sync.sock");
+  const token = "pin-sync-token";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "pin-sync-instance",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+    "utf8",
+  );
+
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as {
+        id?: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "External pin sync",
+                  status: SessionStatus.Idle | SessionStatus.IsRead,
+                  modifiedAt: "2026-12-04T12:00:00Z",
+                  workingDirectories: [],
+                  chats: [
+                    {
+                      resource: chatUri,
+                      title: "Main",
+                      status: SessionStatus.Idle | SessionStatus.IsRead,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              snapshot: {
+                resource: channel,
+                fromSeq: 1,
+                state:
+                  channel === sessionUri
+                    ? {
+                        title: "External pin sync",
+                        status: SessionStatus.Idle | SessionStatus.IsRead,
+                        defaultChat: chatUri,
+                        chats: [
+                          {
+                            resource: chatUri,
+                            title: "Main",
+                            status: SessionStatus.Idle | SessionStatus.IsRead,
+                          },
+                        ],
+                      }
+                    : { modifiedAt: "2026-12-04T12:00:00Z", status: SessionStatus.Idle, turns: [] },
+              },
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  const listEvents: SessionsWatchEvent[] = [];
+  const detailEvents: ChatWatchEvent[] = [];
+  const listAbort = new AbortController();
+  const detailAbort = new AbortController();
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 3_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(predicate(), "timed out waiting for live pin synchronization");
+  };
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  let listPromise: Promise<void> | null = null;
+  let detailPromise: Promise<void> | null = null;
+  try {
+    listPromise = handleSessionsWatch(
+      {},
+      {
+        paseo: {} as never,
+        signal: listAbort.signal,
+        push: async (event) => {
+          listEvents.push(SessionsWatchEventSchema.parse(event));
+        },
+      },
+      { endpointOptions: { entriesDir }, pinSyncTickMs: 20 },
+    );
+    detailPromise = handleChatWatch(
+      { sessionUri, chatUri, maxTurns: 5 },
+      {
+        paseo: {} as never,
+        signal: detailAbort.signal,
+        push: async (event) => {
+          detailEvents.push(ChatWatchEventSchema.parse(event));
+        },
+      },
+      { endpointOptions: { entriesDir }, pinSyncTickMs: 20 },
+    );
+    await waitUntil(
+      () =>
+        listEvents.some((event) => event.type === "snapshot") &&
+        detailEvents.some((event) => event.type === "snapshot"),
+    );
+    const initialList = listEvents.filter((event) => event.type === "snapshot").at(-1);
+    const initialDetail = detailEvents.filter((event) => event.type === "snapshot").at(-1);
+    assert.equal(
+      initialList?.type === "snapshot" ? initialList.sessions[0]?.isPinned : undefined,
+      false,
+    );
+    assert.equal(initialDetail?.type === "snapshot" ? initialDetail.detail.isPinned : undefined, false);
+
+    fs.writeFileSync(
+      path.join(stateDir, "ui-state.json"),
+      JSON.stringify({
+        version: 1,
+        lastComposerSelection: null,
+        thinkingByModel: {},
+        readingPositions: {},
+        pinStateOverrides: {
+          [sessionUri]: {
+            isPinned: true,
+            updatedAt: "2026-12-04T12:00:01Z",
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    await waitUntil(() => {
+      const latestList = listEvents.filter((event) => event.type === "snapshot").at(-1);
+      const latestDetail = detailEvents.filter((event) => event.type === "snapshot").at(-1);
+      return (
+        latestList?.type === "snapshot" &&
+        latestList.sessions[0]?.isPinned === true &&
+        latestList.sessions[0]?.pinSource === "local" &&
+        latestDetail?.type === "snapshot" &&
+        latestDetail.detail.isPinned === true &&
+        latestDetail.detail.pinSource === "local"
+      );
+    });
+  } finally {
+    listAbort.abort();
+    detailAbort.abort();
+    closeAllActiveSubscriptions();
+    await Promise.all([listPromise, detailPromise].filter((p): p is Promise<void> => p !== null));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

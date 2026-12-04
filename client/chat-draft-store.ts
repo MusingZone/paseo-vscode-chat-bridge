@@ -18,6 +18,7 @@ export interface ServerAckVersion {
 export interface ChatDraftSaveWarning {
   kind: "error" | "stale" | "conflict";
   message: string;
+  retryAfterReconnect?: boolean;
   serverDraft?: ChatDraft | null;
   serverRevision?: number | null;
   serverUpdatedAt?: string | null;
@@ -26,6 +27,7 @@ export interface ChatDraftSaveWarning {
 export interface ComposeDraftSaveWarning {
   kind: "error" | "stale" | "conflict";
   message: string;
+  retryAfterReconnect?: boolean;
   serverDraft?: ComposeDraft | null;
   serverRevision?: number | null;
   serverUpdatedAt?: string | null;
@@ -44,6 +46,20 @@ export interface DraftStoreDiagnostic {
   event: "draft_settled_callback_error";
   scope: "chat";
   saved: boolean;
+}
+
+export function isRetryableDraftTransportError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  if (/CONNECT_TIMEOUT|RPC_TIMEOUT|ECONN|ENET|EPIPE|NETWORK|DISCONNECT|OFFLINE/i.test(code)) {
+    return true;
+  }
+  return /liveness check timed out|rpc.*tim(?:e|ed)\s*out|request.*timed?\s*out|connection.*(?:closed|lost|reset)|websocket|network request failed|host unavailable|disconnected|offline|not connected/i.test(
+    message,
+  );
 }
 
 type DraftStoreDiagnosticLogger = (diag: DraftStoreDiagnostic) => void;
@@ -783,9 +799,13 @@ export function enqueueSerializedChatDraftSave(params: {
         curState.pending = null;
       }
       const errMsg = err instanceof Error ? err.message : String(err);
+      const retryAfterReconnect = isRetryableDraftTransportError(err);
       setMemoryDraftSaveWarning(sessionUri, {
         kind: "error",
-        message: `草稿保存到磁盘失败（${errMsg}），当前内容仅暂存在内存中，请点击重试保存。`,
+        message: retryAfterReconnect
+          ? `与主机连接暂时中断，草稿尚未写入磁盘；当前内容已保留。连接恢复后会自动重试，也可立即重试保存。（${errMsg}）`
+          : `草稿保存到磁盘失败（${errMsg}），当前内容仅暂存在内存中，请点击重试保存。`,
+        retryAfterReconnect,
       });
       notifyCallbacks([...job.onSettledCallbacks, ...droppedCallbacks], {
         saved: false,
@@ -1466,9 +1486,13 @@ export function enqueueSerializedComposeDraftSave(params: {
         composeWriteState.pending = null;
       }
       const errMsg = err instanceof Error ? err.message : String(err);
+      const retryAfterReconnect = isRetryableDraftTransportError(err);
       setMemoryComposeSaveWarning({
         kind: "error",
-        message: `新建草稿保存到磁盘失败（${errMsg}），内容仍保留在内存中，请点击重试保存。`,
+        message: retryAfterReconnect
+          ? `与主机连接暂时中断，新建草稿尚未写入磁盘；内容已保留。连接恢复后会自动重试，也可立即重试保存。（${errMsg}）`
+          : `新建草稿保存到磁盘失败（${errMsg}），内容仍保留在内存中，请点击重试保存。`,
+        retryAfterReconnect,
       });
       if (hasQueuedResolution && composeWriteState.pending) {
         drain();

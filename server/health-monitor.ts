@@ -247,10 +247,17 @@ export interface ReadStateChangeEvent {
   hostSynced?: boolean;
 }
 
+export interface PinStateChangeEvent {
+  sessionUri: string;
+  isPinned: boolean;
+  pinSource: "local" | "vscode" | null;
+}
+
 const sessionProgressMap = new Map<string, TrackedProgress>();
 const cachedHealthBySession = new Map<string, CachedSessionHealthEntry>();
 const failureAckListeners = new Set<(event: FailureAckChangeEvent) => void>();
 const readStateListeners = new Set<(event: ReadStateChangeEvent) => void>();
+const pinStateListeners = new Set<(event: PinStateChangeEvent) => void>();
 
 export function subscribeFailureAckChanges(
   listener: (event: FailureAckChangeEvent) => void,
@@ -289,6 +296,26 @@ export function emitReadStateChange(event: ReadStateChangeEvent): void {
     }
   }
 }
+
+export function subscribePinStateChanges(
+  listener: (event: PinStateChangeEvent) => void,
+): () => void {
+  pinStateListeners.add(listener);
+  return () => {
+    pinStateListeners.delete(listener);
+  };
+}
+
+export function emitPinStateChange(event: PinStateChangeEvent): void {
+  for (const listener of [...pinStateListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // isolate subscriber failures
+    }
+  }
+}
+
 export interface HealthNotifyOutcome {
   pushed: boolean;
   queued: boolean;
@@ -425,7 +452,7 @@ export function buildPaseoNativeNotificationInput(params: {
   }
 
   return {
-    title: "VS Code",
+    title: `VS Code · ${params.title}`.slice(0, 160),
     body: formatPushStatusLine(params.title, params.stateText),
     key: buildBoundedPaseoNotificationKey(params.dedupeKey),
     open,

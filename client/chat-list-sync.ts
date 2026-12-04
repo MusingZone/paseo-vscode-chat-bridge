@@ -407,6 +407,9 @@ export function syncCachedListSnapshotFromPrimaryDetail(
       s.statusLabel === detail.statusLabel &&
       s.active === nextActive &&
       s.isRead === nextIsRead &&
+      s.isArchived === detail.isArchived &&
+      s.isPinned === detail.isPinned &&
+      (s.pinSource ?? null) === (detail.pinSource ?? null) &&
       s.modifiedAt === nextModifiedAt &&
       (s.health?.state ?? "") === (nextHealth?.state ?? "") &&
       (s.health?.failureKey ?? "") === (nextHealth?.failureKey ?? "") &&
@@ -421,6 +424,9 @@ export function syncCachedListSnapshotFromPrimaryDetail(
       statusLabel: detail.statusLabel,
       active: nextActive,
       isRead: nextIsRead,
+      isArchived: detail.isArchived,
+      isPinned: detail.isPinned,
+      pinSource: detail.pinSource ?? null,
       chats: detail.chats.length > 0 ? detail.chats : s.chats,
       chatCount: detail.chats.length > 0 ? detail.chats.length : s.chatCount,
       modifiedAt: nextModifiedAt,

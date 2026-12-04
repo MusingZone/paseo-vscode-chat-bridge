@@ -1,6 +1,6 @@
 import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import { type PluginScreenProps, usePaseo, useRpc, useWorkspaces } from "@getpaseo/plugin/client";
-import { Icon, Loading, Markdown, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import {
@@ -12,10 +12,12 @@ import {
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
   normalizeComparablePath,
+  resolveFileLinkPathFromBase,
   type ParsedFileLinkRef,
 } from "../shared/file-links";
 import { formatFileSizeShort } from "../shared/formatters";
-import { sanitizeMarkdownForPreview } from "../shared/markdown";
+import { htmlToSafeMarkdown } from "../shared/html-preview";
+import { MarkdownView } from "./markdown-view";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 type PreviewNavigation = PluginScreenProps["navigation"];
@@ -132,8 +134,9 @@ export function FilePreviewModal({
       },
     ]);
     setWindowStartLine(null);
-    // When a specific `#L...` line reference was tapped, start in line-numbered Source mode
-    setViewMode(target.lineStart ? "source" : "preview");
+    // Reading documents always starts in rendered Preview mode. Source remains one tap
+    // away for line-level inspection/highlighting.
+    setViewMode("preview");
   }, [open, target?.raw, target?.path, target?.lineStart, target?.lineEnd, target?.displayLabel]);
 
   // Fallback to the host-bound Paseo SDK client (`paseo.workspaces.list()` -> `{ entries }`)
@@ -183,14 +186,15 @@ export function FilePreviewModal({
         windowStartLine: explicitStartLine,
         maxLines: DEFAULT_WINDOW_LINES,
         workspaceHint: workspaceFolder,
+        allowExternalAbsolute: true,
       })
         .then((res) => {
           if (requestSeqRef.current !== seq) return;
           setData(res);
           setLoading(false);
-          if (res.kind !== "markdown") {
+          if (res.kind !== "markdown" && res.kind !== "html") {
             setViewMode("source");
-          } else if (!frame.lineStart && explicitStartLine === null) {
+          } else if (explicitStartLine === null) {
             setViewMode("preview");
           }
         })
@@ -247,6 +251,26 @@ export function FilePreviewModal({
     setNavStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   }, []);
 
+  const handleOpenInlineFileLink = useCallback(
+    (ref: ParsedFileLinkRef) => {
+      const relativeToCurrent =
+        !ref.isAbsolute && !ref.isHomeRelative && data?.resolvedPath
+          ? resolveFileLinkPathFromBase(data.resolvedPath, ref.path)
+          : null;
+      setWindowStartLine(null);
+      setNavStack((prev) => [
+        ...prev,
+        {
+          rawPath: relativeToCurrent || ref.raw || ref.path,
+          displayLabel: ref.displayLabel || fileBasenameCrossPlatform(ref.path),
+          lineStart: ref.lineStart,
+          lineEnd: ref.lineEnd,
+        },
+      ]);
+    },
+    [data?.resolvedPath],
+  );
+
   const handleOpenWorkspace = useCallback(() => {
     if (!matchedPaseoWorkspaceId || !host?.id || !navigation?.openWorkspace) return;
     navigation.openWorkspace({ workspaceId: matchedPaseoWorkspaceId, serverId: host.id });
@@ -263,6 +287,8 @@ export function FilePreviewModal({
       ? "工作区"
       : data?.scope === "session_referenced"
         ? "对话引用"
+        : data?.scope === "external"
+          ? "外部文件"
         : data?.scope === "external_blocked"
           ? "已阻止"
           : "";
@@ -276,9 +302,11 @@ export function FilePreviewModal({
     }));
   }, [data?.content, data?.startLine]);
 
-  const sanitizedMd = useMemo(() => {
-    if (data?.kind !== "markdown" || !data.content) return "";
-    return sanitizeMarkdownForPreview(data.content);
+  const renderedMarkdown = useMemo(() => {
+    if (!data?.content) return "";
+    if (data.kind === "markdown") return data.content;
+    if (data.kind === "html") return htmlToSafeMarkdown(data.content);
+    return "";
   }, [data?.kind, data?.content]);
 
   const styles = useMemo(
@@ -496,7 +524,7 @@ export function FilePreviewModal({
           </View>
 
           <View style={styles.actionRow}>
-            {data?.ok && data.kind === "markdown" ? (
+            {data?.ok && (data.kind === "markdown" || data.kind === "html") ? (
               <Pressable
                 accessibilityRole="button"
                 testID="vsc-file-preview-mode-toggle"
@@ -505,7 +533,11 @@ export function FilePreviewModal({
               >
                 <Icon name={viewMode === "preview" ? "Code" : "Eye"} size={14} color={theme.colors.accent} />
                 <Text style={[styles.actionBtnText, { color: theme.colors.accent }]}>
-                  {viewMode === "preview" ? "查看源码" : "Markdown 预览"}
+                  {viewMode === "preview"
+                    ? "查看源码"
+                    : data.kind === "html"
+                      ? "HTML 预览"
+                      : "Markdown 预览"}
                 </Text>
               </Pressable>
             ) : null}
@@ -670,8 +702,11 @@ export function FilePreviewModal({
                 resizeMode="contain"
               />
             </View>
-          ) : data.kind === "markdown" && viewMode === "preview" ? (
-            <View style={{ gap: 10 }} testID="vsc-file-preview-markdown">
+          ) : (data.kind === "markdown" || data.kind === "html") && viewMode === "preview" ? (
+            <View
+              style={{ gap: 10 }}
+              testID={data.kind === "html" ? "vsc-file-preview-html" : "vsc-file-preview-markdown"}
+            >
               {data.truncated ? (
                 <View style={styles.badge}>
                   <Text style={styles.badgeText}>
@@ -679,7 +714,21 @@ export function FilePreviewModal({
                   </Text>
                 </View>
               ) : null}
-              <Markdown>{sanitizedMd || "(空文件)"}</Markdown>
+              {lineBadge ? (
+                <View style={[styles.badge, { alignSelf: "flex-start" }]}>
+                  <Text style={styles.badgeText}>
+                    已定位 {lineBadge}；切换“源码”可查看逐行高亮
+                  </Text>
+                </View>
+              ) : null}
+              <MarkdownView
+                markdown={renderedMarkdown || "(空文件)"}
+                mode="preview"
+                theme={theme}
+                compact={compact}
+                onOpenFileLink={handleOpenInlineFileLink}
+                testID={data.kind === "html" ? "vsc-html-document" : "vsc-markdown-document"}
+              />
               {canLoadPrev || canLoadNext ? (
                 <View style={styles.pagerRow}>
                   {canLoadPrev ? (

@@ -13,6 +13,7 @@ import {
   BridgeError,
   buildActiveClientRemovedAction,
   buildChatIsReadChangedAction,
+  buildSessionIsArchivedChangedAction,
   buildInputAnswerEntry,
   buildInputCompletedAction,
   buildModelSelection,
@@ -20,6 +21,7 @@ import {
   buildPendingMessageSetAction,
   buildQueuedMessagesReorderedAction,
   buildSessionIsReadChangedAction,
+  buildSessionTitleChangedAction,
   buildToolCallConfirmAction,
   checkProtocolVersion,
   classifyStatus,
@@ -29,6 +31,7 @@ import {
   fsPathToVscodeUri,
   isModelEligible,
   isStatusActive,
+  NO_RUNNING_HOST_MESSAGE,
   normalizeDirKey,
   pathBasenameCrossPlatform,
   requireEndpoint,
@@ -59,7 +62,12 @@ import {
   writeConfig,
   writeLastLs,
 } from './runtime.mjs';
-import { lookupSessionChatsReadOnly, readSdkTranscript, stripPowerShellHereStrings } from './store.mjs';
+import {
+  lookupSessionChatsReadOnly,
+  readSdkTranscript,
+  readVscodeAgentPinnedSessionsReadOnly,
+  stripPowerShellHereStrings,
+} from './store.mjs';
 import {
   extractTurnThinkingInfo,
   folderLabelForSession,
@@ -209,10 +217,22 @@ function resolveStoredSessionIsRead(
 
 function filterSessions(
   sessions,
-  { active = false, unread = false, cwd, authoritativeHost = false } = {},
+  {
+    active = false,
+    unread = false,
+    archived = false,
+    includeArchived = false,
+    cwd,
+    authoritativeHost = false,
+  } = {},
   uiState = null,
 ) {
   let out = sessions;
+  if (archived) {
+    out = out.filter((s) => ((Number(s.status) || 0) & SessionStatus.IsArchived) !== 0);
+  } else if (!includeArchived) {
+    out = out.filter((s) => ((Number(s.status) || 0) & SessionStatus.IsArchived) === 0);
+  }
   if (active) {
     out = out.filter((s) => isRawSessionOngoing(s));
   }
@@ -248,6 +268,8 @@ export function serializeSessionSummary(s, index = 0, uiState = null, { authorit
   const isRead = resolveStoredSessionIsRead(s.resource, s.status, s.modifiedAt, uiState, {
     authoritativeHost,
   });
+  const pinOverride = uiState?.pinStateOverrides?.[s.resource] ?? null;
+  const isPinned = pinOverride ? pinOverride.isPinned : Boolean(s.isPinned);
   return {
     index: index + 1,
     resource: s.resource,
@@ -259,6 +281,8 @@ export function serializeSessionSummary(s, index = 0, uiState = null, { authorit
     active: isRawSessionOngoing(s),
     isRead,
     isArchived: st.isArchived,
+    isPinned,
+    pinSource: pinOverride ? 'local' : Boolean(s.isPinned) ? 'vscode' : null,
     folder: fullFolderForSession(s),
     folderName: folderLabelForSession(s) || null,
     workspaceless: Boolean(s._meta?.workspaceless),
@@ -280,12 +304,30 @@ export async function fetchBridgeSessions(opts = {}) {
   });
   try {
     const uiState = readUiState();
-    const allSessions = await fetchAllSessions(ctx);
+    const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+    const allSessions = (await fetchAllSessions(ctx)).map((session) => ({
+      ...session,
+      isPinned:
+        uiState.pinStateOverrides?.[session.resource]?.isPinned ??
+        hostPinnedSessions.has(session.resource),
+      pinSource: uiState.pinStateOverrides?.[session.resource]
+        ? 'local'
+        : hostPinnedSessions.has(session.resource)
+          ? 'vscode'
+          : null,
+    }));
     const authoritativeHost = !ctx.fallback;
     const filtered = orderSessionsForList(
       filterSessions(
         allSessions,
-        { active: opts.active, unread: opts.unread, cwd: opts.cwd, authoritativeHost },
+        {
+          active: opts.active,
+          unread: opts.unread,
+          archived: opts.archived,
+          includeArchived: opts.includeArchived,
+          cwd: opts.cwd,
+          authoritativeHost,
+        },
         uiState,
       ),
     );
@@ -659,10 +701,28 @@ export async function fetchSessionDetail(ref, opts = {}) {
 
     const uiState = readUiState();
     const authoritativeHost = !ctx.fallback;
+    const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+    const pinOverride = uiState?.pinStateOverrides?.[detail.resource] ?? null;
+    detail.isPinned = pinOverride
+      ? pinOverride.isPinned
+      : hostPinnedSessions.has(detail.resource);
+    detail.pinSource = pinOverride
+      ? 'local'
+      : hostPinnedSessions.has(detail.resource)
+        ? 'vscode'
+        : null;
     return {
       detail,
       sessions: sessions.map((s, i) =>
-        serializeSessionSummary(s, i, uiState, { authoritativeHost }),
+        serializeSessionSummary(
+          {
+            ...s,
+            isPinned: hostPinnedSessions.has(s.resource),
+          },
+          i,
+          uiState,
+          { authoritativeHost },
+        ),
       ),
       fallback: ctx.fallback,
       versionWarning: ctx.fallback ? ctx.versionCheck.reason : null,
@@ -2664,6 +2724,172 @@ export async function setBridgeSessionRead(ref, isRead, opts = {}) {
   }
 }
 
+function sanitizeSessionTitle(rawTitle) {
+  const title = String(rawTitle ?? '')
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .trim();
+  if (!title) {
+    throw new BridgeError('Session title cannot be empty.', { code: 'INVALID_TITLE' });
+  }
+  if (title.length > 160) {
+    throw new BridgeError('Session title cannot exceed 160 characters.', {
+      code: 'INVALID_TITLE',
+    });
+  }
+  return title;
+}
+
+export async function setBridgeSessionTitle(ref, title, opts = {}) {
+  const nextTitle = sanitizeSessionTitle(title);
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+    includeCodeVersion: false,
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const summary = resolveSessionRef(ref, sessions, readLastLs()).session;
+    if (!ctx.client || ctx.fallback) {
+      throw new BridgeError(NO_RUNNING_HOST_MESSAGE, { code: 'HOST_UNAVAILABLE' });
+    }
+    await ctx.client.subscribe(summary.resource);
+    try {
+      await ctx.client.dispatchActionAndWait(
+        summary.resource,
+        buildSessionTitleChangedAction(nextTitle),
+        { timeoutMs: 2000 },
+      );
+    } finally {
+      try { ctx.client.unsubscribe(summary.resource); } catch {}
+    }
+    return {
+      ok: true,
+      resource: summary.resource,
+      title: nextTitle,
+      hostSynced: true,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
+export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
+  const targetPinned = Boolean(isPinned);
+  const directUri = sanitizeSessionUriParam(ref);
+  let resolvedUri = directUri || null;
+  let ctx = null;
+  try {
+    ctx = await connectWithVersionCheck({
+      requireKnownForWrite: false,
+      initialSubscriptions: [],
+      endpointOptions: opts.endpointOptions || {},
+      includeCodeVersion: false,
+    });
+    const sessions = await fetchAllSessions(ctx);
+    resolvedUri = resolveSessionRef(ref, sessions, readLastLs()).session.resource;
+  } catch (err) {
+    if (!directUri) throw err;
+  } finally {
+    ctx?.client?.close();
+  }
+  if (!resolvedUri) {
+    throw new BridgeError(`Session not found: ${ref}`, { code: 'SESSION_NOT_FOUND' });
+  }
+  updateUiState({
+    pinStateOverride: {
+      sessionUri: resolvedUri,
+      record: {
+        isPinned: targetPinned,
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  });
+  return {
+    ok: true,
+    resource: resolvedUri,
+    isPinned: targetPinned,
+    pinSource: 'local',
+    hostSynced: false,
+  };
+}
+
+export async function setBridgeSessionArchived(ref, isArchived, opts = {}) {
+  const targetArchived = Boolean(isArchived);
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: true,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+    includeCodeVersion: false,
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const summary = resolveSessionRef(ref, sessions, readLastLs()).session;
+    if (!ctx.client || ctx.fallback) {
+      throw new BridgeError(NO_RUNNING_HOST_MESSAGE, { code: 'HOST_UNAVAILABLE' });
+    }
+    const subscription = await ctx.client.subscribe(summary.resource);
+    try {
+      if (targetArchived) {
+        const sessionChats = subscription?.snapshot?.state?.chats;
+        const rawChats =
+          Array.isArray(sessionChats) && sessionChats.length > 0
+            ? sessionChats
+            : summary.chats || [];
+        const interactiveChats = rawChats.filter(
+          (chat) =>
+            chat?.resource &&
+            ((chat.status ?? 0) & SessionStatus.IsArchived) === 0 &&
+            chat.origin?.kind !== 'tool' &&
+            chat.interactivity !== 'read-only',
+        );
+        if (supportsChatReadState(ctx.client.initResult?.protocolVersion || ctx.endpoint.protocolVersion)) {
+          for (const chat of interactiveChats) {
+            const isReadNow =
+              typeof chat.status === 'number'
+                ? (chat.status & SessionStatus.IsRead) !== 0
+                : false;
+            if (!isReadNow) {
+              await ctx.client.subscribe(chat.resource, { view: { turns: 0 } });
+              try {
+                await ctx.client.dispatchActionAndWait(
+                  chat.resource,
+                  buildChatIsReadChangedAction(true),
+                  { timeoutMs: 1500 },
+                );
+              } finally {
+                try { ctx.client.unsubscribe(chat.resource); } catch {}
+              }
+            }
+          }
+        }
+        if ((Number(summary.status) & SessionStatus.IsRead) === 0) {
+          await ctx.client.dispatchActionAndWait(
+            summary.resource,
+            buildSessionIsReadChangedAction(true),
+            { timeoutMs: 1500 },
+          );
+        }
+      }
+      await ctx.client.dispatchActionAndWait(
+        summary.resource,
+        buildSessionIsArchivedChangedAction(targetArchived),
+        { timeoutMs: 2000 },
+      );
+    } finally {
+      try { ctx.client.unsubscribe(summary.resource); } catch {}
+    }
+    return {
+      ok: true,
+      resource: summary.resource,
+      isArchived: targetArchived,
+      hostSynced: true,
+    };
+  } finally {
+    ctx.client?.close();
+  }
+}
+
 export async function cmdRead(ref, opts = {}, io = { stdout: process.stdout }) {
   if (!ref || !String(ref).trim()) {
     throw new BridgeError('Usage: vsc read <REF> | vsc unread <REF>', { code: 'REF_REQUIRED' });
@@ -2676,6 +2902,38 @@ export async function cmdRead(ref, opts = {}, io = { stdout: process.stdout }) {
     io.stdout.write(
       `Marked ${res.resource} as ${res.isRead ? 'read' : 'unread'}${res.hostSynced ? '' : ' (saved locally)'}.\n`,
     );
+  }
+  return 0;
+}
+
+export async function cmdRename(ref, title, opts = {}, io = { stdout: process.stdout }) {
+  const res = await setBridgeSessionTitle(ref, title, opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    io.stdout.write(`Renamed ${res.resource} to "${res.title}".\n`);
+  }
+  return 0;
+}
+
+export async function cmdPin(ref, opts = {}, io = { stdout: process.stdout }) {
+  const res = await setBridgeSessionPinned(ref, !opts.unpin, opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    io.stdout.write(
+      `${res.isPinned ? 'Pinned' : 'Unpinned'} ${res.resource} in Paseo${res.hostSynced ? ' and VS Code' : ' (VS Code pin write is not exposed)'}.\n`,
+    );
+  }
+  return 0;
+}
+
+export async function cmdArchive(ref, opts = {}, io = { stdout: process.stdout }) {
+  const res = await setBridgeSessionArchived(ref, !opts.unarchive, opts);
+  if (opts.json) {
+    io.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    io.stdout.write(`${res.isArchived ? 'Archived' : 'Restored'} ${res.resource}.\n`);
   }
   return 0;
 }

@@ -248,6 +248,7 @@ const MAX_UI_STATE_READING_POSITIONS = 200;
 const MAX_UI_STATE_THINKING_MODELS = 32;
 const MAX_UI_STATE_ACKNOWLEDGED_FAILURES = 200;
 const MAX_UI_STATE_READ_OVERRIDES = 400;
+const MAX_UI_STATE_PIN_OVERRIDES = 400;
 const MAX_UI_STATE_SESSION_ALIASES = 200;
 
 let uiStateFileCache = null;
@@ -265,6 +266,9 @@ function cloneUiStateRecord(state) {
     ),
     readStateOverrides: Object.fromEntries(
       Object.entries(state.readStateOverrides || {}).map(([k, v]) => [k, { ...v }]),
+    ),
+    pinStateOverrides: Object.fromEntries(
+      Object.entries(state.pinStateOverrides || {}).map(([k, v]) => [k, { ...v }]),
     ),
     sessionAliases: Object.fromEntries(
       Object.entries(state.sessionAliases || {}).map(([k, v]) => [k, { ...v }]),
@@ -287,6 +291,18 @@ function normalizeReadStateOverride(raw) {
     isRead: raw.isRead,
     ...(hostModifiedAt !== null ? { hostModifiedAt } : {}),
     ...(hostAcked !== undefined ? { hostAcked } : {}),
+    updatedAt,
+  };
+}
+
+function normalizePinStateOverride(raw) {
+  if (!isPlainObject(raw) || typeof raw.isPinned !== 'boolean') return null;
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  return {
+    isPinned: raw.isPinned,
     updatedAt,
   };
 }
@@ -492,6 +508,7 @@ function normalizeUiStateRecord(raw) {
     readingPositions: {},
     acknowledgedFailures: {},
     readStateOverrides: {},
+    pinStateOverrides: {},
     sessionAliases: {},
   };
   if (!isPlainObject(raw)) return base;
@@ -552,6 +569,18 @@ function normalizeUiStateRecord(raw) {
     const trimmed = valid.slice(-MAX_UI_STATE_SESSION_ALIASES);
     for (const [k, norm] of trimmed) {
       base.sessionAliases[k] = norm;
+    }
+  }
+  if (isPlainObject(raw.pinStateOverrides)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.pinStateOverrides)) {
+      if (!k || k.length > 512 || FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+      const norm = normalizePinStateOverride(v);
+      if (norm) valid.push([k, norm]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_PIN_OVERRIDES);
+    for (const [k, norm] of trimmed) {
+      base.pinStateOverrides[k] = norm;
     }
   }
   return base;
@@ -650,6 +679,7 @@ export function updateUiState(patch) {
     readingPositions: { ...current.readingPositions },
     acknowledgedFailures: { ...(current.acknowledgedFailures || {}) },
     readStateOverrides: { ...(current.readStateOverrides || {}) },
+    pinStateOverrides: { ...(current.pinStateOverrides || {}) },
     sessionAliases: { ...(current.sessionAliases || {}) },
   };
   if (isPlainObject(patch)) {
@@ -762,6 +792,29 @@ export function updateUiState(patch) {
             if (keys.length > MAX_UI_STATE_READ_OVERRIDES) {
               for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_READ_OVERRIDES)) {
                 delete next.readStateOverrides[drop];
+              }
+            }
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.pinStateOverride)) {
+      const sKey =
+        typeof patch.pinStateOverride.sessionUri === 'string'
+          ? patch.pinStateOverride.sessionUri.trim()
+          : '';
+      if (sKey && sKey.length <= 512 && !FORBIDDEN_OBJECT_KEYS.has(sKey)) {
+        if (patch.pinStateOverride.record === null) {
+          delete next.pinStateOverrides[sKey];
+        } else {
+          const norm = normalizePinStateOverride(patch.pinStateOverride.record);
+          if (norm) {
+            delete next.pinStateOverrides[sKey];
+            next.pinStateOverrides[sKey] = norm;
+            const keys = Object.keys(next.pinStateOverrides);
+            if (keys.length > MAX_UI_STATE_PIN_OVERRIDES) {
+              for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_PIN_OVERRIDES)) {
+                delete next.pinStateOverrides[drop];
               }
             }
           }
@@ -1334,6 +1387,18 @@ function extractShortSessionId(sessionUri) {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8);
 }
 
+export function formatPushNotificationPrefix(prefix, sessionIdShort) {
+  const safePrefix = String(prefix || '【VS Code】')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim() || '【VS Code】';
+  const shortId = String(sessionIdShort || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8);
+  if (!shortId || safePrefix.toLowerCase().includes(`#${shortId.toLowerCase()}`)) {
+    return safePrefix;
+  }
+  const bracketed = /^【(.+)】$/.exec(safePrefix);
+  return bracketed ? `【${bracketed[1]} · #${shortId}】` : `${safePrefix} · #${shortId}`;
+}
+
 /**
  * Resolve a privacy-preserving conversation label safe for third-party push relays
  * (Expo / APNs / FCM): NEVER returns raw VS Code conversation titles, folder paths,
@@ -1518,6 +1583,7 @@ export async function sendPhonePush({
 }) {
   const message = formatPushStatusLine(title, state);
   const sessionIdShort = extractShortSessionId(sessionUri);
+  const notificationPrefix = formatPushNotificationPrefix(prefix, sessionIdShort);
   const pluginData = buildPluginPushData({
     sessionUri,
     guideKind,
@@ -1534,7 +1600,7 @@ export async function sendPhonePush({
       const res = await phonePushTransport({
         title,
         state,
-        prefix,
+        prefix: notificationPrefix,
         cwd: cwd ?? null,
         message,
         sessionUri: sessionUri ?? null,
@@ -1595,7 +1661,7 @@ export async function sendPhonePush({
   const guidePath = writePushTerminalGuideFile(guideText);
   const fullArgs = buildPushHelperArgs({
     pushScript,
-    prefix,
+    prefix: notificationPrefix,
     cwd,
     guidePath,
     dataJson: JSON.stringify(pluginData),

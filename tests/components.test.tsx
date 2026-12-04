@@ -34,6 +34,7 @@ import {
   getServerAckDraftVersion,
   hasPendingOrInFlightChatDraftSave,
   hasPendingOrInFlightComposeDraftSave,
+  isRetryableDraftTransportError,
   isDraftThinkingExplicit,
   isDraftUnchangedSinceSubmit,
   mergeConflictingChatDraftsLosslessly,
@@ -88,7 +89,11 @@ import {
   getCachedListSnapshot,
   resetCachedListSnapshotForTests,
 } from "../client/chat-list-sync";
-import { ChatList, resetChatListCacheForTests } from "../client/chat-list";
+import {
+  ChatList,
+  resetChatListCacheForTests,
+  resolveChatRowSwipe,
+} from "../client/chat-list";
 import {
   computeMultilineAutoGrowState,
   computeMultilineCaretRevealDecision,
@@ -105,6 +110,7 @@ import {
 import { bridgeMessages } from "../client/i18n";
 import { parseBlockedModelsInput, VscodeBridgeSettingsScreen } from "../client/settings-screen";
 import {
+  collectUsageNotes,
   formatQuotaWindowMetricsText,
   formatUsageMetricNumber,
   UsageBreakdownBlock,
@@ -448,6 +454,143 @@ function expandPendingQueueIfCollapsed(root: ReactTestInstance): void {
   }
 }
 
+test("draft saves classify relay liveness failures as reconnect-retryable without treating disk errors as transport errors", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/draft-relay-timeout";
+  assert.equal(
+    isRetryableDraftTransportError(new Error("Liveness check timed out (15000ms)")),
+    true,
+  );
+  assert.equal(isRetryableDraftTransportError(new Error("disk full")), false);
+
+  enqueueSerializedChatDraftSave({
+    sessionUri,
+    draft: {
+      sessionUri,
+      prompt: "断线时保留这段草稿",
+      model: null,
+      thinking: null,
+      updatedAt: new Date().toISOString(),
+    },
+    saveRpc: async () => {
+      throw new Error("Liveness check timed out (15000ms)");
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const warning = getMemoryDraftSaveWarning(sessionUri);
+  assert.equal(warning?.kind, "error");
+  assert.equal(warning?.retryAfterReconnect, true);
+  assert.match(warning?.message ?? "", /连接恢复后会自动重试/);
+  clearAllMemoryChatDrafts();
+});
+
+test("ChatDetail automatically replays one unsaved draft when the live stream reconnects", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/draft-reconnect-replay";
+  const draft = {
+    sessionUri,
+    prompt: "连接恢复后补写",
+    model: null,
+    thinking: null,
+    updatedAt: new Date().toISOString(),
+  };
+  let emitWatch: ((event: ChatWatchEvent) => void) | null = null;
+  const savedPrompts: string[] = [];
+  let saveCalls = 0;
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.chat-draft.save") {
+        saveCalls += 1;
+        const payload = input as { draft?: { prompt?: string } | null };
+        if (payload.draft?.prompt) savedPrompts.push(payload.draft.prompt);
+        return {
+          saved: true,
+          reason: "ok",
+          currentRevision: 1,
+          currentUpdatedAt: new Date().toISOString(),
+        };
+      }
+      if (method === "vsc.compose.options") {
+        return { connected: true, models: [], folders: [], blockedModels: [] };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        emitWatch = onEvent as (event: ChatWatchEvent) => void;
+      }
+      return () => {};
+    },
+  });
+  setMemoryChatDraft(sessionUri, draft);
+  setMemoryDraftSaveWarning(sessionUri, {
+    kind: "error",
+    message: "连接中断，内容已保留",
+    retryAfterReconnect: true,
+  });
+  assert.equal(
+    getMemoryDraftSaveWarning(sessionUri)?.retryAfterReconnect,
+    true,
+    "test fixture must preserve the transport warning before mount",
+  );
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  assert.equal(saveCalls, 0, "mount should not perform an unprompted extra save");
+  assert.equal(
+    getMemoryDraftSaveWarning(sessionUri)?.retryAfterReconnect,
+    true,
+    "mount itself must not discard a retryable draft warning",
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(emitWatch, "chat watch subscription must be mounted");
+    assert.equal(hasPendingOrInFlightChatDraftSave(sessionUri), false);
+    assert.equal(getMemoryDraftSaveWarning(sessionUri)?.retryAfterReconnect, true);
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "连接恢复后补写");
+    emitWatch?.({
+      type: "disconnected",
+      reason: "relay lost",
+      reconnecting: true,
+      attempt: 1,
+      maxAttempts: 5,
+      updatedAt: new Date().toISOString(),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    emitWatch?.({
+      type: "snapshot",
+      detail: {
+        ...SAMPLE_DETAIL,
+        resource: sessionUri,
+        turns: [],
+        inputNeeded: [],
+        pendingMessages: [],
+      },
+      fallback: false,
+      versionWarning: null,
+      updatedAt: new Date().toISOString(),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(saveCalls, 1, "one reconnect save RPC should be dispatched");
+  assert.deepEqual(savedPrompts, ["连接恢复后补写"]);
+  assert.equal(
+    getMemoryDraftSaveWarning(sessionUri),
+    null,
+    "successful reconnect retry should clear the transport warning",
+  );
+  act(() => view.renderer.unmount());
+  clearAllMemoryChatDrafts();
+});
+
 test("compact UI renders themed list, switches to detail, toggles Markdown Preview vs Raw, expands tools, and guards stop/follow-up", async () => {
   let stopCalled = 0;
   let listUnsubCount = 0;
@@ -535,6 +678,23 @@ test("compact UI renders themed list, switches to detail, toggles Markdown Previ
     renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
   });
   assert.ok(renderer.root.findByProps({ testID: "vsc-toolbar-more-menu" }));
+  assert.ok(
+    renderer.root.findByProps({ testID: "vsc-toolbar-more-motion" }),
+    "toolbar actions keep the guarded container but disable motion",
+  );
+  const secondaryActions = renderer.root.findByProps({
+    testID: "vsc-toolbar-more-secondary",
+  });
+  assert.equal(flattenStyle(secondaryActions.props.style).display, "none");
+  act(() => {
+    renderer.root.findByProps({ testID: "vsc-toolbar-more-details" }).props.onPress();
+  });
+  assert.notEqual(
+    flattenStyle(
+      renderer.root.findByProps({ testID: "vsc-toolbar-more-secondary" }).props.style,
+    ).display,
+    "none",
+  );
   assert.equal(
     renderer.root.findByProps({ testID: "vsc-mode-preview" }).props.accessibilityState?.selected,
     true,
@@ -29042,6 +29202,27 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   });
   assert.equal(copied[copied.length - 1], "export const answer = 42;");
 
+  const htmlCodeView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown:
+        "```html\n<!doctype html><h1>手机报告</h1><script>secretCall()</script><p><a href=\"https://paseo.sh/docs\">文档</a></p>\n```",
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-html-code",
+    }),
+  );
+  await act(async () => {
+    htmlCodeView.renderer.root.findByProps({ testID: "vsc-html-code-code-0-html-preview" }).props.onPress();
+  });
+  const htmlPreviewText = collectNodeText(htmlCodeView.renderer.root);
+  assert.match(htmlPreviewText, /手机报告/);
+  assert.match(htmlPreviewText, /文档/);
+  assert.doesNotMatch(htmlPreviewText, /secretCall|<script/i);
+  act(() => {
+    htmlCodeView.renderer.unmount();
+  });
+
   // 3. External https link calls Paseo official openExternalUrl (NOT React Native Linking.openURL)
   const extLinks = mdView.renderer.root.findAll(
     (n) => n.type === Text && typeof n.props?.testID === "string" && n.props.testID.startsWith("vsc-p2-md-ext-"),
@@ -29229,14 +29410,18 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     await new Promise((r) => setTimeout(r, 30));
   });
 
-  // Auto-starts in Source mode for #L11-L12 with highlighted line testIDs & >= 44px action buttons
-  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-source" }));
-  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-11" }));
-  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-12" }));
+  // Markdown always opens in Preview mode, including #L line links; Source remains one tap away.
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-markdown" }));
   const modeToggleBtn = modalView.renderer.root.findByProps({ testID: "vsc-file-preview-mode-toggle" });
   assert.ok(resolveMinHeight(modeToggleBtn.props.style) >= 44, "modal actionBtn must be >= 44px");
 
-  // Toggle Markdown preview mode & back
+  // Toggle to Source for highlighted line verification, then return to Preview.
+  act(() => {
+    modeToggleBtn.props.onPress();
+  });
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-source" }));
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-11" }));
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-12" }));
   act(() => {
     modeToggleBtn.props.onPress();
   });
@@ -29248,6 +29433,11 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     await new Promise((r) => setTimeout(r, 20));
   });
   assert.equal(previewRpcInputs[previewRpcInputs.length - 1].windowStartLine, 13);
+  assert.equal(
+    previewRpcInputs[previewRpcInputs.length - 1].allowExternalAbsolute,
+    true,
+    "an explicit file-preview tap authorizes a direct external absolute file without granting directory traversal",
+  );
 
   // Host-pinned Open Workspace matches ws-same-host via cached useWorkspaces() with 0 extra daemon RPCs
   assert.equal(wsListCalls, 0, "cached useWorkspaces match should skip paseo.workspaces.list RPC");
@@ -31229,6 +31419,8 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     [sUnreadIdle]: false,
   };
   const setReadCalls: Array<{ sessionUri: string; isRead: boolean }> = [];
+  const pinMap: Record<string, boolean> = {};
+  const setPinCalls: Array<{ sessionUri: string; isPinned: boolean }> = [];
   let emitSessionsEvent: ((ev: SessionsWatchEvent) => void) | null = null;
   let emitDetailEvent: ((ev: ChatWatchEvent) => void) | null = null;
 
@@ -31242,6 +31434,7 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       statusLabel: "running",
       active: true,
       isRead: readMap[sOngoing],
+      isPinned: Boolean(pinMap[sOngoing]),
       health: {
         state: "delegated_running",
         label: "后台代理运行中",
@@ -31258,6 +31451,7 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       statusLabel: "error",
       active: false,
       isRead: readMap[sAckErrEnded],
+      isPinned: Boolean(pinMap[sAckErrEnded]),
       health: {
         state: "interrupted",
         label: "异常中断",
@@ -31275,6 +31469,7 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       statusLabel: "error",
       active: false,
       isRead: readMap[sUnackErrEnded],
+      isPinned: Boolean(pinMap[sUnackErrEnded]),
       health: {
         state: "interrupted",
         label: "异常中断",
@@ -31292,6 +31487,7 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       statusLabel: "idle",
       active: false,
       isRead: readMap[sUnreadIdle],
+      isPinned: Boolean(pinMap[sUnreadIdle]),
       health: null,
     },
   ];
@@ -31342,6 +31538,28 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
           updatedAt: "2026-12-01T12:05:00Z",
         });
         return { ok: true, resource: p.sessionUri, isRead: p.isRead, hostSynced: true, fallbackPersisted: true };
+      }
+      if (method === "vsc.session.set-pinned") {
+        const p = input as { sessionUri: string; isPinned: boolean };
+        setPinCalls.push({ sessionUri: p.sessionUri, isPinned: p.isPinned });
+        pinMap[p.sessionUri] = p.isPinned;
+        emitSessionsEvent?.({
+          type: "snapshot",
+          codeVersion: "1.147.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: 4,
+          sessions: makeSessions(),
+          updatedAt: "2026-12-01T12:05:01Z",
+        });
+        return {
+          ok: true,
+          resource: p.sessionUri,
+          isPinned: p.isPinned,
+          pinSource: "local",
+          hostSynced: false,
+        };
       }
       return {};
     },
@@ -31440,21 +31658,53 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.equal(readMap[sUnreadIdle], false, "explicitly marked unread chat must remain unread after navigating Back");
     assert.ok(shell.renderer.root.findAllByProps({ testID: "vsc-session-row-11110004" }).length > 0);
 
-    // 4. Switch to All filter and concurrently mark sAckErrEnded unread via longPress without affecting sOngoing
+    // 4. Long-press reveals a compact quick-action rail instead of mutating immediately.
     act(() => {
       shell.renderer.root.findByProps({ testID: "vsc-filter-all" }).props.onPress();
     });
-    await act(async () => {
+    act(() => {
       shell.renderer.root.findByProps({ testID: "vsc-session-row-11110002" }).props.onLongPress();
+    });
+    assert.equal(readMap[sAckErrEnded], true, "long-press itself must not mutate read state");
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-toggle-read-11110002" }));
+    await act(async () => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-toggle-read-11110002" }).props.onPress();
       await new Promise((r) => setTimeout(r, 30));
     });
     assert.equal(readMap[sAckErrEnded], false);
     assert.equal(readMap[sOngoing], true, "concurrent read toggle must never alter unrelated conversations");
+
+    await act(async () => {
+      shell.renderer.root
+        .findByProps({ testID: "vsc-session-swipe-11110003" })
+        .props.onResponderRelease({ gestureState: { dx: 82, dy: 3 } });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(readMap[sUnackErrEnded], false, "right swipe toggles the conversation to unread");
+    assert.equal(readMap[sOngoing], true, "swiping one row must not affect another conversation");
+
+    await act(async () => {
+      shell.renderer.root
+        .findByProps({ testID: "vsc-session-swipe-11110001" })
+        .props.onResponderRelease({ gestureState: { dx: -82, dy: 2 } });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(pinMap[sOngoing], true, "left swipe toggles pin state");
+    assert.ok(setPinCalls.some((c) => c.sessionUri === sOngoing && c.isPinned));
   } finally {
     act(() => {
       shell.renderer.unmount();
     });
   }
+});
+
+test("ChatList swipe intent is horizontal, threshold-gated, and maps read/pin gestures", () => {
+  assert.equal(resolveChatRowSwipe(80, 4), "toggle-read");
+  assert.equal(resolveChatRowSwipe(-80, 4), "toggle-pin");
+  assert.equal(resolveChatRowSwipe(40, 2), null);
+  assert.equal(resolveChatRowSwipe(80, 100), null);
+  assert.equal(resolveChatRowSwipe(-55.999, 0), null);
+  assert.equal(resolveChatRowSwipe(-56, 0), "toggle-pin");
 });
 
 test("Workstream 3 & 4 UI: unobtrusive follow-up edit recovery prevents single-tap accidental restore/discard, supports two-step discard, and keeps push alias editor IME-safe", async () => {
@@ -31603,6 +31853,200 @@ test("Workstream 3 & 4 UI: unobtrusive follow-up edit recovery prevents single-t
     act(() => {
       view.renderer.unmount();
     });
+  }
+});
+
+test("ChatDetail exposes native rename/archive and explicit local pin state without unsafe one-tap archive", async () => {
+  const sessionUri = "ahp-session:/meta0001-0000-0000-0000-000000000001";
+  const chatUri = "ahp-chat:/meta-chat-0001";
+  let detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: chatUri,
+    chatUri,
+    title: "元数据操作前",
+    isPinned: false,
+    pinSource: null,
+    isArchived: false,
+    isRead: true,
+    inputNeeded: [],
+    pendingMessages: [],
+    backgroundWork: undefined,
+  };
+  let emitDetail: ((ev: ChatWatchEvent) => void) | null = null;
+  const calls: Array<{ method: string; input: Record<string, unknown> }> = [];
+  const emit = () => emitDetail?.({
+    type: "snapshot",
+    detail,
+    fallback: false,
+    versionWarning: null,
+    updatedAt: "2026-12-02T10:00:00Z",
+  });
+
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    rpc: async (method, input) => {
+      if (method === "vsc.draft.get" || method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return {
+          state: {
+            version: 1,
+            lastComposerSelection: null,
+            thinkingByModel: {},
+            readingPositions: {},
+          },
+        };
+      }
+      if (method === "vsc.session.set-pinned") {
+        calls.push({ method, input: input as Record<string, unknown> });
+        detail = {
+          ...detail,
+          isPinned: Boolean((input as { isPinned: boolean }).isPinned),
+          pinSource: "local",
+        };
+        emit();
+        return {
+          ok: true,
+          resource: sessionUri,
+          isPinned: detail.isPinned,
+          pinSource: "local",
+          hostSynced: false,
+        };
+      }
+      if (method === "vsc.session.rename") {
+        calls.push({ method, input: input as Record<string, unknown> });
+        detail = { ...detail, title: String((input as { title: string }).title) };
+        emit();
+        return {
+          ok: true,
+          resource: sessionUri,
+          title: detail.title,
+          hostSynced: true,
+        };
+      }
+      if (method === "vsc.session.set-archived") {
+        calls.push({ method, input: input as Record<string, unknown> });
+        detail = {
+          ...detail,
+          isArchived: Boolean((input as { isArchived: boolean }).isArchived),
+          status: detail.status | SessionStatus.IsArchived,
+        };
+        emit();
+        return {
+          ok: true,
+          resource: sessionUri,
+          isArchived: detail.isArchived,
+          hostSynced: true,
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        emitDetail = onEvent as (ev: ChatWatchEvent) => void;
+        emit();
+      }
+      return () => {
+        if (emitDetail === onEvent) emitDetail = null;
+      };
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+      initialTitle: detail.title,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-detail-toggle-pin" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    assert.ok(calls.some((c) => c.method === "vsc.session.set-pinned"));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-detail-pinned-badge" }));
+
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-detail-rename" }).props.onPress();
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-session-rename-input" }).length,
+      0,
+      "closing the overflow menu clears a partially opened rename editor",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-detail-rename" }).props.onPress();
+    });
+    assertAllTextInputsImeSafe(view.renderer.root);
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-session-rename-input").props.onChangeText("新的 VS Code 名称");
+    });
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-session-rename-save" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.method === "vsc.session.rename" &&
+          (c.input as { title?: string }).title === "新的 VS Code 名称",
+      ),
+    );
+
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-detail-archive" }).props.onPress();
+    });
+    assert.equal(
+      calls.filter((c) => c.method === "vsc.session.set-archived").length,
+      0,
+      "the first archive tap must only open confirmation",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-session-archive-confirm-submit" }).length,
+      0,
+      "closing the overflow menu clears a pending archive confirmation",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-detail-archive" }).props.onPress();
+    });
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-session-archive-confirm-submit" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.method === "vsc.session.set-archived" &&
+          (c.input as { isArchived?: boolean }).isArchived === true,
+      ),
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-detail-archived-badge" }));
+  } finally {
+    act(() => view.renderer.unmount());
   }
 });
 
@@ -31796,7 +32240,7 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-tokens" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-copa" }));
     assert.ok(usageCalls.length > 0 && usageCalls.every((c) => c.includeLocalTelemetry === false && c.period === undefined));
-    assert.match(collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-freshness" })), /\d{4} 年 \d{1,2} 月 · 更新于 \d{2}:\d{2}/);
+    assert.match(collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-freshness" })), /\d{4} 年 \d{1,2} 月 · 刷新于 \d{2}:\d{2}/);
     // Healthy cards carry no status pill; attention cards keep theirs.
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-copilot:default" }).length, 0);
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-tokens" }));
@@ -32836,7 +33280,7 @@ test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideSta
 
     // Automatic progressive continuation resolves `paseo-copilot` even though localTelemetry was already complete!
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 280));
+      await new Promise((r) => setTimeout(r, 900));
     });
     assert.ok(extUsageCalls >= 2, "UsageDashboardView must auto-continue when sourcesCompleteness === partial");
     assert.equal(
@@ -33059,7 +33503,7 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
 
   try {
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 160));
+      await new Promise((r) => setTimeout(r, 900));
     });
     const contErr = contPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh-error" });
     assert.equal(contErr.props.accessibilityRole, "alert");
@@ -33127,7 +33571,7 @@ test("UsageBreakdownBlock renders ranked bars, highlights the user's row and col
   assert.ok(texts().includes("Team 1"));
   const highlighted = root.findAll((n) => n.type === Text && [].concat(n.props.children).join("") === "Team 1")[0];
   assert.equal(flattenStyle(highlighted.props.style).color, DARK_THEME.colors.accent, "highlighted row uses the accent colour");
-  assert.ok(texts().includes("14 people"));
+  assert.ok(!texts().includes("14 people"), "row explanations must stay out of the dense card body");
   const collapsedCount = new Set(root.findAll((n) => /-row-r\d$/.test(String(n.props.testID ?? ""))).map((n) => n.props.testID)).size;
   assert.equal(collapsedCount, 5);
   const toggle = root.find((n) => n.props.testID === "vsc-usage-breakdown-portal:team-teams-toggle" && typeof n.props.onPress === "function");
@@ -33138,5 +33582,165 @@ test("UsageBreakdownBlock renders ranked bars, highlights the user's row and col
   const expandedCount = new Set(root.findAll((n) => /-row-r\d$/.test(String(n.props.testID ?? ""))).map((n) => n.props.testID)).size;
   assert.equal(expandedCount, 7);
   assertAllTextThemed(root, DARK_THEME);
+  await act(async () => renderer.unmount());
+
+  const notes = collectUsageNotes([
+    {
+      id: "portal:team",
+      title: "Team",
+      subtitle: null,
+      category: "enterprise_portal",
+      provider: null,
+      status: "available",
+      statusLabel: "正常可用",
+      statusMessage: null,
+      observedAt: null,
+      sourceLabel: "Portal",
+      limitations: ["Source detail"],
+      windows: [
+        {
+          id: "w",
+          label: "Weekly",
+          used: 120,
+          limit: 100,
+          remaining: 0,
+          percentUsed: 120,
+          percentRemaining: 0,
+          unit: "%",
+          periodLabel: null,
+          resetsAt: null,
+          tone: "danger",
+          note: "Over baseline",
+        },
+      ],
+      facts: [],
+      breakdowns: [
+        {
+          id: "teams",
+          title: "Sibling teams",
+          note: "Bars show relative spend only.",
+          rows,
+        },
+      ],
+    },
+  ]);
+  assert.ok(notes.includes("Source detail"));
+  assert.ok(notes.includes("Weekly：Over baseline"));
+  assert.ok(notes.includes("Sibling teams：Bars show relative spend only."));
+  assert.ok(notes.includes("Sibling teams · Team 0：14 people"));
+  assert.ok(
+    !notes.some((note) => note === "Sibling teams · Team 1：" || note.endsWith("：")),
+    "empty note fields must not create label-only entries",
+  );
+});
+
+test("UsageDashboard keeps over-baseline percentages visible while capping only the visual bar", async () => {
+  const snapshot: UsageDashboardSnapshot = {
+    period: "30d",
+    updatedAt: "2026-12-04T08:00:00Z",
+    configHintPath: "usage-sources.json",
+    sourcesCompleteness: "complete",
+    pendingSourcesMessage: null,
+    localTelemetry: null,
+    sources: [
+      {
+        id: "portal:antigravity",
+        title: "Gemini",
+        subtitle: "Antigravity",
+        category: "enterprise_portal",
+        provider: "intel",
+        status: "available",
+        statusLabel: "正常可用",
+        statusMessage: null,
+        observedAt: "2026-12-03T16:53:05Z",
+        sourceLabel: "portal.example.test",
+        limitations: [
+          "若参考周期无可比限额，usedShare 可以超过 100%；这是门户比例，不是乘法错误。",
+        ],
+        windows: [
+          {
+            id: "weekly",
+            label: "本周用量 / 额度基准",
+            used: 5156.1,
+            limit: 100,
+            remaining: 0,
+            percentUsed: 5156.1,
+            percentRemaining: 0,
+            unit: "%",
+            periodLabel: "每周",
+            resetsAt: null,
+            tone: "danger",
+          },
+        ],
+        facts: [],
+      },
+    ],
+  };
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.usage.dashboard") return snapshot;
+      return {};
+    },
+  });
+  const renderer = renderWithQuery(
+    React.createElement(UsageDashboardView, {
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    const metric = renderer.renderer.root.findByProps({
+      testID: "vsc-usage-window-metrics-portal:antigravity-weekly",
+    });
+    assert.match(collectNodeText(metric), /5156\.1%/);
+    const bar = renderer.renderer.root.findByProps({
+      testID: "vsc-usage-window-bar-portal:antigravity-weekly",
+    });
+    const fill = bar.findAll((node) => node.type === View).find((node) => {
+      const width = flattenStyle(node.props.style).width;
+      return typeof width === "string" && width.endsWith("%");
+    });
+    assert.equal(flattenStyle(fill?.props.style).width, "100%");
+    assert.ok(
+      renderer.renderer.root.findAllByProps({ testID: "vsc-usage-source-provenance-portal:antigravity" }).length,
+    );
+  } finally {
+    act(() => renderer.renderer.unmount());
+  }
+});
+
+test("UsageBreakdownBlock honors a source-specific collapsed row count", async () => {
+  const rows = Array.from({ length: 6 }, (_, i) => ({
+    id: `model-${i}`,
+    label: `Model ${i}`,
+    value: 60 - i * 10,
+    valueLabel: `$${60 - i * 10}`,
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      <UsageBreakdownBlock
+        breakdown={{ id: "by-model", title: "本月按模型", collapsedRows: 3, rows }}
+        cardId="portal:copilot"
+        theme={DARK_THEME}
+      />,
+    );
+  });
+  const root = renderer.root;
+  const rowCount = () =>
+    new Set(
+      root
+        .findAll((n) => /-row-model-\d$/.test(String(n.props.testID ?? "")))
+        .map((n) => n.props.testID),
+    ).size;
+  assert.equal(rowCount(), 3);
+  const toggle = root.find(
+    (n) => n.props.testID === "vsc-usage-breakdown-portal:copilot-by-model-toggle",
+  );
+  await act(async () => toggle.props.onPress());
+  assert.equal(rowCount(), 6);
   await act(async () => renderer.unmount());
 });

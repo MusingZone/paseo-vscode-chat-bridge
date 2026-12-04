@@ -61,8 +61,8 @@ const HTTP_TIMEOUT_MS = 3_200;
 const HTTP_FORCE_REFRESH_TIMEOUT_MS = 4_200;
 const PASEO_USAGE_TIMEOUT_MS = 3_800;
 const PASEO_USAGE_CONTINUATION_TIMEOUT_MS = 8_500;
-const PASEO_USAGE_FORCE_TIMEOUT_MS = 16_000;
-const PASEO_USAGE_HARD_CEILING_MS = 26_000;
+const PASEO_USAGE_FORCE_TIMEOUT_MS = 8_000;
+const PASEO_USAGE_HARD_CEILING_MS = 12_000;
 const MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
 const MAX_SESSION_USAGE_CACHE_ENTRIES = 180;
 const MAX_LOCAL_SESSIONS_TO_SCAN = 60;
@@ -170,6 +170,8 @@ export interface UsageDashboardTestHooks {
   paseoUsageContinuationTimeoutMs?: number;
   paseoUsageForceTimeoutMs?: number;
   paseoUsageHardCeilingMs?: number;
+  allowCardFileRefresh?: boolean;
+  cardFileRefreshHardTimeoutMs?: number;
   readConfiguredSources?: () => ConfiguredUsageSourceSpec[];
   httpFetch?: (url: string, headers: Record<string, string>) => Promise<HttpProbeResponse>;
   listPaseoUsage?: () => Promise<PaseoUsageReportWireEntry[]>;
@@ -529,6 +531,8 @@ function statusDisplayLabelForSource(status: UsageSourceStatus): string {
       return "读取中…";
     case "stale":
       return "缓存已过期";
+    case "partial":
+      return "数据不完整";
     case "empty":
       return "暂无配额项";
     case "expired_auth":
@@ -550,9 +554,11 @@ function statusDisplayLabelForSource(status: UsageSourceStatus): string {
 
 const CARD_FILE_DEFAULT_REFRESH_AFTER_S = 30 * 60;
 const CARD_FILE_DEFAULT_STALE_AFTER_S = 6 * 3600;
-const CARD_FILE_DEFAULT_REFRESH_WAIT_MS = 15_000;
+const CARD_FILE_DEFAULT_REFRESH_WAIT_MS = 5_000;
+const CARD_FILE_MAX_REFRESH_WAIT_MS = 8_000;
 const CARD_FILE_MIN_SPAWN_INTERVAL_MS = 60_000;
 const CARD_FILE_MAX_BYTES = 512 * 1024;
+const CARD_FILE_HARD_REFRESH_TIMEOUT_MS = 30_000;
 
 const SnapshotCardSchema = z.object({
   id: z.string().min(1).max(80),
@@ -564,7 +570,7 @@ const SnapshotCardSchema = z.object({
   actionHint: z.string().max(400).nullable().optional(),
   observedAt: z.string().nullable().optional(),
   sourceLabel: z.string().max(200).nullable().optional(),
-  limitations: z.array(z.string().max(300)).max(8).optional(),
+  limitations: z.array(z.string().max(600)).max(24).optional(),
   windows: z.array(UsageQuotaWindowSchema).max(12).optional(),
   facts: z.array(UsageDetailFactSchema).max(24).optional(),
   breakdowns: z.array(UsageBreakdownSchema).max(12).optional(),
@@ -577,51 +583,141 @@ const CardSnapshotFileSchema = z.object({
   cards: z.array(SnapshotCardSchema).max(12),
 });
 
+type CardFileRefreshResult =
+  | { ok: true; completedAtMs: number }
+  | {
+      ok: false;
+      kind: "exit" | "error" | "timeout";
+      completedAtMs: number;
+      exitCode?: number | null;
+    };
+
 interface CardFileRefreshState {
   child: ReturnType<typeof spawn> | null;
-  done: Promise<void> | null;
+  done: Promise<CardFileRefreshResult> | null;
   lastSpawnMs: number;
+  lastResult: CardFileRefreshResult | null;
 }
 const cardFileRefreshStates = new Map<string, CardFileRefreshState>();
 
-function startCardFileRefresh(spec: ConfiguredUsageSourceSpec, nowMs: number, force: boolean): Promise<void> | null {
+function terminateCardFileRefreshProcess(child: ReturnType<typeof spawn>): void {
+  try {
+    if (process.platform !== "win32" && typeof child.pid === "number") {
+      process.kill(-child.pid, "SIGKILL");
+    } else {
+      child.kill();
+    }
+  } catch {
+    try {
+      child.kill();
+    } catch {
+      // The process may have exited between the timeout and the kill attempt.
+    }
+  }
+}
+
+function describeCardFileRefreshFailure(result: CardFileRefreshResult): string {
+  if (result.ok) return "";
+  if (result.kind === "timeout") return "最近一次助手刷新超时，进程已终止。";
+  if (result.kind === "error") return "最近一次助手刷新未能启动。";
+  return `最近一次助手刷新异常退出${result.exitCode === null || result.exitCode === undefined ? "" : `（退出码 ${result.exitCode}）`}。`;
+}
+
+function startCardFileRefresh(
+  spec: ConfiguredUsageSourceSpec,
+  nowMs: number,
+  force: boolean,
+): Promise<CardFileRefreshResult> | null {
   const argv = spec.refreshCommand;
-  if (!argv?.length || isHermeticTestRuntime()) return null;
-  const state = cardFileRefreshStates.get(spec.id) ?? { child: null, done: null, lastSpawnMs: 0 };
+  if (!argv?.length || (isHermeticTestRuntime() && !testHooks?.allowCardFileRefresh)) return null;
+  const state = cardFileRefreshStates.get(spec.id) ?? {
+    child: null,
+    done: null,
+    lastSpawnMs: 0,
+    lastResult: null,
+  };
   cardFileRefreshStates.set(spec.id, state);
   if (state.child && state.done) return state.done;
   if (!force && nowMs - state.lastSpawnMs < CARD_FILE_MIN_SPAWN_INTERVAL_MS) return null;
   state.lastSpawnMs = nowMs;
   try {
     const [bin, ...args] = argv.map((part, index) => (index === 0 ? expandHomePath(part) : part));
-    const child = spawn(bin, args, { windowsHide: true, stdio: "ignore", env: process.env });
+    const child = spawn(bin, args, {
+      windowsHide: true,
+      stdio: "ignore",
+      env: process.env,
+      detached: process.platform !== "win32",
+    });
     state.child = child;
-    state.done = new Promise<void>((resolve) => {
-      const finish = () => {
-        state.child = null;
+    state.lastResult = null;
+    state.done = new Promise<CardFileRefreshResult>((resolve) => {
+      let settled = false;
+      let hardTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (result: CardFileRefreshResult) => {
+        if (settled) return;
+        settled = true;
+        if (hardTimer) clearTimeout(hardTimer);
+        if (state.child === child) state.child = null;
         state.done = null;
-        resolve();
+        state.lastResult = result;
+        resolve(result);
       };
-      child.once("exit", finish);
-      child.once("error", finish);
+      child.once("exit", (code) => {
+        finish(
+          code === 0
+            ? { ok: true, completedAtMs: Date.now() }
+            : { ok: false, kind: "exit", completedAtMs: Date.now(), exitCode: code },
+        );
+      });
+      child.once("error", () => {
+        finish({ ok: false, kind: "error", completedAtMs: Date.now() });
+      });
+      hardTimer = setTimeout(() => {
+        terminateCardFileRefreshProcess(child);
+        finish({ ok: false, kind: "timeout", completedAtMs: Date.now() });
+      }, testHooks?.cardFileRefreshHardTimeoutMs ?? CARD_FILE_HARD_REFRESH_TIMEOUT_MS);
+      hardTimer.unref?.();
     });
     return state.done;
   } catch {
     state.child = null;
     state.done = null;
-    return null;
+    state.lastResult = {
+      ok: false,
+      kind: "error",
+      completedAtMs: nowMs,
+    };
+    return Promise.resolve(state.lastResult);
   }
 }
 
-function readCardSnapshot(filePath: string): z.infer<typeof CardSnapshotFileSchema> | "missing" | "invalid" {
+async function readCardSnapshot(
+  filePath: string,
+): Promise<z.infer<typeof CardSnapshotFileSchema> | "missing" | "invalid"> {
   try {
-    if (!fs.existsSync(filePath)) return "missing";
-    if (fs.statSync(filePath).size > CARD_FILE_MAX_BYTES) return "invalid";
-    const parsed = CardSnapshotFileSchema.safeParse(JSON.parse(fs.readFileSync(filePath, "utf8")));
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return "missing";
+    if (stat.size > CARD_FILE_MAX_BYTES) return "invalid";
+    const parsed = CardSnapshotFileSchema.safeParse(
+      JSON.parse(await fs.promises.readFile(filePath, "utf8")),
+    );
     return parsed.success ? parsed.data : "invalid";
-  } catch {
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
     return "invalid";
   }
+}
+
+export function boundCardFileRefreshWaitMs(configured: number | null | undefined): number {
+  const raw = typeof configured === "number" && Number.isFinite(configured)
+    ? configured
+    : CARD_FILE_DEFAULT_REFRESH_WAIT_MS;
+  return Math.max(0, Math.min(CARD_FILE_MAX_REFRESH_WAIT_MS, Math.floor(raw)));
+}
+
+function parseUsageObservedAtMs(raw: string | null): number {
+  if (!raw) return Number.NaN;
+  return Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.999Z` : raw);
 }
 
 export async function evaluateCardFileSource(
@@ -635,25 +731,39 @@ export async function evaluateCardFileSource(
   const refreshAfterMs = (spec.refreshAfterSeconds ?? CARD_FILE_DEFAULT_REFRESH_AFTER_S) * 1000;
   const staleAfterMs = (spec.staleAfterSeconds ?? CARD_FILE_DEFAULT_STALE_AFTER_S) * 1000;
 
-  let snapshot = readCardSnapshot(filePath);
+  let snapshot = await readCardSnapshot(filePath);
   const generatedMs = (s: typeof snapshot) =>
     typeof s === "object" && s.generatedAt ? Date.parse(s.generatedAt) : Number.NaN;
   const ageMs = nowMs - generatedMs(snapshot);
   const needsRefresh = forceRefresh || typeof snapshot !== "object" || !(ageMs < refreshAfterMs);
   if (needsRefresh) {
     const done = startCardFileRefresh(spec, nowMs, forceRefresh);
-    const waitMs = spec.refreshWaitMs ?? CARD_FILE_DEFAULT_REFRESH_WAIT_MS;
+    const waitMs = boundCardFileRefreshWaitMs(spec.refreshWaitMs);
     if (done && (forceRefresh || typeof snapshot !== "object") && waitMs > 0) {
-      await Promise.race([done, new Promise((resolve) => setTimeout(resolve, waitMs))]);
-      snapshot = readCardSnapshot(filePath);
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          done,
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, waitMs);
+          }),
+        ]);
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
+      }
+      snapshot = await readCardSnapshot(filePath);
     }
   }
+  const refreshState = cardFileRefreshStates.get(spec.id);
+  const refreshStillRunning = refreshState?.child != null;
+  const refreshFailure = refreshState?.lastResult?.ok === false ? refreshState.lastResult : null;
 
   const baseLimitations = Array.isArray(spec.limitations) ? [...spec.limitations] : [];
   const sourceLabel = spec.sourceLabel?.trim() || "本机助手快照";
   if (typeof snapshot !== "object" || snapshot.cards.length === 0) {
-    const refreshing = cardFileRefreshStates.get(spec.id)?.child != null;
-    const status: UsageSourceStatus = refreshing ? "loading" : snapshot === "invalid" ? "error" : "unavailable";
+    const refreshing = refreshState?.child != null;
+    const status: UsageSourceStatus =
+      refreshing ? "loading" : refreshFailure || snapshot === "invalid" ? "error" : "unavailable";
     return [
       {
         id: spec.id,
@@ -665,7 +775,9 @@ export async function evaluateCardFileSource(
         statusLabel: statusDisplayLabelForSource(status),
         statusMessage: refreshing
           ? "正在后台登录并拉取数据，稍后点「刷新」查看。"
-          : typeof snapshot === "object" && snapshot.lastError
+          : refreshFailure
+            ? describeCardFileRefreshFailure(refreshFailure)
+            : typeof snapshot === "object" && snapshot.lastError
             ? `本机助手上次刷新失败：${snapshot.lastError}`
             : snapshot === "invalid"
               ? "本机助手生成的快照文件格式无效。"
@@ -680,17 +792,55 @@ export async function evaluateCardFileSource(
     ];
   }
 
-  const snapshotAgeMs = nowMs - generatedMs(snapshot);
-  const isStale = !(snapshotAgeMs < staleAfterMs);
+  const snapshotGeneratedAtMs = generatedMs(snapshot);
   const lastError = snapshot.lastError ?? null;
+  const refreshInFlight = refreshStillRunning;
   return snapshot.cards.map((card): UsageSourceCard => {
+    const observedAt = card.observedAt ?? snapshot.generatedAt ?? null;
+    const observedAtMs = parseUsageObservedAtMs(observedAt);
+    const dataStale =
+      !Number.isFinite(observedAtMs) || !Number.isFinite(snapshotGeneratedAtMs)
+        ? true
+        : nowMs - observedAtMs >= staleAfterMs;
+    const isSnapshotStale =
+      !Number.isFinite(snapshotGeneratedAtMs) ||
+      nowMs - snapshotGeneratedAtMs >= staleAfterMs;
     let status: UsageSourceStatus = card.status ?? "available";
     let statusMessage = card.statusMessage ?? null;
-    if (status === "available" && isStale) {
+    if (status === "available" && refreshInFlight) {
       status = "stale";
-      statusMessage = [lastError ? `最近一次刷新失败：${lastError}` : null, statusMessage]
+      statusMessage = [
+        observedAt ? `数据截至 ${observedAt}` : "缺少数据截止时间",
+        "当前刷新仍在后台执行；先显示上一份已读取快照。",
+        statusMessage,
+      ]
         .filter(Boolean)
-        .join("\n") || "数据快照已过期，正在后台刷新。";
+        .join("\n");
+    } else if (status === "available" && (dataStale || isSnapshotStale)) {
+      status = "stale";
+      statusMessage = [
+        observedAt ? `数据截至 ${observedAt}` : "缺少数据截止时间",
+        refreshFailure ? describeCardFileRefreshFailure(refreshFailure) : null,
+        lastError ? `最近一次刷新失败：${lastError}` : null,
+        "刚完成页面刷新不代表上游门户数据已经更新。",
+        statusMessage,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    } else if (status === "available" && refreshFailure) {
+      status = "partial";
+      statusMessage = [describeCardFileRefreshFailure(refreshFailure), statusMessage]
+        .filter(Boolean)
+        .join("\n");
+    } else if (status === "available" && lastError) {
+      status = "partial";
+      statusMessage = `最近一次刷新不完整：${lastError}`;
+    }
+    const limitations = [...(card.limitations ?? []), ...baseLimitations];
+    if (refreshInFlight) {
+      limitations.unshift(
+        "当前配额页面返回历史快照，助手刷新完成后可再次手动刷新；页面不会为单个助手进程阻塞超过 8 秒。",
+      );
     }
     const breakdowns: UsageBreakdown[] | undefined = card.breakdowns?.length ? card.breakdowns : undefined;
     return {
@@ -703,9 +853,9 @@ export async function evaluateCardFileSource(
       statusLabel: statusDisplayLabelForSource(status),
       statusMessage,
       actionHint: card.actionHint ?? (status === "available" ? null : spec.actionHint ?? null),
-      observedAt: card.observedAt ?? snapshot.generatedAt ?? null,
+      observedAt,
       sourceLabel: card.sourceLabel?.trim() || sourceLabel,
-      limitations: [...(card.limitations ?? []), ...baseLimitations].slice(0, 8),
+      limitations: limitations.slice(0, 24),
       windows: card.windows ?? [],
       facts: card.facts ?? [],
       ...(breakdowns ? { breakdowns } : {}),
@@ -726,7 +876,26 @@ async function evaluateConfiguredSourceCards(
   return [spec.order !== undefined ? { ...card, order: spec.order } : card];
 }
 
-const ABSORBABLE_STATUSES: ReadonlySet<UsageSourceStatus> = new Set(["available", "stale"]);
+const ABSORBABLE_STATUSES: ReadonlySet<UsageSourceStatus> = new Set([
+  "available",
+  "stale",
+  "partial",
+]);
+
+function hasUsableUsageData(card: UsageSourceCard): boolean {
+  return (
+    card.windows.some(
+      (window) =>
+        window.used !== null ||
+        window.limit !== null ||
+        window.remaining !== null ||
+        window.percentUsed !== null ||
+        window.percentRemaining !== null,
+    ) ||
+    card.facts.some((fact) => Boolean(fact.value.trim())) ||
+    Boolean(card.breakdowns?.some((breakdown) => breakdown.rows.length > 0))
+  );
+}
 
 /**
  * Lets a richer card (e.g. an enterprise portal snapshot) replace Paseo's built-in quota card for
@@ -737,6 +906,7 @@ export function mergeAndOrderSourceCards(cards: UsageSourceCard[]): UsageSourceC
   let result = [...cards];
   for (const absorber of cards) {
     if (!absorber.absorbProviders?.length || !ABSORBABLE_STATUSES.has(absorber.status)) continue;
+    if (!hasUsableUsageData(absorber)) continue;
     const absorbed = result.filter(
       (c) => c !== absorber && c.id.startsWith("paseo-") && c.provider !== null && absorber.absorbProviders!.includes(c.provider),
     );
@@ -2007,6 +2177,7 @@ export async function collectLocalSessionTelemetry(
     listRes = await fetchBridgeSessions({
       active: false,
       all: true,
+      includeArchived: true,
       updateLastLs: false,
       endpointOptions,
     });

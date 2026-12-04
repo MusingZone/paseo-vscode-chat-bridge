@@ -166,6 +166,8 @@ export const SessionSummarySchema = z.object({
   active: z.boolean(),
   isRead: z.boolean().optional(),
   isArchived: z.boolean().optional(),
+  isPinned: z.boolean().optional(),
+  pinSource: z.enum(["local", "vscode"]).nullable().optional(),
   folder: z.string(),
   folderName: z.string().nullable(),
   workspaceless: z.boolean(),
@@ -349,6 +351,9 @@ export const SessionDetailSchema = z.object({
   statusLabel: z.string(),
   active: z.boolean().optional(),
   isRead: z.boolean().optional(),
+  isArchived: z.boolean().optional(),
+  isPinned: z.boolean().optional(),
+  pinSource: z.enum(["local", "vscode"]).nullable().optional(),
   folder: z.string(),
   folderName: z.string().nullable(),
   workspaceless: z.boolean(),
@@ -502,6 +507,7 @@ export const listSessionsRpc = defineRpc({
   input: z.object({
     active: z.boolean().optional(),
     cwd: z.string().optional(),
+    archived: z.boolean().optional(),
   }),
   output: z.object({
     connected: z.boolean(),
@@ -601,6 +607,12 @@ export const ReadStateOverrideSchema = z.object({
 });
 export type ReadStateOverride = z.infer<typeof ReadStateOverrideSchema>;
 
+export const PinStateOverrideSchema = z.object({
+  isPinned: z.boolean(),
+  updatedAt: z.string(),
+});
+export type PinStateOverride = z.infer<typeof PinStateOverrideSchema>;
+
 export const SessionAliasRecordSchema = z.object({
   alias: z.string().min(1).max(40),
   updatedAt: z.string(),
@@ -614,6 +626,7 @@ export const UiStateSchema = z.object({
   readingPositions: z.record(z.string(), ReadingPositionSchema),
   acknowledgedFailures: z.record(z.string(), AcknowledgedFailureSchema).optional(),
   readStateOverrides: z.record(z.string(), ReadStateOverrideSchema).optional(),
+  pinStateOverrides: z.record(z.string(), PinStateOverrideSchema).optional(),
   sessionAliases: z.record(z.string(), SessionAliasRecordSchema).optional(),
 });
 export type UiState = z.infer<typeof UiStateSchema>;
@@ -937,6 +950,12 @@ export const saveUiStateRpc = defineRpc({
         record: ReadStateOverrideSchema.nullable(),
       })
       .optional(),
+    pinStateOverride: z
+      .object({
+        sessionUri: z.string().min(1).max(512),
+        record: PinStateOverrideSchema.nullable(),
+      })
+      .optional(),
     sessionAlias: z
       .object({
         sessionUri: z.string().min(1).max(512),
@@ -968,7 +987,57 @@ export const setSessionReadRpc = defineRpc({
   }),
 });
 
+export const renameSessionRpc = defineRpc({
+  name: "vsc.session.rename",
+  input: z.object({
+    requestId: z.string().max(160).optional(),
+    sessionUri: z.string().min(1).max(512),
+    title: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resource: z.string(),
+    title: z.string(),
+    hostSynced: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const setSessionPinnedRpc = defineRpc({
+  name: "vsc.session.set-pinned",
+  input: z.object({
+    requestId: z.string().max(160).optional(),
+    sessionUri: z.string().min(1).max(512),
+    isPinned: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resource: z.string(),
+    isPinned: z.boolean(),
+    pinSource: z.enum(["local", "vscode"]).nullable(),
+    hostSynced: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const setSessionArchivedRpc = defineRpc({
+  name: "vsc.session.set-archived",
+  input: z.object({
+    requestId: z.string().max(160).optional(),
+    sessionUri: z.string().min(1).max(512),
+    isArchived: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resource: z.string(),
+    isArchived: z.boolean(),
+    hostSynced: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
 export const FilePreviewKindSchema = z.enum([
+  "html",
   "markdown",
   "text",
   "directory",
@@ -984,6 +1053,7 @@ export type FilePreviewKind = z.infer<typeof FilePreviewKindSchema>;
 export const FilePreviewScopeSchema = z.enum([
   "workspace",
   "session_referenced",
+  "external",
   "external_blocked",
   "unknown",
 ]);
@@ -1036,6 +1106,7 @@ export const filePreviewRpc = defineRpc({
     maxLines: z.number().int().min(1).max(2000).optional(),
     maxBytes: z.number().int().min(1024).max(1_048_576).optional(),
     workspaceHint: z.string().max(1024).nullable().optional(),
+    allowExternalAbsolute: z.boolean().optional(),
   }),
   output: FilePreviewResultSchema,
 });
@@ -1096,6 +1167,7 @@ export const UsageSourceStatusSchema = z.enum([
   "available",
   "loading",
   "stale",
+  "partial",
   "empty",
   "expired_auth",
   "sso_required",
@@ -1156,6 +1228,7 @@ export const UsageBreakdownSchema = z.object({
   title: z.string(),
   note: z.string().nullable().optional(),
   unit: z.string().nullable().optional(),
+  collapsedRows: z.number().int().min(1).max(40).optional(),
   rows: z.array(UsageBreakdownRowSchema).max(40),
 });
 export type UsageBreakdown = z.infer<typeof UsageBreakdownSchema>;

@@ -566,7 +566,7 @@ export function partitionSessionChats(
   return { defaultChat, peerChats, stageChats, stagesByTurnId };
 }
 
-export type SessionFilterMode = "all" | "active" | "unread" | "input";
+export type SessionFilterMode = "all" | "active" | "unread" | "input" | "archived";
 
 export const ONGOING_HEALTH_STATES: ReadonlySet<SessionHealthState> = new Set<SessionHealthState>([
   "tool_running",
@@ -751,6 +751,11 @@ export function filterSessionSummaries(
   const folderTarget = opts.folderPath ? normalizePathForMatch(opts.folderPath) : null;
 
   return sessions.filter((s) => {
+    if (opts.filter === "archived") {
+      if (!s.isArchived) return false;
+    } else if (s.isArchived) {
+      return false;
+    }
     if (opts.filter === "active" && !s.active) return false;
     if (opts.filter === "unread" && !isSessionUnread(s)) return false;
     if (opts.filter === "input" && s.statusKey !== "input") return false;

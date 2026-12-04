@@ -41,6 +41,7 @@ export function resolveSourceStatusColor(status: UsageSourceStatus, theme: Plugi
       return theme.colors.statusSuccess;
     case "loading":
       return theme.colors.accent;
+    case "partial":
     case "stale":
     case "expired_auth":
     case "sso_required":
@@ -86,8 +87,9 @@ export function UsageBreakdownBlock({
   theme: PluginTheme;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const canCollapse = breakdown.rows.length > BREAKDOWN_COLLAPSED_ROWS;
-  const rows = expanded || !canCollapse ? breakdown.rows : breakdown.rows.slice(0, BREAKDOWN_COLLAPSED_ROWS);
+  const collapsedRows = breakdown.collapsedRows ?? BREAKDOWN_COLLAPSED_ROWS;
+  const canCollapse = breakdown.rows.length > collapsedRows;
+  const rows = expanded || !canCollapse ? breakdown.rows : breakdown.rows.slice(0, collapsedRows);
   const testId = `vsc-usage-breakdown-${cardId}-${breakdown.id}`;
   return (
     <View
@@ -104,11 +106,6 @@ export function UsageBreakdownBlock({
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600", letterSpacing: 0.2 }}>
           {breakdown.title}
         </Text>
-        {breakdown.note ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-            {breakdown.note}
-          </Text>
-        ) : null}
       </View>
       {rows.map((row) => {
         const share =
@@ -162,11 +159,6 @@ export function UsageBreakdownBlock({
                   }}
                 />
               </View>
-            ) : null}
-            {row.sublabel ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                {row.sublabel}
-              </Text>
             ) : null}
           </View>
         );
@@ -237,12 +229,26 @@ export function formatWindowAmount(value: number, unit: string | null | undefine
 export function collectUsageNotes(sources: ReadonlyArray<UsageSourceCard>): string[] {
   const seen = new Set<string>();
   const notes: string[] = [];
+  const add = (raw: string | null | undefined, prefix = "") => {
+    const note = raw?.trim();
+    if (!note) return;
+    const text = prefix ? `${prefix}：${note}` : note;
+    if (text && !seen.has(text)) {
+      seen.add(text);
+      notes.push(text);
+    }
+  };
   for (const card of sources) {
     for (const raw of card.limitations) {
-      const note = raw.trim();
-      if (note && !seen.has(note)) {
-        seen.add(note);
-        notes.push(note);
+      add(raw);
+    }
+    for (const win of card.windows) {
+      add(win.note, win.label);
+    }
+    for (const breakdown of card.breakdowns ?? []) {
+      add(breakdown.note, breakdown.title);
+      for (const row of breakdown.rows) {
+        add(row.sublabel, `${breakdown.title} · ${row.label}`);
       }
     }
   }
@@ -264,6 +270,12 @@ function formatClock(iso: string | null | undefined): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+function formatDataCutoff(iso: string | null | undefined): string {
+  if (!iso) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  return formatTimestamp(iso);
+}
+
 function factToneColor(tone: UsageQuotaWindow["tone"], theme: PluginTheme): string {
   switch (tone) {
     case "danger":
@@ -278,6 +290,7 @@ function factToneColor(tone: UsageQuotaWindow["tone"], theme: PluginTheme): stri
 }
 
 const MAX_AUTO_CONTINUE_PASSES = 8;
+const AUTO_CONTINUE_INTERVAL_MS = 750;
 const DASHBOARD_QUERY_KEY = ["vsc-usage-dashboard", "current-month"] as const;
 
 export interface UsageDashboardViewProps {
@@ -404,7 +417,7 @@ export function UsageDashboardView({
       if (!mountedRef.current) return;
       passCountRef.current += 1;
       void load(false);
-    }, 80);
+    }, AUTO_CONTINUE_INTERVAL_MS);
     return () => clearTimeout(timer);
   }, [snapshot, dashboardQuery.isFetching, manualRefreshing, continuing, refreshError, load]);
 
@@ -564,19 +577,20 @@ export function UsageDashboardView({
   );
 
   const headerSubtitle = snapshot
-    ? `${formatUsageMonthLabel(snapshot.updatedAt)} · 更新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}${
+    ? `${formatUsageMonthLabel(snapshot.updatedAt)} · 刷新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}${
         snapshot.sourcesCompleteness === "partial" ? " · 同步中…" : ""
       }`
     : `${formatUsageMonthLabel(null)} · 读取中…`;
 
   const renderWindow = (card: UsageSourceCard, win: UsageQuotaWindow) => {
-    const pct = win.percentUsed !== null ? Math.min(100, Math.max(0, win.percentUsed)) : null;
+    const rawPct = win.percentUsed;
+    const pct = rawPct !== null ? Math.min(100, Math.max(0, rawPct)) : null;
     const toneColor = resolveWindowToneColor(win.tone, theme);
     const amountBased = win.used !== null && win.limit !== null && win.unit !== "%";
     const heroText = amountBased
       ? formatWindowAmount(win.used as number, win.unit)
-      : pct !== null
-        ? formatWindowAmount(pct, "%")
+      : rawPct !== null
+        ? formatWindowAmount(rawPct, "%")
         : win.used !== null
           ? formatWindowAmount(win.used, win.unit)
           : "—";
@@ -584,7 +598,6 @@ export function UsageDashboardView({
     const caption = [
       amountBased && win.remaining !== null ? `剩余 ${formatWindowAmount(win.remaining, win.unit)}` : null,
       !amountBased && win.percentRemaining !== null ? `剩余 ${formatWindowAmount(win.percentRemaining, "%")}` : null,
-      win.note ?? null,
       win.resetsAt ? `${formatTimestamp(win.resetsAt)} 重置` : win.periodLabel ?? null,
     ]
       .filter(Boolean)
@@ -624,7 +637,7 @@ export function UsageDashboardView({
 
   const renderCard = (card: UsageSourceCard) => {
     const statusTone = resolveSourceStatusColor(card.status, theme);
-    const sampled = card.observedAt ? formatTimestamp(card.observedAt) : "";
+    const sampled = formatDataCutoff(card.observedAt);
     return (
       <View key={card.id} style={styles.card} testID={`vsc-usage-source-${card.id}`}>
         <View style={styles.cardHeader}>
@@ -667,7 +680,7 @@ export function UsageDashboardView({
 
         <Text style={styles.footnote} testID={`vsc-usage-source-provenance-${card.id}`}>
           {card.sourceLabel}
-          {sampled ? ` · ${sampled}` : ""}
+          {sampled ? ` · 数据截至 ${sampled}` : ""}
         </Text>
       </View>
     );

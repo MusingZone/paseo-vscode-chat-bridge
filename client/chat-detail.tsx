@@ -27,10 +27,13 @@ import {
   getSessionDetailRpc,
   getUiStateRpc,
   releaseActiveClientRpc,
+  renameSessionRpc,
   removePendingMessageRpc,
   saveChatDraftRpc,
   saveUiStateRpc,
   sendFollowUpRpc,
+  setSessionArchivedRpc,
+  setSessionPinnedRpc,
   setSessionReadRpc,
   stopChatRpc,
   type AgyRunProgress,
@@ -906,6 +909,9 @@ export function mergeStableDetail(
     prev.statusLabel === incoming.statusLabel &&
     Boolean(prev.active) === Boolean(incoming.active) &&
     (prev.isRead !== false) === (incoming.isRead !== false) &&
+    Boolean(prev.isArchived) === Boolean(incoming.isArchived) &&
+    Boolean(prev.isPinned) === Boolean(incoming.isPinned) &&
+    (prev.pinSource ?? null) === (incoming.pinSource ?? null) &&
     prev.folder === incoming.folder &&
     prev.folderName === incoming.folderName &&
     prev.workspaceless === incoming.workspaceless &&
@@ -1749,6 +1755,7 @@ const FLOATING_OVERLAY_KINDS = new Set<keyof ChatDetailOverlayMap>([
 ]);
 
 const LOAD_OLDER_TIMEOUT_MS = 10_000;
+const DRAFT_RECONNECT_RETRY_COOLDOWN_MS = 30_000;
 
 interface ChatDetailScope {
   sessionUri: string;
@@ -1790,6 +1797,9 @@ export function ChatDetail({
   const fetchUiState = useRpc(getUiStateRpc);
   const saveUiState = useRpc(saveUiStateRpc);
   const setSessionRead = useRpc(setSessionReadRpc);
+  const renameSession = useRpc(renameSessionRpc);
+  const setSessionPinned = useRpc(setSessionPinnedRpc);
+  const setSessionArchived = useRpc(setSessionArchivedRpc);
   const fetchAgyRunProgress = useRpc(getAgyRunProgressRpc);
   const fetchSessionDetailRpc = useRpc(getSessionDetailRpc);
   const fetchSessionDetailRpcRef = useRef(fetchSessionDetailRpc);
@@ -1894,6 +1904,12 @@ export function ChatDetail({
   const [aliasInputText, setAliasInputText] = useState("");
   const [aliasResetRev, setAliasResetRev] = useState(0);
   const [savedSessionAlias, setSavedSessionAlias] = useState<string>("");
+  const [sessionMetadataBusy, setSessionMetadataBusy] = useState(false);
+  const [renameEditorOpen, setRenameEditorOpen] = useState(false);
+  const [renameInputText, setRenameInputText] = useState("");
+  const [renameResetRev, setRenameResetRev] = useState(0);
+  const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
+  const [toolbarMoreDetailsOpen, setToolbarMoreDetailsOpen] = useState(false);
   const [uiStateSettledKey, setUiStateSettledKey] = useState<string | null>(() =>
     initialSavedReadingPos ? initialReadingKey : null,
   );
@@ -1964,6 +1980,8 @@ export function ChatDetail({
   } | null>(null);
   const [nonce, setNonce] = useState(0);
   const nonceRef = useRef(0);
+  const retryDraftAfterReconnectRef = useRef(false);
+  const lastDraftReconnectRetryAtRef = useRef(0);
   const bumpNonce = useCallback((isLoadOlderRetry = false) => {
     const next = nonceRef.current + 1;
     nonceRef.current = next;
@@ -2498,6 +2516,14 @@ export function ChatDetail({
   const isModelPickerVisible = overlay.isOpen("modelPicker");
   const isToolbarMoreVisible = overlay.isOpen("toolbarMore");
   const isStagesDrawerVisible = overlay.isOpen("stagesDrawer");
+  useEffect(() => {
+    if (!isToolbarMoreVisible) {
+      setToolbarMoreDetailsOpen(false);
+      setRenameEditorOpen(false);
+      setArchiveConfirmOpen(false);
+      setAliasEditorOpen(false);
+    }
+  }, [isToolbarMoreVisible]);
   const confirmingSendMode = overlay.getPayload("confirmSend");
   const confirmingStop = overlay.isOpen("confirmStop");
   const confirmingRemovePending = overlay.getPayload("confirmRemovePending");
@@ -2507,11 +2533,18 @@ export function ChatDetail({
   const hasActiveTransientOverlay = overlay.hasVisibleBackdrop;
 
   useEffect(() => {
-    setDraftSaveWarning(getMemoryDraftSaveWarning(sessionUri));
+    const initialWarning = getMemoryDraftSaveWarning(sessionUri);
+    setDraftSaveWarning(initialWarning);
+    if (initialWarning?.kind === "error" && initialWarning.retryAfterReconnect) {
+      retryDraftAfterReconnectRef.current = true;
+    }
     closeOverlay("confirmDraftOverwrite");
     return subscribeMemoryDraftSaveWarning(sessionUri, (nextWarn) => {
       if (!requestGuard.isMounted()) return;
       setDraftSaveWarning(nextWarn);
+      if (nextWarn?.kind === "error" && nextWarn.retryAfterReconnect) {
+        retryDraftAfterReconnectRef.current = true;
+      }
       closeOverlay("confirmDraftOverwrite");
     });
   }, [sessionUri, closeOverlay, requestGuard]);
@@ -3244,6 +3277,7 @@ export function ChatDetail({
       const nowMs = Date.now();
       const cur = streamStateRef.current;
       const wasDisconnected = forcePruneOptimistic || Boolean(cur.disconnectedReason);
+      const recoveredConnection = Boolean(cur.disconnectedReason) && !next.fallback && Boolean(next.detail);
 
       if (switchingChatRef.current) {
         switchingChatRef.current = false;
@@ -3284,6 +3318,22 @@ export function ChatDetail({
             loadingOlderRef.current = null;
             setLoadingOlderTurns(false);
             setLoadOlderFailed(false);
+          }
+        }
+
+        const shouldRetryDraftAfterReconnect =
+          (recoveredConnection || retryDraftAfterReconnectRef.current) &&
+          !next.fallback &&
+          Boolean(next.detail) &&
+          nowMs - lastDraftReconnectRetryAtRef.current >= DRAFT_RECONNECT_RETRY_COOLDOWN_MS;
+        if (shouldRetryDraftAfterReconnect) {
+          retryDraftAfterReconnectRef.current = false;
+        }
+        if (shouldRetryDraftAfterReconnect && !hasPendingOrInFlightChatDraftSave(sessionUri)) {
+          const warning = getMemoryDraftSaveWarning(sessionUri);
+          if (warning?.kind === "error" && warning.retryAfterReconnect) {
+            lastDraftReconnectRetryAtRef.current = nowMs;
+            persistChatDraftNow(sessionUri, getMemoryChatDraft(sessionUri) ?? null);
           }
         }
       }
@@ -3330,7 +3380,7 @@ export function ChatDetail({
       streamStateRef.current = resolved;
       setStreamState(resolved);
     },
-    [dispatchPendingQueue],
+    [dispatchPendingQueue, persistChatDraftNow, sessionUri],
   );
 
   const handleEvent = useCallback(
@@ -3507,7 +3557,8 @@ export function ChatDetail({
     streamState.disconnectedReason ||
       streamState.fallback ||
       subscription.status === "error" ||
-      subscription.status === "closed",
+      subscription.status === "closed" ||
+      draftSaveWarning?.retryAfterReconnect,
   );
   useLayoutEffect(() => {
     needsResumeRetryRef.current = needsResumeRetry;
@@ -3526,6 +3577,10 @@ export function ChatDetail({
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed && needsResumeRetryRef.current) {
+        const warning = getMemoryDraftSaveWarning(currentSessionUriRef.current);
+        if (warning?.kind === "error" && warning.retryAfterReconnect) {
+          retryDraftAfterReconnectRef.current = true;
+        }
         bumpNonce();
       }
     });
@@ -8366,15 +8421,17 @@ export function ChatDetail({
         fontWeight: "700" as const,
       },
       toolbarMoreMenu: {
-        borderBottomWidth: 1,
-        borderBottomColor: theme.colors.border,
+        marginHorizontal: Math.min(8, pad),
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 12,
         backgroundColor: theme.colors.surface1,
         overflow: "hidden" as const,
       },
       toolbarMoreContent: {
         paddingHorizontal: pad,
-        paddingVertical: 12,
-        gap: 12,
+        paddingVertical: 9,
+        gap: 8,
       },
       toolbarMoreModeRow: {
         flexDirection: "row" as const,
@@ -8391,21 +8448,45 @@ export function ChatDetail({
       toolbarMoreActionsRow: {
         flexDirection: "row" as const,
         flexWrap: "wrap" as const,
-        gap: 10,
+        gap: 6,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
-        paddingTop: 12,
+        paddingTop: 8,
       },
       toolbarMoreMenuItem: {
         minHeight: MIN_TOUCH_TARGET,
-        paddingHorizontal: 14,
+        minWidth: 72,
+        flexGrow: 1,
+        paddingHorizontal: 6,
+        paddingVertical: 5,
         borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
+        borderWidth: 0,
+        borderColor: "transparent",
         backgroundColor: theme.colors.surface0,
-        flexDirection: "row" as const,
+        flexDirection: "column" as const,
         alignItems: "center" as const,
         justifyContent: "center" as const,
+        gap: 3,
+      },
+      toolbarMoreItemLabel: {
+        color: theme.colors.foreground,
+        fontSize: 11,
+        lineHeight: 14,
+        fontWeight: "600" as const,
+        textAlign: "center" as const,
+      },
+      toolbarMoreSecondaryToggle: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 8,
+        borderRadius: 9,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        backgroundColor: theme.colors.surface0,
+      },
+      toolbarMoreSecondaryRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
         gap: 6,
       },
       chatSearchBar: {
@@ -9332,6 +9413,9 @@ export function ChatDetail({
     setPreservedBannerActionsOpen(false);
     setConfirmDiscardPreservedId(null);
     setAliasEditorOpen(false);
+    setRenameEditorOpen(false);
+    setArchiveConfirmOpen(false);
+    setSessionMetadataBusy(false);
     let cancelled = false;
     void Promise.resolve(fetchUiStateRef.current({}))
       .then((res) => {
@@ -9594,6 +9678,107 @@ export function ChatDetail({
     setVisitLocalReadOverride,
     emitDetailReadSync,
   ]);
+
+  const handleRenameSession = useCallback(() => {
+    const targetUri = sessionUri;
+    const nextTitle = renameInputText.replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
+    if (!nextTitle || nextTitle === detail?.title || sessionMetadataBusy) return;
+    setSessionMetadataBusy(true);
+    void Promise.resolve(
+      renameSession({
+        requestId: `detail-rename-${Date.now()}`,
+        sessionUri: targetUri,
+        title: nextTitle,
+      }),
+    )
+      .then((res) => {
+        if (!requestGuard.isMounted() || currentSessionUriRef.current !== targetUri) return;
+        if (!res?.ok) {
+          toast.error(res?.error || "重命名失败");
+          return;
+        }
+        setRenameEditorOpen(false);
+        toast.show(`已重命名为「${res.title}」`, { variant: "info" });
+        onListRefreshNeededRef.current?.();
+        bumpNonce();
+      })
+      .catch(() => {
+        if (requestGuard.isMounted()) toast.error("重命名失败");
+      })
+      .finally(() => {
+        if (requestGuard.isMounted()) setSessionMetadataBusy(false);
+      });
+  }, [bumpNonce, detail?.title, renameInputText, renameSession, requestGuard, sessionMetadataBusy, sessionUri, toast]);
+
+  const handleToggleSessionPinned = useCallback(() => {
+    const targetUri = sessionUri;
+    if (!detail || sessionMetadataBusy) return;
+    const nextIsPinned = !detail.isPinned;
+    setSessionMetadataBusy(true);
+    void Promise.resolve(
+      setSessionPinned({
+        requestId: `detail-pin-${Date.now()}`,
+        sessionUri: targetUri,
+        isPinned: nextIsPinned,
+      }),
+    )
+      .then((res) => {
+        if (!requestGuard.isMounted() || currentSessionUriRef.current !== targetUri) return;
+        if (!res?.ok) {
+          toast.error(res?.error || "保存置顶状态失败");
+          return;
+        }
+        toast.show(
+          res.hostSynced
+            ? (nextIsPinned ? "已在 VS Code 置顶" : "已在 VS Code 取消置顶")
+            : (nextIsPinned
+                ? "已在 Paseo 置顶；VS Code 当前只支持读取 pin 状态"
+                : "已在 Paseo 取消置顶；VS Code 原置顶未被改写"),
+          { variant: "info" },
+        );
+        onListRefreshNeededRef.current?.();
+        bumpNonce();
+      })
+      .catch(() => {
+        if (requestGuard.isMounted()) toast.error("保存置顶状态失败");
+      })
+      .finally(() => {
+        if (requestGuard.isMounted()) setSessionMetadataBusy(false);
+      });
+  }, [bumpNonce, detail, requestGuard, sessionMetadataBusy, sessionUri, setSessionPinned, toast]);
+
+  const handleSetSessionArchived = useCallback(() => {
+    const targetUri = sessionUri;
+    if (!detail || sessionMetadataBusy) return;
+    const nextIsArchived = !detail.isArchived;
+    setSessionMetadataBusy(true);
+    void Promise.resolve(
+      setSessionArchived({
+        requestId: `detail-archive-${Date.now()}`,
+        sessionUri: targetUri,
+        isArchived: nextIsArchived,
+      }),
+    )
+      .then((res) => {
+        if (!requestGuard.isMounted() || currentSessionUriRef.current !== targetUri) return;
+        if (!res?.ok) {
+          toast.error(res?.error || "保存归档状态失败");
+          return;
+        }
+        setArchiveConfirmOpen(false);
+        toast.show(nextIsArchived ? "已归档，并同步到 VS Code" : "已从归档恢复", {
+          variant: "info",
+        });
+        onListRefreshNeededRef.current?.();
+        bumpNonce();
+      })
+      .catch(() => {
+        if (requestGuard.isMounted()) toast.error("保存归档状态失败");
+      })
+      .finally(() => {
+        if (requestGuard.isMounted()) setSessionMetadataBusy(false);
+      });
+  }, [bumpNonce, detail, requestGuard, sessionMetadataBusy, sessionUri, setSessionArchived, toast]);
 
   const handleSaveSessionAlias = useCallback(
     (nextAliasRaw: string | null) => {
@@ -10478,6 +10663,36 @@ export function ChatDetail({
                       </Text>
                     </View>
                   ) : null}
+                  {detail?.isPinned ? (
+                    <View
+                      style={[styles.statusBadge, { borderColor: theme.colors.accent }]}
+                      testID="vsc-detail-pinned-badge"
+                      accessibilityLabel="当前对话已置顶"
+                    >
+                      <Icon name="Pin" size={11} color={theme.colors.accent} />
+                      <Text
+                        style={[styles.statusBadgeText, { color: theme.colors.accent }]}
+                        numberOfLines={1}
+                      >
+                        {detail.pinSource === "vscode" ? "VS Code 置顶" : "已置顶"}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {detail?.isArchived ? (
+                    <View
+                      style={[styles.statusBadge, { borderColor: theme.colors.foregroundMuted }]}
+                      testID="vsc-detail-archived-badge"
+                      accessibilityLabel="当前对话已归档"
+                    >
+                      <Icon name="Archive" size={11} color={theme.colors.foregroundMuted} />
+                      <Text
+                        style={[styles.statusBadgeText, { color: theme.colors.foregroundMuted }]}
+                        numberOfLines={1}
+                      >
+                        已归档
+                      </Text>
+                    </View>
+                  ) : null}
                   {viewMode === "raw" ? (
                     <View
                       style={styles.modeRawBadge}
@@ -10578,7 +10793,7 @@ export function ChatDetail({
                   ) : null}
                   <View style={styles.idChip}>
                     <Text selectable style={styles.idChipText} numberOfLines={1}>
-                      {shortId}
+                      #{shortId}
                     </Text>
                   </View>
                   {sessionUsageLine ? (
@@ -10651,7 +10866,7 @@ export function ChatDetail({
           open={isToolbarMoreVisible}
           estimatedHeight={116}
           maxAnimatedHeight={toolbarMoreMaxHeight + 24}
-          disabled={isFollowUpSelecting || isInnerInputSelecting}
+          disabled
           testID="vsc-toolbar-more-motion"
         >
           <View
@@ -10722,6 +10937,73 @@ export function ChatDetail({
             </View>
 
             <View style={styles.toolbarMoreActionsRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={detail?.isPinned ? "取消置顶本对话" : "置顶本对话"}
+                accessibilityState={{ disabled: sessionMetadataBusy }}
+                testID="vsc-detail-toggle-pin"
+                disabled={sessionMetadataBusy || !detail}
+                style={[
+                  styles.toolbarMoreMenuItem,
+                  detail?.isPinned ? styles.nestedChipActive : null,
+                  sessionMetadataBusy ? { opacity: 0.55 } : null,
+                ]}
+                onPress={handleToggleSessionPinned}
+              >
+                <Icon
+                  name={detail?.isPinned ? "PinOff" : "Pin"}
+                  size={15}
+                  color={detail?.isPinned ? theme.colors.accent : theme.colors.foreground}
+                />
+                <Text style={styles.toolbarMoreItemLabel}>{detail?.isPinned ? "取消置顶" : "置顶"}</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重命名本对话"
+                accessibilityState={{ expanded: renameEditorOpen }}
+                testID="vsc-detail-rename"
+                disabled={sessionMetadataBusy || !detail}
+                style={[
+                  styles.toolbarMoreMenuItem,
+                  renameEditorOpen ? styles.nestedChipActive : null,
+                ]}
+                onPress={() => {
+                  setArchiveConfirmOpen(false);
+                  setAliasEditorOpen(false);
+                  setRenameInputText(detail?.title ?? title);
+                  setRenameResetRev((n) => n + 1);
+                  setRenameEditorOpen((prev) => !prev);
+                }}
+              >
+                <Icon name="Pencil" size={15} color={theme.colors.foreground} />
+                <Text style={styles.toolbarMoreItemLabel}>重命名</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={detail?.isArchived ? "恢复本对话" : "归档本对话"}
+                accessibilityState={{ expanded: archiveConfirmOpen }}
+                testID="vsc-detail-archive"
+                disabled={sessionMetadataBusy || !detail}
+                style={[
+                  styles.toolbarMoreMenuItem,
+                  archiveConfirmOpen ? styles.nestedChipActive : null,
+                ]}
+                onPress={() => {
+                  setRenameEditorOpen(false);
+                  setAliasEditorOpen(false);
+                  setArchiveConfirmOpen((prev) => !prev);
+                }}
+              >
+                <Icon
+                  name={detail?.isArchived ? "ArchiveRestore" : "Archive"}
+                  size={15}
+                  color={theme.colors.foreground}
+                />
+                <Text style={styles.toolbarMoreItemLabel}>{detail?.isArchived ? "恢复" : "归档"}</Text>
+              </Pressable>
+
               {compact || headerCollapsed ? (
                 <Pressable
                   accessibilityRole="button"
@@ -10741,11 +11023,53 @@ export function ChatDetail({
                     size={15}
                     color={!effectiveIsRead ? theme.colors.accent : theme.colors.foreground}
                   />
-                  <Text style={styles.btnText}>
+                  <Text style={styles.toolbarMoreItemLabel}>
                     {effectiveIsRead ? t("detail.markUnread") : t("detail.markRead")}
                   </Text>
                 </Pressable>
               ) : null}
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: toolbarMoreDetailsOpen }}
+              testID="vsc-toolbar-more-details"
+              style={styles.toolbarMoreSecondaryToggle}
+              onPress={() => setToolbarMoreDetailsOpen((prev) => !prev)}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Icon name="MoreHorizontal" size={15} color={theme.colors.foregroundMuted} />
+                <Text style={styles.toolbarMoreItemLabel}>其他操作</Text>
+              </View>
+              <Icon
+                name={toolbarMoreDetailsOpen ? "ChevronUp" : "ChevronDown"}
+                size={15}
+                color={theme.colors.foregroundMuted}
+              />
+            </Pressable>
+
+            <View
+              style={[
+                styles.toolbarMoreSecondaryRow,
+                !toolbarMoreDetailsOpen ? { display: "none" } : null,
+              ]}
+              testID="vsc-toolbar-more-secondary"
+              accessibilityElementsHidden={!toolbarMoreDetailsOpen}
+              importantForAccessibility={toolbarMoreDetailsOpen ? "yes" : "no-hide-descendants"}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制 VS Code Agent Host 会话链接"
+                testID="vsc-detail-copy-session-link"
+                style={styles.toolbarMoreMenuItem}
+                onPress={() => {
+                  overlay.close("toolbarMore");
+                  void handleCopy(sessionUri, "VS Code 会话链接");
+                }}
+              >
+                <Icon name="Link" size={15} color={theme.colors.foreground} />
+                <Text style={styles.toolbarMoreItemLabel}>复制链接</Text>
+              </Pressable>
 
               <Pressable
                 accessibilityRole="button"
@@ -10769,7 +11093,7 @@ export function ChatDetail({
                   size={15}
                   color={searchOpen ? theme.colors.accent : theme.colors.foreground}
                 />
-                <Text style={styles.btnText}>{searchOpen ? "关闭搜索" : "搜索本对话"}</Text>
+                <Text style={styles.toolbarMoreItemLabel}>{searchOpen ? "关闭搜索" : "搜索"}</Text>
               </Pressable>
 
               {partitionedChats.stageChats.length > 0 && (headerCollapsed || !showInlineStagesToggle) ? (
@@ -10784,7 +11108,9 @@ export function ChatDetail({
                     }}
                   >
                     <Icon name="GitBranch" size={15} color={theme.colors.foreground} />
-                    <Text style={styles.btnText}>阶段 ({partitionedChats.stageChats.length})</Text>
+                    <Text style={styles.toolbarMoreItemLabel}>
+                      阶段 ({partitionedChats.stageChats.length})
+                    </Text>
                   </Pressable>
                 ) : null}
 
@@ -10797,7 +11123,7 @@ export function ChatDetail({
                     onPress={handleExpandHeaderToTop}
                   >
                     <Icon name="ChevronUp" size={16} color={theme.colors.foreground} />
-                    <Text style={styles.btnText}>回到顶部</Text>
+                    <Text style={styles.toolbarMoreItemLabel}>回到顶部</Text>
                   </Pressable>
                 ) : null}
 
@@ -10814,7 +11140,7 @@ export function ChatDetail({
                       }}
                     >
                       <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
-                      <Text style={styles.btnText}>刷新对话</Text>
+                      <Text style={styles.toolbarMoreItemLabel}>刷新</Text>
                     </Pressable>
 
                     <Pressable
@@ -10828,7 +11154,7 @@ export function ChatDetail({
                       }}
                     >
                       <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
-                      <Text style={styles.btnText}>滚到最新底部</Text>
+                      <Text style={styles.toolbarMoreItemLabel}>到底部</Text>
                     </Pressable>
                   </>
                 ) : null}
@@ -10842,6 +11168,8 @@ export function ChatDetail({
                     aliasEditorOpen || Boolean(savedSessionAlias) ? styles.nestedChipActive : null,
                   ]}
                   onPress={() => {
+                    setRenameEditorOpen(false);
+                    setArchiveConfirmOpen(false);
                     setAliasEditorOpen((prev) => !prev);
                   }}
                 >
@@ -10850,11 +11178,111 @@ export function ChatDetail({
                     size={15}
                     color={savedSessionAlias ? theme.colors.accent : theme.colors.foreground}
                   />
-                  <Text style={styles.btnText}>
-                    {savedSessionAlias ? `${t("detail.aliasButton")} (${savedSessionAlias})` : t("detail.aliasButton")}
+                  <Text style={styles.toolbarMoreItemLabel} numberOfLines={1}>
+                    {savedSessionAlias ? "已设别名" : "推送别名"}
                   </Text>
                 </Pressable>
             </View>
+            {renameEditorOpen ? (
+              <View
+                testID="vsc-session-rename-editor"
+                style={{
+                  marginTop: 6,
+                  padding: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 8,
+                }}
+              >
+                <Text style={styles.metaText}>名称会直接同步到 VS Code Agents 窗口。</Text>
+                <ImeSafeTextInput
+                  testID="vsc-session-rename-input"
+                  accessibilityLabel="对话新名称"
+                  style={[
+                    styles.chatSearchInput,
+                    {
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                  initialValue={renameInputText}
+                  resetRevision={renameResetRev}
+                  maxLength={160}
+                  onChangeText={setRenameInputText}
+                  onSubmitEditing={handleRenameSession}
+                />
+                <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: sessionMetadataBusy || !renameInputText.trim() }}
+                    testID="vsc-session-rename-save"
+                    disabled={sessionMetadataBusy || !renameInputText.trim()}
+                    style={[
+                      styles.btn,
+                      sessionMetadataBusy || !renameInputText.trim() ? { opacity: 0.55 } : null,
+                    ]}
+                    onPress={handleRenameSession}
+                  >
+                    <Text style={styles.btnText}>{sessionMetadataBusy ? "保存中…" : "保存名称"}</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-rename-cancel"
+                    style={styles.btn}
+                    onPress={() => setRenameEditorOpen(false)}
+                  >
+                    <Text style={styles.btnText}>取消</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+            {archiveConfirmOpen ? (
+              <View
+                testID="vsc-session-archive-confirm"
+                accessibilityRole="alert"
+                style={{
+                  marginTop: 6,
+                  padding: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 8,
+                }}
+              >
+                <Text style={styles.metaText}>
+                  {detail?.isArchived
+                    ? "从 VS Code 归档恢复这个对话？"
+                    : "确认归档？对话仍保留，可从「已归档」筛选恢复。"}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-archive-confirm-submit"
+                    disabled={sessionMetadataBusy}
+                    style={[styles.btn, sessionMetadataBusy ? { opacity: 0.55 } : null]}
+                    onPress={handleSetSessionArchived}
+                  >
+                    <Text style={styles.btnText}>
+                      {detail?.isArchived ? "确认恢复" : "确认归档"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-archive-confirm-cancel"
+                    style={styles.btn}
+                    onPress={() => setArchiveConfirmOpen(false)}
+                  >
+                    <Text style={styles.btnText}>取消</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
             {aliasEditorOpen ? (
               <View
                 testID="vsc-push-alias-editor"

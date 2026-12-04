@@ -12,6 +12,7 @@ import {
   type RichMarkdownLine,
 } from "../shared/file-links";
 import { countGraphemes, hasMoreGraphemesThan, sliceGraphemes } from "../shared/formatters";
+import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
@@ -57,8 +58,14 @@ const CodeBlockCard = memo(function CodeBlockCard({
 }: CodeBlockCardProps) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  const [htmlPreviewEnabled, setHtmlPreviewEnabled] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const isHtmlCode = /^(?:html?|xhtml)$/i.test(language.trim());
+  const safeHtmlMarkdown = useMemo(
+    () => (isHtmlCode ? sanitizeMarkdownForPreview(htmlToSafeMarkdown(code)) : ""),
+    [code, isHtmlCode],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -67,6 +74,10 @@ const CodeBlockCard = memo(function CodeBlockCard({
       if (timerRef.current) clearTimeout(timerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    setHtmlPreviewEnabled(false);
+  }, [code, language]);
 
   const handleCopy = useCallback(() => {
     void copyText(code)
@@ -124,56 +135,100 @@ const CodeBlockCard = memo(function CodeBlockCard({
         >
           {language || "code"}
         </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={copied ? "已复制代码" : "复制代码"}
-          testID={testID ? `${testID}-copy` : "vsc-code-copy"}
-          style={{
-            minHeight: MIN_TOUCH_TARGET,
-            minWidth: MIN_TOUCH_TARGET,
-            paddingHorizontal: 10,
-            borderRadius: 6,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 5,
-          }}
-          onPress={handleCopy}
-        >
-          <Icon
-            name={copied ? "Check" : "Copy"}
-            size={13}
-            color={copied ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
-          />
-          <Text
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+          {isHtmlCode ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={htmlPreviewEnabled ? "查看 HTML 源码" : "预览 HTML 页面"}
+              accessibilityState={{ selected: htmlPreviewEnabled }}
+              testID={testID ? `${testID}-html-preview` : "vsc-code-html-preview"}
+              style={{
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: 10,
+                borderRadius: 6,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+              }}
+              onPress={() => setHtmlPreviewEnabled((value) => !value)}
+            >
+              <Icon
+                name={htmlPreviewEnabled ? "Code" : "Eye"}
+                size={13}
+                color={htmlPreviewEnabled ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: htmlPreviewEnabled ? theme.colors.accent : theme.colors.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: "600",
+                }}
+              >
+                {htmlPreviewEnabled ? "源码" : "HTML 预览"}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={copied ? "已复制代码" : "复制代码"}
+            testID={testID ? `${testID}-copy` : "vsc-code-copy"}
             style={{
-              color: copied ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
-              fontSize: 12,
-              fontWeight: "600",
+              minHeight: MIN_TOUCH_TARGET,
+              minWidth: MIN_TOUCH_TARGET,
+              paddingHorizontal: 10,
+              borderRadius: 6,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+            }}
+            onPress={handleCopy}
+          >
+            <Icon
+              name={copied ? "Check" : "Copy"}
+              size={13}
+              color={copied ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+            />
+            <Text
+              style={{
+                color: copied ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+                fontSize: 12,
+                fontWeight: "600",
+              }}
+            >
+              {copied ? "已复制" : "复制代码"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+      {htmlPreviewEnabled && safeHtmlMarkdown ? (
+        <View style={{ padding: compact ? 10 : 12, gap: 6 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            安全阅读预览 · 已移除脚本、样式、iframe、表单和远程图片资源
+          </Text>
+          <Markdown>{safeHtmlMarkdown}</Markdown>
+        </View>
+      ) : (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          nestedScrollEnabled
+          contentContainerStyle={{ padding: compact ? 10 : 12 }}
+        >
+          <Text
+            selectable
+            style={{
+              color: theme.colors.foreground,
+              fontFamily: MONO_FONT,
+              fontSize: compact ? 12 : 13,
+              lineHeight: compact ? 18 : 20,
             }}
           >
-            {copied ? "已复制" : "复制代码"}
+            {code}
           </Text>
-        </Pressable>
-      </View>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator
-        nestedScrollEnabled
-        contentContainerStyle={{ padding: compact ? 10 : 12 }}
-      >
-        <Text
-          selectable
-          style={{
-            color: theme.colors.foreground,
-            fontFamily: MONO_FONT,
-            fontSize: compact ? 12 : 13,
-            lineHeight: compact ? 18 : 20,
-          }}
-        >
-          {code}
-        </Text>
-      </ScrollView>
+        </ScrollView>
+      )}
     </View>
   );
 });
@@ -203,15 +258,24 @@ export const MarkdownView = memo(function MarkdownView({
     setRawExpanded(false);
   }, [markdown, mode]);
 
+  const safeHtmlDocument = useMemo(
+    () =>
+      mode === "preview" && looksLikeHtmlDocument(markdown)
+        ? sanitizeMarkdownForPreview(htmlToSafeMarkdown(markdown))
+        : null,
+    [markdown, mode],
+  );
+  const previewMarkdown = safeHtmlDocument ?? markdown;
+
   const interactive = useMemo(() => {
-    if (mode !== "preview" || !markdown.trim()) return null;
+    if (mode !== "preview" || !previewMarkdown.trim()) return null;
     if (!onOpenFileLink) {
       // Without a file-preview callback, split ONLY fenced code blocks so Copy Code works
       // while preserving 100% lossless native Markdown formatting/links around code blocks.
-      return splitMarkdownIntoInteractiveBlocks(markdown, { extractCodeBlocksOnly: true });
+      return splitMarkdownIntoInteractiveBlocks(previewMarkdown, { extractCodeBlocksOnly: true });
     }
-    return splitMarkdownIntoInteractiveBlocks(markdown);
-  }, [markdown, mode, onOpenFileLink]);
+    return splitMarkdownIntoInteractiveBlocks(previewMarkdown);
+  }, [previewMarkdown, mode, onOpenFileLink]);
 
   const handleOpenExternalUrl = useCallback(
     (url: string) => {
@@ -555,6 +619,9 @@ export const MarkdownView = memo(function MarkdownView({
 
   return (
     <View style={styles.previewWrap} testID={testID ? `${testID}-preview` : "markdown-preview"}>
+      {safeHtmlDocument ? (
+        <Text style={styles.emptyText}>HTML 安全预览 · 已移除脚本与可执行内容</Text>
+      ) : null}
       {blocks.map((block, bIdx) => {
         if (block.kind === "markdown") {
           return <Markdown key={`md-${bIdx}`}>{block.markdown}</Markdown>;

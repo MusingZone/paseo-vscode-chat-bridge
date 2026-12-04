@@ -2,10 +2,22 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  Animated,
+  AppState,
+  FlatList,
+  Keyboard,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+} from "react-native";
 import {
   saveUiStateRpc,
   sessionsWatchSub,
+  setSessionPinnedRpc,
   setSessionReadRpc,
   type SessionSummary,
   type SessionsWatchEvent,
@@ -89,6 +101,9 @@ function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
     a.statusLabel === b.statusLabel &&
     a.active === b.active &&
     a.isRead === b.isRead &&
+    a.isArchived === b.isArchived &&
+    a.isPinned === b.isPinned &&
+    (a.pinSource ?? null) === (b.pinSource ?? null) &&
     a.modifiedAt === b.modifiedAt &&
     a.model === b.model &&
     a.chatCount === b.chatCount &&
@@ -134,6 +149,24 @@ function mergeStableSessions(
   return allSame ? (prev as SessionSummary[]) : merged;
 }
 
+export type ChatRowSwipeAction = "toggle-read" | "toggle-pin" | null;
+
+export function resolveChatRowSwipe(
+  dx: number,
+  dy: number,
+  threshold = 56,
+): ChatRowSwipeAction {
+  if (
+    !Number.isFinite(dx) ||
+    !Number.isFinite(dy) ||
+    Math.abs(dx) < threshold ||
+    Math.abs(dx) <= Math.abs(dy) * 1.35
+  ) {
+    return null;
+  }
+  return dx > 0 ? "toggle-read" : "toggle-pin";
+}
+
 interface SessionRowProps {
   item: SessionSummary;
   selected: boolean;
@@ -146,6 +179,8 @@ interface SessionRowProps {
   onSelect: (session: SessionSummary) => void;
   onAcknowledgeFailure?: (session: SessionSummary, failureKey: string) => void;
   onToggleReadState?: (session: SessionSummary, nextIsRead: boolean) => void;
+  onTogglePinned?: (session: SessionSummary, nextIsPinned: boolean) => void;
+  pinInFlight?: boolean;
 }
 
 const SessionRow = memo(function SessionRow({
@@ -160,7 +195,12 @@ const SessionRow = memo(function SessionRow({
   onSelect,
   onAcknowledgeFailure,
   onToggleReadState,
+  onTogglePinned,
+  pinInFlight,
 }: SessionRowProps) {
+  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
+  const swipeX = useRef(new Animated.Value(0)).current;
+  const suppressPressUntilRef = useRef(0);
   const health = item.health;
   const isUnread = locallyIsRead !== undefined ? !locallyIsRead : isSessionUnread(item);
   const isFailureAcknowledged = Boolean(
@@ -203,18 +243,66 @@ const SessionRow = memo(function SessionRow({
   const canQuickAck = Boolean(
     isUnacknowledgedInterrupted && health?.failureKey && onAcknowledgeFailure,
   );
-  const showQuickReadAction = Boolean(onToggleReadState && (isUnread || selected));
+  const showQuickReadAction = Boolean(
+    onToggleReadState && (isUnread || selected || quickActionsOpen),
+  );
+  const showQuickPinAction = Boolean(
+    onTogglePinned && (item.isPinned || selected || quickActionsOpen),
+  );
+  const swipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_event, gesture) =>
+          Math.abs(gesture.dx) > 12 &&
+          Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.35 &&
+          Boolean(onToggleReadState || onTogglePinned),
+        onPanResponderMove: (_event, gesture) => {
+          const bounded = Math.max(-96, Math.min(96, gesture.dx));
+          swipeX.setValue(bounded);
+        },
+        onPanResponderRelease: (_event, gesture) => {
+          const action = resolveChatRowSwipe(gesture.dx, gesture.dy);
+          if (action === "toggle-read" && onToggleReadState) {
+            suppressPressUntilRef.current = Date.now() + 350;
+            onToggleReadState(item, isUnread);
+          } else if (action === "toggle-pin" && onTogglePinned) {
+            suppressPressUntilRef.current = Date.now() + 350;
+            onTogglePinned(item, !item.isPinned);
+          }
+          Animated.timing(swipeX, {
+            toValue: 0,
+            duration: 120,
+            useNativeDriver: true,
+          }).start();
+        },
+        onPanResponderTerminate: () => {
+          Animated.timing(swipeX, {
+            toValue: 0,
+            duration: 120,
+            useNativeDriver: true,
+          }).start();
+        },
+        onPanResponderTerminationRequest: () => true,
+      }),
+    [isUnread, item, onTogglePinned, onToggleReadState, swipeX],
+  );
 
   const rowCard = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${isUnread ? "未读，" : ""}${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityLabel={`${item.isPinned ? "已置顶，" : ""}${isUnread ? "未读，" : ""}${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityHint="长按显示快捷操作；右滑切换已读状态，左滑切换置顶"
       accessibilityState={{ selected }}
       testID={`vsc-session-row-${shortId}`}
-      onPress={() => onSelect(item)}
-      onLongPress={
-        onToggleReadState ? () => onToggleReadState(item, isUnread ? true : false) : undefined
-      }
+      onPress={() => {
+        if (Date.now() < suppressPressUntilRef.current) {
+          return;
+        }
+        setQuickActionsOpen(false);
+        onSelect(item);
+      }}
+      onLongPress={() => setQuickActionsOpen((open) => !open)}
       delayLongPress={420}
       style={{
         minHeight: 72,
@@ -235,6 +323,42 @@ const SessionRow = memo(function SessionRow({
         }}
       >
         <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {item.isPinned ? (
+            <Icon name="Pin" size={13} color={theme.colors.accent} />
+          ) : null}
+          {item.isPinned ? (
+            <View
+              testID={`vsc-session-pinned-badge-${shortId}`}
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                backgroundColor: theme.colors.surface0,
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
+                {item.pinSource === "vscode" ? "VS Code 置顶" : "置顶"}
+              </Text>
+            </View>
+          ) : null}
+
+          {item.isArchived ? (
+            <View
+              testID={`vsc-session-archived-badge-${shortId}`}
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.foregroundMuted,
+              }}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>已归档</Text>
+            </View>
+          ) : null}
+
           {isUnread ? (
             <View
               testID={`vsc-session-unread-dot-${shortId}`}
@@ -377,19 +501,93 @@ const SessionRow = memo(function SessionRow({
         ) : null}
 
         <Text style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11 }}>
-          {shortId}
+          #{shortId}
         </Text>
       </View>
     </Pressable>
   );
 
-  if (!canQuickAck && !showQuickReadAction) {
-    return rowCard;
+  if (!canQuickAck && !showQuickReadAction && !showQuickPinAction) {
+    return (
+      <View style={{ position: "relative", overflow: "hidden", borderRadius: 12 }}>
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 18,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name={isUnread ? "MailOpen" : "Mail"} size={16} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+              {isUnread ? "标为已读" : "标为未读"}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+              {item.isPinned ? "取消置顶" : "置顶"}
+            </Text>
+            <Icon name={item.isPinned ? "PinOff" : "Pin"} size={16} color={theme.colors.accent} />
+          </View>
+        </View>
+        <Animated.View
+          testID={`vsc-session-swipe-${shortId}`}
+          {...swipeResponder.panHandlers}
+          style={{ transform: [{ translateX: swipeX }] }}
+        >
+          {rowCard}
+        </Animated.View>
+      </View>
+    );
   }
 
   return (
     <View style={{ gap: 4 }}>
-      {rowCard}
+      <View style={{ position: "relative", overflow: "hidden", borderRadius: 12 }}>
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 18,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name={isUnread ? "MailOpen" : "Mail"} size={16} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+              {isUnread ? "标为已读" : "标为未读"}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+              {item.isPinned ? "取消置顶" : "置顶"}
+            </Text>
+            <Icon name={item.isPinned ? "PinOff" : "Pin"} size={16} color={theme.colors.accent} />
+          </View>
+        </View>
+        <Animated.View
+          testID={`vsc-session-swipe-${shortId}`}
+          {...swipeResponder.panHandlers}
+          style={{ transform: [{ translateX: swipeX }] }}
+        >
+          {rowCard}
+        </Animated.View>
+      </View>
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
         {showQuickReadAction ? (
           <Pressable
@@ -398,9 +596,12 @@ const SessionRow = memo(function SessionRow({
               isUnread ? `将「${item.title}」标为已读` : `将「${item.title}」标为未读`
             }
             testID={`vsc-session-toggle-read-${shortId}`}
-            onPress={() => onToggleReadState!(item, isUnread ? true : false)}
+            onPress={() => {
+              setQuickActionsOpen(false);
+              onToggleReadState!(item, isUnread);
+            }}
             style={{
-              minHeight: 38,
+              minHeight: MIN_TOUCH_TARGET,
               paddingHorizontal: 10,
               paddingVertical: 4,
               borderRadius: 8,
@@ -422,6 +623,41 @@ const SessionRow = memo(function SessionRow({
             </Text>
           </Pressable>
         ) : null}
+        {showQuickPinAction ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={item.isPinned ? `取消置顶「${item.title}」` : `置顶「${item.title}」`}
+            accessibilityState={{ disabled: Boolean(pinInFlight) }}
+            testID={`vsc-session-toggle-pin-${shortId}`}
+            disabled={pinInFlight}
+            onPress={() => {
+              setQuickActionsOpen(false);
+              onTogglePinned!(item, !item.isPinned);
+            }}
+            style={{
+              minHeight: MIN_TOUCH_TARGET,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              opacity: pinInFlight ? 0.55 : 1,
+            }}
+          >
+            <Icon
+              name={item.isPinned ? "PinOff" : "Pin"}
+              size={13}
+              color={item.isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              {pinInFlight ? "保存中…" : item.isPinned ? "取消置顶" : "置顶"}
+            </Text>
+          </Pressable>
+        ) : null}
         {canQuickAck ? (
           <Pressable
             accessibilityRole="button"
@@ -429,7 +665,7 @@ const SessionRow = memo(function SessionRow({
             testID={`vsc-session-ack-${shortId}`}
             onPress={() => onAcknowledgeFailure!(item, health!.failureKey!)}
             style={{
-              minHeight: 38,
+              minHeight: MIN_TOUCH_TARGET,
               paddingHorizontal: 10,
               paddingVertical: 4,
               borderRadius: 8,
@@ -495,16 +731,20 @@ export function ChatList({
   const [localReadBySession, setLocalReadBySession] = useState<
     Record<string, { isRead: boolean; inFlight: boolean }>
   >({});
+  const [pinInFlightBySession, setPinInFlightBySession] = useState<Record<string, boolean>>({});
   const readMutSeqBySessionRef = useRef<Record<string, number>>({});
   const emittingOwnReadSyncRef = useRef(false);
   const saveUiState = useRpc(saveUiStateRpc);
   const saveUiStateRef = useRef(saveUiState);
   const setSessionRead = useRpc(setSessionReadRpc);
+  const setSessionPinned = useRpc(setSessionPinnedRpc);
   const setSessionReadRef = useRef(setSessionRead);
+  const setSessionPinnedRef = useRef(setSessionPinned);
   useLayoutEffect(() => {
     saveUiStateRef.current = saveUiState;
     setSessionReadRef.current = setSessionRead;
-  }, [saveUiState, setSessionRead]);
+    setSessionPinnedRef.current = setSessionPinned;
+  }, [saveUiState, setSessionPinned, setSessionRead]);
   const [localQuery, setLocalQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
@@ -731,17 +971,25 @@ export function ChatList({
   }, [state.sessions, localReadBySession]);
 
   const activeCount = useMemo(
-    () => sessionsWithLocalRead.filter((s) => s.active).length,
+    () => sessionsWithLocalRead.filter((s) => !s.isArchived && s.active).length,
     [sessionsWithLocalRead],
   );
   const unreadCount = useMemo(
-    () => sessionsWithLocalRead.filter((s) => isSessionUnread(s)).length,
+    () => sessionsWithLocalRead.filter((s) => !s.isArchived && isSessionUnread(s)).length,
+    [sessionsWithLocalRead],
+  );
+  const availableSessionCount = useMemo(
+    () => sessionsWithLocalRead.filter((s) => !s.isArchived).length,
+    [sessionsWithLocalRead],
+  );
+  const archivedCount = useMemo(
+    () => sessionsWithLocalRead.filter((s) => s.isArchived).length,
     [sessionsWithLocalRead],
   );
   const inputSessions = useMemo(
     () =>
       state.sessions
-        .filter((s) => s.statusKey === "input")
+        .filter((s) => !s.isArchived && s.statusKey === "input")
         .sort((a, b) => (Date.parse(b.modifiedAt || "") || 0) - (Date.parse(a.modifiedAt || "") || 0)),
     [state.sessions],
   );
@@ -824,7 +1072,9 @@ export function ChatList({
   const workspaceHasChats = useMemo(() => {
     if (!workspaceDirectory) return false;
     const norm = normalizePathForMatch(workspaceDirectory);
-    return state.sessions.some((s) => !s.workspaceless && normalizePathForMatch(s.folder) === norm);
+    return state.sessions.some(
+      (s) => !s.isArchived && !s.workspaceless && normalizePathForMatch(s.folder) === norm,
+    );
   }, [state.sessions, workspaceDirectory]);
 
   // Pin `statusKey === "input"` sessions at the very top of the filtered list
@@ -836,12 +1086,14 @@ export function ChatList({
       folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
     });
     const pinnedInput: SessionSummary[] = [];
+    const pinned: SessionSummary[] = [];
     const rest: SessionSummary[] = [];
     for (const s of base) {
       if (s.statusKey === "input") pinnedInput.push(s);
+      else if (s.isPinned && !s.isArchived) pinned.push(s);
       else rest.push(s);
     }
-    return pinnedInput.length > 0 ? [...pinnedInput, ...rest] : base;
+    return [...pinnedInput, ...pinned, ...rest];
   }, [sessionsWithLocalRead, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
 
   const styles = useMemo(() => {
@@ -1337,6 +1589,50 @@ export function ChatList({
     [localReadBySession, requestGuard, t, toast],
   );
 
+  const handleToggleSessionPinnedRow = useCallback(
+    (session: SessionSummary, nextIsPinned: boolean) => {
+      const targetUri = session.resource;
+      if (pinInFlightBySession[targetUri]) return;
+      setPinInFlightBySession((prev) => ({ ...prev, [targetUri]: true }));
+      void Promise.resolve(
+        setSessionPinnedRef.current({
+          requestId: `list-pin-${Date.now()}`,
+          sessionUri: targetUri,
+          isPinned: nextIsPinned,
+        }),
+      )
+        .then((res) => {
+          if (!requestGuard.isMounted()) return;
+          if (!res?.ok) {
+            toast.error(res?.error || "保存置顶状态失败");
+            return;
+          }
+          toast.show(
+            res.hostSynced
+              ? (nextIsPinned ? "已在 VS Code 置顶" : "已在 VS Code 取消置顶")
+              : (nextIsPinned
+                  ? "已在 Paseo 置顶；VS Code 当前只支持读取 pin 状态"
+                  : "已在 Paseo 取消置顶；VS Code 原置顶未被改写"),
+            { variant: "info" },
+          );
+          onRequestRefreshRef.current();
+        })
+        .catch(() => {
+          if (!requestGuard.isMounted()) return;
+          toast.error("保存置顶状态失败");
+        })
+        .finally(() => {
+          if (!requestGuard.isMounted()) return;
+          setPinInFlightBySession((prev) => {
+            const next = { ...prev };
+            delete next[targetUri];
+            return next;
+          });
+        });
+    },
+    [pinInFlightBySession, requestGuard, toast],
+  );
+
   const handleSelectSessionRow = useCallback(
     (session: SessionSummary) => {
       setFocusedInputUri((prev) => (prev === session.resource ? null : prev));
@@ -1368,11 +1664,13 @@ export function ChatList({
           hasChatDraft={hasMemoryChatDraft(item.resource)}
           locallyAcknowledged={locallyAcknowledged}
           locallyIsRead={localReadBySession[item.resource]?.isRead}
+          pinInFlight={pinInFlightBySession[item.resource] === true}
           theme={theme}
           compact={compact}
           onSelect={handleSelectSessionRow}
           onAcknowledgeFailure={handleAcknowledgeFailureRow}
           onToggleReadState={handleToggleSessionReadRow}
+          onTogglePinned={handleToggleSessionPinnedRow}
         />
       );
     },
@@ -1386,6 +1684,8 @@ export function ChatList({
       handleSelectSessionRow,
       handleAcknowledgeFailureRow,
       handleToggleSessionReadRow,
+      handleToggleSessionPinnedRow,
+      pinInFlightBySession,
     ],
   );
 
@@ -1502,7 +1802,18 @@ export function ChatList({
             onPress={() => setFilter("all")}
           >
             <Text style={[styles.chipText, filter === "all" ? styles.chipTextActive : null]}>
-              全部 ({state.sessions.length})
+              全部 ({availableSessionCount})
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: filter === "archived" }}
+            testID="vsc-filter-archived"
+            style={[styles.chip, filter === "archived" ? styles.chipActive : null]}
+            onPress={() => setFilter("archived")}
+          >
+            <Text style={[styles.chipText, filter === "archived" ? styles.chipTextActive : null]}>
+              已归档 ({archivedCount})
             </Text>
           </Pressable>
           <Pressable

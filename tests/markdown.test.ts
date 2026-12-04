@@ -29,10 +29,67 @@ import {
   inferToolCallFileTarget,
   parseFileLinkTarget,
   parsePromptFileLinkSegments,
+  resolveFileLinkPathFromBase,
   splitMarkdownIntoInteractiveBlocks,
 } from "../shared/file-links";
 import { resolveBottomSafeAreaPadding } from "../client/keyboard-layout";
+import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
+
+test("resolveFileLinkPathFromBase keeps relative document links anchored to the opened file", () => {
+  assert.equal(
+    resolveFileLinkPathFromBase("C:\\Work\\Docs\\index.html", "../report.md"),
+    "c:/Work/report.md".toLowerCase(),
+  );
+  assert.equal(
+    resolveFileLinkPathFromBase("/srv/project/docs/index.md", "./assets/diagram.svg"),
+    "/srv/project/docs/assets/diagram.svg",
+  );
+  assert.equal(
+    resolveFileLinkPathFromBase("/srv/project/docs/index.md", "C:\\Other\\report.md"),
+    null,
+  );
+  assert.equal(resolveFileLinkPathFromBase(null, "report.md"), null);
+});
+
+test("htmlToSafeMarkdown renders inert phone-readable content and removes active or fetched resources", () => {
+  const html = [
+    "<!doctype html>",
+    "<html><head><style>body { color: red }</style><script>secretCall()</script></head>",
+    "<body><h1>结果概览</h1><p>普通 <strong>粗体</strong> 内容。</p>",
+    "<ul><li><a href=\"https://paseo.sh/docs\">Paseo 文档</a></li>",
+    "<li><a href=\"docs/report.md#L4\">本地报告</a></li>",
+    "<li><a href=\"javascript:alert(1)\">危险链接</a></li></ul>",
+    "<img src=\"https://tracker.invalid/pixel.png\" alt=\"结构图\" onerror=\"alert(1)\">",
+    "<iframe src=\"https://evil.invalid\"></iframe><p>尾部</p></body></html>",
+  ].join("");
+  assert.equal(looksLikeHtmlDocument(html), true);
+  const rendered = htmlToSafeMarkdown(html);
+  assert.match(rendered, /^# 结果概览/m);
+  assert.match(rendered, /\*\*粗体\*\*/);
+  assert.match(rendered, /\[Paseo 文档\]\(https:\/\/paseo\.sh\/docs\)/);
+  assert.match(rendered, /\[本地报告\]\(docs\/report\.md#L4\)/);
+  assert.match(rendered, /图片：结构图/);
+  assert.match(rendered, /危险链接/);
+  assert.match(rendered, /尾部/);
+  assert.doesNotMatch(rendered, /secretCall|color: red|tracker\.invalid|evil\.invalid|javascript:|onerror|iframe/i);
+});
+
+test("looksLikeHtmlDocument ignores complete HTML examples inside Markdown fences", () => {
+  const markdown = [
+    "下面是一段源码示例：",
+    "",
+    "```html",
+    "<!doctype html>",
+    "<html><body><main><p>仅作示例</p></main></body></html>",
+    "```",
+  ].join("\n");
+  assert.equal(looksLikeHtmlDocument(markdown), false);
+  assert.equal(
+    looksLikeHtmlDocument(`${markdown}\n\n<section>正文中的真实 HTML</section><article>真实区块</article>`),
+    true,
+  );
+});
 
 test("sanitizeMarkdownForPreview preserves genuine GFM headings, emphasis, links, lists, fenced code, and tables", () => {
   const input = [

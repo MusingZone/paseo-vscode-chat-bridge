@@ -1,7 +1,7 @@
 ---
 name: vscode-chat-bridge
-description: 'Browse, monitor, answer, and start native VS Code Copilot Agent Host chats from Paseo (mobile/PC plugin) or the standalone `vsc` CLI. Use when checking VS Code chat progress, reading recent turns, streaming live output, answering pending `ask_user` questions, approving/denying tool calls, waiting with an optional status-only phone push, cancelling a turn, or dispatching a new task into a real VS Code chat.'
-argument-hint: 'ls | show <ref> | tail <ref> | wait <ref> | answer <ref> [ans] | approve <ref> | deny <ref> | stop <ref> | new [--cwd <dir> | --no-folder] --prompt-file <file> --model <id>'
+description: 'Browse, monitor, answer, start, rename, pin, archive, and restore native VS Code Copilot Agent Host chats from Paseo or the standalone `vsc` CLI. Use for chat progress, read/unread state, title/organization actions, pending questions, tool approvals, live events, or dispatching a real VS Code task.'
+argument-hint: 'ls | show <ref> | rename <ref> --title <text> | pin <ref> | archive <ref> | tail <ref> | wait <ref> | answer <ref> [ans] | approve <ref> | deny <ref> | stop <ref> | new ...'
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -26,8 +26,11 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 
 | Goal | Command |
 | --- | --- |
-| List VS Code chats (`needs input` and `running` first) | `vsc ls [--active] [--unread] [--cwd DIR] [--json]` |
+| List VS Code chats (`needs input`, pinned, running first) | `vsc ls [--active] [--unread \| --archived] [--cwd DIR] [--json]` |
 | Mark a session as read or unread | `vsc read REF [--json]` / `vsc unread REF [--json]` |
+| Rename or copy a native session link | `vsc rename REF --title "TITLE" [--json]`; copy from the Paseo detail `⋯` menu |
+| Pin locally in Paseo | `vsc pin REF [--json]` / `vsc unpin REF [--json]` |
+| Archive or restore natively in VS Code | `vsc archive REF [--json]` / `vsc unarchive REF [--json]` |
 | Read status, pending prompts, and last `N` turns | `vsc show REF [-n 5] [-v] [--json]` |
 | Stream live events until Ctrl+C | `vsc tail REF [--duration S] [--raw]` |
 | Wait until a turn finishes or requests input | `vsc wait REF [--timeout S] [--push] [--json]` |
@@ -44,6 +47,8 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 **`REF` resolution:** accepts a 1-based number from the last `vsc ls`, an 8-char session/chat ID prefix (for example `a1b2c3d4`), a case-insensitive title substring, or a full `ahp-session:/…` / `ahp-chat:/…` URI. Ambiguous references fail closed and list matching candidates.
 
 **Exit codes:** `0` ok / turn completed · `1` error · `2` needs user input · `124` timeout · `130` interrupted.
+
+**Pin boundary:** AHP 1.2 has no pin write action. Paseo pin/unpin persists in local `ui-state.json` and imports already-flushed VS Code Agents pin state read-only; do not claim or imply two-way pin writes. Rename, read/unread, and archive/restore are native Agent Host actions.
 
 ## Agent playbook
 

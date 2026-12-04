@@ -38,7 +38,11 @@ export interface TranscriptTelemetrySnapshot {
 }
 
 export function defaultAgentHostDbPath(): string | null;
+export function defaultVscodeUiStateDbPaths(): string[];
 export function defaultCopilotSessionStateDir(): string | null;
+export function readVscodeAgentPinnedSessionsReadOnly(opts?: {
+  dbPaths?: readonly string[];
+}): Set<string>;
 export function lookupSessionChatsReadOnly(sessionUri: string, opts?: { dbPath?: string }): Promise<ChatDbRow[]>;
 export function lookupBatchSessionChatsReadOnly(
   sessionUris: readonly string[],

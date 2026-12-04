@@ -158,6 +158,11 @@ export interface ReadStateOverrideRecord {
   updatedAt: string;
 }
 
+export interface PinStateOverrideRecord {
+  isPinned: boolean;
+  updatedAt: string;
+}
+
 export interface InFlightReadMutationInfo {
   mutationId: string;
   targetIsRead: boolean;
@@ -176,6 +181,7 @@ export interface UiStateRecord {
   readingPositions: Record<string, ReadingPositionRecord>;
   acknowledgedFailures?: Record<string, AcknowledgedFailureRecord>;
   readStateOverrides?: Record<string, ReadStateOverrideRecord>;
+  pinStateOverrides?: Record<string, PinStateOverrideRecord>;
   sessionAliases?: Record<string, SessionAliasStoredRecord>;
 }
 
@@ -191,6 +197,10 @@ export interface UiStatePatch {
   readStateOverride?: {
     sessionUri: string;
     record: ReadStateOverrideRecord | null;
+  };
+  pinStateOverride?: {
+    sessionUri: string;
+    record: PinStateOverrideRecord | null;
   };
   sessionAlias?: {
     sessionUri: string;
@@ -300,6 +310,10 @@ export function buildPluginPushData(opts?: {
   screenId?: string;
 }): PluginPushDataPayload;
 export function formatPushStatusLine(title: string, state: string): string;
+export function formatPushNotificationPrefix(
+  prefix: string | null | undefined,
+  sessionIdShort: string | null | undefined,
+): string;
 export function resolveSafePushSessionLabel(sessionUri: string | null | undefined): string;
 export function buildPushTerminalGuideText(opts?: {
   title?: string;

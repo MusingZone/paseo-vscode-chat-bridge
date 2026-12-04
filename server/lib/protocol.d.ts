@@ -81,6 +81,8 @@ export interface AhpSessionSummary {
   chats?: AhpChatSummary[];
   createdAt?: string;
   modifiedAt?: string;
+  isPinned?: boolean;
+  pinSource?: 'local' | 'vscode' | null;
   _meta?: {
     workspaceless?: boolean;
     'vscode.external'?: boolean;
@@ -207,6 +209,11 @@ export function classifyStatus(status: number | undefined): StatusInfo;
 export function isStatusActive(status: number | undefined): boolean;
 export function supportsChatReadState(protocolVersion: string | null | undefined): boolean;
 export function buildSessionIsReadChangedAction(isRead: boolean): { type: string; isRead: boolean };
+export function buildSessionTitleChangedAction(title: string): { type: string; title: string };
+export function buildSessionIsArchivedChangedAction(isArchived: boolean): {
+  type: string;
+  isArchived: boolean;
+};
 export function buildChatIsReadChangedAction(isRead: boolean): { type: string; isRead: boolean };
 export function findMatchingBlockedModelRule(
   modelOrId: AhpModelEntry | string | null | undefined,

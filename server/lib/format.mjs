@@ -240,16 +240,19 @@ function idFromUri(uri) {
 // ─── Status presentation ────────────────────────────────────────────────────
 
 const STATUS_TONE = { input: 'yellow', running: 'cyan', error: 'red', idle: 'dim', unknown: 'dim' };
-const LIST_PRIORITY = { input: 0, running: 1 };
+const LIST_PRIORITY = { input: 0, running: 2 };
 
 function statusTone(st, style) {
   return style[STATUS_TONE[st.key]] || ((t) => t);
 }
 
-/** Chats that need attention (needs input, running) first; otherwise keep order. */
+/** Needs input first, then pinned chats, running chats, and relative recency. */
 export function orderSessionsForList(sessions) {
   return sessions
-    .map((s, i) => ({ s, i, p: LIST_PRIORITY[classifyStatus(s.status).key] ?? 2 }))
+    .map((s, i) => {
+      const statusPriority = LIST_PRIORITY[classifyStatus(s.status).key] ?? 3;
+      return { s, i, p: statusPriority === 0 ? 0 : s.isPinned ? 1 : statusPriority };
+    })
     .sort((a, b) => a.p - b.p || a.i - b.i)
     .map((x) => x.s);
 }

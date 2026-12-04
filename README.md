@@ -10,7 +10,7 @@
 **Check on, answer, and start your VS Code Copilot chats from your phone.** VS Code Chat Bridge is a [Paseo](https://paseo.sh) plugin (plugin ID `vscode-chat-bridge`, shown in Paseo as **VS Code Chats** in English or **VS Code 对话** in Chinese): it lists the Copilot chats running in VS Code on your PC, lets you answer the agent's questions and approve tool calls with one tap, and starts new chats that run directly in VS Code so you can pick right back up at your keyboard. A zero-dependency `vsc` CLI provides the same controls from any terminal.
 
 - **Real VS Code chats:** Every chat loads your workspace hooks, skills, custom instructions, and MCP tools—not a separate sandbox.
-- **Built for mobile thumbs:** Chats waiting on you sort to the top, unsent drafts survive app switches (keeping both copies on conflict), and Chinese Pinyin input stays smooth and drop-free.
+- **Built for mobile thumbs:** Chats waiting on you sort to the top, transient relay failures retain unsent drafts and retry once live streaming reconnects, and Chinese Pinyin input stays smooth and drop-free.
 - **Zero extra ports:** Connects locally on your PC over VS Code's named pipe or UNIX socket inside Paseo's end-to-end encrypted connection. Optional phone pushes send only a privacy-safe conversation ID (or explicit user-set alias) and short status—never raw chat titles, folder paths, or message text.
 
 | Attention-First Chat List | Question & Tool Approval |
@@ -21,7 +21,7 @@
 
 ## Quick start
 
-1. **Install and pair Paseo:** Install [Paseo](https://paseo.sh) (**≥ 0.17.4**, tested on **0.17.4** and **0.18.1**; **0.18.0+** recommended on mobile for tap-to-open chat pushes) on your PC and phone, pair them, and enable plugins (**Settings → Plugins → Enable plugins**, or `"pluginsEnabled": true` in `~/.paseo/config.json`).
+1. **Install and pair Paseo:** Install [Paseo](https://paseo.sh) (**≥ 0.17.4**; daemon-tested on **0.18.1**, with current **0.18.2+** recommended on the phone). Keep the desktop app, daemon, and phone app on the same stable release when possible—0.18.2 includes multi-workspace reconnect/mobile-freeze fixes—then pair and enable plugins (**Settings → Plugins → Enable plugins**, or `"pluginsEnabled": true` in `~/.paseo/config.json`).
 2. **Keep desktop VS Code open:** Open desktop VS Code on **Windows, macOS, or Linux** (**≥ 1.144**, tested on **1.147**; AHP v1.0 and `code agent` shipped in 1.144) with GitHub Copilot signed in. No extra VS Code setting is needed on default installs—just keep the default **Copilot** harness selected in the chat harness picker (enable `"chat.agentHost.byokModels.enabled": true` only if you use custom BYOK model endpoints), and run `code agent ps` on your PC to verify the Agent Host is active (Node.js **≥ 22.15** is also needed for the standalone `vsc` CLI).
 3. **Install the plugin:**
    ```bash
@@ -34,13 +34,13 @@
 
 | Feature | What you get |
 | --- | --- |
-| **Attention first & unread controls** | Chats that need your input—then running ones—sort to the top (ended errors stay out of the ongoing filter), with a one-tap jump banner plus an `Unread` (**未读**) filter, row badges, quick/long-press toggles, and bidirectional read/unread sync with VS Code (`vsc read` / `vsc unread` / `vsc ls --unread`). |
+| **Attention first & session metadata** | Chats that need your input sort first, followed by pinned and running chats (ended errors and archived chats stay out of the ongoing filter). Long-press reveals compact row actions; right-swipe toggles read/unread and left-swipe toggles pin. The detail `⋯` tray supports pin, rename, archive/restore, copy-link and bidirectional read/unread sync. VS Code AHP 1.2 has no pin write action, so pin writes stay local to Paseo while persisted VS Code pin markers are imported read-only; mounted list/detail views reconcile cross-process pin changes within about two seconds. |
 | **Answer & approve** | Reply to agent questions (single/multi-select, free text, boolean, numbers, plan review) and allow or deny tool calls on your phone. |
-| **Readable on a phone & file preview** | Clean sanitized Markdown, code blocks with one-tap **复制代码** (*Copy Code*), GFM tables, tappable in-chat & tool-call file links (with workspace/session-scoped Markdown/line-numbered Source preview, `#L` line highlighting, directory browsing, bounded raster image preview, and copy/quote/insert-to-composer actions), per-chat reading position restoration, and in-chat turn search plus Preview/**源码** (*Raw*) switching inside the `⋯` overflow menu. |
+| **Readable on a phone & file/HTML preview** | Markdown opens in rendered Preview by default. `.html` files and fenced `html` blocks use an inert reading preview with scripts, styles, iframes, form actions, and remote images removed. Local links support Markdown/HTML Preview, line-numbered Source, `#L`, directory browsing, bounded images, and copy/quote actions; explicit taps may open one absolute external file while sensitive files and path escapes remain blocked. |
 | **Start, steer, settings & pickers** | Start a chat in any recent folder or without a folder with responsive model pickers and stable desktop web/PC input selection. New chats default to your configured default model (or the live eligible host default) with the model's native reasoning tier, while follow-ups inherit the model and reasoning tier last used in that specific conversation without cross-conversation leaks. Manage defaults, `blockedModels`, and notifications in Paseo **Settings → VS Code Chat Bridge** or `vsc config`; steer or queue follow-ups mid-turn with unobtrusive 10-minute undo recovery. |
-| **Usage & allowance dashboard** | Strictly on-demand dashboard (zero background pollers) for the current calendar month: one card per online source—Paseo provider quotas, optional local API key budgets, external endpoint probes and helper snapshots (`usage-sources.json`, also registered with Paseo's usage source API)—labeling stale caches, expired tokens (`401`), and browser-SSO gates (`302`) honestly without fabricating totals. Source notes are collected once in a collapsed section at the bottom. |
-| **Drafts protected** | Unsent prompts save automatically on Back or app switch; concurrent edits from two devices surface a conflict card with side-by-side "Keep Both" recovery instead of silent overwrites. |
-| **Turn health, history errors & pushes** | Distinguishes normal tool calls, async shells, and optional [delegated background runs](docs/HEALTH-MATRIX.md#what-is-a-delegated-run) from stalled turns, lets you acknowledge past ended failures to clear persistent red emphasis without hiding new errors or deleting history, and supports optional privacy-safe phone pushes (`notifyOnStall` and opt-in final-answer `notifyOnComplete` with stage/intermediate suppression, sending only `#<shortId>` or an explicit user-set alias). |
+| **Usage & allowance dashboard** | Strictly on-demand dashboard (zero background pollers): Copilot stays first, valid Intel Team/Gemini cards absorb duplicates, and refresh time is separated from each upstream data cutoff. Helper snapshots may preserve >100% ratios, show `partial`/stale honestly, and keep explanatory detail in the collapsed bottom notes. |
+| **Drafts protected** | Unsent prompts save automatically on Back or app switch. Relay-liveness failures keep the latest memory copy and retry once live streaming reconnects; concurrent edits still use explicit “Keep Both” recovery. |
+| **Turn health, history errors & pushes** | Distinguishes normal tools, async shells, delegated runs, and stalled turns. Push titles use `VS Code · #<shortId>` (or an approved alias), matching the visible chat badge without leaking raw titles, paths, or content. |
 | **Standalone `vsc` CLI** | Zero-dependency Node.js CLI (`cli/vsc.mjs`) with narrow-screen CJK formatting and `--json` output for scripts and AI agents. |
 
 | Streaming Detail & Delegated Progress | Draft-Safe New Chat |
@@ -68,7 +68,7 @@ Design & health rules: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/HE
 paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
 
 # Or pin a release tag
-paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.4.0
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.5.0
 
 paseo plugin ls
 ```
@@ -121,7 +121,7 @@ None of these integrations are required—the plugin and `vsc` CLI work out of t
 
 To receive privacy-safe mobile push notifications on stall/input events, opt-in final-answer completion (`notifyOnComplete`), or `vsc wait --push`, point `vsc config set-push-script <path>` at a small `.mjs`/`.js` (run with Node.js), `.py` (run with Python), `.sh`/`.cmd`, or executable helper. When Paseo **0.18+** is installed on your phone, tapping the notification jumps straight into that VS Code chat.
 
-- **Invocation contract:** `helper [--prefix P] [--show-file PATH] [--data-json JSON] [--fallback-terminal] -- "对话 #<shortId> — <status>"` (or `"<alias> (#<shortId>) — <status>"` when you set a non-sensitive per-chat alias in the detail `⋯` menu; raw titles and workspace paths are never passed to push relays).
+- **Invocation contract:** `helper [--prefix P] [--show-file PATH] [--data-json JSON] [--fallback-terminal] -- "对话 #<shortId> — <status>"`. Session-aware pushes expand their title prefix to `【VS Code · #<shortId>】` (or the approved alias), so the lock-screen title and body match the short ID shown in the plugin; raw titles and workspace paths are never passed to push relays.
 - **Expected stdout:** Print `pushed` on the last line and exit `0` when delivered (or `queued` if buffered offline).
 - **Minimal Node.js example (`push-helper.mjs`):**
   ```js
@@ -165,7 +165,7 @@ The Usage & Allowance dashboard works out of the box with Paseo provider quotas.
 ```
 
 - Sources are fetched strictly on open or manual refresh (zero background pollers), use OS root CAs when available (`tls.getCACertificates("system")`), support `keyFile` or `keyEnv` without logging secrets, and never extract browser cookies or automate interactive SSO logins.
-- **`card_file` (local helper snapshots):** for portals that need your own sign-in flow, let a script you control write a snapshot JSON (`{"generatedAt": "...", "cards": [{"id", "title", "status?", "windows?", "facts?", "breakdowns?", ...}]}`) and point a source at it with `"kind": "card_file", "file": "...", "refreshCommand": ["/path/to/node", "helper.mjs", "refresh"]`. The plugin only reads the file; when the panel is opened and the snapshot is older than `refreshAfterSeconds` (default 1800) it starts `refreshCommand` hidden in the background, and a manual refresh waits up to `refreshWaitMs` (default 15000) for it. Snapshots older than `staleAfterSeconds` (default 21600) are shown as stale. Each card becomes `<source id>:<card id>`; `breakdowns` render as ranked bar lists (`rows: [{id, label, sublabel?, value, valueLabel, share 0..1, highlight?}]`). A card may set `absorbProviders` (for example `["copilot"]`) to replace Paseo's built-in quota card for that provider while it has data, so the provider appears once with one figure; the built-in card returns whenever the snapshot is unavailable.
+- **`card_file` (local helper snapshots):** for portals that need your own sign-in flow, let a script you control write a snapshot JSON with `generatedAt`, optional `lastError`, cards, and per-card `observedAt`. The daemon reads it strictly on demand; `refreshWaitMs` defaults to 5000 and is capped at 8000 so the helper never consumes Paseo's 15-second liveness window. A still-running helper is bounded by a 30-second hard timeout and the UI returns an explicitly labeled historical snapshot meanwhile; non-zero exits or timeouts become visible `partial`/`error` states instead of a false success. A card may use `order`, `absorbProviders`, and `breakdown.collapsedRows`; notes and row detail are deduplicated into the bottom collapsed explanation section.
 - **Card order:** any source or snapshot card may set a numeric `order`; cards are sorted ascending, and cards without one keep their position after the ordered ones.
 
 </details>
@@ -187,6 +187,7 @@ After running `npm link` in the clone (or substituting `node cli/vsc.mjs` for `v
 # Browse, filter & monitor
 vsc ls                                      # Needs-input & running chats first
 vsc ls --unread                             # Only unread chats
+vsc ls --archived                           # Only archived chats
 vsc show 1 -n 5                             # Status, pending prompts & last 5 turns
 vsc tail a1b2c3d4                           # Stream live events until Ctrl+C
 vsc wait 1 --push                           # Block until turn ends or needs input
@@ -194,6 +195,10 @@ vsc wait 1 --push                           # Block until turn ends or needs inp
 # Read state, answer & approve
 vsc read 1                                  # Mark session as read (syncs with VS Code)
 vsc unread 1                                # Mark session as unread
+vsc rename 1 --title "Release triage"       # Rename natively in VS Code
+vsc pin 1                                   # Pin in Paseo (VS Code pin is read-only)
+vsc archive 1                               # Archive natively in VS Code
+vsc unarchive 1                             # Restore from archive
 vsc answer 1 "dual-key"                     # Answer a pending ask_user question
 vsc approve 1                               # Allow pending tool confirmation
 vsc deny 1 --reason "Skip e2e"              # Deny pending tool confirmation
@@ -212,7 +217,7 @@ vsc stop 1
 
 - **Full options per command:** Run `vsc help` or `vsc help <command>`.
 - **`REF`** accepts: (1) a 1-based row number from the last `vsc ls`, (2) a session or chat ID prefix (`a1b2c3d4`), (3) a case-insensitive title substring, or (4) a full `ahp-session:/…` / `ahp-chat:/…` URI. Ambiguous matches fail closed and print candidate IDs.
-- **`--json`** outputs structured JSON on `ls`, `show`, `wait`, `read`, `unread`, `answer`, `approve`, `deny`, `stop`, `new`, `send`, `queue`, `models`, and `folders`—recommended for scripts and AI agents.
+- **`--json`** outputs structured JSON on `ls`, `show`, `wait`, `read`, `unread`, `rename`, `pin`, `unpin`, `archive`, `unarchive`, `answer`, `approve`, `deny`, `stop`, `new`, `send`, `queue`, `models`, and `folders`—recommended for scripts and AI agents.
 - **`--width N`** overrides terminal column width (`< 72` columns uses a two-line phone layout; `≥ 72` uses an aligned table). `NO_COLOR=1` disables ANSI colors.
 - **Exit codes:** `0` OK / turn completed · `1` usage, bridge, or turn error · `2` chat needs user input · `124` `wait` timed out · `130` interrupted (`Ctrl+C`).
 
@@ -220,9 +225,9 @@ vsc stop 1
 
 ## Privacy & security
 
-- **No telemetry.** The plugin contacts no server of its own and runs zero background pollers. Phone ↔ PC traffic uses Paseo's end-to-end encrypted connection (direct on LAN or through Paseo's relay). Optional phone pushes go through your configured `pushScript` (for example Expo/APNs/FCM) and carry **only** a privacy-safe `#<shortId>` (or explicit user-set non-sensitive alias), a short status word, and allow-listed routing IDs—never raw conversation titles, folder paths, prompts, or tokens.
+- **No telemetry or always-on pollers.** The plugin contacts no server of its own. Mounted live list/detail subscriptions only re-check local pin-state fingerprints about every two seconds, then stop on unmount. Phone ↔ PC traffic uses Paseo's end-to-end encrypted connection (direct on LAN or through Paseo's relay). Optional phone pushes go through your configured `pushScript` (for example Expo/APNs/FCM) and carry **only** a privacy-safe `#<shortId>` (or explicit user-set non-sensitive alias), a short status word, and allow-listed routing IDs—never raw conversation titles, folder paths, prompts, or tokens.
 - **In-memory local credentials & zero browser-cookie scraping.** VS Code's `connectionToken` stays in process memory and is stripped before any diagnostic output. Optional `usage-sources.json` probes use only user-configured `keyFile`/`keyEnv` headers on demand and never read browser cookies or automate SSO logins.
-- **Read-only local storage & scoped file preview.** `agent-host.db`, `events.jsonl`, and any `delegatedRunsDir` files are opened strictly read-only. In-chat file preview (`vsc.file.preview`) enforces workspace or exact session-referenced scope while blocking sensitive files/directories, symlink escapes, UNC shares, and Windows device paths.
+- **Read-only local storage & explicitly scoped file preview.** `agent-host.db`, `events.jsonl`, and any `delegatedRunsDir` files are opened strictly read-only. In-chat file preview permits an explicitly tapped absolute file outside the workspace, while still blocking sensitive files/directories, external directory enumeration, symlink escapes, UNC shares, and Windows device paths.
 - **Linear-time Markdown sanitization & CI privacy checks.** Untrusted HTML, auto-loading images, and unsafe URL schemes are neutralized before preview, and [`tools/privacy-scan.mjs`](tools/privacy-scan.mjs) runs on every CI push.
 
 Full details: [SECURITY.md](SECURITY.md).
@@ -235,6 +240,7 @@ Full details: [SECURITY.md](SECURITY.md).
 | `"Unsupported agent host protocol version …"` | A VS Code update bumped AHP past `1.2.x`. Read-only commands (`ls`, `show`, `tail`, `wait`) keep working via fallback; run `npm run contract` and update the plugin. |
 | Plugin does not appear in Paseo on phone | Check `paseo plugin ls` shows `running` (`"pluginsEnabled": true` in `~/.paseo/config.json`) and update the mobile Paseo app to **≥ 0.17.4** (**≥ 0.18.0** for push-to-chat jump). |
 | Tapping a phone push opens a terminal instead of the chat | Your mobile Paseo app is on `0.17.x`. Update Paseo on your phone to **0.18.0+** to jump straight into chat detail. |
+| `Liveness check timed out (15000ms)` prevents a send or draft save | Align the phone, desktop app, and daemon on 0.18.2+ where possible, then let Paseo reconnect. The plugin retains the draft and retries after live streaming returns; plugin logs now include >1 s RPC timing and >500 ms event-loop lag diagnostics. For another reproduction, you may opt in to local VS Code AHP wire logging with `"chat.agentHost.ahpJsonlLoggingEnabled": true`; restart VS Code afterward. The logs stay local but may contain protocol metadata. |
 | Garbled Chinese characters in Windows terminal | Invoke `node cli/vsc.mjs ...` directly instead of piping through legacy Windows PowerShell 5.1 without UTF-8 console encoding. |
 | Local code edits do not show in Paseo | Run `npm run typecheck` and `paseo plugin reload vscode-chat-bridge`. |
 
@@ -242,13 +248,14 @@ Full details: [SECURITY.md](SECURITY.md).
 <summary><b>Limitations &amp; known issues</b></summary>
 
 - **Desktop VS Code must be running (optional Windows silent background host).** On Windows, closing the last VS Code window normally exits Electron (`window-all-closed`) and stops its embedded Agent Host. For hands-free local persistence where UI windows act as front ends and closing all windows keeps running tasks alive, see [`tools/vscode-bg-host.ps1`](tools/vscode-bg-host.ps1) and [`tools/Start-VSCodeBgHost.vbs`](tools/Start-VSCodeBgHost.vbs) (uses a dedicated hidden anchor folder so default folder opens do not reuse it; set `"window.openFilesInNewWindow": "on"` and `"window.openFoldersInNewWindow": "on"` in VS Code settings for full isolation, and reopen UI windows via `-Action open` or `code -n` when 0 visible windows remain). Note: unlike Paseo's standalone Node daemon, desktop VS Code stays resident in memory, elevated VS Code instances require running the helper at matching elevation, and `File -> Exit` (`Ctrl+Q`) or OS reboot still exits it.
-- **Physical iPhone verification status.** Release `v0.4.0` UI components and the usage dashboard were verified via automated React Test Renderer suites and live Paseo `0.18.1` daemon checks, not on a physical iPhone during this release cycle; verify touch gestures, IME behavior, and push-tap routing on-device after updating.
+- **Physical iPhone verification status.** Release `v0.5.0` UI components, the usage dashboard, compact overflow tray, and swipe responder logic were verified via automated React Test Renderer suites and a live Paseo `0.18.2` daemon; verify native haptics, touch thresholds, IME behavior, and push-tap routing on-device after updating.
 - **Usage Dashboard authentication & SSO boundaries.** External sources configured in `usage-sources.json` require valid user-maintained tokens (`keyFile`/`keyEnv`): endpoints returning HTTP `401` (`expired_auth`) need reauthentication/token refresh, and portals gated by interactive browser SSO (`302` redirect or HTML login page, `sso_required`) cannot be queried automatically because the plugin intentionally never extracts browser cookies or automates SSO sign-in.
 - **Multi-model routers (Copilot `auto` / Fusion) & `blockedModels`.** AHP 1.2.0 does not expose a per-request client-side model exclusion flag on multi-model routers such as Copilot `auto` / Fusion, so routing through Fusion cannot guarantee exclusion of specific models; keep router IDs blocked in `blockedModels` (for example `^auto`) whenever strict model exclusion is required.
 - **Standalone push-helper callers.** While this plugin suppresses intermediate/stage notifications internally, independent external scripts that invoke a shared local push helper directly without stage metadata cannot be prevented by this plugin from emitting intermediate alerts.
 - **Optional local helpers are not bundled.** Installing or updating the GitHub plugin release does not install personal push helpers or external delegated-run orchestrators; those remain optional user-managed local tools outside this repository.
 - **Interactive OAuth / MCP sign-in (`toolAuthentication`).** Browser sign-in flows for MCP tools still need to be completed on your PC in VS Code.
 - **Native Paseo parity blockers (Paseo 0.18.1 / AHP 1.2.0).** Paseo's plugin SDK currently exposes `navigation.openAgent`, `openWorkspace`, and Electron `openBrowser`, but no plugin `openFile` API and no `onLinkPress` prop on `<Markdown>`, so file preview runs inside the plugin's own modal (`vsc.file.preview`). Conversation branching/forking (`forkMenu`), Mermaid/SVG rendering, voice dictation, and composer image uploads are currently blocked by missing AHP 1.2.0 wire RPCs or plugin SDK hooks.
+- **Pinned session write-back.** VS Code stores Agents-view pin state in its own UI profile cache and AHP 1.2.0 does not expose a pin mutation. Paseo pins persist locally and safely import persisted VS Code pin markers read-only; mounted views detect later file-based pin changes without editing VS Code's live `state.vscdb`. Rename, read/unread and archive/restore are native and bidirectional.
 - **iOS left-edge swipe-back (`@getpaseo/plugin@0.17.4`).** Paseo's plugin SDK cannot intercept iOS's system edge-swipe gesture. Re-opening **VS Code Chats** (**VS Code 对话**) restores your last session, per-chat reading position, and unsent drafts.
 - **Queued message editing.** Because AHP 1.2's `chat/pendingMessageSet` lacks atomic compare-and-set, editing a queued item converts it into a composer draft and removes the original item by hash only after your edited message is sent.
 - **Multi-device concurrent draft edits.** Draft conflict detection uses single-daemon server revisions and surfaces a manual conflict card ("Keep Both" or confirmed overwrite) rather than automatic 3-way merge; rapid millisecond-level cross-device races or multiple independent daemon writers to the same state directory are outside guaranteed zero-loss bounds.

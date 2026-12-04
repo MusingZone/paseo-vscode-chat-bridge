@@ -516,6 +516,22 @@ export function NewChatComposer({
     flushDebouncedComposeDraftSave();
   }, []);
 
+  const lastSuccessfulOptionsStampRef = useRef(0);
+  useEffect(() => {
+    const connected = Boolean(optionsQuery.data?.connected) && !optionsQuery.isError;
+    const stamp = optionsQuery.dataUpdatedAt;
+    if (!connected || !open || stamp <= lastSuccessfulOptionsStampRef.current) return;
+    lastSuccessfulOptionsStampRef.current = stamp;
+    if (
+      !hasPendingOrInFlightComposeDraftSave()
+    ) {
+      const warning = getMemoryComposeSaveWarning();
+      if (warning?.kind === "error" && warning.retryAfterReconnect) {
+        persistDraftNow(memoryComposeDraft);
+      }
+    }
+  }, [open, optionsQuery.data?.connected, optionsQuery.dataUpdatedAt, optionsQuery.isError, persistDraftNow]);
+
   // Flush any debounced draft write on unmount and on AppState background/inactive
   // so nothing is lost if the screen closes or the app switches to background abruptly.
   // Because enqueueSerializedComposeDraftSave lives in module scope, any failure settling
@@ -532,12 +548,14 @@ export function NewChatComposer({
       if (!requestGuard.isMounted()) return;
       if (next === "background" || next === "inactive") {
         flushPendingComposeDraft();
+      } else if (next === "active") {
+        void optionsQuery.refetch();
       }
     });
     return () => {
       sub?.remove?.();
     };
-  }, [flushPendingComposeDraft, requestGuard]);
+  }, [flushPendingComposeDraft, optionsQuery.refetch, requestGuard]);
 
   // Re-open initialization from memory draft (preserve draft instead of wiping on close)
   useEffect(() => {

@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.4.0';
+export const CLIENT_VERSION = '0.5.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'claude-sonnet-4.5';
@@ -182,6 +182,20 @@ export function buildSessionIsReadChangedAction(isRead) {
   return {
     type: ActionType.SessionIsReadChanged,
     isRead: Boolean(isRead),
+  };
+}
+
+export function buildSessionTitleChangedAction(title) {
+  return {
+    type: ActionType.SessionTitleChanged,
+    title: String(title ?? ''),
+  };
+}
+
+export function buildSessionIsArchivedChangedAction(isArchived) {
+  return {
+    type: ActionType.SessionIsArchivedChanged,
+    isArchived: Boolean(isArchived),
   };
 }
 

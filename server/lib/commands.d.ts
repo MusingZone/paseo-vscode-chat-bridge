@@ -20,6 +20,8 @@ export interface SerializedSessionSummary {
   active: boolean;
   isRead?: boolean;
   isArchived?: boolean;
+  isPinned?: boolean;
+  pinSource?: 'local' | 'vscode' | null;
   folder: string;
   folderName: string | null;
   workspaceless: boolean;
@@ -111,6 +113,7 @@ export interface BridgeSessionDetail {
   provider?: string;
   status?: number;
   statusLabel: string;
+  isArchived?: boolean;
   folder: string;
   workspaceless: boolean;
   model: string | null;
@@ -128,6 +131,8 @@ export interface BridgeSessionDetail {
   totalTurns?: number;
   turnOffset?: number;
   source: string;
+  isPinned?: boolean;
+  pinSource?: 'local' | 'vscode' | null;
 }
 
 export interface BridgeSessionDetailResult {
@@ -256,6 +261,8 @@ export function serializeSessionSummary(
 export function fetchBridgeSessions(opts?: {
   active?: boolean;
   unread?: boolean;
+  archived?: boolean;
+  includeArchived?: boolean;
   cwd?: string;
   limit?: number;
   all?: boolean;
@@ -394,3 +401,43 @@ export function setBridgeSessionRead(
   isRead: boolean,
   opts?: { hostModifiedAt?: string | null; endpointOptions?: Record<string, unknown> }
 ): Promise<SetBridgeSessionReadResult>;
+
+export interface SetBridgeSessionTitleResult {
+  ok: boolean;
+  resource: string;
+  title: string;
+  hostSynced: boolean;
+}
+
+export interface SetBridgeSessionPinnedResult {
+  ok: boolean;
+  resource: string;
+  isPinned: boolean;
+  pinSource: 'local';
+  hostSynced: boolean;
+}
+
+export interface SetBridgeSessionArchivedResult {
+  ok: boolean;
+  resource: string;
+  isArchived: boolean;
+  hostSynced: boolean;
+}
+
+export function setBridgeSessionTitle(
+  ref: string,
+  title: string,
+  opts?: { endpointOptions?: Record<string, unknown> },
+): Promise<SetBridgeSessionTitleResult>;
+
+export function setBridgeSessionPinned(
+  ref: string,
+  isPinned: boolean,
+  opts?: { endpointOptions?: Record<string, unknown> },
+): Promise<SetBridgeSessionPinnedResult>;
+
+export function setBridgeSessionArchived(
+  ref: string,
+  isArchived: boolean,
+  opts?: { endpointOptions?: Record<string, unknown> },
+): Promise<SetBridgeSessionArchivedResult>;

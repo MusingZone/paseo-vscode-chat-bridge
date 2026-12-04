@@ -9,14 +9,17 @@ import fs from 'node:fs';
 import { createStyle, shouldUseColor } from '../server/lib/format.mjs';
 import {
   cmdAnswer,
+  cmdArchive,
   cmdApprove,
   cmdConfig,
   cmdFolders,
   cmdLs,
   cmdModels,
   cmdNew,
+  cmdPin,
   cmdQueue,
   cmdRead,
+  cmdRename,
   cmdSend,
   cmdShow,
   cmdStop,
@@ -52,6 +55,12 @@ Write
                  deny pending tool call
   read REF       mark session as read
   unread REF     mark session as unread
+  rename REF --title T
+                 rename the native VS Code session
+  pin REF        pin in Paseo (VS Code import is read-only)
+  unpin REF      unpin in Paseo
+  archive REF    archive natively in VS Code
+  unarchive REF  restore an archived session
   stop REF       cancel the running turn
 
 Setup
@@ -79,6 +88,7 @@ The numbers can be used as REF afterwards.
 
   --active      only running / needs input
   --unread      only unread chats
+  --archived    only archived chats
   --cwd DIR     folder path or name fragment
   -a, --all     no limit (default 15)
   --limit N     show at most N chats
@@ -120,6 +130,23 @@ Exit  0 done or cancelled · 1 error
 
 Cancel the running turn of a chat. Use only
 on a chat the user named.`,
+
+  rename: `Usage: vsc rename REF --title TITLE [--json]
+
+Rename the native VS Code session. The title
+is persisted by Agent Host and updates VS Code.`,
+
+  pin: `Usage: vsc pin REF [--json]
+       vsc unpin REF [--json]
+
+Pin or unpin in Paseo. VS Code Agents pin
+state is imported read-only because AHP 1.2
+does not expose a pin mutation.`,
+
+  archive: `Usage: vsc archive REF [--json]
+       vsc unarchive REF [--json]
+
+Archive or restore a native VS Code session.`,
 
   new: `Usage: vsc new [--cwd DIR | --no-folder]
                --prompt-file F [options]
@@ -299,7 +326,14 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: proces
   const cmd = rawCmd.toLowerCase();
   if (cmd === 'help') {
     const rawTopic = rest[0]?.toLowerCase();
-    const topic = rawTopic === 'deny' ? 'approve' : rawTopic;
+    const topic =
+      rawTopic === 'deny'
+        ? 'approve'
+        : rawTopic === 'unpin'
+          ? 'pin'
+          : rawTopic === 'unarchive'
+            ? 'archive'
+            : rawTopic;
     if (topic && CMD_HELP[topic]) {
       io.stdout.write(CMD_HELP[topic] + '\n');
       return 0;
@@ -314,7 +348,14 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: proces
         const { opts } = parseFlags(
           rest,
           new Map([['--cwd', 'cwd'], ['--limit', 'limit']]),
-          new Map([['--active', 'active'], ['--unread', 'unread'], ['-a', 'all'], ['--all', 'all'], ['--json', 'json']])
+          new Map([
+            ['--active', 'active'],
+            ['--unread', 'unread'],
+            ['--archived', 'archived'],
+            ['-a', 'all'],
+            ['--all', 'all'],
+            ['--json', 'json'],
+          ])
         );
         if (opts.help) { io.stdout.write(CMD_HELP.ls + '\n'); return 0; }
         opts.limit = parsePositiveInt(opts.limit, '--limit');
@@ -329,6 +370,36 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: proces
           return 0;
         }
         return await cmdRead(positional.join(' '), { ...opts, unread: cmd === 'unread' }, io);
+      }
+
+      case 'rename': {
+        const { opts, positional } = parseFlags(
+          rest,
+          new Map([['--title', 'title']]),
+          new Map([['--json', 'json']]),
+        );
+        if (opts.help) { io.stdout.write(CMD_HELP.rename + '\n'); return 0; }
+        const ref = positional.shift() || '';
+        const title = opts.title ?? positional.join(' ');
+        return await cmdRename(ref, title, opts, io);
+      }
+
+      case 'pin':
+      case 'unpin': {
+        const { opts, positional } = parseFlags(rest, new Map(), new Map([['--json', 'json']]));
+        if (opts.help) { io.stdout.write(CMD_HELP.pin + '\n'); return 0; }
+        return await cmdPin(positional.join(' '), { ...opts, unpin: cmd === 'unpin' }, io);
+      }
+
+      case 'archive':
+      case 'unarchive': {
+        const { opts, positional } = parseFlags(rest, new Map(), new Map([['--json', 'json']]));
+        if (opts.help) { io.stdout.write(CMD_HELP.archive + '\n'); return 0; }
+        return await cmdArchive(
+          positional.join(' '),
+          { ...opts, unarchive: cmd === 'unarchive' },
+          io,
+        );
       }
 
       case 'show': {

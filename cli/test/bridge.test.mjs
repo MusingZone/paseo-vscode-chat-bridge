@@ -48,6 +48,7 @@ import {
   buildPushHelperArgs,
   buildPushTerminalGuideText,
   classifyPushDelivery,
+  formatPushNotificationPrefix,
   formatPushStatusLine,
   getBlockedModels,
   getChatDraftsPath,
@@ -791,6 +792,14 @@ test('phone-width formatting handles CJK titles, turns, tail events, and status-
 
   const pushLine = formatPushStatusLine('中文标题\n不要换行', 'done');
   assert.equal(pushLine, '中文标题 不要换行 — done');
+  assert.equal(
+    formatPushNotificationPrefix('【VS Code】', '3efa201e-abcd'),
+    '【VS Code · #3efa201e】',
+  );
+  assert.equal(
+    formatPushNotificationPrefix('任务', '3efa201e-abcd'),
+    '任务 · #3efa201e',
+  );
 });
 
 test('ls adapts to width, puts active chats first, and colours only when enabled', () => {
@@ -1652,12 +1661,18 @@ test('sendPhonePush fails closed in test runtime without fake transport and dele
     return { ok: true, status: 'fake-sent', message: 'captured' };
   });
   try {
-    const sent = await sendPhonePush({ title: 'Test Alert', state: '长时间无进展（可能卡住）', prefix: '【VS Code】' });
+    const sent = await sendPhonePush({
+      title: 'Test Alert',
+      state: '长时间无进展（可能卡住）',
+      prefix: '【VS Code】',
+      sessionUri: 'ahp-session:/3efa201e-1111-2222-3333',
+    });
     assert.equal(sent.ok, true);
     assert.equal(sent.status, 'fake-sent');
     assert.equal(captured.length, 1);
     assert.equal(captured[0].title, 'Test Alert');
     assert.equal(captured[0].state, '长时间无进展（可能卡住）');
+    assert.equal(captured[0].prefix, '【VS Code · #3efa201e】');
     assert.match(captured[0].message, /Test Alert/);
   } finally {
     restore();
@@ -3225,8 +3240,15 @@ test('findHostDefaultEligibleModel and extractTurnThinkingInfo pick eligible hos
   );
 });
 
-test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/isReadChanged dispatch, privacy-safe push labels, and intermediate backgroundWork wait suppression', async () => {
-  const { setBridgeSessionRead, fetchBridgeSessions, waitForTurnOnClient } = await import('../../server/lib/commands.mjs');
+test('CLI supports read state plus native rename/archive and local pin metadata with privacy-safe push labels and intermediate backgroundWork wait suppression', async () => {
+  const {
+    fetchBridgeSessions,
+    setBridgeSessionArchived,
+    setBridgeSessionPinned,
+    setBridgeSessionRead,
+    setBridgeSessionTitle,
+    waitForTurnOnClient,
+  } = await import('../../server/lib/commands.mjs');
   const { resolveSafePushSessionLabel, updateUiState, setPhonePushTransport, writeConfig } = await import('../../server/lib/runtime.mjs');
   const { ActionType, AhpClient, SessionStatus } = await import('../../server/lib/protocol.mjs');
 
@@ -3265,6 +3287,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
   const chatErr = 'ahp-chat:/ce222222-0000-0000-0000-000000000002';
 
   let sessAStatus = SessionStatus.Idle | SessionStatus.IsRead;
+  let sessATitle = 'Sensitive Secret Project Alpha';
   let chatA1Status = SessionStatus.Idle | SessionStatus.IsRead;
   let chatA2Status = SessionStatus.Idle; // unread interactive subchat!
   const dispatchedActions = [];
@@ -3299,7 +3322,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
                   resource: sessA,
                   defaultChat: chatA1,
                   provider: 'copilotcli',
-                  title: 'Sensitive Secret Project Alpha',
+                  title: sessATitle,
                   status: sessAStatus,
                   modifiedAt: '2026-12-01T10:00:00Z',
                   workingDirectories: ['file:///workspace/secret-alpha'],
@@ -3334,7 +3357,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
                   resource: sessA,
                   fromSeq: 1,
                   state: {
-                    title: 'Sensitive Secret Project Alpha',
+                    title: sessATitle,
                     status: sessAStatus,
                     defaultChat: chatA1,
                     chats: [
@@ -3389,6 +3412,12 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
         dispatchedActions.push({ channel, action });
         if (action.type === ActionType.SessionIsReadChanged) {
           sessAStatus = action.isRead ? (SessionStatus.Idle | SessionStatus.IsRead) : SessionStatus.Idle;
+        } else if (action.type === ActionType.SessionTitleChanged) {
+          sessATitle = action.title;
+        } else if (action.type === ActionType.SessionIsArchivedChanged) {
+          sessAStatus = action.isArchived
+            ? (sessAStatus | SessionStatus.IsArchived)
+            : (sessAStatus & ~SessionStatus.IsArchived);
         } else if (action.type === ActionType.ChatIsReadChanged) {
           if (channel === chatA1) {
             chatA1Status = action.isRead ? (SessionStatus.Idle | SessionStatus.IsRead) : SessionStatus.Idle;
@@ -3452,7 +3481,51 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
     const unreadAfterRead = await fetchBridgeSessions({ unread: true, endpointOptions: { entriesDir } });
     assert.equal(unreadAfterRead.sessions.length, 0);
 
-    // 4. Privacy-safe push labels: default #shortId vs user-approved alias (never raw title)
+    // 4. Rename is a native Agent Host action and is visible on the next list
+    const renameRes = await setBridgeSessionTitle(sessA, 'Renamed Alpha Session', {
+      endpointOptions: { entriesDir },
+    });
+    assert.equal(renameRes.title, 'Renamed Alpha Session');
+    assert.equal(renameRes.hostSynced, true);
+    assert.ok(
+      dispatchedActions.some(
+        (d) =>
+          d.channel === sessA &&
+          d.action.type === ActionType.SessionTitleChanged &&
+          d.action.title === 'Renamed Alpha Session',
+      ),
+    );
+    const renamedList = await fetchBridgeSessions({ endpointOptions: { entriesDir } });
+    assert.equal(renamedList.sessions.find((s) => s.resource === sessA)?.title, 'Renamed Alpha Session');
+
+    // 5. Pin is durable in Paseo UI state and participates in list metadata.
+    // VS Code AHP 1.2 has no pin action, so hostSynced must remain explicit false.
+    const pinRes = await setBridgeSessionPinned(sessA, true, { endpointOptions: { entriesDir } });
+    assert.equal(pinRes.isPinned, true);
+    assert.equal(pinRes.hostSynced, false);
+    const pinnedList = await fetchBridgeSessions({ endpointOptions: { entriesDir } });
+    assert.equal(pinnedList.sessions.find((s) => s.resource === sessA)?.isPinned, true);
+    assert.equal(pinnedList.sessions.find((s) => s.resource === sessA)?.pinSource, 'local');
+
+    // 6. Archive is native; hidden from the ordinary list and recoverable via archived listing.
+    const archiveRes = await setBridgeSessionArchived(sessA, true, {
+      endpointOptions: { entriesDir },
+    });
+    assert.equal(archiveRes.isArchived, true);
+    assert.equal(
+      (await fetchBridgeSessions({ endpointOptions: { entriesDir } })).sessions.some(
+        (s) => s.resource === sessA,
+      ),
+      false,
+    );
+    const archivedList = await fetchBridgeSessions({
+      archived: true,
+      endpointOptions: { entriesDir },
+    });
+    assert.equal(archivedList.sessions.some((s) => s.resource === sessA), true);
+    await setBridgeSessionArchived(sessA, false, { endpointOptions: { entriesDir } });
+
+    // 7. Privacy-safe push labels: default #shortId vs user-approved alias (never raw title)
     writeConfig({});
     assert.equal(resolveSafePushSessionLabel(sessA), '对话 #aaaa1111');
     updateUiState({
@@ -3460,7 +3533,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
     });
     assert.equal(resolveSafePushSessionLabel(sessA), '模块A验收 (#aaaa1111)');
 
-    // 5. waitForTurnOnClient does NOT exit or push prematurely on intermediate ChatTurnComplete while backgroundWork is still attached
+    // 8. waitForTurnOnClient does NOT exit or push prematurely on intermediate ChatTurnComplete while backgroundWork is still attached
     const client = await AhpClient.connect({
       schemaVersion: 2,
       type: 'editor',
@@ -3477,7 +3550,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
         {
           sessionUri: sessA,
           chatUri: chatA1,
-          title: 'Sensitive Secret Project Alpha',
+          title: sessATitle,
           timeoutSec: 5,
           push: true,
         },
@@ -3525,7 +3598,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
       assert.ok(!pushes[0].message.includes('Sensitive Secret Project Alpha'));
       assert.equal(pushes[0].cwd, null);
 
-      // 6. waitForTurnOnClient WITH explicit `turnId` (as passed by `vsc send --wait --push` & `vsc approve --wait --push`)
+      // 9. waitForTurnOnClient WITH explicit `turnId` (as passed by `vsc send --wait --push` & `vsc approve --wait --push`)
       //    ALSO suppresses intermediate completion while backgroundWork is running, then settles on the final wakeup turn!
       pushes.length = 0;
       waitTurnState = 'running';
@@ -3535,7 +3608,7 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
         {
           sessionUri: sessA,
           chatUri: chatA1,
-          title: 'Sensitive Secret Project Alpha',
+          title: sessATitle,
           timeoutSec: 5,
           push: true,
           expectTurnStart: true,
@@ -3596,6 +3669,38 @@ test('CLI supports `vsc unread`, `vsc read`, `vsc ls --unread`, multi-chat chat/
     await new Promise((resolve) => srv.close(resolve));
     if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VS Code Agents pin cache is read strictly read-only from its profile state database', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const {
+    clearSessionIdentityAliasCache,
+    readVscodeAgentPinnedSessionsReadOnly,
+  } = await import('../../server/lib/store.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-pin-cache-'));
+  const dbPath = path.join(tmp, 'state.vscdb');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+    db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+      'agentSessions.state.cache',
+      JSON.stringify([
+        { resource: 'ahp-session:/pinned', pinned: true, archived: false },
+        { resource: 'ahp-session:/plain', pinned: false, archived: false },
+      ]),
+    );
+  } finally {
+    db.close();
+  }
+  try {
+    clearSessionIdentityAliasCache();
+    const pinned = readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [dbPath] });
+    assert.equal(pinned.has('ahp-session:/pinned'), true);
+    assert.equal(pinned.has('ahp-session:/plain'), false);
+  } finally {
+    clearSessionIdentityAliasCache();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
