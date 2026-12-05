@@ -69,7 +69,7 @@
 paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
 
 # 或固定到指定版本 tag
-paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.5.0
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.6.0
 
 paseo plugin ls
 ```

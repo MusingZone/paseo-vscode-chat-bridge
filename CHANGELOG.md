@@ -5,6 +5,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- **Bidirectional VS Code Agents pin sync:** Added an Agents-window companion extension (`vscode-pin-bridge/`) that invokes the native Sessions pin/unpin commands. Paseo Star now updates native VS Code pin state when the companion is installed/enabled, while native Agents pin changes flow back through the profile's read-only pin store; unresponsive companion requests retain an explicitly labeled local fallback.
+- **Workspace image attachments:** New-chat and follow-up composers support up to four real-path- and signature-validated PNG/JPG/WebP/GIF/BMP files at 2 MiB each, with workspace search, selected-image chips, and retry/error handling.
+- **Immersive file reading:** Markdown, HTML, and image previews can enter a full-screen reader; images now support 5x zoom and 2 MiB payloads.
+
+### Changed
+- **Starred library UX:** Reframed pinning as “Star”, added a primary Starred filter and compact row marker, but kept the All list in normal recency order instead of reserving a separate pinned group. Archive remains behind Settings, and ordinary row actions live in the complete long-press sheet. Horizontal swipes avoid the native system-edge zone and spring back reliably.
+- **Product defaults and worktree safety:** New chats prefer MAI Code 2 / max, follow-ups inherit per-conversation model/tier, and implicit linked worktrees resolve to the primary checkout unless explicitly allowed.
+- **More appropriate action flow:** New Chat always shows a concise overview before the final create action, Queue and “Queue modification” dispatch on one tap, and normal follow-up Send alone keeps the negotiated same-button second tap under `high_risk_only`. Steer, stop, overwrite, delete, and other high-risk/destructive actions remain explicitly confirmed.
+- **Compact attachment composer:** The image-format/size explanation moves into the picker modal and accessibility label instead of occupying a permanent row below the add button.
+- **Mail-style conversation actions:** Long-press now presents common actions as a compact grid and groups lower-priority archive/copy/acknowledge rows. The rename field is deferred until Rename is selected.
+- **Input attention:** A chat transitioning to needs-input now triggers the shared deduplicated phone push path and an in-app switch prompt even while another screen/chat is active.
+- **Clear process/result separation:** When a turn contains assistant output before a later tool call plus a post-tool result, Paseo renders the earlier text in a muted “中间过程” card and introduces the “最终结果” with a labeled divider. Ordinary single-stage replies keep the existing compact layout, while copy/quote uses only the final result.
+
+### Fixed
+- **Quieter completed-question draft recovery:** Saved question answers remain recoverable but no longer create list badges, auto-open the follow-up composer, or occupy a persistent docked banner. The detail More menu now exposes explicit review/copy/delete, while auto-after-edit pending recovery notices are dismissed when the user leaves the chat.
+- **Artifact previews:** All nested tool `filePaths[]` references survive normalization and transport, with duplicate primary-file chips removed so generated files remain tappable without false “missing” references.
+- **Cursor-edge scrolling:** Collapsed or overflowing multiline composers nudge their enclosing page in both directions when the caret reaches a clipped edge, without disrupting IME or active text selection.
+- **Usage refresh transparency:** Manual refresh now stays visibly busy through asynchronous continuation, then reports “updated”, “unchanged”, “still stale”, or failure in the header; card-file sources expose refreshing/failed state so old data is not summarized as a completed refresh.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
@@ -96,7 +118,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.2.1...v0.3.0
