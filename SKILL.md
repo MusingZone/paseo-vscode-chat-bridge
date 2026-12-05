@@ -29,7 +29,7 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 | List VS Code chats (`needs input`, pinned, running first) | `vsc ls [--active] [--unread \| --archived] [--cwd DIR] [--json]` |
 | Mark a session as read or unread | `vsc read REF [--json]` / `vsc unread REF [--json]` |
 | Rename or copy a native session link | `vsc rename REF --title "TITLE" [--json]`; copy from the Paseo detail `⋯` menu |
-| Pin locally in Paseo | `vsc pin REF [--json]` / `vsc unpin REF [--json]` |
+| Star in Paseo and sync the VS Code Agents pin | `vsc pin REF [--json]` / `vsc unpin REF [--json]` |
 | Archive or restore natively in VS Code | `vsc archive REF [--json]` / `vsc unarchive REF [--json]` |
 | Read status, pending prompts, and last `N` turns | `vsc show REF [-n 5] [-v] [--json]` |
 | Stream live events until Ctrl+C | `vsc tail REF [--duration S] [--raw]` |
@@ -48,7 +48,7 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 
 **Exit codes:** `0` ok / turn completed · `1` error · `2` needs user input · `124` timeout · `130` interrupted.
 
-**Pin boundary:** AHP 1.2 has no pin write action. Paseo pin/unpin persists in local `ui-state.json` and imports already-flushed VS Code Agents pin state read-only; do not claim or imply two-way pin writes. Rename, read/unread, and archive/restore are native Agent Host actions.
+**Pin sync:** AHP 1.2 has no pin write action. Install and enable the companion under `vscode-pin-bridge/` in the VS Code Agents window. It executes the native `sessionsViewPane.pinSession` / `unpinSession` commands through a same-user request directory; Paseo reads the Agents profile `sessionsListControl.pinnedSessions` state read-only. If the companion is unavailable, pin remains a local fallback and returns `hostSynced: false`; rename, read/unread, and archive/restore are native Agent Host actions. Inside Paseo's All list, Star is a filter and row marker rather than a top sort/group; this does not change VS Code Agents' native pin layout.
 
 ## Agent playbook
 

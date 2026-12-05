@@ -10,7 +10,7 @@
 **在手机上查看、回答和发起 VS Code Copilot 对话。** VS Code Chat Bridge 是一个 [Paseo](https://paseo.sh) 插件（插件 ID `vscode-chat-bridge`，在中文版 Paseo 中显示为 **VS Code 对话**，英文版 Paseo 中显示为 **VS Code Chats**）：在 Paseo App 里列出电脑上 VS Code 正在进行的 Copilot 对话，一键回答 Agent 的提问、批准工具调用，也能新建对话。这些对话就在你电脑上的 VS Code 里运行，回到电脑前可以直接接着聊。附带的零依赖 `vsc` 命令行在任何终端里提供同样的功能。
 
 - **就是 VS Code 自己的对话**：所有对话照常加载工作区 Hooks、Skills、自定义指令与 MCP 工具，不是独立沙盒。
-- **专为手机单手操作打磨**：「需输入」与「运行中」对话自动置顶；断线失败的草稿会在订阅恢复后自动重试，两台设备同时改也会两份都保留；中文拼音输入法不吞字、不抖动。
+- **专为手机单手操作打磨**：「需输入」仍优先，「已星标」只作为顶部筛选项和行内标记，不再把星标会话挤到“全部”列表顶部；断线失败草稿会在订阅恢复后重试，两台设备同时改也会两份保留；中文拼音输入法不吞字，光标到输入框上下边缘会推动外层页面。
 - **零额外端口**：电脑本机通过命名管道或 UNIX 套接字连接 VS Code，外部复用 Paseo 的端到端加密连接；可选手机推送仅发送脱敏的对话短 ID（或用户自设非敏感别名）与简短状态词，绝不发送原始对话标题、目录路径或正文内容。
 
 | 待处理优先的对话列表 | 手机端回答问题与工具确认 |
@@ -29,18 +29,19 @@
    paseo plugin ls   # 状态应显示为 "running"
    ```
    打开手机或电脑上的 Paseo 侧边栏，点击顶部的 **VS Code 对话**（英文版 Paseo 显示为 **VS Code Chats**）即可使用。
+4. **开启原生“星标 ↔ Agents Pin”双向同步（可选但强烈建议）**：一次性打包并安装 [`vscode-pin-bridge/`](vscode-pin-bridge/README.md) 内的 companion 扩展，打开 VS Code **Agents** 窗口，在 **Customizations → Extensions** 中启用 **Paseo VS Code Chat Pin Sync**。若未安装或未启用，星标会明确回退为 Paseo 本地状态，但 VS Code 原生 pin 仍会被只读导入。
 
 ## 功能亮点
 
 | 功能 | 你能获得什么 |
 | --- | --- |
-| **待处理优先与会话管理** | 需要你确认的对话最前，其次是已置顶与运行中的对话（已结束报错与已归档对话不进入「进行中」）；长按会话显示紧凑快捷动作，向右滑切换已读/未读，向左滑切换置顶；详情 `⋯` 可重命名、归档/恢复和复制链接。AHP 1.2 未开放 pin 写入，因此置顶写回仅保存于 Paseo，VS Code 已落盘 pin 只读导入；列表/详情挂载期间，跨进程 pin 变化约 2 秒内同步。 |
+| **待处理优先与会话管理** | 长按会话参考邮件 App 的分层操作面板：打开/已读/星标/重命名放在紧凑的常用动作格中；归档、复制 ID、已阅异常放在更低调的分组列表。Paseo 的“已星标”只作为筛选项和行内标记，不调整“全部”列表顺序，也不额外占用顶部分组。右滑切换已读/未读，左滑切换星标，并避开系统边缘返回手势区域。启用 companion 后，星标与 VS Code 原生 Pin 仍双向联动。 |
 | **一键回答与审批** | 在手机上回答 Agent 的提问（单选、多选、自由文本、布尔、数值、计划审阅）并允许或拒绝工具调用。 |
-| **手机阅读与文件/HTML 预览** | Markdown 默认渲染预览；`.html` 文件与 `html` 代码块使用安全阅读预览，移除脚本、样式、iframe、表单动作与远程自动图片。用户明确点开的工作区外绝对文件可只读预览，但敏感文件、外部目录枚举、UNC、设备路径与符号链接越界仍阻止。 |
-| **新建、插队、设置与模型选择** | 可选择近期目录或无工作区直接新建对话，提供响应式模型选择器并修复电脑/网页端输入光标定位与框选体验；新建对话默认使用已配置的默认模型（或实时可用的宿主默认模型）及其原生思考档位，已有对话的追问仅沿用该对话上次使用的模型与思考档位，不跨对话串味；可在 Paseo **设置 → VS Code 对话设置** 或 `vsc config` 中管理默认模型、`blockedModels` 与通知；运行中支持插队（Steer）与排队（Queue），并提供低打扰的 10 分钟找回条。 |
+| **手机阅读与文件/HTML 预览** | Markdown 默认渲染；同一轮同时包含工具前“中间过程”和工具后结论时，会自动分成低强调的过程卡片和带分隔线的“最终结果”，复制/引用只取最终结果。普通单段回复保持原布局。`.html` 文件与代码块使用安全阅读器，Markdown/HTML/图片支持沉浸式全屏，图片可放大至 5 倍；图片预览上限为 2 MB。 |
+| **新建、图片、插队与确认** | 新建对话可用时默认 **MAI Code 2 / max**，追问、插队、排队、重试与编辑重发沿用该对话前一轮有效模型/档位。创建新对话时先进入简洁概览页，再点一次完成创建；“排队”与编辑排队项时的“排队修改”均只点一次，插队和破坏性操作仍明确确认。服务端声明 `high_risk_only` 时，普通追问发送仍保留原按钮二次轻点。新建与追问支持每张 ≤2 MB、最多 4 张图片；Paseo 0.17.4 的 picker 限制只在选择弹窗内说明。隐式 linked worktree 会映射回主工作区，只有明确选择才保留。 |
 | **用量与额度看板** | Copilot 保持首位，有效的 Intel 团队/Gemini 卡会替代重复内置卡；标题是“刷新于”，每卡显示真实“数据截至”。超过 100% 的比例数字保留、仅进度条封顶；团队只显示预算、Copilot 人均、Gemini 人均三组，说明全部折叠到最底部。 |
-| **草稿保护与双份保留** | 返回或切后台时未发送草稿自动保存；relay 探活超时会保留内存副本并在订阅恢复后补写一次；两台设备冲突仍提供「保留两份」。 |
-| **回合健康、历史已阅与脱敏推送** | 自动区分正常工具、异步脚本、后台委派与真正卡死。推送标题统一为 `VS Code · #短ID`（或用户别名），列表与详情显示同一短 ID，不泄露原始标题、正文或路径。 |
+| **草稿可读与双份保留** | 可继续发送的追问与排队编辑会正常恢复。已结束问题的回答草稿继续完整保存，但不再自动打开编辑器、显示列表草稿徽标或常驻提示条；需要时从详情 **⋯ → 其他操作** 找回、复制或删除。回执丢失时保留内存；磁盘已确认相同内容后，旧的红色“保存失败”提示自动消除。 |
+| **回合健康、历史已阅与脱敏推送** | 自动区分正常工具、异步脚本、后台委派与真正卡死；会话一进入“等待你回答”，即使你正在看别的对话/页面也会立刻推送并显示“是否切换过去”的应用内提示。推送仅含 `VS Code · #短ID`（或用户别名）与简短状态，不泄露标题、正文或路径。 |
 | **零依赖 `vsc` 命令行** | 纯 Node.js 内置模块实现（`cli/vsc.mjs`），自动适配手机窄屏终端与中文宽字符对齐，支持 `--json` 供脚本和 AI 助手调用。 |
 
 | 流式对话详情与委派进度 | 防丢草稿的新建对话界面 |
@@ -96,9 +97,9 @@ paseo plugin ls
 
 | 配置键 / 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `defaultModel` / `VSC_DEFAULT_MODEL` | 自动（跟随宿主默认） | **新建对话**的默认模型 ID（`vsc config set-model <id>` 或 Paseo 设置页）。已有对话追问会独立沿用各自上次使用的模型。 |
+| `defaultModel` / `VSC_DEFAULT_MODEL` | 自动（可用时为 `mai-code-2`） | **新建对话**的产品默认模型（可通过 `vsc config set-model <id>` 或 Paseo 设置页覆盖）；MAI 不可用时安全回退宿主默认。已有对话追问独立沿用各自上次有效模型。 |
 | `blockedModels` / `VSC_BLOCKED_MODELS` | `[]` | 不允许使用的模型 ID、名称片段或 `^前缀` 规则（不区分大小写），`vsc` 和对话输入界面都会拒绝（`vsc config set-blocked-models <p1,p2\|off>`）。 |
-| `defaultThinking` | `null`（跟随模型默认） | 默认思考强度（`low` \| `medium` \| `high` \| `xhigh` \| `max`），在所选模型支持该档位时生效（`vsc config set-thinking <level\|off>`）。 |
+| `defaultThinking` | MAI 使用 `max`；其他模型跟随原生默认 | 默认思考强度（`low` \| `medium` \| `high` \| `xhigh` \| `max`），在所选模型支持该档位时生效（`vsc config set-thinking <level\|off>`）。 |
 | `notifyOnStall` | `true` | 配置 `pushScript` 后，在对话卡顿或等待输入时发送脱敏推送提醒（可在 Paseo 设置页开关）。 |
 | `notifyOnComplete` | `false` | 可选开启：在关注的对话最终完整回复结束时发送一次脱敏推送（自动抑制子代理/阶段会话及仍有后台任务的中间轮次）。 |
 | `pushScript` / `VSC_PUSH_SCRIPT` | 未设置（自动检查状态目录） | 可选本机推送辅助脚本路径（`vsc config set-push-script <path\|auto\|off>`）。未配置或设为 `"off"` 时自动跳过推送且不报错。 |
@@ -196,7 +197,7 @@ vsc wait 1 --push                           # 等待回合结束或请求输入�
 vsc read 1                                  # 将对话标为已读（同步至 VS Code）
 vsc unread 1                                # 将对话标为未读
 vsc rename 1 --title "发布前排查"          # 原生重命名并同步 VS Code
-vsc pin 1                                   # 在 Paseo 置顶（VS Code pin 只读）
+vsc pin 1                                   # Paseo 星标 + VS Code Agents 原生 Pin
 vsc archive 1                               # 原生归档并同步 VS Code
 vsc unarchive 1                             # 从归档恢复
 vsc answer 1 "dual-key"                     # 回答待处理的 ask_user 提问
@@ -255,7 +256,7 @@ vsc stop 1
 - **不包含外部个人辅助脚本**：安装或更新 GitHub 插件发布包不会安装个人推送脚本或外部委派任务编排工具，这些仍属于仓库之外的可选本机自管工具。
 - **交互式 OAuth / MCP 登录（`toolAuthentication`）**：需要打开浏览器授权的 MCP 登录仍需在电脑上的 VS Code 内完成。
 - **Paseo 原生功能对齐边界（Paseo 0.18.1 / AHP 1.2.0）**：Paseo 插件 SDK 暂未向插件开放 `openFile` 跳转接口与 `<Markdown onLinkPress>`，因此文件链接由插件自有预览弹窗（`vsc.file.preview`）承载；对话分叉（`forkMenu`）、Mermaid 图表、语音输入与发送图片附件受限于 AHP 1.2.0 协议或插件 SDK 未开放对应能力，暂无法在插件内原生实现。
-- **会话 pin 写回边界**：VS Code Agents 的 pin 保存在它自己的运行中 UI 状态，AHP 1.2 未提供 pin action。Paseo 的置顶状态安全地保存在本机 `ui-state.json`，并只读导入已落盘的 VS Code pin；已挂载页面可感知后续跨进程 pin 文件变化，但不会直接修改运行中的 `state.vscdb`。重命名、已读/未读与归档/恢复仍是 Agent Host 原生双向同步。
+- **原生 Pin 同步**：AHP 1.2 没有 pin mutation，因此双向联动通过安装并启用在 VS Code Agents 窗口中的 [`vscode-pin-bridge/`](vscode-pin-bridge/) companion 实现。它调用 VS Code 原生 `sessionsViewPane.pinSession` / `unpinSession` 命令；Paseo 只读 Agents profile 数据库中的 `sessionsListControl.pinnedSessions`。任何进程都不会直接写 `state.vscdb`。Agents 窗口或 companion 不可用时，本次星标安全地保存在本机 `ui-state.json` 并返回 `hostSynced: false`。
 - **iOS 左边缘侧滑手势（`@getpaseo/plugin@0.17.4`）**：Paseo 插件 SDK 目前不提供拦截系统侧滑手势的接口；误触返回后重新点进 **VS Code 对话** 会自动恢复上次对话、阅读位置与草稿。
 - **排队消息编辑**：因 AHP 1.2 的 `chat/pendingMessageSet` 缺少原子 CAS，点击排队项「编辑」会将其转为追问草稿，待发送成功后校验原文哈希一致才移除原排队项。
 - **多端并发编辑草稿边界**：草稿冲突检测基于单守护进程的服务端版本号，多设备同时编辑时会弹出手动冲突卡片（「保留两份」或二次确认覆盖），不提供自动三方合并；极端毫秒级跨端竞态或多进程同时直写同一本地状态目录不在零丢失保证范围内。
