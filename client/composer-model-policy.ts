@@ -10,6 +10,10 @@ export interface ComposerPreferenceSnapshot {
   thinkingByModel: Record<string, string | null>;
 }
 
+export function requiresLowRiskActionConfirmation(policy: unknown): boolean {
+  return policy !== "high_risk_only";
+}
+
 /**
  * Legacy memory preference helpers kept as safe no-ops for backward API
  * compatibility with existing exports/tests. Per-send selections are strictly
@@ -83,7 +87,7 @@ export type NewChatThinkingStatus =
 export interface NewChatModelResolution {
   model: ModelOption | null;
   thinking: string | null;
-  source: "draft" | "configured_default" | "host_default" | "none";
+  source: "draft" | "configured_default" | "product_default" | "host_default" | "none";
   /** Non-null when a draft or configured default model was unavailable or policy-blocked. */
   fellBackFrom: string | null;
   fellBackReason: "blocked" | "unavailable" | null;
@@ -234,7 +238,45 @@ export function resolveNewChatModelAndThinking(params: {
     }
   }
 
-  // 3. Host default / first eligible model (prefers un-clobbered host recommendedDefaultModel)
+  if (!isExplicitConfig) {
+    const matchedProduct = findEligibleModel(eligible, configuredId);
+    const cfgTier = normalizeTier(params.defaultThinking);
+    if (matchedProduct) {
+      if (matchedProduct.thinkingLevels.length === 0) {
+        return {
+          model: matchedProduct,
+          thinking: null,
+          source: "product_default",
+          fellBackFrom,
+          fellBackReason,
+          thinkingStatus: "model_unsupported",
+          fellBackThinkingFrom: cfgTier,
+        };
+      }
+      if (cfgTier && matchedProduct.thinkingLevels.includes(cfgTier)) {
+        return {
+          model: matchedProduct,
+          thinking: cfgTier,
+          source: "product_default",
+          fellBackFrom,
+          fellBackReason,
+          thinkingStatus: "explicit",
+          fellBackThinkingFrom: null,
+        };
+      }
+      return {
+        model: matchedProduct,
+        thinking: null,
+        source: "product_default",
+        fellBackFrom,
+        fellBackReason,
+        thinkingStatus: cfgTier ? "configured_tier_dropped" : "native_default",
+        fellBackThinkingFrom: cfgTier,
+      };
+    }
+  }
+
+  // Host default / first eligible model (prefers un-clobbered host recommendedDefaultModel)
   const hostFallback =
     findEligibleModel(eligible, params.recommendedDefaultModel) ||
     findHostDefaultEligibleModel(eligible, blocked);

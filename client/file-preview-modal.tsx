@@ -1,5 +1,5 @@
-import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
-import { type PluginScreenProps, usePaseo, useRpc, useWorkspaces } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
@@ -11,7 +11,6 @@ import {
 import {
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
-  normalizeComparablePath,
   resolveFileLinkPathFromBase,
   type ParsedFileLinkRef,
 } from "../shared/file-links";
@@ -53,7 +52,6 @@ export function FilePreviewModal({
   chatUri = null,
   workspaceFolder = null,
   host = null,
-  navigation,
   theme,
   compact,
   onInsertToComposer,
@@ -61,44 +59,18 @@ export function FilePreviewModal({
   const toast = useToast();
   const fetchPreview = useRpc(filePreviewRpc);
   const fetchPreviewRef = useRef(fetchPreview);
-  const paseo = usePaseo();
-  const paseoRef = useRef(paseo);
   useLayoutEffect(() => {
     fetchPreviewRef.current = fetchPreview;
-    paseoRef.current = paseo;
-  }, [fetchPreview, paseo]);
+  }, [fetchPreview]);
 
   const [navStack, setNavStack] = useState<PreviewNavFrame[]>([]);
   const [windowStartLine, setWindowStartLine] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
+  const [readerMode, setReaderMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
   const [data, setData] = useState<FilePreviewResult | null>(null);
-  const [rpcMatchedWorkspaceId, setRpcMatchedWorkspaceId] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
-
-  const normWorkspaceFolder = useMemo(
-    () =>
-      workspaceFolder && workspaceFolder !== "(workspaceless)"
-        ? normalizeComparablePath(workspaceFolder)
-        : "",
-    [workspaceFolder],
-  );
-  const canOpenWorkspace = Boolean(open && normWorkspaceFolder && host?.id && navigation?.openWorkspace);
-  const workspaceQuery = useMemo(
-    () => ({
-      hosts: canOpenWorkspace && host?.id ? [host.id] : [],
-      where: (ws: PluginWorkspaceSnapshot) => {
-        if (!canOpenWorkspace || !host?.id || ws.hostId !== host.id) return false;
-        const dir = ws.directory || ws.projectRootPath || "";
-        return Boolean(dir && normalizeComparablePath(dir) === normWorkspaceFolder);
-      },
-    }),
-    [canOpenWorkspace, host?.id, normWorkspaceFolder],
-  );
-  const cachedMatchingWorkspaces = useWorkspaces(workspaceQuery);
-  const cachedPaseoWorkspaceId = cachedMatchingWorkspaces[0]?.id ?? null;
-  const matchedPaseoWorkspaceId = cachedPaseoWorkspaceId ?? rpcMatchedWorkspaceId;
 
   const activeFrame: PreviewNavFrame | null =
     navStack.length > 0
@@ -121,10 +93,12 @@ export function FilePreviewModal({
       setData(null);
       setLoading(false);
       setRpcError(null);
+      setReaderMode(false);
       return;
     }
     setData(null);
     setRpcError(null);
+    setReaderMode(false);
     setNavStack([
       {
         rawPath: target.raw || target.path,
@@ -138,37 +112,6 @@ export function FilePreviewModal({
     // away for line-level inspection/highlighting.
     setViewMode("preview");
   }, [open, target?.raw, target?.path, target?.lineStart, target?.lineEnd, target?.displayLabel]);
-
-  // Fallback to the host-bound Paseo SDK client (`paseo.workspaces.list()` -> `{ entries }`)
-  // only when the cached `useWorkspaces()` snapshot has not populated a match yet.
-  useEffect(() => {
-    let cancelled = false;
-    setRpcMatchedWorkspaceId(null);
-    if (!canOpenWorkspace || cachedPaseoWorkspaceId) {
-      return;
-    }
-    const wsApi = paseoRef.current?.workspaces;
-    if (!wsApi || typeof wsApi.list !== "function") return;
-    void wsApi
-      .list()
-      .then((res) => {
-        if (cancelled) return;
-        const entries = Array.isArray(res?.entries) ? res.entries : [];
-        const found = entries.find((w) => {
-          const dir = w?.workspaceDirectory || w?.projectRootPath || "";
-          return Boolean(dir && normalizeComparablePath(dir) === normWorkspaceFolder);
-        });
-        if (found?.id) {
-          setRpcMatchedWorkspaceId(found.id);
-        }
-      })
-      .catch(() => {
-        // Optional progressive enhancement; stay silent if host workspace listing is unavailable
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [canOpenWorkspace, cachedPaseoWorkspaceId, normWorkspaceFolder]);
 
   const loadPreview = useCallback(
     (frame: PreviewNavFrame, explicitStartLine: number | null) => {
@@ -270,12 +213,6 @@ export function FilePreviewModal({
     },
     [data?.resolvedPath],
   );
-
-  const handleOpenWorkspace = useCallback(() => {
-    if (!matchedPaseoWorkspaceId || !host?.id || !navigation?.openWorkspace) return;
-    navigation.openWorkspace({ workspaceId: matchedPaseoWorkspaceId, serverId: host.id });
-    onClose();
-  }, [matchedPaseoWorkspaceId, host?.id, navigation, onClose]);
 
   const title = data?.fileName || activeFrame?.displayLabel || "文件预览";
   const lineBadge = formatLineRangeBadge(
@@ -472,6 +409,7 @@ export function FilePreviewModal({
       }}
     >
       <Modal.Content scrollable={false} style={styles.body}>
+        {!readerMode ? (
         <View style={styles.metaBox} testID="vsc-file-preview-header">
           <View style={styles.pathRow}>
             {navStack.length > 1 ? (
@@ -542,6 +480,20 @@ export function FilePreviewModal({
               </Pressable>
             ) : null}
 
+            {data?.ok &&
+            viewMode === "preview" &&
+            (data.kind === "markdown" || data.kind === "html" || data.kind === "image") ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-file-preview-fullscreen"
+                style={[styles.actionBtn, styles.actionBtnActive]}
+                onPress={() => setReaderMode(true)}
+              >
+                <Icon name="Maximize2" size={14} color={theme.colors.accent} />
+                <Text style={[styles.actionBtnText, { color: theme.colors.accent }]}>全屏阅读</Text>
+              </Pressable>
+            ) : null}
+
             {data?.resolvedPath ? (
               <Pressable
                 accessibilityRole="button"
@@ -590,21 +542,43 @@ export function FilePreviewModal({
               </Pressable>
             ) : null}
 
-            {matchedPaseoWorkspaceId && host?.id && navigation?.openWorkspace ? (
-              <Pressable
-                accessibilityRole="button"
-                testID="vsc-file-preview-open-ws"
-                style={styles.actionBtn}
-                onPress={handleOpenWorkspace}
-              >
-                <Icon name="ExternalLink" size={13} color={theme.colors.foregroundMuted} />
-                <Text style={styles.actionBtnText}>打开工作区</Text>
-              </Pressable>
-            ) : null}
           </View>
         </View>
+        ) : null}
 
-        <ScrollView contentContainerStyle={styles.scrollContent} testID="vsc-file-preview-scroll">
+        <ScrollView
+          contentContainerStyle={
+            readerMode
+              ? { flexGrow: 1, padding: compact ? 14 : 28, paddingTop: compact ? 64 : 72 }
+              : styles.scrollContent
+          }
+          testID="vsc-file-preview-scroll"
+        >
+          {readerMode ? (
+            <Pressable
+              accessibilityRole="button"
+              testID="vsc-file-preview-exit-fullscreen"
+              style={{
+                position: "absolute",
+                top: 10,
+                right: 10,
+                zIndex: 10,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: 12,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+              }}
+              onPress={() => setReaderMode(false)}
+            >
+              <Icon name="Minimize2" size={15} color={theme.colors.foreground} />
+              <Text style={styles.actionBtnText}>退出全屏</Text>
+            </Pressable>
+          ) : null}
           {loading ? (
             <View style={{ paddingVertical: 28, alignItems: "center", gap: 10 }} testID="vsc-file-preview-loading">
               <Loading />
@@ -690,17 +664,28 @@ export function FilePreviewModal({
             </View>
           ) : data.kind === "image" && data.imageDataUrl ? (
             <View style={{ gap: 10, alignItems: "center" }} testID="vsc-file-preview-image">
-              <Image
-                source={{ uri: data.imageDataUrl }}
-                accessibilityLabel={data.fileName}
-                style={{
-                  width: "100%",
-                  height: compact ? 280 : 420,
-                  borderRadius: 10,
-                  backgroundColor: theme.colors.surface2,
+              <ScrollView
+                minimumZoomScale={1}
+                maximumZoomScale={5}
+                bouncesZoom
+                contentContainerStyle={{
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minHeight: readerMode ? 560 : compact ? 300 : 440,
                 }}
-                resizeMode="contain"
-              />
+              >
+                <Image
+                  source={{ uri: data.imageDataUrl }}
+                  accessibilityLabel={data.fileName}
+                  style={{
+                    width: "100%",
+                    height: readerMode ? 620 : compact ? 280 : 420,
+                    borderRadius: readerMode ? 0 : 10,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                  resizeMode="contain"
+                />
+              </ScrollView>
             </View>
           ) : (data.kind === "markdown" || data.kind === "html") && viewMode === "preview" ? (
             <View
@@ -725,7 +710,7 @@ export function FilePreviewModal({
                 markdown={renderedMarkdown || "(空文件)"}
                 mode="preview"
                 theme={theme}
-                compact={compact}
+                compact={readerMode ? false : compact}
                 onOpenFileLink={handleOpenInlineFileLink}
                 testID={data.kind === "html" ? "vsc-html-document" : "vsc-markdown-document"}
               />

@@ -65,6 +65,8 @@ export interface ImeSafeTextInputProps
    * animations can pause cleanly without re-rendering per cursor move.
    */
   onSelectionActiveChange?: (active: boolean) => void;
+  /** Informs the owning screen when a collapsed caret reaches a clipped edge. */
+  onCaretEdgeChange?: (state: MultilineCaretRevealDecision) => void;
   /**
    * Optional observer invoked when computed multiline auto-grow height or overflow
    * state transitions (never fires redundantly on same-line keystrokes).
@@ -616,6 +618,7 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
       onChange,
       onChangeText,
       onSelectionActiveChange,
+      onCaretEdgeChange,
       onAutoGrowMetricsChange,
       onSelectionChange,
       onContentSizeChange,
@@ -645,6 +648,10 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
       null,
     );
     const caretRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const onCaretEdgeChangeRef = useRef(onCaretEdgeChange);
+    useLayoutEffect(() => {
+      onCaretEdgeChangeRef.current = onCaretEdgeChange;
+    }, [onCaretEdgeChange]);
 
     const cancelPendingCaretReveal = useCallback(() => {
       if (caretRevealTimerRef.current !== null) {
@@ -938,6 +945,13 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           const prevSel = lastSelectionRef.current;
           lastSelectionRef.current = { start: sel.start, end: sel.end };
           const selMoved = !prevSel || prevSel.start !== sel.start || prevSel.end !== sel.end;
+
+          if (selMoved && !isRange && isFocusedRef.current && !composingNow) {
+            const edgeDecision = evaluateCaretReveal(sel.start, sel.end);
+            if (edgeDecision?.shouldReveal && edgeDecision.direction) {
+              onCaretEdgeChangeRef.current?.(edgeDecision);
+            }
+          }
 
           if (isRange || !isFocusedRef.current || composingNow || latestTextRef.current.includes("\u2006")) {
             cancelPendingCaretReveal();

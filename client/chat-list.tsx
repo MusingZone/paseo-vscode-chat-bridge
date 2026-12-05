@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -16,6 +16,8 @@ import {
 } from "react-native";
 import {
   saveUiStateRpc,
+  renameSessionRpc,
+  setSessionArchivedRpc,
   sessionsWatchSub,
   setSessionPinnedRpc,
   setSessionReadRpc,
@@ -150,6 +152,7 @@ function mergeStableSessions(
 }
 
 export type ChatRowSwipeAction = "toggle-read" | "toggle-pin" | null;
+const NATIVE_EDGE_GESTURE_GUARD_PX = 28;
 
 export function resolveChatRowSwipe(
   dx: number,
@@ -167,6 +170,19 @@ export function resolveChatRowSwipe(
   return dx > 0 ? "toggle-read" : "toggle-pin";
 }
 
+export function canCaptureChatRowSwipe(
+  x0: number,
+  dx: number,
+  dy: number,
+  capture = false,
+): boolean {
+  return (
+    x0 > NATIVE_EDGE_GESTURE_GUARD_PX &&
+    Math.abs(dx) > (capture ? 18 : 12) &&
+    Math.abs(dx) > Math.abs(dy) * (capture ? 1.6 : 1.35)
+  );
+}
+
 interface SessionRowProps {
   item: SessionSummary;
   selected: boolean;
@@ -180,7 +196,7 @@ interface SessionRowProps {
   onAcknowledgeFailure?: (session: SessionSummary, failureKey: string) => void;
   onToggleReadState?: (session: SessionSummary, nextIsRead: boolean) => void;
   onTogglePinned?: (session: SessionSummary, nextIsPinned: boolean) => void;
-  pinInFlight?: boolean;
+  onOpenActions?: (session: SessionSummary) => void;
 }
 
 const SessionRow = memo(function SessionRow({
@@ -196,9 +212,8 @@ const SessionRow = memo(function SessionRow({
   onAcknowledgeFailure,
   onToggleReadState,
   onTogglePinned,
-  pinInFlight,
+  onOpenActions,
 }: SessionRowProps) {
-  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
   const swipeX = useRef(new Animated.Value(0)).current;
   const suppressPressUntilRef = useRef(0);
   const health = item.health;
@@ -234,6 +249,8 @@ const SessionRow = memo(function SessionRow({
 
   const cardBorder = selected
     ? theme.colors.accent
+    : item.isPinned && !item.isArchived
+      ? theme.colors.accent
     : isUnacknowledgedInterrupted
       ? theme.colors.statusDanger
       : item.statusKey === "input" || health?.state === "stalled" || health?.state === "stalled_client_tool"
@@ -241,21 +258,20 @@ const SessionRow = memo(function SessionRow({
         : theme.colors.border;
 
   const canQuickAck = Boolean(
-    isUnacknowledgedInterrupted && health?.failureKey && onAcknowledgeFailure,
+    isUnacknowledgedInterrupted &&
+      health?.failureKey &&
+      typeof onAcknowledgeFailure === "function",
   );
-  const showQuickReadAction = Boolean(
-    onToggleReadState && (isUnread || selected || quickActionsOpen),
-  );
-  const showQuickPinAction = Boolean(
-    onTogglePinned && (item.isPinned || selected || quickActionsOpen),
-  );
+
   const swipeResponder = useMemo(
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
         onMoveShouldSetPanResponder: (_event, gesture) =>
-          Math.abs(gesture.dx) > 12 &&
-          Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.35 &&
+          canCaptureChatRowSwipe(gesture.x0, gesture.dx, gesture.dy) &&
+          Boolean(onToggleReadState || onTogglePinned),
+        onMoveShouldSetPanResponderCapture: (_event, gesture) =>
+          canCaptureChatRowSwipe(gesture.x0, gesture.dx, gesture.dy, true) &&
           Boolean(onToggleReadState || onTogglePinned),
         onPanResponderMove: (_event, gesture) => {
           const bounded = Math.max(-96, Math.min(96, gesture.dx));
@@ -270,20 +286,23 @@ const SessionRow = memo(function SessionRow({
             suppressPressUntilRef.current = Date.now() + 350;
             onTogglePinned(item, !item.isPinned);
           }
-          Animated.timing(swipeX, {
+          Animated.spring(swipeX, {
             toValue: 0,
-            duration: 120,
+            speed: 24,
+            bounciness: 7,
             useNativeDriver: true,
           }).start();
         },
         onPanResponderTerminate: () => {
-          Animated.timing(swipeX, {
+          Animated.spring(swipeX, {
             toValue: 0,
-            duration: 120,
+            speed: 24,
+            bounciness: 7,
             useNativeDriver: true,
           }).start();
         },
-        onPanResponderTerminationRequest: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
       }),
     [isUnread, item, onTogglePinned, onToggleReadState, swipeX],
   );
@@ -291,18 +310,17 @@ const SessionRow = memo(function SessionRow({
   const rowCard = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${item.isPinned ? "已置顶，" : ""}${isUnread ? "未读，" : ""}${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
-      accessibilityHint="长按显示快捷操作；右滑切换已读状态，左滑切换置顶"
+      accessibilityLabel={`${item.isPinned ? "已星标，" : ""}${isUnread ? "未读，" : ""}${item.title}，${statusText}${showHealthPill ? `，${health?.label}` : ""}`}
+      accessibilityHint="长按显示完整操作；右滑切换已读状态，左滑切换星标"
       accessibilityState={{ selected }}
       testID={`vsc-session-row-${shortId}`}
       onPress={() => {
         if (Date.now() < suppressPressUntilRef.current) {
           return;
         }
-        setQuickActionsOpen(false);
         onSelect(item);
       }}
-      onLongPress={() => setQuickActionsOpen((open) => !open)}
+      onLongPress={() => onOpenActions?.(item)}
       delayLongPress={420}
       style={{
         minHeight: 72,
@@ -310,7 +328,10 @@ const SessionRow = memo(function SessionRow({
         borderRadius: 12,
         borderWidth: emphasized ? 2 : 1,
         borderColor: cardBorder,
-        backgroundColor: selected || emphasized ? theme.colors.surface2 : theme.colors.surface1,
+        backgroundColor:
+          selected || emphasized || (item.isPinned && !item.isArchived)
+            ? theme.colors.surface2
+            : theme.colors.surface1,
         gap: 8,
       }}
     >
@@ -324,7 +345,7 @@ const SessionRow = memo(function SessionRow({
       >
         <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
           {item.isPinned ? (
-            <Icon name="Pin" size={13} color={theme.colors.accent} />
+            <Icon name="Star" size={13} color={theme.colors.accent} />
           ) : null}
           {item.isPinned ? (
             <View
@@ -339,7 +360,7 @@ const SessionRow = memo(function SessionRow({
               }}
             >
               <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
-                {item.pinSource === "vscode" ? "VS Code 置顶" : "置顶"}
+                {item.pinSource === "vscode" ? "VS Code 星标" : "已星标"}
               </Text>
             </View>
           ) : null}
@@ -507,183 +528,72 @@ const SessionRow = memo(function SessionRow({
     </Pressable>
   );
 
-  if (!canQuickAck && !showQuickReadAction && !showQuickPinAction) {
-    return (
-      <View style={{ position: "relative", overflow: "hidden", borderRadius: 12 }}>
-        <View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 18,
-            backgroundColor: theme.colors.surface2,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name={isUnread ? "MailOpen" : "Mail"} size={16} color={theme.colors.accent} />
-            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
-              {isUnread ? "标为已读" : "标为未读"}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
-              {item.isPinned ? "取消置顶" : "置顶"}
-            </Text>
-            <Icon name={item.isPinned ? "PinOff" : "Pin"} size={16} color={theme.colors.accent} />
-          </View>
+  const swipeRow = (
+    <View style={{ position: "relative", overflow: "hidden", borderRadius: 12 }}>
+      <View
+        pointerEvents="none"
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 18,
+          backgroundColor: theme.colors.surface2,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name={isUnread ? "MailOpen" : "Mail"} size={16} color={theme.colors.accent} />
+          <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+            {isUnread ? "标为已读" : "标为未读"}
+          </Text>
         </View>
-        <Animated.View
-          testID={`vsc-session-swipe-${shortId}`}
-          {...swipeResponder.panHandlers}
-          style={{ transform: [{ translateX: swipeX }] }}
-        >
-          {rowCard}
-        </Animated.View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
+            {item.isPinned ? "取消星标" : "星标"}
+          </Text>
+          <Icon name={item.isPinned ? "StarOff" : "Star"} size={16} color={theme.colors.accent} />
+        </View>
       </View>
-    );
-  }
-
+      <Animated.View
+        testID={`vsc-session-swipe-${shortId}`}
+        {...swipeResponder.panHandlers}
+        style={{ transform: [{ translateX: swipeX }] }}
+      >
+        {rowCard}
+      </Animated.View>
+    </View>
+  );
+  if (!canQuickAck) return swipeRow;
   return (
     <View style={{ gap: 4 }}>
-      <View style={{ position: "relative", overflow: "hidden", borderRadius: 12 }}>
-        <View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 18,
-            backgroundColor: theme.colors.surface2,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name={isUnread ? "MailOpen" : "Mail"} size={16} color={theme.colors.accent} />
-            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
-              {isUnread ? "标为已读" : "标为未读"}
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "700" }}>
-              {item.isPinned ? "取消置顶" : "置顶"}
-            </Text>
-            <Icon name={item.isPinned ? "PinOff" : "Pin"} size={16} color={theme.colors.accent} />
-          </View>
-        </View>
-        <Animated.View
-          testID={`vsc-session-swipe-${shortId}`}
-          {...swipeResponder.panHandlers}
-          style={{ transform: [{ translateX: swipeX }] }}
-        >
-          {rowCard}
-        </Animated.View>
-      </View>
-      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
-        {showQuickReadAction ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              isUnread ? `将「${item.title}」标为已读` : `将「${item.title}」标为未读`
-            }
-            testID={`vsc-session-toggle-read-${shortId}`}
-            onPress={() => {
-              setQuickActionsOpen(false);
-              onToggleReadState!(item, isUnread);
-            }}
-            style={{
-              minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-            }}
-          >
-            <Icon
-              name={isUnread ? "MailOpen" : "Mail"}
-              size={13}
-              color={theme.colors.foregroundMuted}
-            />
-            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-              {isUnread ? "标为已读" : "标为未读"}
-            </Text>
-          </Pressable>
-        ) : null}
-        {showQuickPinAction ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={item.isPinned ? `取消置顶「${item.title}」` : `置顶「${item.title}」`}
-            accessibilityState={{ disabled: Boolean(pinInFlight) }}
-            testID={`vsc-session-toggle-pin-${shortId}`}
-            disabled={pinInFlight}
-            onPress={() => {
-              setQuickActionsOpen(false);
-              onTogglePinned!(item, !item.isPinned);
-            }}
-            style={{
-              minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              opacity: pinInFlight ? 0.55 : 1,
-            }}
-          >
-            <Icon
-              name={item.isPinned ? "PinOff" : "Pin"}
-              size={13}
-              color={item.isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
-            />
-            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-              {pinInFlight ? "保存中…" : item.isPinned ? "取消置顶" : "置顶"}
-            </Text>
-          </Pressable>
-        ) : null}
-        {canQuickAck ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`已知晓「${item.title}」的历史错误并消除红标`}
-            testID={`vsc-session-ack-${shortId}`}
-            onPress={() => onAcknowledgeFailure!(item, health!.failureKey!)}
-            style={{
-              minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-            }}
-          >
-            <Icon name="Check" size={13} color={theme.colors.foregroundMuted} />
-            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-              已知晓 · 消除红标
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
+      {swipeRow}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`已知晓「${item.title}」的历史错误并消除红标`}
+        testID={`vsc-session-ack-${shortId}`}
+        onPress={() => onAcknowledgeFailure?.(item, health!.failureKey!)}
+        style={{
+          minHeight: MIN_TOUCH_TARGET,
+          paddingHorizontal: 10,
+          alignSelf: "flex-end",
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        }}
+      >
+        <Icon name="Check" size={13} color={theme.colors.foregroundMuted} />
+        <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+          已知晓 · 消除红标
+        </Text>
+      </Pressable>
     </View>
   );
 });
@@ -732,12 +642,19 @@ export function ChatList({
     Record<string, { isRead: boolean; inFlight: boolean }>
   >({});
   const [pinInFlightBySession, setPinInFlightBySession] = useState<Record<string, boolean>>({});
+  const [actionMenuSession, setActionMenuSession] = useState<SessionSummary | null>(null);
+  const [actionMenuMode, setActionMenuMode] = useState<"actions" | "rename">("actions");
+  const [actionRenameDraft, setActionRenameDraft] = useState("");
+  const [actionRenameRev, setActionRenameRev] = useState(0);
+  const [actionMenuBusy, setActionMenuBusy] = useState(false);
   const readMutSeqBySessionRef = useRef<Record<string, number>>({});
   const emittingOwnReadSyncRef = useRef(false);
   const saveUiState = useRpc(saveUiStateRpc);
   const saveUiStateRef = useRef(saveUiState);
   const setSessionRead = useRpc(setSessionReadRpc);
   const setSessionPinned = useRpc(setSessionPinnedRpc);
+  const setSessionArchived = useRpc(setSessionArchivedRpc);
+  const renameSession = useRpc(renameSessionRpc);
   const setSessionReadRef = useRef(setSessionRead);
   const setSessionPinnedRef = useRef(setSessionPinned);
   useLayoutEffect(() => {
@@ -978,6 +895,10 @@ export function ChatList({
     () => sessionsWithLocalRead.filter((s) => !s.isArchived && isSessionUnread(s)).length,
     [sessionsWithLocalRead],
   );
+  const starredCount = useMemo(
+    () => sessionsWithLocalRead.filter((s) => !s.isArchived && s.isPinned).length,
+    [sessionsWithLocalRead],
+  );
   const availableSessionCount = useMemo(
     () => sessionsWithLocalRead.filter((s) => !s.isArchived).length,
     [sessionsWithLocalRead],
@@ -1077,8 +998,8 @@ export function ChatList({
     );
   }, [state.sessions, workspaceDirectory]);
 
-  // Pin `statusKey === "input"` sessions at the very top of the filtered list
-  // while preserving relative recency within both groups.
+  // Keep actionable needs-input sessions first, but do not promote Starred sessions:
+  // Star is a filter/state in Paseo, while VS Code Agents retains its native pin behavior.
   const filteredSessions = useMemo(() => {
     const base = filterSessionSummaries(sessionsWithLocalRead, {
       query,
@@ -1086,14 +1007,12 @@ export function ChatList({
       folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
     });
     const pinnedInput: SessionSummary[] = [];
-    const pinned: SessionSummary[] = [];
     const rest: SessionSummary[] = [];
     for (const s of base) {
       if (s.statusKey === "input") pinnedInput.push(s);
-      else if (s.isPinned && !s.isArchived) pinned.push(s);
       else rest.push(s);
     }
-    return [...pinnedInput, ...pinned, ...rest];
+    return [...pinnedInput, ...rest];
   }, [sessionsWithLocalRead, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
 
   const styles = useMemo(() => {
@@ -1363,6 +1282,90 @@ export function ChatList({
         fontSize: 14,
         fontWeight: "600" as const,
       },
+      actionSheetHeader: {
+        padding: 14,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        gap: 5,
+      },
+      actionSheetTitle: {
+        color: theme.colors.foreground,
+        fontSize: 16,
+        fontWeight: "700" as const,
+        lineHeight: 21,
+      },
+      actionSheetMeta: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 17,
+      },
+      actionGrid: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
+      actionTile: {
+        width: compact ? ("48.5%" as const) : ("23.5%" as const),
+        minWidth: compact ? 136 : 120,
+        minHeight: 68,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 11,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 9,
+      },
+      actionTilePrimary: {
+        backgroundColor: theme.colors.surface2,
+        borderColor: theme.colors.accent,
+      },
+      actionTileIcon: {
+        width: 28,
+        alignItems: "center" as const,
+      },
+      actionTileText: {
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+        flexShrink: 1,
+      },
+      actionGroup: {
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden" as const,
+      },
+      actionGroupRow: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 13,
+        paddingVertical: 9,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 10,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+      },
+      actionGroupRowText: {
+        flex: 1,
+        minWidth: 0,
+        gap: 1,
+      },
+      actionGroupTitle: {
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+      actionGroupHint: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 11,
+        lineHeight: 15,
+      },
     };
   }, [theme, compact]);
 
@@ -1604,22 +1607,22 @@ export function ChatList({
         .then((res) => {
           if (!requestGuard.isMounted()) return;
           if (!res?.ok) {
-            toast.error(res?.error || "保存置顶状态失败");
+            toast.error(res?.error || "保存星标状态失败");
             return;
           }
           toast.show(
             res.hostSynced
-              ? (nextIsPinned ? "已在 VS Code 置顶" : "已在 VS Code 取消置顶")
+              ? (nextIsPinned ? "已在 VS Code 星标" : "已在 VS Code 取消星标")
               : (nextIsPinned
-                  ? "已在 Paseo 置顶；VS Code 当前只支持读取 pin 状态"
-                  : "已在 Paseo 取消置顶；VS Code 原置顶未被改写"),
+                  ? "已加入 Paseo 星标；VS Code 联动扩展未响应"
+                  : "已取消 Paseo 星标；VS Code 联动扩展未响应"),
             { variant: "info" },
           );
           onRequestRefreshRef.current();
         })
         .catch(() => {
           if (!requestGuard.isMounted()) return;
-          toast.error("保存置顶状态失败");
+          toast.error("保存星标状态失败");
         })
         .finally(() => {
           if (!requestGuard.isMounted()) return;
@@ -1631,6 +1634,65 @@ export function ChatList({
         });
     },
     [pinInFlightBySession, requestGuard, toast],
+  );
+
+  const openSessionActions = useCallback((session: SessionSummary) => {
+    setActionMenuSession(session);
+    setActionMenuMode("actions");
+    setActionRenameDraft(session.title);
+    setActionRenameRev((rev) => rev + 1);
+  }, []);
+
+  const handleSetSessionArchivedRow = useCallback(
+    async (session: SessionSummary, nextIsArchived: boolean) => {
+      setActionMenuBusy(true);
+      try {
+        const res = await setSessionArchived({
+          requestId: `list-archive-${Date.now()}`,
+          sessionUri: session.resource,
+          isArchived: nextIsArchived,
+        });
+        if (!res?.ok) {
+          toast.error(res?.error || "保存归档状态失败");
+          return;
+        }
+        toast.show(nextIsArchived ? "已归档并同步到 VS Code" : "已从 VS Code 归档恢复", {
+          variant: "info",
+        });
+        setActionMenuSession(null);
+        onRequestRefreshRef.current();
+      } finally {
+        if (requestGuard.isMounted()) setActionMenuBusy(false);
+      }
+    },
+    [requestGuard, setSessionArchived, toast],
+  );
+
+  const handleRenameSessionRow = useCallback(
+    async (session: SessionSummary) => {
+      const title = actionRenameDraft.trim();
+      if (!title || title === session.title) return;
+      setActionMenuBusy(true);
+      try {
+        const res = await renameSession({
+          requestId: `list-rename-${Date.now()}`,
+          sessionUri: session.resource,
+          title,
+        });
+        if (!res?.ok) {
+          toast.error(res?.error || "重命名对话失败");
+          return;
+        }
+        toast.show(res.hostSynced ? "已重命名并同步到 VS Code" : "已在 Paseo 重命名", {
+          variant: "info",
+        });
+        setActionMenuSession(null);
+        onRequestRefreshRef.current();
+      } finally {
+        if (requestGuard.isMounted()) setActionMenuBusy(false);
+      }
+    },
+    [actionRenameDraft, renameSession, requestGuard, toast],
   );
 
   const handleSelectSessionRow = useCallback(
@@ -1657,6 +1719,7 @@ export function ChatList({
           ? localAckEntry.acknowledged
           : undefined;
       return (
+        <View style={{ gap: 10 }}>
         <SessionRow
           item={item}
           selected={item.resource === selectedSessionUri}
@@ -1664,14 +1727,15 @@ export function ChatList({
           hasChatDraft={hasMemoryChatDraft(item.resource)}
           locallyAcknowledged={locallyAcknowledged}
           locallyIsRead={localReadBySession[item.resource]?.isRead}
-          pinInFlight={pinInFlightBySession[item.resource] === true}
           theme={theme}
           compact={compact}
           onSelect={handleSelectSessionRow}
           onAcknowledgeFailure={handleAcknowledgeFailureRow}
           onToggleReadState={handleToggleSessionReadRow}
           onTogglePinned={handleToggleSessionPinnedRow}
+          onOpenActions={openSessionActions}
         />
+        </View>
       );
     },
     [
@@ -1685,6 +1749,7 @@ export function ChatList({
       handleAcknowledgeFailureRow,
       handleToggleSessionReadRow,
       handleToggleSessionPinnedRow,
+      openSessionActions,
       pinInFlightBySession,
     ],
   );
@@ -1694,9 +1759,276 @@ export function ChatList({
   const isLoading = !state.receivedOnce && subscription.status === "connecting";
   const isDisconnected = Boolean(state.disconnectedReason) && state.sessions.length === 0;
   const subError = subscription.status === "error" ? subscription.error.message : null;
+  const actionMenuIsUnread = actionMenuSession
+    ? localReadBySession[actionMenuSession.resource]
+      ? !localReadBySession[actionMenuSession.resource].isRead
+      : isSessionUnread(actionMenuSession)
+    : false;
+  const actionMenuIsPinned = actionMenuSession
+    ? Boolean(actionMenuSession.isPinned)
+    : false;
+  const actionFailureKey =
+    actionMenuSession?.health?.state === "interrupted"
+      ? actionMenuSession.health.failureKey
+      : null;
 
   return (
     <View style={styles.container} testID="vsc-chat-list">
+      {actionMenuSession ? (
+        <Modal
+          open
+          title={actionMenuMode === "rename" ? "重命名对话" : "对话操作"}
+          icon={
+            <Icon
+              name={actionMenuMode === "rename" ? "Pencil" : "MoreHorizontal"}
+              size={18}
+              color={theme.colors.accent}
+            />
+          }
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen && !actionMenuBusy) {
+              setActionMenuSession(null);
+              setActionMenuMode("actions");
+            }
+          }}
+        >
+          <Modal.Content scrollable>
+            {actionMenuMode === "rename" ? (
+              <View testID="vsc-session-rename-editor" style={{ gap: 12 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  testID="vsc-session-action-rename-back"
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    alignSelf: "flex-start",
+                    paddingHorizontal: 4,
+                  }}
+                  onPress={() => {
+                    setActionRenameDraft(actionMenuSession.title);
+                    setActionMenuMode("actions");
+                  }}
+                >
+                  <Icon name="ChevronLeft" size={16} color={theme.colors.foregroundMuted} />
+                  <Text style={styles.actionSheetMeta}>返回对话操作</Text>
+                </Pressable>
+                <ImeSafeTextInput
+                  accessibilityLabel="重命名对话"
+                  testID="vsc-session-action-rename-input"
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 10,
+                    borderRadius: 9,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    color: theme.colors.foreground,
+                    fontSize: 14,
+                  }}
+                  initialValue={actionRenameDraft}
+                  resetRevision={actionRenameRev}
+                  onChangeText={setActionRenameDraft}
+                />
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-rename-cancel"
+                    style={styles.secondaryBtn}
+                    disabled={actionMenuBusy}
+                    onPress={() => {
+                      setActionRenameDraft(actionMenuSession.title);
+                      setActionMenuMode("actions");
+                    }}
+                  >
+                    <Text style={styles.secondaryBtnText}>取消</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-rename-save"
+                    style={[
+                      styles.secondaryBtn,
+                      { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 },
+                    ]}
+                    disabled={actionMenuBusy || !actionRenameDraft.trim()}
+                    onPress={() => {
+                      void handleRenameSessionRow(actionMenuSession);
+                    }}
+                  >
+                    <Icon name="Check" size={16} color={theme.colors.accent} />
+                    <Text style={[styles.secondaryBtnText, { color: theme.colors.accent }]}>
+                      保存到 VS Code
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <View testID="vsc-session-actions-menu" style={{ gap: 12 }}>
+                <View style={styles.actionSheetHeader}>
+                  <Text style={styles.actionSheetTitle} numberOfLines={2}>
+                    {actionMenuSession.title}
+                  </Text>
+                  <Text style={styles.actionSheetMeta} numberOfLines={2}>
+                    #{shortIdFromUri(actionMenuSession.resource)}
+                    {" · "}
+                    {actionMenuSession.folderName || actionMenuSession.folder || "无工作区"}
+                    {actionMenuSession.model ? ` · ${actionMenuSession.model}` : ""}
+                  </Text>
+                </View>
+
+                <View style={styles.actionGrid}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-open"
+                    style={[styles.actionTile, styles.actionTilePrimary]}
+                    onPress={() => {
+                      const target = actionMenuSession;
+                      setActionMenuSession(null);
+                      handleSelectSessionRow(target);
+                    }}
+                  >
+                    <View style={styles.actionTileIcon}>
+                      <Icon name="MessageSquare" size={18} color={theme.colors.accent} />
+                    </View>
+                    <Text style={[styles.actionTileText, { color: theme.colors.accent }]}>打开对话</Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-read"
+                    style={styles.actionTile}
+                    disabled={actionMenuBusy}
+                    onPress={() => {
+                      const target = actionMenuSession;
+                      setActionMenuSession(null);
+                      handleToggleSessionReadRow(target, actionMenuIsUnread);
+                    }}
+                  >
+                    <View style={styles.actionTileIcon}>
+                      <Icon
+                        name={actionMenuIsUnread ? "MailOpen" : "Mail"}
+                        size={18}
+                        color={theme.colors.foreground}
+                      />
+                    </View>
+                    <Text style={styles.actionTileText}>
+                      {actionMenuIsUnread ? "标为已读" : "标为未读"}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-star"
+                    style={styles.actionTile}
+                    disabled={actionMenuBusy || pinInFlightBySession[actionMenuSession.resource]}
+                    onPress={() => {
+                      const target = actionMenuSession;
+                      setActionMenuSession(null);
+                      handleToggleSessionPinnedRow(target, !actionMenuIsPinned);
+                    }}
+                  >
+                    <View style={styles.actionTileIcon}>
+                      <Icon
+                        name={actionMenuIsPinned ? "StarOff" : "Star"}
+                        size={18}
+                        color={theme.colors.accent}
+                      />
+                    </View>
+                    <Text style={styles.actionTileText}>
+                      {actionMenuIsPinned ? "取消星标" : "加入星标"}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-rename"
+                    style={styles.actionTile}
+                    onPress={() => {
+                      setActionRenameDraft(actionMenuSession.title);
+                      setActionRenameRev((rev) => rev + 1);
+                      setActionMenuMode("rename");
+                    }}
+                  >
+                    <View style={styles.actionTileIcon}>
+                      <Icon name="Pencil" size={18} color={theme.colors.foreground} />
+                    </View>
+                    <Text style={styles.actionTileText}>重命名</Text>
+                  </Pressable>
+                </View>
+
+                <View style={styles.actionGroup}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-archive"
+                    style={[styles.actionGroupRow, { borderTopWidth: 0 }]}
+                    disabled={actionMenuBusy}
+                    onPress={() => {
+                      void handleSetSessionArchivedRow(
+                        actionMenuSession,
+                        !Boolean(actionMenuSession.isArchived),
+                      );
+                    }}
+                  >
+                    <Icon
+                      name={actionMenuSession.isArchived ? "ArchiveRestore" : "Archive"}
+                      size={17}
+                      color={theme.colors.foreground}
+                    />
+                    <View style={styles.actionGroupRowText}>
+                      <Text style={styles.actionGroupTitle}>
+                        {actionMenuSession.isArchived ? "恢复对话" : "移至已归档"}
+                      </Text>
+                      <Text style={styles.actionGroupHint}>与 VS Code 原生归档状态同步</Text>
+                    </View>
+                    <Icon name="ChevronRight" size={15} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+
+                  {actionFailureKey ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      testID="vsc-session-action-ack"
+                      style={styles.actionGroupRow}
+                      disabled={actionMenuBusy}
+                      onPress={() => {
+                        const target = actionMenuSession;
+                        setActionMenuSession(null);
+                        handleAcknowledgeFailureRow(target, actionFailureKey);
+                      }}
+                    >
+                      <Icon name="Check" size={17} color={theme.colors.foreground} />
+                      <View style={styles.actionGroupRowText}>
+                        <Text style={styles.actionGroupTitle}>已知晓异常</Text>
+                        <Text style={styles.actionGroupHint}>只消除历史红标，不删除对话记录</Text>
+                      </View>
+                      <Icon name="ChevronRight" size={15} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  ) : null}
+
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-copy-id"
+                    style={styles.actionGroupRow}
+                    onPress={() => {
+                      void copyText(actionMenuSession.resource)
+                        .then(() => toast.show("已复制对话 ID", { variant: "success" }))
+                        .catch(() => toast.error("复制对话 ID 失败"));
+                      setActionMenuSession(null);
+                    }}
+                  >
+                    <Icon name="Copy" size={17} color={theme.colors.foregroundMuted} />
+                    <View style={styles.actionGroupRowText}>
+                      <Text style={styles.actionGroupTitle}>复制对话 ID</Text>
+                      <Text style={styles.actionGroupHint}>{shortIdFromUri(actionMenuSession.resource)}</Text>
+                    </View>
+                    <Icon name="ChevronRight" size={15} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                </View>
+              </View>
+            )}
+          </Modal.Content>
+        </Modal>
+      ) : null}
       <View style={styles.header}>
         <View style={styles.topRow}>
           <View style={styles.titleBlock}>
@@ -1807,13 +2139,22 @@ export function ChatList({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ selected: filter === "archived" }}
-            testID="vsc-filter-archived"
-            style={[styles.chip, filter === "archived" ? styles.chipActive : null]}
-            onPress={() => setFilter("archived")}
+            accessibilityState={{ selected: filter === "starred" }}
+            testID="vsc-filter-starred"
+            style={[styles.chip, filter === "starred" ? styles.chipActive : null]}
+            onPress={() => setFilter("starred")}
           >
-            <Text style={[styles.chipText, filter === "archived" ? styles.chipTextActive : null]}>
-              已归档 ({archivedCount})
+            <Icon
+              name="Star"
+              size={14}
+              color={
+                filter === "starred"
+                  ? theme.colors.accentForeground
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text style={[styles.chipText, filter === "starred" ? styles.chipTextActive : null]}>
+              已星标 ({starredCount})
             </Text>
           </Pressable>
           <Pressable
@@ -1869,6 +2210,22 @@ export function ChatList({
               <Text style={[styles.chipText, onlyWorkspaceFolder ? styles.chipTextActive : null]}>
                 当前工作区{workspaceHasChats ? "" : " (0)"}
               </Text>
+            </Pressable>
+          ) : null}
+          {filter === "archived" ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: true }}
+              testID="vsc-filter-archived-active"
+              style={[styles.chip, styles.chipActive]}
+              onPress={() => setFilter("all")}
+              accessibilityLabel="当前为已归档列表，点按返回全部对话"
+            >
+              <Icon name="Archive" size={14} color={theme.colors.accentForeground} />
+              <Text style={[styles.chipText, styles.chipTextActive]}>
+                已归档 ({archivedCount})
+              </Text>
+              <Icon name="X" size={13} color={theme.colors.accentForeground} />
             </Pressable>
           ) : null}
         </ScrollView>

@@ -577,6 +577,63 @@ test("live streaming inline DeepSeek reasoning markers never leak into reply (in
   assert.equal(getTurnReplyText(interleaved), "part1  part2");
 });
 
+test("turn display parts separate assistant process output from the final post-tool result without changing full reply text", () => {
+  const base: Turn = {
+    id: "turn-process-final",
+    turnNumber: 1,
+    startedAt: "2026-12-06T04:20:00Z",
+    userText: "调查并总结",
+    model: "mai-code-2",
+    finalAssistantText: "## 最终结果\n\n问题已修复。",
+    state: "complete",
+    toolCalls: [],
+    assistantParts: [
+      "我先检查数据来源。",
+      "已找到服务端排序覆盖客户端。",
+      "## 最终结果\n\n问题已修复。",
+    ],
+    reasoningParts: ["需要定位排序层"],
+    inputRequests: [],
+    errors: [],
+  };
+
+  const split = getTurnDisplayParts(base);
+  assert.equal(
+    split.intermediate,
+    "我先检查数据来源。\n\n已找到服务端排序覆盖客户端。",
+  );
+  assert.equal(split.final, "## 最终结果\n\n问题已修复。");
+  assert.equal(
+    split.reply,
+    "我先检查数据来源。\n\n已找到服务端排序覆盖客户端。\n\n## 最终结果\n\n问题已修复。",
+  );
+  assert.equal(split.reasoning, "需要定位排序层");
+  assert.equal(getTurnReplyText(base), split.reply, "full reply remains monotonic");
+
+  const undelimited: Turn = {
+    ...base,
+    assistantParts: ["普通的单段回复。"],
+    finalAssistantText: "普通的单段回复。",
+  };
+  const plain = getTurnDisplayParts(undelimited);
+  assert.equal(plain.intermediate, "");
+  assert.equal(plain.final, "普通的单段回复。");
+  assert.equal(plain.reply, plain.final);
+
+  const uncertainBoundary: Turn = {
+    ...base,
+    assistantParts: ["过程 A", "结果 B"],
+    finalAssistantText: "结果 C",
+  };
+  const fallback = getTurnDisplayParts(uncertainBoundary);
+  assert.equal(
+    fallback.intermediate,
+    "",
+    "a non-suffix final must not be guessed as an exact boundary",
+  );
+  assert.equal(fallback.final, "过程 A\n\n结果 B");
+});
+
 test("sanitizeMarkdownForPreview neutralizes HTML-entity, hex, named-entity, backslash, and control-whitespace encoded unsafe URL schemes without breaking safe https links or fences", () => {
   const encodedUnsafeCases = [
     "[click](javascript&#58;alert(1))",

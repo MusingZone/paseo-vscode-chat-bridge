@@ -49,23 +49,23 @@ export const bridgeMessages = defineTranslations({
         sectionNotifications: "Notifications",
         defaultModelLabel: "Default model (new chats)",
         defaultModelHint:
-          "Applies only to new chats. Choose a specific live model from VS Code or Auto to follow the host default.",
-        defaultModelAutoWithValue: "Auto — Host default ({{model}})",
-        defaultModelAutoPlain: "Auto — Host default",
+          "Applies only to new chats. Auto uses MAI Code 2 when available, then safely falls back to the host default.",
+        defaultModelAutoWithValue: "Auto — Effective default ({{model}})",
+        defaultModelAutoPlain: "Auto — Effective default",
         defaultModelUnavailable: "Saved default \"{{model}}\" is currently unavailable on VS Code.",
         defaultModelBlocked: "Saved default \"{{model}}\" is blocked by your active blockedModels rules.",
         defaultModelEnvHint: "When Auto is selected, environment variable VSC_DEFAULT_MODEL={{model}} is used.",
         defaultThinkingLabel: "Default reasoning tier (new chats)",
         defaultThinkingHint:
-          "Applies only to new chats. Native default omits an explicit override so VS Code uses the model's built-in tier.",
-        defaultThinkingNativeWithValue: "Model native default ({{tier}})",
-        defaultThinkingNativePlain: "Model native default",
+          "Applies only to new chats. Automatic keeps MAI Code 2 on max when supported, otherwise uses the model's native tier.",
+        defaultThinkingNativeWithValue: "Automatic tier ({{tier}})",
+        defaultThinkingNativePlain: "Automatic tier",
         defaultThinkingUnsupported:
           "Selected model does not advertise configurable reasoning tiers on VS Code.",
         resetDefaultLabel: "Reset new-chat default",
         resetDefaultHint:
-          "Clear explicit overrides to follow the VS Code host default model and its native reasoning tier (keeps blockedModels and push settings intact).",
-        resetDefaultAction: "Reset to host default",
+          "Clear explicit overrides and restore automatic selection (MAI Code 2 / max when supported; environment overrides and host fallback still apply).",
+        resetDefaultAction: "Restore automatic default",
         followUpScopeLabel: "Per-conversation inheritance",
         followUpScopeHint:
           "Follow-up messages default to the model and reasoning tier last used in that specific conversation when exposed by VS Code. Changing a model or tier inside one chat applies only to that send/draft and never leaks to other conversations or changes New Chat defaults.",
@@ -156,23 +156,23 @@ export const bridgeMessages = defineTranslations({
         sectionNotifications: "通知与推送",
         defaultModelLabel: "新建对话默认模型",
         defaultModelHint:
-          "仅作用于新建对话。可从 VS Code 实时目录中选择具体模型，或选「自动」跟随宿主默认。",
-        defaultModelAutoWithValue: "自动 — 跟随宿主默认（{{model}}）",
-        defaultModelAutoPlain: "自动 — 跟随宿主默认",
+          "仅作用于新建对话。自动优先使用 MAI Code 2；不可用时安全回退到宿主默认。",
+        defaultModelAutoWithValue: "自动 — 当前生效默认（{{model}}）",
+        defaultModelAutoPlain: "自动 — 当前生效默认",
         defaultModelUnavailable: "已保存的默认模型「{{model}}」当前在 VS Code 中不可用。",
         defaultModelBlocked: "已保存的默认模型「{{model}}」与当前屏蔽规则冲突。",
         defaultModelEnvHint: "选择「自动」时将使用环境变量 VSC_DEFAULT_MODEL={{model}}。",
         defaultThinkingLabel: "新建对话默认思考档位",
         defaultThinkingHint:
-          "仅作用于新建对话。「模型原生默认」不附带覆盖参数，直接使用模型内置默认档位。",
-        defaultThinkingNativeWithValue: "模型原生默认（{{tier}}）",
-        defaultThinkingNativePlain: "模型原生默认",
+          "仅作用于新建对话。「自动」在 MAI Code 2 可用时保持 max，否则使用模型内置档位。",
+        defaultThinkingNativeWithValue: "自动档位（{{tier}}）",
+        defaultThinkingNativePlain: "自动档位",
         defaultThinkingUnsupported:
           "当前所选模型未通过 VS Code 暴露可调思考档位。",
         resetDefaultLabel: "恢复新建对话默认",
         resetDefaultHint:
-          "清除显式覆盖，改回跟随 VS Code 宿主默认模型及其原生思考档位（保留屏蔽规则与推送脚本配置）。",
-        resetDefaultAction: "恢复宿主默认",
+          "清除显式覆盖，恢复自动选择（支持时为 MAI Code 2 / max；仍保留环境覆盖及宿主回退）。",
+        resetDefaultAction: "恢复自动默认",
         followUpScopeLabel: "按单对话独立沿用",
         followUpScopeHint:
           "已有对话的追问会默认沿用该对话上次实际使用的模型与思考档位（当 VS Code 暴露时）。在单个对话中临时切换模型或档位仅作用于本次发送/草稿，不会串到其他对话，也不会改动新建对话默认设置。",

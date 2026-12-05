@@ -28,6 +28,16 @@ import { useBridgeTranslation } from "./i18n";
 const AUTO_MODEL_VALUE = "__auto__";
 const NATIVE_THINKING_VALUE = "__native__";
 
+let archivedChatsOpener: (() => void) | null = null;
+
+export function setArchivedChatsOpener(opener: (() => void) | null): () => void {
+  const previous = archivedChatsOpener;
+  archivedChatsOpener = opener;
+  return () => {
+    if (archivedChatsOpener === opener) archivedChatsOpener = previous;
+  };
+}
+
 export function parseBlockedModelsInput(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -109,14 +119,24 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     return all.filter((m) => !isPolicyBlockedModelId(m.id, activeBlockedRules, m.name));
   }, [snapshot?.models, activeBlockedRules]);
 
-  const liveHostDefaultModel = useMemo(() => {
-    const serverHostId = snapshot?.hostDefaultModel?.trim().toLowerCase() || "";
-    if (serverHostId) {
-      const matched = eligibleModels.find((m) => m.id.toLowerCase() === serverHostId);
+  const liveAutoDefaultModel = useMemo(() => {
+    const serverDefaultId =
+      snapshot?.automaticDefaultModel?.trim().toLowerCase() ||
+      snapshot?.defaultModelEnvOverride?.trim().toLowerCase() ||
+      snapshot?.hostDefaultModel?.trim().toLowerCase() ||
+      "";
+    if (serverDefaultId) {
+      const matched = eligibleModels.find((m) => m.id.toLowerCase() === serverDefaultId);
       if (matched) return matched;
     }
     return findHostDefaultEligibleModel(eligibleModels, activeBlockedRules);
-  }, [snapshot?.hostDefaultModel, eligibleModels, activeBlockedRules]);
+  }, [
+    snapshot?.automaticDefaultModel,
+    snapshot?.defaultModelEnvOverride,
+    snapshot?.hostDefaultModel,
+    eligibleModels,
+    activeBlockedRules,
+  ]);
 
   const rawSelectedModelObj: ModelOption | null = useMemo(() => {
     if (selectedModelVal === AUTO_MODEL_VALUE) return null;
@@ -126,11 +146,11 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const effectiveSelectedModelObj: ModelOption | null = useMemo(() => {
     if (selectedModelVal === AUTO_MODEL_VALUE) {
-      return liveHostDefaultModel;
+      return liveAutoDefaultModel;
     }
     const lower = selectedModelVal.toLowerCase();
     return eligibleModels.find((m) => m.id.toLowerCase() === lower) ?? null;
-  }, [selectedModelVal, liveHostDefaultModel, eligibleModels]);
+  }, [selectedModelVal, liveAutoDefaultModel, eligibleModels]);
 
   const modelWarning = useMemo(() => {
     if (selectedModelVal === AUTO_MODEL_VALUE) return null;
@@ -144,8 +164,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
   }, [selectedModelVal, activeBlockedRules, rawSelectedModelObj?.name, snapshot?.connected, effectiveSelectedModelObj, t]);
 
   const modelOptions = useMemo(() => {
-    const autoLabel = liveHostDefaultModel
-      ? t("settings.defaultModelAutoWithValue", { model: liveHostDefaultModel.id })
+    const autoLabel = liveAutoDefaultModel
+      ? t("settings.defaultModelAutoWithValue", { model: liveAutoDefaultModel.id })
       : t("settings.defaultModelAutoPlain");
     const opts: Array<{ label: string; value: string }> = [
       { label: autoLabel, value: AUTO_MODEL_VALUE },
@@ -165,10 +185,16 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       opts.push({ label: selectedModelVal, value: selectedModelVal });
     }
     return opts;
-  }, [eligibleModels, liveHostDefaultModel, selectedModelVal, t]);
+  }, [eligibleModels, liveAutoDefaultModel, selectedModelVal, t]);
 
   const thinkingOptions = useMemo(() => {
-    const nativeTier = effectiveSelectedModelObj?.defaultThinking ?? null;
+    const nativeTier =
+      selectedModelVal === AUTO_MODEL_VALUE
+        ? (snapshot?.automaticDefaultThinking ??
+           snapshot?.effectiveDefaultThinking ??
+           effectiveSelectedModelObj?.defaultThinking ??
+           null)
+        : (effectiveSelectedModelObj?.defaultThinking ?? null);
     const nativeLabel = nativeTier
       ? t("settings.defaultThinkingNativeWithValue", { tier: nativeTier })
       : t("settings.defaultThinkingNativePlain");
@@ -187,7 +213,14 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       opts.push({ label: selectedThinkingVal, value: selectedThinkingVal });
     }
     return opts;
-  }, [effectiveSelectedModelObj, selectedThinkingVal, t]);
+  }, [
+    effectiveSelectedModelObj,
+    selectedModelVal,
+    selectedThinkingVal,
+    snapshot?.automaticDefaultThinking,
+    snapshot?.effectiveDefaultThinking,
+    t,
+  ]);
 
   const thinkingError = useMemo(() => {
     if (selectedThinkingVal === NATIVE_THINKING_VALUE) return null;
@@ -407,7 +440,7 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
               // Clear incompatible explicit tier cleanly when switching default model
               const nextModel =
                 val === AUTO_MODEL_VALUE
-                  ? liveHostDefaultModel
+                  ? liveAutoDefaultModel
                   : eligibleModels.find((m) => m.id.toLowerCase() === val.toLowerCase()) ?? null;
               if (
                 selectedThinkingVal !== NATIVE_THINKING_VALUE &&
@@ -465,6 +498,20 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      {archivedChatsOpener ? (
+        <SettingsSection title="对话收藏与归档" testID="vsc-settings-library-section">
+          <SettingsCard>
+            <SettingsAction
+              label="已归档对话"
+              hint="归档状态与 VS Code 原生同步；入口从主列表分类中收起，集中在此查看。"
+              actionLabel="查看已归档"
+              onPress={() => archivedChatsOpener?.()}
+              testID="vsc-settings-open-archived"
+            />
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title={t("settings.sectionSafety")} testID="vsc-settings-safety-section">
         <SettingsCard>

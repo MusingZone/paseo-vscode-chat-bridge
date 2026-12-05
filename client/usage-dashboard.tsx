@@ -293,6 +293,27 @@ const MAX_AUTO_CONTINUE_PASSES = 8;
 const AUTO_CONTINUE_INTERVAL_MS = 750;
 const DASHBOARD_QUERY_KEY = ["vsc-usage-dashboard", "current-month"] as const;
 
+type UsageRefreshFeedback =
+  | { kind: "running"; message: string }
+  | { kind: "updated"; message: string }
+  | { kind: "unchanged"; message: string }
+  | { kind: "stale"; message: string }
+  | { kind: "failed"; message: string };
+
+function usageSourcesSignature(snapshot: UsageDashboardSnapshot | null): string {
+  if (!snapshot) return "";
+  return JSON.stringify(
+    snapshot.sources.map((source) => ({
+      id: source.id,
+      status: source.status,
+      observedAt: source.observedAt,
+      windows: source.windows,
+      facts: source.facts,
+      breakdowns: source.breakdowns ?? null,
+    })),
+  );
+}
+
 export interface UsageDashboardViewProps {
   theme: PluginTheme;
   compact: boolean;
@@ -314,19 +335,24 @@ export function UsageDashboardView({
   const fetchDashboard = useRpc(getUsageDashboardRpc);
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
+  const [manualRefreshCycleActive, setManualRefreshCycleActive] = useState(false);
   const [continuing, setContinuing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshFeedback, setRefreshFeedback] = useState<UsageRefreshFeedback | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
   const passCountRef = useRef(0);
+  const manualRefreshCycleRef = useRef(false);
+  const manualRefreshBaselineRef = useRef<string>("");
 
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestEpochRef.current += 1;
+      manualRefreshCycleRef.current = false;
     };
   }, []);
 
@@ -365,7 +391,16 @@ export function UsageDashboardView({
       requestEpochRef.current = epoch;
       if (forceRefresh) {
         passCountRef.current = 0;
+        manualRefreshCycleRef.current = true;
+        manualRefreshBaselineRef.current = usageSourcesSignature(
+          queryClient.getQueryData<UsageDashboardSnapshot>(DASHBOARD_QUERY_KEY) ?? null,
+        );
+        setManualRefreshCycleActive(true);
         setManualRefreshing(true);
+        setRefreshFeedback({
+          kind: "running",
+          message: "正在刷新实时额度；完成前继续显示现有数据",
+        });
       } else {
         setContinuing(true);
       }
@@ -374,11 +409,53 @@ export function UsageDashboardView({
         if (!mountedRef.current || requestEpochRef.current !== epoch) return;
         setRefreshError(null);
         queryClient.setQueryData(DASHBOARD_QUERY_KEY, next);
+        if (manualRefreshCycleRef.current) {
+          if (next.sourcesCompleteness === "partial") {
+            setRefreshFeedback({
+              kind: "running",
+              message:
+                next.pendingSourcesMessage ||
+                "部分额度来源仍在同步；当前保留上一份可用数据",
+            });
+          } else {
+            manualRefreshCycleRef.current = false;
+            setManualRefreshCycleActive(false);
+            if (next.sourcesCompleteness === "stale" || next.sourcesCompleteness === "error") {
+              setRefreshFeedback({
+                kind: next.sourcesCompleteness === "error" ? "failed" : "stale",
+                message:
+                  next.pendingSourcesMessage ||
+                  "刷新未完成，当前仍显示上一份旧数据",
+              });
+            } else {
+              const changed =
+                usageSourcesSignature(next) !== manualRefreshBaselineRef.current;
+              const nowLabel = formatClock(next.updatedAt) || "刚刚";
+              setRefreshFeedback(
+                changed
+                  ? { kind: "updated", message: `已刷新 ${nowLabel}` }
+                  : {
+                      kind: "unchanged",
+                      message: "刷新请求已完成；来源数据时间和数值没有变化",
+                    },
+              );
+              toast.show(
+                changed ? "用量与额度已刷新" : "刷新已完成，当前来源未返回更新",
+                { variant: changed ? "success" : "info" },
+              );
+            }
+          }
+        }
       } catch (err) {
         if (!mountedRef.current || requestEpochRef.current !== epoch) return;
         const message = (err instanceof Error ? err.message : String(err)).trim() || "请稍后重试";
         setRefreshError(message);
-        if (forceRefresh) toast.error(`刷新用量看板失败：${message}`);
+        if (forceRefresh || manualRefreshCycleRef.current) {
+          manualRefreshCycleRef.current = false;
+          setManualRefreshCycleActive(false);
+          setRefreshFeedback({ kind: "failed", message: `刷新失败：${message}` });
+          toast.error(`刷新用量看板失败：${message}`);
+        }
       } finally {
         if (mountedRef.current && requestEpochRef.current === epoch) {
           setManualRefreshing(false);
@@ -390,7 +467,7 @@ export function UsageDashboardView({
   );
 
   const handleManualRefresh = useCallback(() => {
-    if (manualRefreshing) return;
+    if (manualRefreshing || manualRefreshCycleRef.current) return;
     void load(true);
   }, [load, manualRefreshing]);
 
@@ -402,6 +479,20 @@ export function UsageDashboardView({
   useEffect(() => {
     if (snapshot?.sourcesCompleteness !== "partial") {
       passCountRef.current = 0;
+      return;
+    }
+    if (
+      manualRefreshCycleRef.current &&
+      passCountRef.current >= MAX_AUTO_CONTINUE_PASSES &&
+      !manualRefreshing &&
+      !continuing
+    ) {
+      manualRefreshCycleRef.current = false;
+      setManualRefreshCycleActive(false);
+      setRefreshFeedback({
+        kind: "stale",
+        message: "后台刷新仍未完成；当前保留上一份数据，稍后可重试",
+      });
       return;
     }
     if (
@@ -576,9 +667,13 @@ export function UsageDashboardView({
     [theme, effectiveCompact, pad, bottomPad, twoColumnCards],
   );
 
+  const refreshBusy = manualRefreshing || manualRefreshCycleActive;
   const headerSubtitle = snapshot
-    ? `${formatUsageMonthLabel(snapshot.updatedAt)} · 刷新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}${
-        snapshot.sourcesCompleteness === "partial" ? " · 同步中…" : ""
+    ? `${formatUsageMonthLabel(snapshot.updatedAt)} · ${
+        refreshFeedback?.message ??
+        `刷新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}${
+          snapshot.sourcesCompleteness === "partial" ? " · 同步中…" : ""
+        }`
       }`
     : `${formatUsageMonthLabel(null)} · 读取中…`;
 
@@ -711,12 +806,14 @@ export function UsageDashboardView({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="刷新用量与额度"
+          accessibilityState={{ disabled: refreshBusy, busy: refreshBusy }}
           testID="vsc-usage-refresh"
-          style={styles.iconBtn}
+          disabled={refreshBusy}
+          style={[styles.iconBtn, refreshBusy ? { opacity: 0.72 } : null]}
           onPress={handleManualRefresh}
         >
-          <Icon name="RefreshCw" size={18} color={manualRefreshing ? theme.colors.accent : theme.colors.foreground} />
-          <Text style={styles.btnText}>{manualRefreshing ? "刷新中…" : "刷新"}</Text>
+          <Icon name="RefreshCw" size={18} color={refreshBusy ? theme.colors.accent : theme.colors.foreground} />
+          <Text style={styles.btnText}>{refreshBusy ? "刷新中…" : "刷新"}</Text>
         </Pressable>
       </View>
 
@@ -771,7 +868,12 @@ export function UsageDashboardView({
                     accessibilityLabel="关闭刷新错误提示"
                     testID="vsc-usage-refresh-dismiss"
                     style={styles.outlineBtn}
-                    onPress={() => setRefreshError(null)}
+                    onPress={() => {
+                      setRefreshError(null);
+                      if (refreshFeedback?.kind === "failed") {
+                        setRefreshFeedback(null);
+                      }
+                    }}
                   >
                     <Text style={styles.btnText}>知道了</Text>
                   </Pressable>
@@ -793,13 +895,19 @@ export function UsageDashboardView({
                     accessibilityRole="button"
                     accessibilityLabel="继续同步实时额度"
                     testID="vsc-usage-continue-sources"
-                    style={styles.outlineBtn}
+                    disabled={continuing || refreshBusy}
+                    style={[
+                      styles.outlineBtn,
+                      continuing || refreshBusy ? { opacity: 0.7 } : null,
+                    ]}
                     onPress={() => {
                       passCountRef.current = 0;
                       void load(false);
                     }}
                   >
-                    <Text style={styles.btnText}>{continuing ? "正在同步…" : "继续同步"}</Text>
+                    <Text style={styles.btnText}>
+                      {continuing || manualRefreshCycleActive ? "自动同步中…" : "继续同步"}
+                    </Text>
                   </Pressable>
                 </View>
               </View>
@@ -823,10 +931,11 @@ export function UsageDashboardView({
                     accessibilityRole="button"
                     accessibilityLabel="重新拉取最新额度"
                     testID="vsc-usage-sources-retry"
+                    disabled={refreshBusy}
                     style={styles.outlineBtn}
                     onPress={handleManualRefresh}
                   >
-                    <Text style={styles.btnText}>{manualRefreshing ? "刷新中…" : "重新拉取"}</Text>
+                    <Text style={styles.btnText}>{refreshBusy ? "刷新中…" : "重新拉取"}</Text>
                   </Pressable>
                 </View>
               </View>

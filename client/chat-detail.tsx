@@ -41,6 +41,7 @@ import {
   type ChatSummary,
   type ChatWatchEvent,
   type InputNeededItem,
+  type ImageAttachment,
   type ModelOption,
   type PendingMessage,
   type PendingMessageOrigin,
@@ -84,6 +85,7 @@ import {
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
   inferToolCallFileTarget,
+  parseFileLinkTarget,
   parsePromptFileLinkSegments,
   type ParsedFileLinkRef,
 } from "../shared/file-links";
@@ -133,7 +135,10 @@ import {
   type ClientLocalReadOverride,
 } from "./chat-list-sync";
 import { useBridgeTranslation } from "./i18n";
-import { resolveFollowUpModelAndThinking } from "./composer-model-policy";
+import {
+  requiresLowRiskActionConfirmation,
+  resolveFollowUpModelAndThinking,
+} from "./composer-model-policy";
 import {
   DismissBackdrop,
   OverlayDismissRegion,
@@ -148,6 +153,8 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { useInlineActionConfirmation } from "./inline-action-confirmation";
+import { ImageAttachmentPicker } from "./image-attachment-picker";
 import { FilePreviewModal } from "./file-preview-modal";
 import { InputRequestPanel } from "./input-request-panel";
 import {
@@ -236,6 +243,20 @@ export type {
   ReconciledPendingItem,
   ReconciledPendingQueue,
 };
+
+export function formatQuestionDraftPreview(state: QuestionDraftState): string {
+  const parts: string[] = [];
+  if (state.selected) parts.push(`已选 ${state.selected}`);
+  if (state.selectedMany?.length) parts.push(`已选 ${state.selectedMany.join("、")}`);
+  if (state.freeform?.trim()) parts.push(state.freeform.trim());
+  if (state.text?.trim() && state.text.trim() !== state.freeform?.trim()) {
+    parts.push(state.text.trim());
+  }
+  if (typeof state.booleanValue === "boolean") {
+    parts.push(state.booleanValue ? "已选 是" : "已选 否");
+  }
+  return parts.join(" · ");
+}
 
 export interface ChatDetailProps {
   theme: PluginTheme;
@@ -590,6 +611,8 @@ export function computeDetailOutputSignature(detail: SessionDetail): string {
     last?.state ?? "",
     replyLen,
     reasoningLen,
+    lastParts?.intermediate.length ?? 0,
+    lastParts?.final.length ?? 0,
     last?.toolCalls.length ?? 0,
     last?.errors.length ?? 0,
     last?.inputRequests.length ?? 0,
@@ -1054,7 +1077,14 @@ const TurnCard = memo(function TurnCard({
   onOpenStageChat,
 }: TurnCardProps) {
   const [expandedToolDetails, setExpandedToolDetails] = useState<Record<string, boolean>>({});
-  const { reply: replyText, reasoning: reasoningText } = getTurnDisplayParts(turn);
+  const {
+    reply: replyText,
+    reasoning: reasoningText,
+    intermediate: intermediateText,
+    final: finalReplyText,
+  } = getTurnDisplayParts(turn);
+  const hasIntermediateFinalSplit = Boolean(intermediateText && finalReplyText);
+  const displayedReplyText = hasIntermediateFinalSplit ? finalReplyText : replyText;
   const promptLines = turn.userText ? turn.userText.split("\n") : [];
   const promptIsLong = promptLines.length > 6 || hasMoreGraphemesThan(turn.userText, 360);
   const shownPrompt =
@@ -1346,10 +1376,21 @@ const TurnCard = memo(function TurnCard({
                       : st.tone === "active"
                         ? theme.colors.accent
                         : theme.colors.statusSuccess;
-                const toolFileRef = onOpenFileLink ? inferToolCallFileTarget(tc) : null;
-                const toolFileBadge = toolFileRef
-                  ? formatLineRangeBadge(toolFileRef.lineStart, toolFileRef.lineEnd)
-                  : null;
+                const toolFileRefs = onOpenFileLink
+                  ? [
+                      inferToolCallFileTarget(tc),
+                      ...(tc.filePaths || [])
+                        .map((raw) => parseFileLinkTarget(raw, { explicitLink: true }))
+                        .filter((ref): ref is ParsedFileLinkRef => ref !== null),
+                    ].filter((ref): ref is ParsedFileLinkRef => ref !== null)
+                    .filter(
+                      (ref, index, list) =>
+                        list.findIndex(
+                          (candidate) =>
+                            candidate.path === ref.path,
+                        ) === index,
+                    )
+                  : [];
                 const detailKey = `${tc.id || tc.name}-${tIdx}`;
                 const hasMoreDetail = Boolean(tc.detail && tc.detail !== tc.arg);
                 const detailOpen = Boolean(expandedToolDetails[detailKey]);
@@ -1391,13 +1432,19 @@ const TurnCard = memo(function TurnCard({
                           {tc.errorMessage}
                         </Text>
                       ) : null}
-                      {toolFileRef || hasMoreDetail ? (
+                      {toolFileRefs.length > 0 || hasMoreDetail ? (
                         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
-                          {toolFileRef ? (
+                          {toolFileRefs.map((toolFileRef, fileIdx) => {
+                            const toolFileBadge = formatLineRangeBadge(
+                              toolFileRef.lineStart,
+                              toolFileRef.lineEnd,
+                            );
+                            return (
                             <Pressable
+                              key={`${toolFileRef.path}-${fileIdx}`}
                               accessibilityRole="button"
                               accessibilityLabel={`预览文件 ${fileBasenameCrossPlatform(toolFileRef.path)}`}
-                              testID={`vsc-tool-file-${idx}-${tIdx}`}
+                              testID={`vsc-tool-file-${idx}-${tIdx}-${fileIdx}`}
                               style={{
                                 minHeight: MIN_TOUCH_TARGET,
                                 maxWidth: "100%",
@@ -1423,7 +1470,8 @@ const TurnCard = memo(function TurnCard({
                                 {toolFileBadge ? ` (${toolFileBadge})` : ""}
                               </Text>
                             </Pressable>
-                          ) : null}
+                            );
+                          })}
                           {hasMoreDetail ? (
                             <Pressable
                               accessibilityRole="button"
@@ -1591,9 +1639,77 @@ const TurnCard = memo(function TurnCard({
       ) : null}
 
       <View style={{ gap: 8 }}>
+        {hasIntermediateFinalSplit ? (
+          <>
+            <View
+              testID={`vsc-turn-intermediate-${idx}`}
+              style={{
+                padding: compact ? 10 : 12,
+                borderRadius: 10,
+                borderLeftWidth: 3,
+                borderLeftColor: theme.colors.foregroundMuted,
+                backgroundColor: theme.colors.surface2,
+                gap: 8,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: "700",
+                }}
+              >
+                中间过程
+              </Text>
+              <MarkdownView
+                markdown={intermediateText}
+                mode={viewMode}
+                theme={theme}
+                compact={compact}
+                testID={`vsc-turn-intermediate-md-${idx}`}
+                onOpenFileLink={onOpenFileLink}
+              />
+            </View>
+            <View
+              testID={`vsc-turn-result-divider-${idx}`}
+              style={{
+                minHeight: 32,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingVertical: 4,
+              }}
+            >
+              <View
+                style={{
+                  flex: 1,
+                  height: 1,
+                  backgroundColor: theme.colors.border,
+                }}
+              />
+              <Text
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: 12,
+                  fontWeight: "700",
+                }}
+              >
+                最终结果
+              </Text>
+              <View
+                style={{
+                  flex: 1,
+                  height: 1,
+                  backgroundColor: theme.colors.border,
+                }}
+              />
+            </View>
+          </>
+        ) : null}
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-            助手回复 ({viewMode === "preview" ? "Markdown 预览" : "原始源码"})
+            {hasIntermediateFinalSplit ? "结果与总结" : "助手回复"} (
+            {viewMode === "preview" ? "Markdown 预览" : "原始源码"})
           </Text>
           {replyText ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -1611,7 +1727,7 @@ const TurnCard = memo(function TurnCard({
                     justifyContent: "center",
                     gap: 4,
                   }}
-                  onPress={() => onQuoteReply(replyText)}
+                  onPress={() => onQuoteReply(displayedReplyText)}
                 >
                   <Icon name="CornerDownLeft" size={13} color={theme.colors.foregroundMuted} />
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>引用</Text>
@@ -1630,7 +1746,12 @@ const TurnCard = memo(function TurnCard({
                   justifyContent: "center",
                   gap: 5,
                 }}
-                onPress={() => onCopyReply(replyText, "回复内容")}
+                onPress={() =>
+                  onCopyReply(
+                    displayedReplyText,
+                    hasIntermediateFinalSplit ? "最终结果" : "回复内容",
+                  )
+                }
               >
                 <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>复制</Text>
@@ -1639,9 +1760,9 @@ const TurnCard = memo(function TurnCard({
           ) : null}
         </View>
 
-        {replyText ? (
+        {displayedReplyText ? (
           <MarkdownView
-            markdown={replyText}
+            markdown={displayedReplyText}
             mode={viewMode}
             theme={theme}
             compact={compact}
@@ -2014,11 +2135,18 @@ export function ChatDetail({
 
   // Follow-up / Steer / Queue composer state + per-chat draft persistence
   const [composerOpen, setComposerOpen] = useState(() =>
-    Boolean(initialActivePreserved?.text.trim() || initialMemDraft?.prompt?.trim()),
+    Boolean(
+      initialActivePreserved?.text.trim() ||
+        initialMemDraft?.prompt?.trim(),
+    ),
   );
   const [followUpPrompt, setFollowUpPrompt] = useState(
     () => initialActivePreserved?.text ?? initialMemDraft?.prompt ?? "",
   );
+  const [followUpImageAttachments, setFollowUpImageAttachments] = useState<ImageAttachment[]>([]);
+  useEffect(() => {
+    setFollowUpImageAttachments([]);
+  }, [sessionUri]);
   const [followUpModel, setFollowUpModel] = useState<string | null>(() =>
     initialActivePreserved ? (initialActivePreserved.model ?? null) : (initialMemDraft?.model ?? null),
   );
@@ -2031,8 +2159,12 @@ export function ChatDetail({
   const [inputDrafts, setInputDrafts] = useState<Record<string, Record<string, QuestionDraftState>>>(
     () => initialMemDraft?.inputDrafts ?? {},
   );
+  const [savedInputDraftsExpanded, setSavedInputDraftsExpanded] = useState(false);
   const [draftRestoredNotice, setDraftRestoredNotice] = useState(() =>
-    Boolean(initialActivePreserved?.text.trim() || initialMemDraft?.prompt?.trim()),
+    Boolean(
+      initialActivePreserved?.text.trim() ||
+        initialMemDraft?.prompt?.trim(),
+    ),
   );
   const [followUpResetRev, setFollowUpResetRev] = useState(0);
   const [modelQuery, setModelQuery] = useState("");
@@ -2062,10 +2194,42 @@ export function ChatDetail({
   // Derive session detail & chat topology BEFORE `useExclusiveOverlay` so every overlay's
   // availability guard is 100% isomorphic with its JSX mount condition (zero ghost backdrops).
   const detail = streamState.detail;
+  const recoverableInputDraftGroups = useMemo(() => {
+    const activeRequestIds = new Set(
+      (detail?.inputNeeded ?? [])
+        .map((item) => item.requestId)
+        .filter((value): value is string => Boolean(value)),
+    );
+    return Object.entries(inputDrafts)
+      .filter(([requestId]) => !activeRequestIds.has(requestId))
+      .map(([requestId, questions]) => ({
+        requestId,
+        questions: Object.entries(questions ?? {})
+          .map(([questionId, state]) => ({
+            questionId,
+            preview: formatQuestionDraftPreview(state),
+          }))
+          .filter((item) => Boolean(item.preview)),
+      }))
+      .filter((group) => group.questions.length > 0);
+  }, [detail?.inputNeeded, inputDrafts]);
   const isTurnRunning =
     detail?.statusKey === "running" ||
     detail?.statusKey === "input" ||
     Boolean(detail?.turns.some((t) => t.state === "running"));
+  const inlineOutboundConfirmation = useInlineActionConfirmation<"send">({
+    resetKey: [
+      sessionUri,
+      selectedChatUri ?? "",
+      composerOpen ? "composer-open" : "composer-closed",
+      isTurnRunning ? "turn-running" : "turn-idle",
+      editingPending?.id ?? "",
+      followUpPrompt,
+      followUpModel ?? "",
+      followUpThinking ?? "",
+      followUpImageAttachments.map((attachment) => attachment.id).join(","),
+    ].join("\0"),
+  });
 
   // Partition main/peer chats vs read-only subagent/stage passes (Item 8!)
   // Structurally preserve per-turn `stagesByTurnId[turnId]` array references so
@@ -2296,6 +2460,12 @@ export function ChatDetail({
     message: string;
   } | null>(null);
   const [duplicateExecutionWarning, setDuplicateExecutionWarning] = useState<string | null>(null);
+  useEffect(
+    () => () => {
+      dismissAutoRemovedPendingRecords(sessionUri);
+    },
+    [sessionUri],
+  );
   const [isFollowUpSelecting, setIsFollowUpSelecting] = useState(false);
   const [isInnerInputSelecting, setIsInnerInputSelecting] = useState(false);
   const followUpSelectingRef = useRef(false);
@@ -2367,6 +2537,7 @@ export function ChatDetail({
     consumedPreservedEditId?: string | null;
     sourcePendingOrigin?: PendingMessageOrigin | null;
     sourcePendingSnapshot?: PendingMessage | null;
+    editingPendingId?: string | null;
     optimisticId?: string | null;
     preSendFallbackDraft?: {
       model: string | null;
@@ -2619,6 +2790,7 @@ export function ChatDetail({
         userTouchedFollowUpRef.current = false;
         userTouchedThinkingRef.current = false;
         setFollowUpPrompt("");
+        setFollowUpImageAttachments([]);
         setFollowUpModel(null);
         setFollowUpThinking(null);
         setFollowUpThinkingExplicit(false);
@@ -2929,6 +3101,7 @@ export function ChatDetail({
     const nextInputs = mem?.inputDrafts ?? {};
     inputDraftsRef.current = nextInputs;
     setInputDrafts(nextInputs);
+    setSavedInputDraftsExpanded(false);
     setDraftRestoredNotice(Boolean(activePe?.text.trim() || mem?.prompt?.trim()));
     setFollowUpResetRev((n) => n + 1);
     setModelQuery("");
@@ -3121,6 +3294,15 @@ export function ChatDetail({
 
     // Case 1: Server slot is empty (gen 0) or tombstoned (gen N > 0, draft: null)
     if (!disk || !isChatDraftNonEmpty(disk)) {
+      const currentDraftWarning = getMemoryDraftSaveWarning(sessionUri);
+      const memoryDraftStillUnsaved = isChatDraftNonEmpty(getMemoryChatDraft(sessionUri));
+      if (
+        currentDraftWarning?.kind === "error" &&
+        !memoryDraftStillUnsaved &&
+        !hasPendingOrInFlightChatDraftSave(sessionUri)
+      ) {
+        setMemoryDraftSaveWarning(sessionUri, null);
+      }
       if (!userTouchedFollowUpRef.current || !existingAck || serverRev === 0) {
         recordServerAckDraftVersion(sessionUri, {
           revision: serverRev,
@@ -3157,6 +3339,15 @@ export function ChatDetail({
       updatedAt: serverTs,
     });
     setMemoryChatDraft(sessionUri, disk);
+    const currentDraftWarning = getMemoryDraftSaveWarning(sessionUri);
+    const adoptedDraft = getMemoryChatDraft(sessionUri);
+    if (
+      currentDraftWarning?.kind === "error" &&
+      adoptedDraft &&
+      areChatDraftContentsEquivalent(disk, adoptedDraft)
+    ) {
+      setMemoryDraftSaveWarning(sessionUri, null);
+    }
 
     const diskPreserved =
       disk.preservedEdits && disk.preservedEdits.length > 0
@@ -4779,6 +4970,7 @@ export function ChatDetail({
             userTouchedThinkingRef.current = false;
             setComposerOpen(false);
             setFollowUpPrompt("");
+            setFollowUpImageAttachments([]);
             setFollowUpModel(null);
             setFollowUpThinking(null);
             setFollowUpThinkingExplicit(false);
@@ -4849,6 +5041,7 @@ export function ChatDetail({
         });
       };
       const recordAutoRemovedUndo = (snap: PendingMessage | null | undefined) => {
+        if (!isStillSameSessionNow()) return;
         const undoText = snap?.text || origin.originalTextPreview || "";
         if (!undoText.trim()) return;
         const nextRemoved = recordRemovedPending(params.targetSessionUri, {
@@ -4986,12 +5179,14 @@ export function ChatDetail({
       sentPreservedEditEpoch: number;
       model?: string;
       thinking?: string | null;
+      attachments?: ImageAttachment[];
       mode: "send" | "steer" | "queue";
       baseRequestId: string;
       requestId: string;
       consumedPreservedEditId?: string | null;
       sourcePendingOrigin?: PendingMessageOrigin | null;
       sourcePendingSnapshot?: PendingMessage | null;
+      editingPendingId?: string | null;
       optimisticId?: string | null;
       preSendFallbackDraft?: {
         model: string | null;
@@ -5011,6 +5206,7 @@ export function ChatDetail({
         prompt: payload.prompt,
         model: payload.model,
         thinking: payload.thinking,
+        attachments: payload.attachments,
         mode: payload.mode,
         ...(payload.sourcePendingOrigin &&
         payload.sourcePendingOrigin.id &&
@@ -5048,6 +5244,13 @@ export function ChatDetail({
               preSendFallbackDraft: variables.preSendFallbackDraft,
             })
           : false;
+      if (
+        isSameTargetChat &&
+        variables.editingPendingId &&
+        editingPendingRef.current?.id === variables.editingPendingId
+      ) {
+        restorePreEditNormalDraft(variables.targetSessionUri, { closeComposerIfEmpty: true });
+      }
 
       const origin = variables.sourcePendingOrigin;
       const originOutcome: "removed" | "not_removed" | "fallback_pending" | undefined =
@@ -5146,6 +5349,7 @@ export function ChatDetail({
           consumedPreservedEditId: variables.consumedPreservedEditId,
           sourcePendingOrigin: variables.sourcePendingOrigin,
           sourcePendingSnapshot: variables.sourcePendingSnapshot ?? null,
+          editingPendingId: variables.editingPendingId ?? null,
           optimisticId: variables.optimisticId,
           preSendFallbackDraft: variables.preSendFallbackDraft,
           phase: "checking" as const,
@@ -5234,6 +5438,13 @@ export function ChatDetail({
               preSendFallbackDraft: target.preSendFallbackDraft,
             })
           : false;
+      if (
+        isSameTargetChat &&
+        target.editingPendingId &&
+        editingPendingRef.current?.id === target.editingPendingId
+      ) {
+        restorePreEditNormalDraft(target.targetSessionUri, { closeComposerIfEmpty: true });
+      }
 
       const origin = target.sourcePendingOrigin;
       const receiptReplaced = reconcileCtx?.replacedPending;
@@ -5320,6 +5531,7 @@ export function ChatDetail({
       dismissAllOverlays,
       dispatchPendingQueue,
       reconcileReplacedOriginAfterAcceptedSend,
+      restorePreEditNormalDraft,
       rotateSendRequestIdForTarget,
       setUncertainSendForTarget,
       toast,
@@ -8037,10 +8249,16 @@ export function ChatDetail({
   );
 
   const handleDispatchSend = (mode: "send" | "steer" | "queue") => {
+    inlineOutboundConfirmation.clear();
+    if (mode === "queue") {
+      dismissFloatingOverlays();
+    }
     const rawPrompt = followUpPrompt;
-    const trimmed = rawPrompt.trim();
+    const trimmed =
+      rawPrompt.trim() ||
+      (followUpImageAttachments.length > 0 ? "请分析我附带的图片。" : "");
     if (!trimmed) return;
-    if (editingPending) {
+    if (editingPending && mode !== "queue") {
       handleSavePendingEditAsDraft();
       return;
     }
@@ -8087,7 +8305,9 @@ export function ChatDetail({
         : followUpThinking;
 
     let activeOrigin: PendingMessageOrigin | null = null;
-    if (activePreservedEditId) {
+    if (editingPending) {
+      activeOrigin = buildPendingOrigin(editingPending);
+    } else if (activePreservedEditId) {
       const matchedPe = preservedEdits.find((pe) => pe.id === activePreservedEditId);
       if (matchedPe?.originalTextHash) {
         activeOrigin = {
@@ -8148,12 +8368,14 @@ export function ChatDetail({
       sentPreservedEditEpoch,
       model: chosenModel,
       thinking: chosenThinking,
+      attachments: followUpImageAttachments,
       mode,
       baseRequestId: activeBaseReqId,
       requestId: effectiveReqId,
       consumedPreservedEditId: activePreservedEditId,
       sourcePendingOrigin: activeOrigin,
       sourcePendingSnapshot,
+      editingPendingId: editingPending?.id ?? null,
       optimisticId,
       preSendFallbackDraft: {
         model: followUpModel,
@@ -8163,6 +8385,25 @@ export function ChatDetail({
         conflictSnapshots,
       },
     });
+  };
+  const hasFollowUpContent = Boolean(
+    followUpPrompt.trim() || followUpImageAttachments.length > 0,
+  );
+  const handleOutboundActionPress = (mode: "send" | "queue") => {
+    if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
+    setSendError(null);
+    if (mode === "queue") {
+      handleDispatchSend("queue");
+      return;
+    }
+    if (requiresLowRiskActionConfirmation(composeOptionsQuery.data?.confirmationPolicy)) {
+      inlineOutboundConfirmation.clear();
+      overlay.open("confirmSend", mode);
+      return;
+    }
+    if (inlineOutboundConfirmation.request(mode)) {
+      handleDispatchSend(mode);
+    }
   };
 
   // Register unified Android/system BackHandler with parent shell so visibly open
@@ -9725,22 +9966,22 @@ export function ChatDetail({
       .then((res) => {
         if (!requestGuard.isMounted() || currentSessionUriRef.current !== targetUri) return;
         if (!res?.ok) {
-          toast.error(res?.error || "保存置顶状态失败");
+          toast.error(res?.error || "保存星标状态失败");
           return;
         }
         toast.show(
           res.hostSynced
-            ? (nextIsPinned ? "已在 VS Code 置顶" : "已在 VS Code 取消置顶")
+            ? (nextIsPinned ? "已在 VS Code 星标" : "已在 VS Code 取消星标")
             : (nextIsPinned
-                ? "已在 Paseo 置顶；VS Code 当前只支持读取 pin 状态"
-                : "已在 Paseo 取消置顶；VS Code 原置顶未被改写"),
+                ? "已加入 Paseo 星标；VS Code 联动扩展未响应"
+                : "已取消 Paseo 星标；VS Code 联动扩展未响应"),
           { variant: "info" },
         );
         onListRefreshNeededRef.current?.();
         bumpNonce();
       })
       .catch(() => {
-        if (requestGuard.isMounted()) toast.error("保存置顶状态失败");
+        if (requestGuard.isMounted()) toast.error("保存星标状态失败");
       })
       .finally(() => {
         if (requestGuard.isMounted()) setSessionMetadataBusy(false);
@@ -10667,14 +10908,14 @@ export function ChatDetail({
                     <View
                       style={[styles.statusBadge, { borderColor: theme.colors.accent }]}
                       testID="vsc-detail-pinned-badge"
-                      accessibilityLabel="当前对话已置顶"
+                      accessibilityLabel="当前对话已星标"
                     >
-                      <Icon name="Pin" size={11} color={theme.colors.accent} />
+                      <Icon name="Star" size={11} color={theme.colors.accent} />
                       <Text
                         style={[styles.statusBadgeText, { color: theme.colors.accent }]}
                         numberOfLines={1}
                       >
-                        {detail.pinSource === "vscode" ? "VS Code 置顶" : "已置顶"}
+                        {detail.pinSource === "vscode" ? "VS Code 星标" : "已星标"}
                       </Text>
                     </View>
                   ) : null}
@@ -10939,7 +11180,7 @@ export function ChatDetail({
             <View style={styles.toolbarMoreActionsRow}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={detail?.isPinned ? "取消置顶本对话" : "置顶本对话"}
+                accessibilityLabel={detail?.isPinned ? "取消本对话星标" : "为本对话加星标"}
                 accessibilityState={{ disabled: sessionMetadataBusy }}
                 testID="vsc-detail-toggle-pin"
                 disabled={sessionMetadataBusy || !detail}
@@ -10951,11 +11192,13 @@ export function ChatDetail({
                 onPress={handleToggleSessionPinned}
               >
                 <Icon
-                  name={detail?.isPinned ? "PinOff" : "Pin"}
+                  name={detail?.isPinned ? "StarOff" : "Star"}
                   size={15}
                   color={detail?.isPinned ? theme.colors.accent : theme.colors.foreground}
                 />
-                <Text style={styles.toolbarMoreItemLabel}>{detail?.isPinned ? "取消置顶" : "置顶"}</Text>
+                <Text style={styles.toolbarMoreItemLabel}>
+                  {detail?.isPinned ? "取消星标" : "加入星标"}
+                </Text>
               </Pressable>
 
               <Pressable
@@ -11070,6 +11313,25 @@ export function ChatDetail({
                 <Icon name="Link" size={15} color={theme.colors.foreground} />
                 <Text style={styles.toolbarMoreItemLabel}>复制链接</Text>
               </Pressable>
+
+              {recoverableInputDraftGroups.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`查看已结束问题草稿，共 ${recoverableInputDraftGroups.length} 组`}
+                  testID="vsc-more-saved-input-drafts"
+                  style={styles.toolbarMoreMenuItem}
+                  onPress={() => {
+                    overlay.close("toolbarMore");
+                    setPendingListExpanded(false);
+                    setSavedInputDraftsExpanded(true);
+                  }}
+                >
+                  <Icon name="History" size={15} color={theme.colors.foreground} />
+                  <Text style={styles.toolbarMoreItemLabel}>
+                    已结束问题草稿 ({recoverableInputDraftGroups.length})
+                  </Text>
+                </Pressable>
+              ) : null}
 
               <Pressable
                 accessibilityRole="button"
@@ -12424,6 +12686,137 @@ export function ChatDetail({
                 ) : null}
               </View>
             ) : null}
+            {recoverableInputDraftGroups.length > 0 && savedInputDraftsExpanded ? (
+              <View
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  gap: 6,
+                }}
+                testID="vsc-saved-input-drafts"
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={styles.metaText} numberOfLines={1}>
+                      已保存 {recoverableInputDraftGroups.length} 组已结束问题草稿
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: savedInputDraftsExpanded }}
+                    testID="vsc-saved-input-drafts-toggle"
+                    style={{
+                      minHeight: MIN_TOUCH_TARGET,
+                      paddingHorizontal: 8,
+                      justifyContent: "center",
+                    }}
+                    onPress={() => {
+                      dismissFloatingOverlays();
+                      setSavedInputDraftsExpanded(false);
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      收起
+                    </Text>
+                  </Pressable>
+                </View>
+                {recoverableInputDraftGroups.map((group) => {
+                      const readable = group.questions
+                        .map((question) => `${question.questionId}: ${question.preview}`)
+                        .join("\n");
+                      return (
+                        <View
+                          key={group.requestId}
+                          style={styles.pendingRow}
+                          testID={`vsc-saved-input-draft-${group.requestId}`}
+                        >
+                          <View style={styles.pendingTop}>
+                            <Text
+                              style={{
+                                flex: 1,
+                                color: theme.colors.foregroundMuted,
+                                fontSize: 12,
+                                fontWeight: "600",
+                              }}
+                              numberOfLines={1}
+                            >
+                              原问题 #{group.requestId.slice(0, 10)}
+                            </Text>
+                            <View style={{ flexDirection: "row", alignItems: "center" }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel="删除这组已结束问题草稿"
+                                testID={`vsc-delete-input-draft-${group.requestId}`}
+                                style={{
+                                  minHeight: MIN_TOUCH_TARGET,
+                                  paddingHorizontal: 10,
+                                  justifyContent: "center",
+                                }}
+                                onPress={() => {
+                                  dismissFloatingOverlays();
+                                  handleInputDraftChange(group.requestId, null);
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    color: theme.colors.statusDanger,
+                                    fontSize: 12,
+                                    fontWeight: "600",
+                                  }}
+                                >
+                                  删除
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                testID={`vsc-copy-input-draft-${group.requestId}`}
+                                style={{
+                                  minHeight: MIN_TOUCH_TARGET,
+                                  paddingHorizontal: 10,
+                                  justifyContent: "center",
+                                }}
+                                onPress={() => {
+                                  dismissFloatingOverlays();
+                                  void handleCopy(readable, "问答草稿");
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    color: theme.colors.accent,
+                                    fontSize: 12,
+                                    fontWeight: "600",
+                                  }}
+                                >
+                                  复制
+                                </Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                          <Text selectable style={styles.alertText}>
+                            {readable}
+                          </Text>
+                        </View>
+                      );
+                    })}
+              </View>
+            ) : null}
             {preservedEdits.length > 0 && !activePreservedEditId ? (
               <View
                 style={{
@@ -13044,46 +13437,7 @@ export function ChatDetail({
                   {isKeyboardActive ? (
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       {editingPending ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          testID="vsc-pending-save-edit"
-                          disabled={!followUpPrompt.trim()}
-                          style={[
-                            styles.compactActionBtn,
-                            styles.btnPrimary,
-                            !followUpPrompt.trim() ? styles.btnDisabled : null,
-                          ]}
-                          onPress={handleSavePendingEditAsDraft}
-                        >
-                          <Text style={styles.btnPrimaryText}>存草稿</Text>
-                        </Pressable>
-                      ) : isTurnRunning ? (
                         <>
-                          <Pressable
-                            accessibilityRole="button"
-                            testID="vsc-followup-steer"
-                            disabled={
-                              !followUpPrompt.trim() ||
-                              sendMutation.isPending ||
-                              isUncertainSendBlockingCurrentDraft
-                            }
-                            style={[
-                              styles.compactActionBtn,
-                              styles.btnWarn,
-                              !followUpPrompt.trim() ||
-                              sendMutation.isPending ||
-                              isUncertainSendBlockingCurrentDraft
-                                ? styles.btnDisabled
-                                : null,
-                            ]}
-                            onPress={() => {
-                              if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
-                              setSendError(null);
-                              overlay.open("confirmSend", "steer");
-                            }}
-                          >
-                            <Text style={styles.btnText}>插队</Text>
-                          </Pressable>
                           <Pressable
                             accessibilityRole="button"
                             testID="vsc-followup-queue"
@@ -13101,35 +13455,103 @@ export function ChatDetail({
                                 ? styles.btnDisabled
                                 : null,
                             ]}
+                            onPress={() => handleOutboundActionPress("queue")}
+                          >
+                            <Text style={styles.btnPrimaryText}>
+                              {sendMutation.isPending ? "排队中…" : "排队修改"}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            testID="vsc-pending-save-edit"
+                            disabled={!followUpPrompt.trim()}
+                            style={[
+                              styles.compactActionBtn,
+                              !followUpPrompt.trim() ? styles.btnDisabled : null,
+                            ]}
+                            onPress={handleSavePendingEditAsDraft}
+                          >
+                            <Text style={styles.btnText}>存草稿</Text>
+                          </Pressable>
+                        </>
+                      ) : isTurnRunning ? (
+                        <>
+                          <Pressable
+                            accessibilityRole="button"
+                            testID="vsc-followup-steer"
+                            disabled={
+                              !hasFollowUpContent ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                            }
+                            style={[
+                              styles.compactActionBtn,
+                              styles.btnWarn,
+                              !hasFollowUpContent ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                                ? styles.btnDisabled
+                                : null,
+                            ]}
                             onPress={() => {
-                              if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
+                              if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
                               setSendError(null);
-                              overlay.open("confirmSend", "queue");
+                              overlay.open("confirmSend", "steer");
                             }}
                           >
-                            <Text style={styles.btnPrimaryText}>排队</Text>
+                            <Text style={styles.btnText}>插队</Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            testID="vsc-followup-queue"
+                            disabled={
+                              !hasFollowUpContent ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                            }
+                            style={[
+                              styles.compactActionBtn,
+                              styles.btnPrimary,
+                              !hasFollowUpContent ||
+                              sendMutation.isPending ||
+                              isUncertainSendBlockingCurrentDraft
+                                ? styles.btnDisabled
+                                : null,
+                            ]}
+                            onPress={() => {
+                              if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
+                              handleOutboundActionPress("queue");
+                            }}
+                          >
+                            <Text style={styles.btnPrimaryText}>
+                              {sendMutation.isPending ? "排队中…" : "排队"}
+                            </Text>
                           </Pressable>
                         </>
                       ) : (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-next"
-                          disabled={!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft}
+                          accessibilityState={{
+                            selected: inlineOutboundConfirmation.isArmed("send"),
+                          }}
+                          disabled={!hasFollowUpContent || isUncertainSendBlockingCurrentDraft}
                           style={[
                             styles.compactActionBtn,
                             styles.btnPrimary,
-                            !followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft
+                            !hasFollowUpContent || isUncertainSendBlockingCurrentDraft
                               ? styles.btnDisabled
                               : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
-                            setSendError(null);
-                            overlay.open("confirmSend", "send");
+                            if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
+                            handleOutboundActionPress("send");
                           }}
                         >
                           <Icon name="Send" size={13} color={theme.colors.accentForeground} />
-                          <Text style={styles.btnPrimaryText}>发送</Text>
+                          <Text style={styles.btnPrimaryText}>
+                            {inlineOutboundConfirmation.isArmed("send") ? "再点发送" : "发送"}
+                          </Text>
                         </Pressable>
                       )}
                       <Pressable
@@ -13302,6 +13724,19 @@ export function ChatDetail({
                       inputFocusedRef.current = false;
                       setInputFocused(false);
                     }}
+                    onCaretEdgeChange={(caret) => {
+                      if (!caret.shouldReveal || !caret.direction) return;
+                      setTimeout(() => {
+                        if (caret.direction === "down") {
+                          scrollRef.current?.scrollToEnd?.({ animated: true });
+                        } else {
+                          scrollRef.current?.scrollTo?.({
+                            y: Math.max(0, lastScrollYRef.current - 56),
+                            animated: true,
+                          });
+                        }
+                      }, 0);
+                    }}
                     onChangeText={(text) => {
                       userTouchedFollowUpRef.current = true;
                       followUpPromptRef.current = text;
@@ -13352,6 +13787,23 @@ export function ChatDetail({
                     }}
                   />
                 </View>
+                {!editingPending && !activePreservedEditId ? (
+                  <ImageAttachmentPicker
+                    workspaceFolder={
+                      streamState.detail && !streamState.detail.workspaceless
+                        ? streamState.detail.folder
+                        : null
+                    }
+                    attachments={followUpImageAttachments}
+                    onChange={(next) => {
+                      bumpChatPromptDraftEpoch(sessionUri);
+                      setFollowUpImageAttachments(next);
+                      rotateSendRequestIdForTarget(sendTargetKey);
+                    }}
+                    theme={theme}
+                    compact={compact}
+                  />
+                ) : null}
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
                 {uncertainSendBannerNode}
 
@@ -13566,6 +14018,31 @@ export function ChatDetail({
                       <>
                         <Pressable
                           accessibilityRole="button"
+                          testID="vsc-followup-queue"
+                          disabled={
+                            !hasFollowUpContent ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                          }
+                          style={[
+                            styles.btn,
+                            styles.btnPrimary,
+                            { flex: 1 },
+                            !hasFollowUpContent ||
+                            sendMutation.isPending ||
+                            isUncertainSendBlockingCurrentDraft
+                              ? styles.btnDisabled
+                              : null,
+                          ]}
+                          onPress={() => handleOutboundActionPress("queue")}
+                        >
+                          <Icon name="ListPlus" size={14} color={theme.colors.accentForeground} />
+                          <Text style={styles.btnPrimaryText}>
+                            {sendMutation.isPending ? "排队中…" : "排队修改"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
                           testID="vsc-pending-save-edit"
                           disabled={!followUpPrompt.trim()}
                           style={[
@@ -13575,7 +14052,7 @@ export function ChatDetail({
                           ]}
                           onPress={handleSavePendingEditAsDraft}
                         >
-                          <Text style={styles.btnPrimaryText}>保存为追问草稿</Text>
+                          <Text style={styles.btnText}>存为草稿</Text>
                         </Pressable>
                         <Pressable
                           accessibilityRole="button"
@@ -13595,7 +14072,7 @@ export function ChatDetail({
                           accessibilityRole="button"
                           testID="vsc-followup-steer"
                           disabled={
-                            !followUpPrompt.trim() ||
+                            !hasFollowUpContent ||
                             sendMutation.isPending ||
                             isUncertainSendBlockingCurrentDraft
                           }
@@ -13603,14 +14080,14 @@ export function ChatDetail({
                             styles.btn,
                             styles.btnWarn,
                             { flex: 1 },
-                            !followUpPrompt.trim() ||
+                            !hasFollowUpContent ||
                             sendMutation.isPending ||
                             isUncertainSendBlockingCurrentDraft
                               ? styles.btnDisabled
                               : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
+                            if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
                             setSendError(null);
                             overlay.open("confirmSend", "steer");
                           }}
@@ -13624,7 +14101,7 @@ export function ChatDetail({
                           accessibilityRole="button"
                           testID="vsc-followup-queue"
                           disabled={
-                            !followUpPrompt.trim() ||
+                            !hasFollowUpContent ||
                             sendMutation.isPending ||
                             isUncertainSendBlockingCurrentDraft
                           }
@@ -13632,21 +14109,22 @@ export function ChatDetail({
                             styles.btn,
                             styles.btnPrimary,
                             { flex: 1 },
-                            !followUpPrompt.trim() ||
+                            !hasFollowUpContent ||
                             sendMutation.isPending ||
                             isUncertainSendBlockingCurrentDraft
                               ? styles.btnDisabled
                               : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
-                            setSendError(null);
-                            overlay.open("confirmSend", "queue");
+                            if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
+                            handleOutboundActionPress("queue");
                           }}
                         >
                           <Icon name="ListPlus" size={14} color={theme.colors.accentForeground} />
                           <Text style={styles.btnPrimaryText}>
-                            {sendMutation.isPending ? "发送中…" : "排队 (Queue)"}
+                            {sendMutation.isPending
+                              ? "排队中…"
+                              : "排队 (Queue)"}
                           </Text>
                         </Pressable>
                         <Pressable
@@ -13667,22 +14145,28 @@ export function ChatDetail({
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-followup-next"
-                          disabled={!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft}
+                          accessibilityState={{
+                            selected: inlineOutboundConfirmation.isArmed("send"),
+                          }}
+                          disabled={!hasFollowUpContent || isUncertainSendBlockingCurrentDraft}
                           style={[
                             styles.btn,
                             styles.btnPrimary,
                             { flex: 1 },
-                            !followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft
+                            !hasFollowUpContent || isUncertainSendBlockingCurrentDraft
                               ? styles.btnDisabled
                               : null,
                           ]}
                           onPress={() => {
-                            if (!followUpPrompt.trim() || isUncertainSendBlockingCurrentDraft) return;
-                            setSendError(null);
-                            overlay.open("confirmSend", "send");
+                            if (!hasFollowUpContent || isUncertainSendBlockingCurrentDraft) return;
+                            handleOutboundActionPress("send");
                           }}
                         >
-                          <Text style={styles.btnPrimaryText}>下一步：确认发送</Text>
+                          <Text style={styles.btnPrimaryText}>
+                            {inlineOutboundConfirmation.isArmed("send")
+                              ? "再点一次确认发送"
+                              : "发送追问"}
+                          </Text>
                         </Pressable>
                         <Pressable
                           accessibilityRole="button"
@@ -14192,6 +14676,17 @@ function dismissRemovedPendingRecord(
   if (next.length === 0) {
     removedPendingBySession.delete(sessionUri);
   } else {
+    setBoundedMapEntry(removedPendingBySession, sessionUri, next, DEFAULT_BOUNDED_MAP_MAX);
+  }
+  return next;
+}
+
+function dismissAutoRemovedPendingRecords(sessionUri: string): RemovedPendingRecord[] {
+  const active = getActiveRemovedPendingRecords(sessionUri);
+  const next = active.filter((record) => record.source !== "auto_after_edit");
+  if (next.length === 0) {
+    removedPendingBySession.delete(sessionUri);
+  } else if (next.length !== active.length) {
     setBoundedMapEntry(removedPendingBySession, sessionUri, next, DEFAULT_BOUNDED_MAP_MAX);
   }
   return next;

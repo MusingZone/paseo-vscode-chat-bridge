@@ -90,6 +90,7 @@ import {
   resetCachedListSnapshotForTests,
 } from "../client/chat-list-sync";
 import {
+  canCaptureChatRowSwipe,
   ChatList,
   resetChatListCacheForTests,
   resolveChatRowSwipe,
@@ -103,6 +104,7 @@ import {
 } from "../client/ime-text-input";
 import { InputRequestPanel } from "../client/input-request-panel";
 import { FilePreviewModal } from "../client/file-preview-modal";
+import { ImageAttachmentPicker } from "../client/image-attachment-picker";
 import {
   resetMeasuredKeyboardOffsetCacheForTests,
   resolveSoftKeyboardActive,
@@ -120,6 +122,10 @@ import {
 } from "../client/usage-dashboard";
 import { MarkdownView } from "../client/markdown-view";
 import type { ParsedFileLinkRef } from "../shared/file-links";
+import {
+  inferPrimaryWorkspacePath,
+  resolveRecommendedWorkspaceFolder,
+} from "../shared/workspaces";
 import {
   clearMemoryComposeDraft,
   hasMemoryComposeDraft,
@@ -142,6 +148,7 @@ import { hashPendingMessageText, MAX_SESSION_URI_CHARS, sanitizeSessionUriParam,
 import { buildPaseoNativeNotificationInput, cancelTurnWatchdog, clearHealthMonitorState } from "../server/health-monitor";
 import {
   clearComposerPreferenceMemoryForTests,
+  requiresLowRiskActionConfirmation,
   resolveFollowUpModelAndThinking,
   resolveNewChatModelAndThinking,
 } from "../client/composer-model-policy";
@@ -176,6 +183,7 @@ import {
   handleSendFollowUp,
 } from "../server/bridge-handlers";
 import type {
+  ChatDraft,
   ChatWatchEvent,
   ComposeDraft,
   SessionDetail,
@@ -762,6 +770,145 @@ test("compact UI renders themed list, switches to detail, toggles Markdown Previ
     renderer.unmount();
   });
   assert.equal(detailUnsubCount >= 1, true);
+});
+
+test("TurnCard visually separates intermediate assistant output from the final result", async () => {
+  const sessionUri = "ahp-session:/process-final-divider";
+  const chatUri = "ahp-chat:/process-final-divider-main";
+  const copied: string[] = [];
+  const detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    chatUri,
+    defaultChat: chatUri,
+    title: "过程与最终结果分隔",
+    status: SessionStatus.Idle | SessionStatus.IsRead,
+    statusKey: "idle",
+    statusLabel: "idle",
+    active: false,
+    inputNeeded: [],
+    pendingMessages: [],
+    turns: [
+      {
+        id: "turn-split",
+        turnNumber: 1,
+        startedAt: "2026-12-06T04:20:00Z",
+        userText: "检查并修复",
+        model: "mai-code-2",
+        toolCalls: [
+          {
+            id: "tool-check",
+            name: "view",
+            displayName: "读取实现",
+            arg: "client/chat-list.tsx",
+            status: "completed",
+          },
+        ],
+        assistantParts: [
+          "我先定位列表排序的数据来源。",
+          "已确认客户端和服务端都有各自的排序逻辑。\n\n## 最终结果\n\nPin 不再置顶 Paseo 列表。",
+        ],
+        finalAssistantText:
+          "已确认客户端和服务端都有各自的排序逻辑。\n\n## 最终结果\n\nPin 不再置顶 Paseo 列表。",
+        inputRequests: [],
+        errors: [],
+        state: "complete",
+      },
+      {
+        id: "turn-plain",
+        turnNumber: 2,
+        startedAt: "2026-12-06T04:21:00Z",
+        userText: "再确认一次",
+        model: "mai-code-2",
+        toolCalls: [],
+        assistantParts: ["普通单段回复不需要额外分隔。"],
+        finalAssistantText: "普通单段回复不需要额外分隔。",
+        inputRequests: [],
+        errors: [],
+        state: "complete",
+      },
+    ],
+    totalTurns: 2,
+    turnOffset: 0,
+    activity: null,
+    health: null,
+  };
+
+  setHarness({
+    onCopy: async (text) => {
+      copied.push(text);
+    },
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-06T04:21:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  });
+
+  const intermediate = view.renderer.root.findByProps({
+    testID: "vsc-turn-intermediate-0",
+  });
+  assert.ok(intermediate);
+  assert.match(collectNodeText(intermediate), /中间过程/);
+  assert.doesNotMatch(
+    collectNodeText(intermediate),
+    /##? 最终结果|Pin 不再置顶/,
+    "process card must not repeat the final result",
+  );
+  const divider = view.renderer.root.findByProps({
+    testID: "vsc-turn-result-divider-0",
+  });
+  assert.match(collectNodeText(divider), /最终结果/);
+  assert.match(
+    collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" })),
+    /Pin 不再置顶 Paseo 列表/,
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-result-divider-1" }).length,
+    0,
+    "ordinary single-stage replies keep the existing compact layout",
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-intermediate-1" }).length,
+    0,
+  );
+  await act(async () => {
+    view.renderer.root.findByProps({ testID: "vsc-copy-reply-0" }).props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  assert.deepEqual(copied, [
+    "已确认客户端和服务端都有各自的排序逻辑。\n\n## 最终结果\n\nPin 不再置顶 Paseo 列表。",
+  ]);
+  act(() => {
+    view.renderer.unmount();
+  });
 });
 
 test("interactive phone answering (ask_user multi-choice + freeform) and tool confirmation approve/deny work end-to-end", async () => {
@@ -2352,11 +2499,8 @@ test("model/thinking hydration, truthful DeepSeek notice, and propagation work a
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("切回 DeepSeek 排队");
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
   });
   const sendCalls = rpcCalls.filter((c) => c.method === "vsc.chat.send");
@@ -2596,6 +2740,380 @@ test("consumed pending-message edit preserves unsent text as draft without auto-
   });
 });
 
+test("Input-only draft history stays hidden until explicitly recovered and can be deleted", async () => {
+  const sessionUri = "ahp-session:/00000000-0000-0000-0000-0000000000aa";
+  const chatUri = "ahp-chat:/00000000-0000-0000-0000-0000000000bb";
+  const diskDraft: ChatDraft = {
+    sessionUri,
+    prompt: "",
+    model: null,
+    thinking: null,
+    inputDrafts: {
+      "old-request-42": {
+        q1: {
+          text: "这是一条已经保存但当前问题已结束的回答草稿",
+        },
+      },
+    },
+    preservedEdits: [],
+    revision: 7,
+    clientId: "other-client",
+    updatedAt: "2026-12-06T01:00:00Z",
+  };
+  let serverDraft: ChatDraft | null = diskDraft;
+
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.chat-draft.get") {
+        return {
+          draft: serverDraft,
+          currentRevision: 7,
+          currentUpdatedAt: serverDraft?.updatedAt ?? null,
+        };
+      }
+      if (method === "vsc.chat-draft.save") {
+        serverDraft = (input as { draft?: ChatDraft | null }).draft ?? null;
+        return {
+          saved: true,
+          reason: "ok",
+          currentRevision: 7,
+          currentUpdatedAt: diskDraft.updatedAt,
+        };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      if (method === "vsc.ui-state.save") return { ok: true };
+      if (method === "vsc.sessions.list") {
+        return {
+          connected: true,
+          sessions: [
+            {
+              ...SAMPLE_SESSIONS[1],
+              resource: sessionUri,
+              defaultChat: chatUri,
+              title: "只有问答草稿的对话",
+              statusKey: "idle",
+              statusLabel: "idle",
+              status: SessionStatus.Idle | SessionStatus.IsRead,
+            },
+          ],
+          hostError: null,
+        };
+      }
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultThinking: "max",
+          confirmationPolicy: "high_risk_only",
+          blockedModels: [],
+          models: [],
+          folders: [],
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.sessions.watch") {
+        onEvent({
+          type: "snapshot",
+          codeVersion: "1.147.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: 1,
+          sessions: [
+            {
+              ...SAMPLE_SESSIONS[1],
+              resource: sessionUri,
+              defaultChat: chatUri,
+              title: "只有问答草稿的对话",
+              statusKey: "idle",
+              statusLabel: "idle",
+              status: SessionStatus.Idle | SessionStatus.IsRead,
+            },
+          ],
+          updatedAt: "2026-12-06T01:00:00Z",
+        });
+      } else if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            defaultChat: chatUri,
+            chatUri,
+            title: "只有问答草稿的对话",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            inputNeeded: [],
+            pendingMessages: [],
+            activeClients: [],
+            turns: [],
+            totalTurns: 0,
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-06T01:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  setMemoryChatDraft(sessionUri, diskDraft);
+  setMemoryDraftSaveWarning(sessionUri, {
+    kind: "error",
+    message: "草稿保存失败：上一轮回执丢失",
+    retryAfterReconnect: true,
+  });
+
+  const shell = renderWithQuery(
+    React.createElement(VscodeChatsShell, {
+      theme: DARK_THEME,
+      compact: true,
+      initialSessionUri: sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-followup-editor" }).length,
+      0,
+      "an input-only historical draft must not open the composer",
+    );
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-saved-input-drafts" }).length,
+      0,
+      "historical question drafts must not become a persistent banner",
+    );
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-draft-save-warning" }).length,
+      0,
+      "matching authoritative disk content must clear a stale transport-save warning",
+    );
+    assert.equal(getMemoryDraftSaveWarning(sessionUri), null);
+
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+    });
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-toolbar-more-details" }).props.onPress();
+    });
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-more-saved-input-drafts" }).props.onPress();
+    });
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-saved-input-drafts" }));
+    assert.ok(
+      shell.renderer.root.findByProps({ testID: "vsc-saved-input-draft-old-request-42" }),
+    );
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-saved-input-drafts" })),
+      /已经保存但当前问题已结束/,
+    );
+
+    await act(async () => {
+      shell.renderer.root.findByProps({ testID: "vsc-delete-input-draft-old-request-42" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-saved-input-drafts" }).length,
+      0,
+      "deleting the last historical input draft must close its recovery card",
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        getMemoryChatDraft(sessionUri)?.inputDrafts ?? {},
+        "old-request-42",
+      ),
+      false,
+    );
+    assert.equal(serverDraft, null);
+
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-detail-back" }).props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-session-draft-badge-00000000" }).length,
+      0,
+      "an input-only historical draft must not advertise actionable draft state in the list",
+    );
+  } finally {
+    act(() => {
+      shell.renderer.unmount();
+    });
+  }
+});
+
+test("Leaving a chat dismisses auto-after-edit pending recovery but preserves manual removals", async () => {
+  clearRemovedPendingRecoveryForTests();
+  const sessionUri = "ahp-session:/leave-chat-auto-removal";
+  const chatUri = "ahp-chat:/leave-chat-auto-removal";
+  const now = Date.now();
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          models: [],
+          folders: [],
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            chatUri,
+            defaultChat: chatUri,
+            inputNeeded: [],
+            pendingMessages: [],
+            statusKey: "idle",
+            statusLabel: "idle",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-06T01:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  recordRemovedPendingForTests(sessionUri, {
+    id: "manual-keep",
+    kind: "queued",
+    text: "用户主动移除，仍可找回",
+    model: null,
+    thinking: null,
+    removedAtMs: now - 100,
+    source: "manual",
+  });
+  recordRemovedPendingForTests(sessionUri, {
+    id: "auto-dismiss",
+    kind: "queued",
+    text: "替换排队消息后自动移除的原消息",
+    model: null,
+    thinking: null,
+    removedAtMs: now,
+    source: "auto_after_edit",
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  assert.deepEqual(
+    getActiveRemovedPendingRecordsForTests(sessionUri).map((record) => record.source).sort(),
+    ["auto_after_edit", "manual"],
+  );
+  act(() => {
+    view.renderer.unmount();
+  });
+  assert.deepEqual(
+    getActiveRemovedPendingRecordsForTests(sessionUri).map((record) => record.source),
+    ["manual"],
+    "leaving must dismiss only automatic replacement recovery",
+  );
+  clearRemovedPendingRecoveryForTests();
+});
+
+test("Authoritative tombstone clears a stale failed-clear warning but not an unsaved memory draft", async () => {
+  const sessionUri = "ahp-session:/11111111-1111-1111-1111-111111111111";
+  const chatUri = "ahp-chat:/11111111-1111-1111-1111-111111111111";
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return {
+          draft: null,
+          currentRevision: 8,
+          currentUpdatedAt: "2026-12-06T01:30:00Z",
+        };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      if (method === "vsc.ui-state.save") return { ok: true };
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            chatUri,
+            defaultChat: chatUri,
+            title: "已清空草稿",
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            inputNeeded: [],
+            pendingMessages: [],
+            turns: [],
+            totalTurns: 0,
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-06T01:30:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  setMemoryDraftSaveWarning(sessionUri, {
+    kind: "error",
+    message: "清空草稿时回执丢失",
+    retryAfterReconnect: true,
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    assert.equal(getMemoryDraftSaveWarning(sessionUri), null);
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-save-warning" }).length, 0);
+  } finally {
+    act(() => {
+      view.renderer.unmount();
+    });
+  }
+});
+
 test("safe pending-edit UX preserves dual drafts across unmount/reopen, uses truthful running vs idle confirmation, and visibly surfaces draft save errors/conflicts without data loss", async () => {
   const sessionUri = "ahp-session:/dual-draft-1";
   const chatUri = "ahp-chat:/dual-draft-c1";
@@ -2767,15 +3285,16 @@ test("safe pending-edit UX preserves dual drafts across unmount/reopen, uses tru
   assert.equal(getMemoryChatDraft(sessionUri)?.prompt, oldDraftText, "ordinary draft must remain completely untouched");
   assert.equal(getMemoryChatDraft(sessionUri)?.preservedEdits?.[0].text, editedQueueText);
 
-  // 2. Running-state confirmation: in a running conversation, queueing the converted edit shows running-state confirmation (NOT idle!)
-  act(() => {
+  // 2. Queue is deliberately one-tap while running; the normal draft remains untouched.
+  await act(async () => {
     renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+    await new Promise((r) => setTimeout(r, 30));
   });
-  const runningConfirmTitle = String(renderer.root.findByProps({ testID: "vsc-followup-confirm-title" }).props.children);
-  assert.match(runningConfirmTitle, /运行中.*排队/, "running conversation confirmation must NOT be mislabeled as idle");
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-back" }).props.onPress();
-  });
+  const queuedCalls = rpcCalls.filter((c) => c.method === "vsc.chat.send");
+  assert.equal(queuedCalls.length, 1, "queue must dispatch on the first tap");
+  assert.equal((queuedCalls[0].input as { mode?: string }).mode, "queue");
+  assert.equal((queuedCalls[0].input as { prompt?: string }).prompt, editedQueueText);
+  assert.equal(getMemoryChatDraft(sessionUri)?.prompt, oldDraftText);
 
   // 3. Conversation finishes (becomes idle) -> user chooses ordinary follow-up confirmation -> sends ONLY the recovered text, preserving old ordinary draft!
   await act(async () => {
@@ -2787,6 +3306,9 @@ test("safe pending-edit UX preserves dual drafts across unmount/reopen, uses tru
       updatedAt: "2026-11-27T01:00:20Z",
     });
     await new Promise((r) => setTimeout(r, 20));
+  });
+  act(() => {
+    renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
   });
   act(() => {
     renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress();
@@ -2825,10 +3347,10 @@ test("safe pending-edit UX preserves dual drafts across unmount/reopen, uses tru
     await new Promise((r) => setTimeout(r, 30));
   });
   const sendCalls = rpcCalls.filter((c) => c.method === "vsc.chat.send");
-  assert.equal(sendCalls.length, 1);
-  assert.equal((sendCalls[0].input as { mode?: string; prompt?: string }).mode, "send");
-  assert.equal((sendCalls[0].input as { prompt?: string }).prompt, editedQueueText);
-  assert.equal(getMemoryChatDraft(sessionUri)?.prompt, oldDraftText, "sending recovered draft must leave pre-existing ordinary draft intact");
+  assert.equal(sendCalls.length, 2);
+  assert.equal((sendCalls[1].input as { mode?: string; prompt?: string }).mode, "send");
+  assert.equal((sendCalls[1].input as { prompt?: string }).prompt, oldDraftText);
+  assert.equal(getMemoryChatDraft(sessionUri) ?? null, null, "the ordinary draft clears after its own accepted send");
 
   // 4. Draft conflict & storage failure UI: server conflict warns visibly and "合并保留两者" keeps BOTH conflicting drafts!
   saveMode = "conflict";
@@ -4173,11 +4695,8 @@ test("Issue 1 regression: submitting a draft edited from a queued item auto-remo
       await new Promise((r) => setTimeout(r, 30));
     });
     removeMode = "already_consumed";
-    act(() => {
-      reopened.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-    });
     await act(async () => {
-      reopened.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+      reopened.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
       await new Promise((r) => setTimeout(r, 40));
     });
     assert.ok(
@@ -4933,11 +5452,8 @@ test("Mobile round-2 Issue 1 regression: manual removal of queued/steering items
     renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 35));
   });
   assert.equal(renderer.root.findAllByProps({ testID: "vsc-pending-remove-confirm" }).length, 0, "auto-remove must not prompt confirmation");
@@ -6793,11 +7309,17 @@ test("recordDismissedInputKey LRU refresh, !res.connected dismissal retention, P
   }) => void;
   const registeredOpenHandlers: OpenHandler018[] = [];
   let removedOpenHandler = false;
+  const archivedScreens: Array<{ screenId: string; params?: Record<string, string> }> = [];
   const cleanup018 = contributeClient({
     addScreen() {},
     addSidebarHeaderItem() {},
     addWorkspacePanel() {},
     addCommandCenterItem() {},
+    addSettingsScreen() {},
+    openSettings() {},
+    openScreen(input: { screenId: string; params?: Record<string, string> }) {
+      archivedScreens.push(input);
+    },
     onNotificationOpen(fn: OpenHandler018) {
       registeredOpenHandlers.push(fn);
       return () => {
@@ -6818,6 +7340,59 @@ test("recordDismissedInputKey LRU refresh, !res.connected dismissal retention, P
   assert.deepEqual(openedScreens, [
     { screenId: "chats", params: { session: "ahp-session:/tap-target", notif: "vsc-tap-99" } },
   ]);
+
+  setHarness({
+    rpc: async (method) => {
+      if (method !== "vsc.settings.get") throw new Error(`unexpected rpc: ${method}`);
+      return {
+        connected: true,
+        hostError: null,
+        provider: "copilotcli",
+        defaultModel: null,
+        defaultModelEnvOverride: null,
+        effectiveDefaultModel: "mai-code-2",
+        hostDefaultModel: "mai-code-2",
+        defaultThinking: null,
+        effectiveDefaultThinking: "max",
+        blockedModels: [],
+        effectiveBlockedModels: [],
+        blockedModelsEnvOverride: false,
+        notifyOnStall: true,
+        notifyOnComplete: false,
+        enablePaseoDesktopNotifications: false,
+        pushStatus: "auto",
+        models: [
+          {
+            id: "mai-code-2",
+            name: "MAI Code 2",
+            policyState: "enabled",
+            isDefault: true,
+            thinkingLevels: ["max"],
+            defaultThinking: "max",
+          },
+        ],
+      };
+    },
+  });
+  const archiveSettingsView = renderWithQuery(
+    React.createElement(VscodeBridgeSettingsScreen, {
+      theme: DARK_THEME,
+      host: { id: "srv-1", label: "PC" },
+      layout: { compact: true, platform: "web" },
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  act(() => {
+    archiveSettingsView.renderer.root
+      .findByProps({ testID: "vsc-settings-open-archived" })
+      .props.onPress();
+  });
+  assert.deepEqual(archivedScreens, [{ screenId: "chats", params: { filter: "archived" } }]);
+  act(() => {
+    archiveSettingsView.renderer.unmount();
+  });
   cleanup018();
   assert.equal(removedOpenHandler, true, "cleanup must remove onNotificationOpen handler");
 
@@ -10459,22 +11034,19 @@ test("Batch-2 C: Pending queue stable-ID reconciliation (5->3 convergence, ident
     renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
   });
-  act(() => {
+  shouldFailSend = true;
+  await act(async () => {
     renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+    await new Promise((r) => setTimeout(r, 30));
   });
 
   // First try fails -> optimistic markers roll back cleanly, retrying reuses the SAME stable requestId!
-  shouldFailSend = true;
-  await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-    await new Promise((r) => setTimeout(r, 30));
-  });
   assert.equal(sendCalls.length, 1);
   assert.equal(renderer.root.findAllByProps({ testID: "vsc-pending-syncing-badge" }).length, 0, "failed send must roll back optimistic syncing tag");
 
   shouldFailSend = false;
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 30));
   });
   assert.equal(sendCalls.length, 2);
@@ -11006,11 +11578,8 @@ test("Rework H1: Optimistic pending queue full lifecycle — mode=turn/pendingId
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("立即开新轮消息");
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 30));
   });
   // Immediately after RPC returns `mode: "turn" / pendingId: null` (BEFORE any new snapshot arrives),
@@ -11067,11 +11636,9 @@ test("Rework H1: Optimistic pending queue full lifecycle — mode=turn/pendingId
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("手机并发入队");
   });
-  act(() => {
+  await act(async () => {
     renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    await new Promise((r) => setTimeout(r, 0));
   });
   assert.ok(renderer.root.findByProps({ testID: "vsc-pending-syncing-badge" }), "in-flight phone queue shows +1 syncing");
 
@@ -11220,11 +11787,8 @@ test("Rework H1: Optimistic pending queue full lifecycle — mode=turn/pendingId
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("切后台后重订清理");
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
   });
   assert.ok(renderer.root.findByProps({ testID: "vsc-pending-syncing-badge" }));
@@ -11396,13 +11960,13 @@ test("Rework H2 & M1: Exhaustive pairwise overlay transitions in ChatDetail & Ne
       testID: "vsc-followup-confirm",
       expectsBackdrop: false,
       open: () => {
-        if (shell.renderer.root.findAllByProps({ testID: "vsc-followup-queue" }).length === 0) {
+        if (shell.renderer.root.findAllByProps({ testID: "vsc-followup-steer" }).length === 0) {
           act(() => {
             emitBack();
           });
         }
         act(() => {
-          shell.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+          shell.renderer.root.findByProps({ testID: "vsc-followup-steer" }).props.onPress();
         });
       },
     },
@@ -11513,7 +12077,7 @@ test("Rework H2 & M1: Exhaustive pairwise overlay transitions in ChatDetail & Ne
     }
   }
 
-  // Exact H2 user flow: open modelPicker -> pick thinking chip (keeps picker open) -> tap 排队 -> NO ghost backdrop -> 返回修改 does NOT resurrect modelPicker!
+  // Exact H2 user flow: open modelPicker -> pick thinking chip (keeps picker open) -> tap 排队 -> NO confirmation or ghost backdrop.
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress();
   });
@@ -11524,15 +12088,12 @@ test("Rework H2 & M1: Exhaustive pairwise overlay transitions in ChatDetail & Ne
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
   });
-  assert.ok(shell.renderer.root.findByProps({ testID: "vsc-followup-confirm" }));
+  assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-followup-confirm" }).length, 0);
   assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-dismiss-backdrop" }).length, 0, "NO ghost backdrop in confirm card");
-  act(() => {
-    shell.renderer.root.findByProps({ testID: "vsc-followup-confirm-back" }).props.onPress();
-  });
   assert.equal(
     shell.renderer.root.findAllByProps({ testID: "vsc-followup-model-picker" }).length,
     0,
-    "returning from confirm card must NOT unexpectedly pop modelPicker back open",
+    "one-tap queue must close the model picker instead of resurrecting it",
   );
 
   // M1 #3: Tapping non-body areas (header mode toggle / header blank / footer blank) dismisses open overlays
@@ -12892,11 +13453,8 @@ test("Rework2-T3: Empty-queue in-flight never shows '0 条', streaming ChatDelta
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("空队列首条消息");
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 15));
   });
 
@@ -12921,11 +13479,8 @@ test("Rework2-T3: Empty-queue in-flight never shows '0 条', streaming ChatDelta
   act(() => {
     renderer.root.findByProps({ testID: "vsc-send-uncertain-cancel" }).props.onPress();
   });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 15));
   });
   assert.equal(
@@ -12992,11 +13547,8 @@ test("Rework2-T3: Empty-queue in-flight never shows '0 条', streaming ChatDelta
     act(() => {
       findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("慢网在途消息");
     });
-    act(() => {
-      renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-    });
     await act(async () => {
-      renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+      renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
       await new Promise((r) => setTimeout(r, 15));
     });
     assert.equal(
@@ -14400,7 +14952,6 @@ test("Rework3-T4 (Medium-1 pending queue): edit-replace 3-of-1 stays '排队 3 �
   act(() => { view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
   act(() => { findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("第三条新入队"); });
   act(() => { view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
-  act(() => { view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
   // BOTH syncing and removing badges MUST coexist! Count = 2 - 1 + 1 = 2 (1 of 2 adding)!
   assert.equal(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-pending-count-badge" })), "排队 2 条");
   assert.equal(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-pending-syncing-badge" })), "含 1 条同步中");
@@ -15484,7 +16035,6 @@ test("Rework4-T2 (Happy-path ChatDetail send/queue/steer matrix: normal, model/t
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     // Restored draft opened composer automatically; click queue -> confirm
     act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
-    act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
     // Simulate disconnect + reconnect snapshot while send is in-flight
     await act(async () => {
       emitEv?.({ type: "disconnected", message: "transient drop" } as unknown as ChatWatchEvent);
@@ -15906,7 +16456,6 @@ test("Rework4-T4 (Medium-1 B7 Low-4 timer survives stage visit + Medium-2 B4 old
     act(() => { m1.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
     act(() => { findNativeInput(m1.renderer.root, "vsc-followup-input").props.onChangeText("已发草稿A"); });
     act(() => { m1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
-    act(() => { m1.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
 
     let activeView = m1;
     if (crossMount) {
@@ -16050,7 +16599,6 @@ test("Rework4-T5 (Low-1 B6 manual remove vs SEND_FAILED + Low-2 B8 peer chat res
     act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
     act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("发给 Peer 1"); });
     act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
-    act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
     // Switch to Peer 2 while Peer 1 send is still in-flight
     const peer2Btn = v.renderer.root
       .findByProps({ testID: "vsc-peer-chats-bar" })
@@ -16670,9 +17218,8 @@ test("Rework4-T7 (Pure predicate table-driven tests: isDraftUnchangedSinceSubmit
     });
     const cdPe = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriPe }));
     await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
-    act(() => { cdPe.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
     await act(async () => {
-      cdPe.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+      cdPe.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
       await new Promise((r) => setTimeout(r, 35));
     });
     assert.equal(getMemoryChatDraft(uriPe)?.prompt, "保留的普通草稿", "preserved-edit send must keep normal draft");
@@ -18425,7 +18972,272 @@ test("Header decluttering & overflow menu Preview/Source: narrow widths (320/360
   }
 });
 
+test("New-chat overview plus inline follow-up send confirmation remains policy-aware", async () => {
+  const created: Array<Record<string, unknown>> = [];
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.draft.get") return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      if (method === "vsc.draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultModelConfigured: false,
+          recommendedDefaultModel: "mai-code-2",
+          defaultThinking: "max",
+          confirmationPolicy: "high_risk_only",
+          blockedModels: [],
+          models: [
+            {
+              id: "mai-code-2",
+              name: "MAI Code 2",
+              policyState: "enabled",
+              isDefault: true,
+              thinkingLevels: ["high", "max"],
+              defaultThinking: "medium",
+            },
+          ],
+          folders: [],
+        };
+      }
+      if (method === "vsc.chat.create") {
+        const payload = input as Record<string, unknown>;
+        created.push(payload);
+        return {
+          title: "Inline create",
+          resource: "ahp-session:/inline-create",
+          chatUri: "ahp-chat:/inline-create-c1",
+          provider: "copilotcli",
+          model: "mai-code-2 · max",
+          modelId: "mai-code-2",
+          thinking: "max",
+          workspaceless: Boolean(payload.workspaceless),
+          folder: "(workspaceless)",
+          deduplicated: false,
+        };
+      }
+      return {};
+    },
+  });
+
+  const createView = renderWithQuery(
+    React.createElement(NewChatComposer, {
+      open: true,
+      onOpenChange: () => {},
+      onCreated: () => {},
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    act(() => {
+      createView.renderer.root.findByProps({ testID: "vsc-new-workspaceless" }).props.onPress();
+      findNativeInput(createView.renderer.root, "vsc-new-prompt-input").props.onChangeText("实现一个安全改动");
+    });
+    assert.match(
+      collectNodeText(createView.renderer.root.findByProps({ testID: "vsc-new-next-confirm" })),
+      /下一步：查看概览/,
+    );
+    act(() => {
+      createView.renderer.root.findByProps({ testID: "vsc-new-next-confirm" }).props.onPress();
+    });
+    assert.equal(created.length, 0, "the first tap must not create before the overview is reviewed");
+    assert.ok(
+      createView.renderer.root.findByProps({ testID: "vsc-new-confirm-step" }),
+      "every confirmation policy must use the New Chat overview page",
+    );
+
+    act(() => {
+      createView.renderer.root.findByProps({ testID: "vsc-new-back-edit" }).props.onPress();
+    });
+    act(() => {
+      findNativeInput(createView.renderer.root, "vsc-new-prompt-input").props.onChangeText(
+        "实现一个更明确的安全改动",
+      );
+    });
+    act(() => {
+      createView.renderer.root.findByProps({ testID: "vsc-new-next-confirm" }).props.onPress();
+    });
+    assert.equal(created.length, 0);
+    await act(async () => {
+      createView.renderer.root.findByProps({ testID: "vsc-new-submit" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(created.length, 1, "the overview submit action must create the chat");
+  } finally {
+    act(() => {
+      createView.renderer.unmount();
+    });
+  }
+
+  const sessionUri = "ahp-session:/inline-followup";
+  const chatUri = "ahp-chat:/inline-followup-c1";
+  const sends: Array<Record<string, unknown>> = [];
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      if (method === "vsc.chat-draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
+      if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1 }, readingPosition: null };
+      if (method === "vsc.ui-state.save") return { ok: true };
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultModelConfigured: false,
+          recommendedDefaultModel: "mai-code-2",
+          defaultThinking: "max",
+          confirmationPolicy: "high_risk_only",
+          blockedModels: [],
+          models: [
+            {
+              id: "mai-code-2",
+              name: "MAI Code 2",
+              policyState: "enabled",
+              isDefault: true,
+              thinkingLevels: ["max"],
+              defaultThinking: "max",
+            },
+          ],
+          folders: [],
+        };
+      }
+      if (method === "vsc.chat.send") {
+        const payload = input as Record<string, unknown>;
+        sends.push(payload);
+        return {
+          resource: sessionUri,
+          chatUri,
+          turnId: "inline-turn-1",
+          pendingId: null,
+          mode: "turn",
+          title: "Inline follow-up",
+          model: "mai-code-2",
+          thinking: "max",
+          deduplicated: false,
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            defaultChat: chatUri,
+            chatUri,
+            status: SessionStatus.Idle | SessionStatus.IsRead,
+            statusKey: "idle",
+            statusLabel: "idle",
+            inputNeeded: [],
+            pendingMessages: [],
+            active: false,
+            turns: [
+              {
+                ...SAMPLE_DETAIL.turns[0],
+                state: "complete",
+                toolCalls: [],
+                assistantParts: ["完成"],
+                finalAssistantText: "完成",
+              },
+            ],
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-06T01:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const detailView = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    act(() => {
+      detailView.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    await act(async () => {
+      findNativeInput(detailView.renderer.root, "vsc-followup-input").props.onChangeText(
+        "继续执行并说明结果",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    act(() => {
+      detailView.renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress();
+    });
+    assert.equal(sends.length, 0);
+    assert.match(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-followup-next" })),
+      /再点/,
+    );
+    assert.equal(
+      detailView.renderer.root.findAllByProps({ testID: "vsc-followup-confirm" }).length,
+      0,
+    );
+    await act(async () => {
+      detailView.renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(sends.length, 1);
+  } finally {
+    act(() => {
+      detailView.renderer.unmount();
+    });
+  }
+});
+
 test("Composer scoped model & reasoning-tier policy: host/configured default for new chats, per-conversation model+tier inheritance for follow-ups, explicit unavailable/unexposed/unsupported handling, draft preservation, and zero cross-conversation preference leaks", async () => {
+  assert.equal(requiresLowRiskActionConfirmation("high_risk_only"), false);
+  assert.equal(requiresLowRiskActionConfirmation(undefined), true);
+
+  const mainPath = "C:\\work\\paseo-vscode-chat-bridge";
+  const linkedPath = `${mainPath}.worktrees\\feature-phone`;
+  assert.equal(inferPrimaryWorkspacePath(linkedPath), mainPath);
+  assert.equal(
+    resolveRecommendedWorkspaceFolder({
+      preferredFolder: linkedPath,
+      folders: [
+        {
+          path: linkedPath,
+          isWorktree: true,
+          primaryPath: mainPath,
+        },
+      ],
+    }),
+    mainPath,
+  );
+  assert.equal(
+    resolveRecommendedWorkspaceFolder({
+      preferredFolder: "C:\\work\\generic-linked-worktree",
+      folders: [
+        {
+          path: "C:\\work\\generic-linked-worktree",
+          isWorktree: true,
+          primaryPath: null,
+        },
+      ],
+    }),
+    "",
+    "unresolved linked worktrees must not become an implicit default",
+  );
+
   const models = [
     { id: "gpt-4.1", name: "GPT-4.1", policyState: "enabled", isDefault: false, thinkingLevels: ["low", "medium", "high"], defaultThinking: "medium" },
     { id: "gpt-5.1", name: "GPT-5.1", policyState: "enabled", isDefault: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], defaultThinking: "medium" },
@@ -18433,7 +19245,20 @@ test("Composer scoped model & reasoning-tier policy: host/configured default for
     { id: "claude-opus-4.5", name: "Claude Opus", policyState: "enabled", isDefault: false, thinkingLevels: ["medium", "max"], defaultThinking: null },
     { id: "deepseek-chat", name: "DeepSeek Chat", policyState: "enabled", isDefault: false, thinkingLevels: [], defaultThinking: null },
     { id: "blocked-preview", name: "Blocked Preview", policyState: "enabled", isDefault: false, thinkingLevels: ["high"], defaultThinking: "high" },
+    { id: "mai-code-2", name: "MAI Code 2", policyState: "enabled", isDefault: false, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], defaultThinking: "medium" },
   ];
+
+  const ncProductDefault = resolveNewChatModelAndThinking({
+    models,
+    blockedModels: [],
+    defaultModel: "mai-code-2",
+    defaultModelConfigured: false,
+    recommendedDefaultModel: "gpt-5.1",
+    defaultThinking: "max",
+  });
+  assert.equal(ncProductDefault.model?.id, "mai-code-2");
+  assert.equal(ncProductDefault.source, "product_default");
+  assert.equal(ncProductDefault.thinking, "max");
 
   // 1. Pure resolution matrix
   // NewChat without explicit config picks eligible host default with native default tier (null -> medium)
@@ -23133,6 +23958,8 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
 
     // 2. End-to-end ChatDetail + ImeSafeTextInput spacebar-trackpad simulation
     const setSelections: Array<{ testID?: string; start: number; end: number }> = [];
+    const outerScrollEnds: Array<unknown> = [];
+    const outerScrolls: Array<unknown> = [];
     let draftSaveCalls = 0;
     const sessionUri = "ahp-session:/ios-caret-test-01";
     const chatUri = "ahp-chat:/ios-caret-test-c1";
@@ -23141,6 +23968,8 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
       windowWidth: 390,
       windowHeight: 844,
       onSetSelection: (ev) => setSelections.push(ev),
+      onScrollToEnd: (ev) => outerScrollEnds.push(ev),
+      onScrollTo: (ev) => outerScrolls.push(ev),
       rpc: async (method) => {
         if (method === "vsc.chat-draft.get") {
           return {
@@ -23232,6 +24061,7 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
 
     // Spacebar trackpad moves caret downward to line 11 (offset near end) without UIKit scrolling contentOffset.y
     const bottomCaretOffset = multiline12.length - 4;
+    const outerScrollEndCount = outerScrollEnds.length;
     act(() => {
       followInput.props.onSelectionChange?.({
         nativeEvent: { selection: { start: bottomCaretOffset, end: bottomCaretOffset } },
@@ -23246,6 +24076,10 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
       start: bottomCaretOffset,
       end: bottomCaretOffset,
     });
+    assert.ok(
+      outerScrollEnds.length > outerScrollEndCount,
+      "clipped downward caret must also nudge the enclosing chat page toward the composer",
+    );
 
     // Native UIKit `scrollRangeToVisible` emits `onScroll` once `setTextAndSelection` succeeds
     act(() => {
@@ -23259,6 +24093,7 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
     });
 
     // Now move caret back up to line 1 (offset 2) while inner scroll is at bottom -> reveals upward!
+    const outerScrollCount = outerScrolls.length;
     act(() => {
       followInput.props.onSelectionChange?.({
         nativeEvent: { selection: { start: 2, end: 2 } },
@@ -23269,6 +24104,10 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
     });
     assert.equal(setSelections.length, 2, "clipped upward caret on iOS must reveal back to top");
     assert.deepEqual(setSelections[1], { testID: "vsc-followup-input", start: 2, end: 2 });
+    assert.ok(
+      outerScrolls.length > outerScrollCount,
+      "clipped upward caret must nudge the enclosing page back by a small step",
+    );
 
     // If native onScroll ALREADY scrolled to bottom within the 32ms window, setSelection is skipped!
     act(() => {
@@ -25099,8 +25938,15 @@ test("ConvIdUncertainPendingReplaceReconciliation: reconciling an uncertain send
     await new Promise((r) => setTimeout(r, 40));
   });
 
-  // Case A: Edit `q-orig-1`, save as draft, submit as `queue` -> `SEND_ACCEPTANCE_UNCERTAIN` ->
+  // Case A: Keep a normal follow-up draft, edit `q-orig-1`, submit directly as `queue` ->
+  // `SEND_ACCEPTANCE_UNCERTAIN` ->
   // watch snapshot arrives with BOTH `q-orig-1` AND `clientPendingId` -> must remove `q-orig-1` automatically!
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+  });
+  act(() => {
+    findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("原追问草稿一");
+  });
   act(() => {
     view.renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress();
   });
@@ -25110,14 +25956,8 @@ test("ConvIdUncertainPendingReplaceReconciliation: reconciling an uncertain send
   act(() => {
     findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("修改后的排队消息一");
   });
-  act(() => {
-    view.renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress();
-  });
-  act(() => {
-    view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 40));
   });
   assert.equal(sendCalls.length, 1);
@@ -25143,6 +25983,16 @@ test("ConvIdUncertainPendingReplaceReconciliation: reconciling an uncertain send
   assert.equal(removeCalls[0].id, "q-orig-1");
   assert.equal(removeCalls[0].expectedTextHash, hashPendingMessageText("原始排队消息一"));
   assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-pending-already-executed-notice" }).length, 0);
+  assert.equal(
+    getMemoryChatDraft(sessionUri)?.prompt,
+    "原追问草稿一",
+    "accepted replacement queueing must restore the pre-edit normal follow-up draft",
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-pending-cancel-edit" }).length,
+    0,
+    "accepted replacement queueing must exit pending-edit mode",
+  );
 
   // Case B: Edit `q-orig-2`, submit -> `SEND_ACCEPTANCE_UNCERTAIN` -> meanwhile host ALREADY consumed `q-orig-2` ->
   // watch snapshot arrives with ONLY `pendingId2` -> must surface `vsc-pending-already-executed-notice`!
@@ -25170,14 +26020,8 @@ test("ConvIdUncertainPendingReplaceReconciliation: reconciling an uncertain send
   act(() => {
     findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("修改后的排队消息二");
   });
-  act(() => {
-    view.renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress();
-  });
-  act(() => {
-    view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
-  });
   await act(async () => {
-    view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+    view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
     await new Promise((r) => setTimeout(r, 40));
   });
   assert.equal(sendCalls.length, 2);
@@ -29439,80 +30283,31 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     "an explicit file-preview tap authorizes a direct external absolute file without granting directory traversal",
   );
 
-  // Host-pinned Open Workspace matches ws-same-host via cached useWorkspaces() with 0 extra daemon RPCs
-  assert.equal(wsListCalls, 0, "cached useWorkspaces match should skip paseo.workspaces.list RPC");
+  assert.equal(
+    modalView.renderer.root.findAllByProps({ testID: "vsc-file-preview-open-ws" }).length,
+    0,
+    "file preview must not expose a workspace-exit button",
+  );
   act(() => {
-    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-open-ws" }).props.onPress();
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-fullscreen" }).props.onPress();
   });
-  assert.deepEqual(openedWorkspaces, [{ workspaceId: "ws-same-host", serverId: "host-local" }]);
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-exit-fullscreen" }));
+  assert.equal(
+    modalView.renderer.root.findAllByProps({ testID: "vsc-file-preview-header" }).length,
+    0,
+  );
+  act(() => {
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-exit-fullscreen" }).props.onPress();
+  });
+  assert.equal(wsListCalls, 0, "immersive preview must remain in-plugin without workspace RPCs");
+  assert.deepEqual(openedWorkspaces, []);
 
   // Insert reference to composer
   act(() => {
     modalView.renderer.root.findByProps({ testID: "vsc-file-preview-insert" }).props.onPress();
   });
   assert.deepEqual(insertedSnippets, ["`docs/guide.md#L11-L12`"]);
-  assert.ok(closedCount >= 2);
-
-  // Also verify real @getpaseo/client `paseo.workspaces.list()` -> `{ requestId, entries: [{ workspaceDirectory, projectRootPath }] }` fallback when useWorkspaces cache is empty
-  const rpcFallbackOpened: Array<{ workspaceId: string; serverId?: string }> = [];
-  setHarness({
-    onCopy: () => {},
-    onToast: () => {},
-    workspaceSnapshots: [],
-    paseo: {
-      workspaces: {
-        list: async () => {
-          wsListCalls += 1;
-          return {
-            requestId: "req-ws-fallback",
-            entries: [
-              { id: "ws-worktree-other", workspaceDirectory: "C:\\repo.worktrees\\feat", projectRootPath: "C:\\repo" },
-              { id: "ws-main-real-sdk", workspaceDirectory: "C:\\repo", projectRootPath: "C:\\repo" },
-            ],
-            pageInfo: { hasMore: false },
-          };
-        },
-      },
-    },
-    rpc: mockFilePreviewRpc,
-  });
-  const fallbackModal = renderWithQuery(
-    React.createElement(FilePreviewModal, {
-      open: true,
-      onClose: () => {},
-      target: {
-        raw: "docs/guide.md",
-        path: "docs/guide.md",
-        displayLabel: "guide.md",
-        lineStart: null,
-        lineEnd: null,
-        isAbsolute: false,
-        isFileUrl: false,
-        isHomeRelative: false,
-        sourceType: "link",
-      },
-      sessionUri: "ahp-session:/p2-modal-fallback",
-      workspaceFolder: "C:\\repo",
-      host: { id: "host-local", label: "Workstation" },
-      navigation: {
-        openAgent: () => {},
-        openWorkspace: (arg) => rpcFallbackOpened.push(arg),
-      },
-      theme: DARK_THEME,
-      compact: true,
-    }),
-  );
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 30));
-  });
-  assert.equal(wsListCalls, 1, "fallback must call paseo.workspaces.list() when cached useWorkspaces has no match");
-  act(() => {
-    fallbackModal.renderer.root.findByProps({ testID: "vsc-file-preview-open-ws" }).props.onPress();
-  });
-  assert.deepEqual(rpcFallbackOpened, [{ workspaceId: "ws-main-real-sdk", serverId: "host-local" }]);
-  act(() => {
-    fallbackModal.renderer.unmount();
-  });
+  assert.ok(closedCount >= 1);
 
   // Restore harness for directory drill-down and back navigation
   setHarness({
@@ -29712,6 +30507,7 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
                     arg: "server/file-preview.ts",
                     status: "completed",
                     filePath: "server/file-preview.ts",
+                    filePaths: ["server/file-preview.ts", "server/bridge-handlers.ts"],
                     lineStart: 5,
                     lineEnd: 15,
                     detail: "read_file server/file-preview.ts lines 5..15 (full untruncated detail payload)",
@@ -29775,9 +30571,13 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }).props.onPress();
   });
-  const toolFileBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-file-0-0" });
+  const toolFileBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-file-0-0-0" });
+  const secondToolFileBtn = shell.renderer.root.findByProps({
+    testID: "vsc-tool-file-0-0-1",
+  });
   const toolDetailToggleBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-detail-toggle-0-1" });
   assert.ok(Number(toolFileBtn.props.style?.minHeight ?? 0) >= 44, "vsc-tool-file must be >= 44px");
+  assert.match(collectNodeText(secondToolFileBtn), /bridge-handlers\.ts/);
   assert.ok(Number(toolDetailToggleBtn.props.style?.minHeight ?? 0) >= 44, "vsc-tool-detail-toggle must be >= 44px");
   act(() => {
     toolDetailToggleBtn.props.onPress();
@@ -30130,7 +30930,7 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }).props.onPress();
   });
-  assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-tool-file-0-0" }).length, 0);
+  assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-tool-file-0-0-0" }).length, 0);
   assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-tool-detail-toggle-0-0" }).length, 0);
 
   // 2. Push a vsc.chat.watch update keeping IDENTICAL truncated arg while adding filePath/lineStart/lineEnd/detail!
@@ -30207,7 +31007,7 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
   });
 
   // Client mergeStableDetail + areToolCallsEqual MUST re-render TurnCard with preview chip (L10-L42) & 展开详情
-  const liveToolFileBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-file-0-0" });
+  const liveToolFileBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-file-0-0-0" });
   assert.match(collectNodeText(liveToolFileBtn), /subscriptions-tool-metadata-target\.ts \(L10-L42\)/);
   const liveToolDetailBtn = shell.renderer.root.findByProps({ testID: "vsc-tool-detail-toggle-0-0" });
   act(() => {
@@ -31658,7 +32458,7 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.equal(readMap[sUnreadIdle], false, "explicitly marked unread chat must remain unread after navigating Back");
     assert.ok(shell.renderer.root.findAllByProps({ testID: "vsc-session-row-11110004" }).length > 0);
 
-    // 4. Long-press reveals a compact quick-action rail instead of mutating immediately.
+    // 4. Long-press reveals a full action sheet instead of mutating immediately.
     act(() => {
       shell.renderer.root.findByProps({ testID: "vsc-filter-all" }).props.onPress();
     });
@@ -31666,18 +32466,49 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       shell.renderer.root.findByProps({ testID: "vsc-session-row-11110002" }).props.onLongPress();
     });
     assert.equal(readMap[sAckErrEnded], true, "long-press itself must not mutate read state");
-    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-toggle-read-11110002" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-actions-menu" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-archive" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }));
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-session-action-star" })),
+      /加入星标/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-session-action-star" })),
+      /加入已星标/,
+    );
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-session-action-rename-input" }).length,
+      0,
+      "rename field must stay hidden until the user chooses Rename",
+    );
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }).props.onPress();
+    });
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-rename-editor" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-rename-input" }));
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-action-rename-back" }).props.onPress();
+    });
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-actions-menu" }));
     await act(async () => {
-      shell.renderer.root.findByProps({ testID: "vsc-session-toggle-read-11110002" }).props.onPress();
+      shell.renderer.root.findByProps({ testID: "vsc-session-action-read" }).props.onPress();
       await new Promise((r) => setTimeout(r, 30));
     });
     assert.equal(readMap[sAckErrEnded], false);
     assert.equal(readMap[sOngoing], true, "concurrent read toggle must never alter unrelated conversations");
 
+    const rightSwipe = shell.renderer.root.findByProps({
+      testID: "vsc-session-swipe-11110003",
+    });
+    assert.equal(
+      canCaptureChatRowSwipe(10, 82, 3, true),
+      false,
+      "system iOS edge gestures must remain owned by the native shell",
+    );
+    assert.equal(canCaptureChatRowSwipe(30, 82, 3, true), true);
     await act(async () => {
-      shell.renderer.root
-        .findByProps({ testID: "vsc-session-swipe-11110003" })
-        .props.onResponderRelease({ gestureState: { dx: 82, dy: 3 } });
+      rightSwipe.props.onResponderRelease({ gestureState: { dx: 82, dy: 3 } });
       await new Promise((r) => setTimeout(r, 30));
     });
     assert.equal(readMap[sUnackErrEnded], false, "right swipe toggles the conversation to unread");
@@ -31685,12 +32516,49 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
 
     await act(async () => {
       shell.renderer.root
-        .findByProps({ testID: "vsc-session-swipe-11110001" })
+        .findByProps({ testID: "vsc-session-swipe-11110004" })
         .props.onResponderRelease({ gestureState: { dx: -82, dy: 2 } });
       await new Promise((r) => setTimeout(r, 30));
     });
-    assert.equal(pinMap[sOngoing], true, "left swipe toggles pin state");
-    assert.ok(setPinCalls.some((c) => c.sessionUri === sOngoing && c.isPinned));
+    assert.equal(pinMap[sUnreadIdle], true, "left swipe toggles star state");
+    assert.ok(setPinCalls.some((c) => c.sessionUri === sUnreadIdle && c.isPinned));
+    const rowsAfterStar = shell.renderer.root
+      .findAllByType("Pressable" as never)
+      .filter(
+        (node) =>
+          typeof node.props?.testID === "string" &&
+          node.props.testID.startsWith("vsc-session-row-"),
+      );
+    assert.equal(
+      rowsAfterStar[rowsAfterStar.length - 1]?.props.testID,
+      "vsc-session-row-11110004",
+      "starring a row must keep the recency order instead of pinning it to the top",
+    );
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-list-group-starred" }).length,
+      0,
+      "Paseo must not render a separate Starred group in the All list",
+    );
+    assert.equal(
+      shell.renderer.root.findAll(
+        (node) =>
+          typeof node.props?.testID === "string" &&
+          /^vsc-session-(toggle-pin|toggle-read)-/.test(node.props.testID),
+      ).length,
+      0,
+      "ordinary rows must keep quick actions in the long-press sheet instead of persistent buttons",
+    );
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-filter-starred" })),
+      /已星标/,
+    );
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-filter-starred" }).props.onPress();
+    });
+    assert.ok(
+      shell.renderer.root.findByProps({ testID: "vsc-session-row-11110004" }),
+      "the Starred filter must still expose starred sessions",
+    );
   } finally {
     act(() => {
       shell.renderer.unmount();
@@ -31699,12 +32567,96 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
 });
 
 test("ChatList swipe intent is horizontal, threshold-gated, and maps read/pin gestures", () => {
+  assert.equal(canCaptureChatRowSwipe(10, 80, 3, true), false);
+  assert.equal(canCaptureChatRowSwipe(27, 80, 3, true), false);
+  assert.equal(canCaptureChatRowSwipe(30, 80, 3, true), true);
+  assert.equal(canCaptureChatRowSwipe(30, 30, 80, true), false);
   assert.equal(resolveChatRowSwipe(80, 4), "toggle-read");
   assert.equal(resolveChatRowSwipe(-80, 4), "toggle-pin");
   assert.equal(resolveChatRowSwipe(40, 2), null);
   assert.equal(resolveChatRowSwipe(80, 100), null);
   assert.equal(resolveChatRowSwipe(-55.999, 0), null);
   assert.equal(resolveChatRowSwipe(-56, 0), "toggle-pin");
+});
+
+test("Workspace image picker reads one real attachment and explains the Paseo gallery limit", async () => {
+  const imageChanges: Array<Array<{ path: string; id: string }>> = [];
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.images.list") {
+        assert.equal((input as { workspaceFolder: string }).workspaceFolder, "C:\\repo");
+        return {
+          workspaceFolder: "C:\\repo",
+          entries: [
+            {
+              path: "C:\\repo\\assets\\shot.png",
+              relativePath: "assets\\shot.png",
+              displayName: "shot.png",
+              mimeType: "image/png",
+              sizeBytes: 575_000,
+              modifiedAt: "2026-12-04T00:00:00Z",
+            },
+          ],
+          truncated: false,
+        };
+      }
+      if (method === "vsc.images.read") {
+        return {
+          attachment: {
+            id: "img-shot",
+            path: "C:\\repo\\assets\\shot.png",
+            displayName: "shot.png",
+            mimeType: "image/png",
+            sizeBytes: 575_000,
+            dataBase64: "iVBORw0KGgo=",
+          },
+        };
+      }
+      throw new Error(`unexpected rpc: ${method}`);
+    },
+  });
+
+  const picker = renderWithQuery(
+    React.createElement(ImageAttachmentPicker, {
+      workspaceFolder: "C:\\repo",
+      attachments: [],
+      onChange: (items) => imageChanges.push(items.map(({ id, path }) => ({ id, path }))),
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  assert.doesNotMatch(
+    collectNodeText(picker.renderer.root),
+    /单张.*2 MB.*最多 4 张/,
+    "attachment constraints must not consume a permanent row under the button",
+  );
+  act(() => {
+    picker.renderer.root.findByProps({ testID: "vsc-image-attachment-open" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  assert.match(collectNodeText(picker.renderer.root), /单张.*2 MB.*最多 4 张/);
+  assert.match(collectNodeText(picker.renderer.root), /手机相册\/相机选择器/);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  const imageEntries = picker.renderer.root.findAll(
+    (node) =>
+      typeof node.props?.testID === "string" &&
+      node.props.testID.startsWith("vsc-image-entry-"),
+  );
+  assert.ok(imageEntries.length >= 1);
+  await act(async () => {
+    imageEntries[0].props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.deepEqual(imageChanges, [
+    [{ id: "img-shot", path: "C:\\repo\\assets\\shot.png" }],
+  ]);
+  act(() => {
+    picker.renderer.unmount();
+  });
 });
 
 test("Workstream 3 & 4 UI: unobtrusive follow-up edit recovery prevents single-tap accidental restore/discard, supports two-step discard, and keeps push alias editor IME-safe", async () => {
@@ -32568,8 +33520,11 @@ test("Fix Round 1 UI: desktop split-view Mark Unread reopens with auto-read, cle
       shell.renderer.root.findByProps({ testID: "vsc-session-row-33330002" }).props.onPress();
       await new Promise((r) => setTimeout(r, 30));
     });
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-row-33330001" }).props.onLongPress();
+    });
     await act(async () => {
-      shell.renderer.root.findByProps({ testID: "vsc-session-toggle-read-33330001" }).props.onPress();
+      shell.renderer.root.findByProps({ testID: "vsc-session-action-read" }).props.onPress();
       await new Promise((r) => setTimeout(r, 30));
     });
     assert.equal(readMap[sA], true);
@@ -32963,6 +33918,117 @@ test("Round-2 UI Regressions: desktop split-view ChatList + ChatDetail preserves
 
 });
 
+
+test("Usage refresh keeps an explicit in-progress state until late sources settle", async () => {
+  let forceRefreshCalls = 0;
+  let continuationCalls = 0;
+  const snapshot = (
+    completeness: "complete" | "partial",
+    observedAt: string,
+    percentUsed: number,
+  ): UsageDashboardSnapshot => ({
+    period: "30d",
+    updatedAt: observedAt,
+    configHintPath: "usage-sources.json",
+    sourcesCompleteness: completeness,
+    pendingSourcesMessage:
+      completeness === "partial"
+        ? "实时额度仍在后台同步；当前先保留上一份快照。"
+        : null,
+    sources: [
+      {
+        id: "paseo-copilot",
+        title: "GitHub Copilot 配额",
+        subtitle: "Enterprise",
+        category: "allowance",
+        provider: "copilot",
+        status: completeness === "partial" ? "stale" : "available",
+        statusLabel: completeness === "partial" ? "正在刷新旧快照" : "正常可用",
+        statusMessage:
+          completeness === "partial" ? "当前仍显示刷新前的数据。" : null,
+        refreshState: completeness === "partial" ? "refreshing" : "idle",
+        observedAt,
+        sourceLabel: "Paseo 内置用量源 (copilot)",
+        limitations: [],
+        windows: [
+          {
+            id: "premium",
+            label: "高级请求",
+            used: null,
+            limit: null,
+            remaining: null,
+            percentUsed,
+            percentRemaining: 100 - percentUsed,
+            unit: "%",
+            periodLabel: "当月",
+            resetsAt: null,
+            tone: "ok",
+          },
+        ],
+        facts: [],
+      },
+    ],
+    localTelemetry: null,
+  });
+
+  setHarness({
+    rpc: async (method, input) => {
+      if (method !== "vsc.usage.dashboard") return {};
+      const forceRefresh = Boolean((input as { forceRefresh?: boolean })?.forceRefresh);
+      if (forceRefresh) {
+        forceRefreshCalls += 1;
+        return snapshot("partial", "2026-12-06T01:00:00Z", 20);
+      }
+      if (forceRefreshCalls === 0) {
+        return snapshot("complete", "2026-12-06T01:00:00Z", 20);
+      }
+      continuationCalls += 1;
+      return snapshot("complete", "2026-12-06T01:01:00Z", 25);
+    },
+  });
+
+  const panel = renderWithQuery(
+    React.createElement(UsageDashboardView, {
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    act(() => {
+      panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    const busyButton = panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
+    assert.equal(forceRefreshCalls, 1);
+    assert.equal(busyButton.props.disabled, true);
+    assert.match(collectNodeText(busyButton), /刷新中/);
+    assert.match(
+      collectNodeText(panel.renderer.root.findByProps({ testID: "vsc-usage-freshness" })),
+      /仍在|刷新/,
+    );
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    });
+    assert.ok(continuationCalls >= 1);
+    const completedButton = panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
+    assert.notEqual(completedButton.props.disabled, true);
+    assert.match(collectNodeText(completedButton), /^刷新$/);
+    assert.match(
+      collectNodeText(panel.renderer.root.findByProps({ testID: "vsc-usage-freshness" })),
+      /已刷新/,
+    );
+  } finally {
+    act(() => {
+      panel.renderer.unmount();
+    });
+  }
+});
 
 test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideState on authoritative isRead:false snapshot without intervening true snapshot, and UsageDashboardView auto-completes progressive external Paseo sources", async () => {
   // Part A: ChatDetail post-settle authoritative `detail.isRead === false` without intervening `true` snapshot

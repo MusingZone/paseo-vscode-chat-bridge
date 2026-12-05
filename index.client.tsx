@@ -2,7 +2,10 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback } from "react";
 import { bridgeMessages, useBridgeTranslation } from "./client/i18n";
-import { VscodeBridgeSettingsScreen } from "./client/settings-screen";
+import {
+  setArchivedChatsOpener,
+  VscodeBridgeSettingsScreen,
+} from "./client/settings-screen";
 import { UsageDashboardPanel, UsageDashboardScreen } from "./client/usage-dashboard";
 import {
   buildNotificationOpenScreenInput,
@@ -74,6 +77,10 @@ export default function contribute(client: PluginClientContext) {
     canOpenSettings ? () => client.openSettings("settings") : null,
   );
   cleanups.push(restoreSettingsOpener);
+  const restoreArchivedOpener = setArchivedChatsOpener(
+    () => client.openScreen({ screenId: "chats", params: { filter: "archived" } }),
+  );
+  cleanups.push(restoreArchivedOpener);
 
   const removeScreen = client.addScreen({
     id: "chats",

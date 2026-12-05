@@ -1697,12 +1697,19 @@ export function isChatDraftNonEmpty(draft: ChatDraft | null | undefined): boolea
   return false;
 }
 
+export function isChatDraftActionableNonEmpty(
+  draft: ChatDraft | null | undefined,
+): boolean {
+  if (!draft) return false;
+  return Boolean(draft.prompt?.length) || isPreservedEditsNonEmpty(draft.preservedEdits);
+}
+
 export function getMemoryChatDraft(sessionUri: string): ChatDraft | null {
   return memoryChatDrafts.get(sessionUri) ?? null;
 }
 
 export function hasMemoryChatDraft(sessionUri: string): boolean {
-  return isChatDraftNonEmpty(memoryChatDrafts.get(sessionUri));
+  return isChatDraftActionableNonEmpty(memoryChatDrafts.get(sessionUri));
 }
 
 export function setMemoryChatDraft(sessionUri: string, draft: ChatDraft | null): void {

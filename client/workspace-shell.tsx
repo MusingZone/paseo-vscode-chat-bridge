@@ -57,6 +57,7 @@ export interface VscodeChatsShellProps {
   /** Distinct navigation token (e.g. notificationId from `params.notif`) so repeated push taps
    *  for the same session or repeated list-fallback notifications always trigger navigation. */
   initialNavigationKey?: string | null;
+  initialListFilter?: SessionFilterMode | null;
   /** True when navigation explicitly targets the chat list (e.g. `params.list === "1"`,
    *  stripped/absent notification session, or invalid `params.session`) so the shell clears
    *  persisted detail/composer state instead of restoring an unrelated old session. */
@@ -185,6 +186,7 @@ export function VscodeChatsShell({
   workspaceDirectory,
   initialSessionUri,
   initialNavigationKey = null,
+  initialListFilter = null,
   forceListNavigation = false,
   openComposeOnMount,
   openUsageOnMount,
@@ -234,7 +236,9 @@ export function VscodeChatsShell({
   const [listRefreshNonce, setListRefreshNonce] = useState(0);
   // Lifted filter UI state so compact list -> detail -> back (or accidental unmount) preserves filters
   const [listQuery, setListQuery] = useState(() => persistedNavState.listQuery);
-  const [listFilter, setListFilter] = useState<SessionFilterMode>(() => persistedNavState.listFilter);
+  const [listFilter, setListFilter] = useState<SessionFilterMode>(
+    () => initialListFilter ?? persistedNavState.listFilter,
+  );
   const [onlyWorkspaceFolder, setOnlyWorkspaceFolder] = useState(
     () => persistedNavState.onlyWorkspaceFolder,
   );
@@ -249,16 +253,14 @@ export function VscodeChatsShell({
     `${selectedSessionUri ?? ""}\0${newChatOpen ? "1" : "0"}`,
   );
   const selectedSessionUriRef = useRef(selectedSessionUri);
-  const newChatOpenRef = useRef(newChatOpen);
 
   const fetchSessions = useRpc(listSessionsRpc);
   const fetchSessionsRef = useRef(fetchSessions);
 
   useLayoutEffect(() => {
     selectedSessionUriRef.current = selectedSessionUri;
-    newChatOpenRef.current = newChatOpen;
     fetchSessionsRef.current = fetchSessions;
-  }, [selectedSessionUri, newChatOpen, fetchSessions]);
+  }, [selectedSessionUri, fetchSessions]);
 
   // On mount (when returning to a previously opened chat) and on AppState foreground
   // resume, check whether another VS Code session currently needs user input so the
@@ -268,13 +270,12 @@ export function VscodeChatsShell({
   // once handled elsewhere, and dismissed sessions never re-pop while unchanged.
   const checkForegroundNeedsInput = useCallback(async () => {
     const activeUri = selectedSessionUriRef.current;
-    if (!activeUri || newChatOpenRef.current) return;
     const token = requestGuard.begin("foregroundNeedsInput", { activeUri });
     const res = await fetchSessionsRef.current({ active: true }).catch(() => null);
     if (!requestGuard.isLatest(token)) return;
     if (!res || !res.connected || !Array.isArray(res.sessions)) return;
     const currentUri = selectedSessionUriRef.current;
-    if (!currentUri || currentUri !== token.snapshot.activeUri || newChatOpenRef.current) return;
+    if (currentUri !== token.snapshot.activeUri) return;
 
     // Prune dismissed keys for sessions that are no longer waiting for input
     // across the active session list so old keys do not accumulate or stick.
@@ -291,7 +292,7 @@ export function VscodeChatsShell({
     }
 
     const candidates = res.sessions
-      .filter((s) => s.statusKey === "input" && s.resource !== currentUri)
+      .filter((s) => s.statusKey === "input" && (!currentUri || s.resource !== currentUri))
       .sort((a, b) => (Date.parse(b.modifiedAt || "") || 0) - (Date.parse(a.modifiedAt || "") || 0));
 
     const nextPrompt =
@@ -300,13 +301,16 @@ export function VscodeChatsShell({
   }, [requestGuard]);
 
   useEffect(() => {
-    if (selectedSessionUri && !newChatOpen) {
-      void checkForegroundNeedsInput();
-    } else {
-      setForegroundInputPrompt(null);
-      setDetailInputActive(false);
-    }
+    void checkForegroundNeedsInput();
   }, [selectedSessionUri, newChatOpen, checkForegroundNeedsInput]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void checkForegroundNeedsInput();
+    }, 5_000);
+    (timer as { unref?: () => void })?.unref?.();
+    return () => clearInterval(timer);
+  }, [checkForegroundNeedsInput]);
 
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
@@ -440,6 +444,14 @@ export function VscodeChatsShell({
       setForegroundInputPrompt((prev) => (prev?.resource === safeInitialSessionUri ? null : prev));
     }
   }, [safeInitialSessionUri, shouldForceList, effectiveNavKey, openComposeOnMount]);
+
+  useEffect(() => {
+    if (initialListFilter) {
+      setListFilter(initialListFilter);
+      setListQuery("");
+      setOnlyWorkspaceFolder(false);
+    }
+  }, [initialListFilter, effectiveNavKey]);
 
   useEffect(() => {
     if (openComposeOnMount && !shouldForceList) {
@@ -582,9 +594,7 @@ export function VscodeChatsShell({
   return (
     <View style={styles.root} testID={compact ? "vsc-shell-compact" : "vsc-shell-wide"}>
       {foregroundInputPrompt &&
-      selectedSessionUri &&
-      foregroundInputPrompt.resource !== selectedSessionUri &&
-      !newChatOpen &&
+      (!selectedSessionUri || foregroundInputPrompt.resource !== selectedSessionUri) &&
       !detailInputActive ? (
         <View
           style={styles.fgInputBanner}
@@ -594,7 +604,7 @@ export function VscodeChatsShell({
           <View style={styles.fgInputHeader}>
             <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
             <Text style={styles.fgInputTitle} numberOfLines={2}>
-              有其他对话需要输入：{foregroundInputPrompt.title}（{shortIdFromUri(foregroundInputPrompt.resource)}）
+              有对话等待你的回答或工具确认：{foregroundInputPrompt.title}（{shortIdFromUri(foregroundInputPrompt.resource)}），是否切换过去？
             </Text>
           </View>
           <View style={styles.fgInputActions}>
@@ -606,6 +616,8 @@ export function VscodeChatsShell({
               onPress={() => {
                 const target = foregroundInputPrompt;
                 setForegroundInputPrompt(null);
+                setNewChatOpen(false);
+                setUsageOpen(false);
                 setSelectedSessionUri(target.resource);
                 setSelectedTitle(target.title);
               }}
@@ -753,14 +765,26 @@ export function VscodeChatsScreen({ theme, host, layout, navigation, params }: P
   const hasExplicitSession = typeof safeParams.session === "string";
   const validSession = hasExplicitSession ? sanitizeSessionUriParam(safeParams.session) : null;
   const notifKey = sanitizeNotificationIdParam(safeParams.notif);
+  const allowedFilters = new Set<SessionFilterMode>([
+    "all",
+    "active",
+    "unread",
+    "starred",
+    "input",
+    "archived",
+  ]);
+  const requestedFilter = allowedFilters.has(safeParams.filter as SessionFilterMode)
+    ? (safeParams.filter as SessionFilterMode)
+    : null;
   const explicitListNavigation =
     safeParams.list === "1" ||
+    requestedFilter !== null ||
     (hasExplicitSession && validSession === null) ||
     (Boolean(notifKey) && validSession === null);
   const navigationKey =
     notifKey ||
     (explicitListNavigation
-      ? `list:${hasExplicitSession ? String(safeParams.session).slice(0, 64) : "1"}`
+      ? `list:${requestedFilter ?? (hasExplicitSession ? String(safeParams.session).slice(0, 64) : "1")}`
       : null);
 
   return (
@@ -773,6 +797,7 @@ export function VscodeChatsScreen({ theme, host, layout, navigation, params }: P
       initialSessionUri={validSession}
       initialNavigationKey={navigationKey}
       forceListNavigation={explicitListNavigation}
+      initialListFilter={requestedFilter}
       openComposeOnMount={explicitListNavigation ? false : safeParams.compose === "1"}
     />
   );

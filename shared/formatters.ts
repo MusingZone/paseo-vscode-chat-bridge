@@ -189,11 +189,15 @@ interface ParsedInlineReasoning {
   reasoningParts: string[];
 }
 
-function getTurnReplySource(turn: Turn): string {
-  const assistantPartsJoined = (turn.assistantParts || [])
+function getTurnAssistantText(turn: Turn): string {
+  return (turn.assistantParts || [])
     .map((p) => p.replace(/\r\n/g, "\n").trim())
     .filter(Boolean)
     .join("\n\n");
+}
+
+function getTurnReplySource(turn: Turn): string {
+  const assistantPartsJoined = getTurnAssistantText(turn);
   if (assistantPartsJoined) return assistantPartsJoined;
   return turn.finalAssistantText ? turn.finalAssistantText.replace(/\r\n/g, "\n").trim() : "";
 }
@@ -392,7 +396,12 @@ function parseInlineReasoning(
  * Single-pass extraction of both visible reply text and collapsible reasoning text
  * so callers rendering both avoid scanning `assistantParts` twice.
  */
-export function getTurnDisplayParts(turn: Turn): { reply: string; reasoning: string } {
+export function getTurnDisplayParts(turn: Turn): {
+  reply: string;
+  reasoning: string;
+  intermediate: string;
+  final: string;
+} {
   const fromReasoningParts = (turn.reasoningParts || [])
     .map((p) => p.replace(/\r\n/g, "\n").trim())
     .filter(Boolean)
@@ -414,7 +423,40 @@ export function getTurnDisplayParts(turn: Turn): { reply: string; reasoning: str
         : `${fromReasoningParts}\n\n${inlineReasoning}`
       : fromReasoningParts || inlineReasoning || "";
 
-  return { reply: parsed.reply, reasoning };
+  const assistantText = getTurnAssistantText(turn);
+  const finalText = turn.finalAssistantText
+    ? turn.finalAssistantText.replace(/\r\n/g, "\n").trim()
+    : "";
+  const hasDistinctFinal =
+    Boolean(assistantText && finalText) &&
+    assistantText !== finalText &&
+    assistantText.endsWith(finalText);
+
+  if (!hasDistinctFinal) {
+    return {
+      reply: parsed.reply,
+      reasoning,
+      intermediate: "",
+      final: parsed.reply,
+    };
+  }
+
+  const intermediateSource = assistantText.slice(0, assistantText.length - finalText.length).trim();
+  const intermediateParsed = parseInlineReasoning(intermediateSource, {
+    hideUnclosed,
+    holdPartialOpen: isRunning,
+  });
+  const finalParsed = parseInlineReasoning(finalText, {
+    hideUnclosed,
+    holdPartialOpen: isRunning,
+  });
+
+  return {
+    reply: parsed.reply,
+    reasoning,
+    intermediate: intermediateParsed.reply,
+    final: finalParsed.reply,
+  };
 }
 
 /**
@@ -566,7 +608,7 @@ export function partitionSessionChats(
   return { defaultChat, peerChats, stageChats, stagesByTurnId };
 }
 
-export type SessionFilterMode = "all" | "active" | "unread" | "input" | "archived";
+export type SessionFilterMode = "all" | "active" | "unread" | "starred" | "input" | "archived";
 
 export const ONGOING_HEALTH_STATES: ReadonlySet<SessionHealthState> = new Set<SessionHealthState>([
   "tool_running",
@@ -758,6 +800,7 @@ export function filterSessionSummaries(
     }
     if (opts.filter === "active" && !s.active) return false;
     if (opts.filter === "unread" && !isSessionUnread(s)) return false;
+    if (opts.filter === "starred" && !s.isPinned) return false;
     if (opts.filter === "input" && s.statusKey !== "input") return false;
     if (folderTarget) {
       if (s.workspaceless) return false;

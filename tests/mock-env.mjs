@@ -325,6 +325,9 @@ const STUBS = new Map([
         Value: AnimatedValue,
         View: AnimatedView,
         timing: createTimingAnimation,
+        spring(value, config = {}) {
+          return createTimingAnimation(value, { ...config, duration: 180 });
+        },
         parallel(anims) {
           let stopped = false;
           return {

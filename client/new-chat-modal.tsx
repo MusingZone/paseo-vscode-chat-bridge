@@ -21,10 +21,12 @@ import {
   getComposeOptionsRpc,
   saveComposeDraftRpc,
   type ComposeDraft,
+  type ImageAttachment,
   type ModelOption,
   type PreservedComposeDraft,
 } from "../shared/contracts";
 import { isPolicyBlockedModelId } from "../shared/formatters";
+import { resolveRecommendedWorkspaceFolder } from "../shared/workspaces";
 import { resolveNewChatModelAndThinking } from "./composer-model-policy";
 import {
   areComposeDraftContentsEquivalent,
@@ -67,6 +69,7 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { ImageAttachmentPicker } from "./image-attachment-picker";
 import {
   resolveBottomSafeAreaPadding,
   resolveSoftKeyboardActive,
@@ -164,6 +167,7 @@ export function NewChatComposer({
 }: NewChatModalProps) {
   const toast = useToast();
   const scrollViewRef = useRef<ScrollView>(null);
+  const scrollYRef = useRef(0);
   const { width: rawWindowWidth, height: rawWindowHeight } = useWindowDimensions();
   const safeWindowWidth =
     Number.isFinite(rawWindowWidth) && rawWindowWidth > 0 ? rawWindowWidth : compact ? 390 : 960;
@@ -183,8 +187,10 @@ export function NewChatComposer({
   const [workspaceless, setWorkspaceless] = useState(() => memoryComposeDraft?.workspaceless ?? false);
   const [folderQuery, setFolderQuery] = useState("");
   const [manualFolderMode, setManualFolderMode] = useState(false);
+  const [allowWorktree, setAllowWorktree] = useState(false);
   const [title, setTitle] = useState(() => memoryComposeDraft?.title ?? "");
   const [prompt, setPrompt] = useState(() => memoryComposeDraft?.prompt ?? "");
+  const [imageAttachments, setImageAttachments] = useState<ImageAttachment[]>([]);
   const [modelId, setModelId] = useState(() => memoryComposeDraft?.model ?? "");
   const [modelQuery, setModelQuery] = useState("");
   const [thinking, setThinking] = useState<string | null>(() => memoryComposeDraft?.thinking ?? null);
@@ -210,7 +216,6 @@ export function NewChatComposer({
   const [modelQueryRev, setModelQueryRev] = useState(0);
   const [focusedFieldId, setFocusedFieldId] = useState<string | null>(null);
   const focusedFieldIdRef = useRef<string | null>(null);
-
   // Medium-2 & Medium-4: Keep useState initializer pure (zero module-global writes during render),
   // bind epoch to open state, and reset on close so reopening fires strictly 1 GET.
   const [draftOpenState, setDraftOpenState] = useState<{ open: boolean; epoch: number }>({
@@ -315,8 +320,8 @@ export function NewChatComposer({
   }, []);
 
   const optionsQuery = useQuery({
-    queryKey: ["vsc-compose-options"],
-    queryFn: () => fetchOptions({}),
+    queryKey: ["vsc-compose-options", preferredFolder ?? ""],
+    queryFn: () => fetchOptions({ workspaceHint: preferredFolder ?? undefined }),
     enabled: open,
     staleTime: 10_000,
   });
@@ -439,8 +444,10 @@ export function NewChatComposer({
       setStep("edit");
       setTitle("");
       setPrompt("");
+      setImageAttachments([]);
       setCwd("");
       setWorkspaceless(false);
+      setAllowWorktree(false);
       setModelId("");
       setThinking(null);
       setModelFallbackNotice(null);
@@ -640,8 +647,10 @@ export function NewChatComposer({
         preservedDraftsRef.current = [];
         setTitle("");
         setPrompt("");
+        setImageAttachments([]);
         setCwd("");
         setWorkspaceless(false);
+        setAllowWorktree(false);
         setModelId("");
         setThinking(null);
         setPreservedDrafts([]);
@@ -809,7 +818,11 @@ export function NewChatComposer({
     let nextThinking = thinking;
 
     if (!workspaceless && !cwd.trim()) {
-      const initialFolder = preferredFolder?.trim() || data.folders[0]?.path || "";
+      const initialFolder = resolveRecommendedWorkspaceFolder({
+        preferredFolder,
+        recommendedFolder: data.recommendedFolder,
+        folders: data.folders,
+      });
       if (initialFolder) {
         nextCwd = initialFolder;
         setCwd(initialFolder);
@@ -817,6 +830,7 @@ export function NewChatComposer({
       } else {
         nextWorkspaceless = true;
         setWorkspaceless(true);
+        setAllowWorktree(false);
       }
     }
 
@@ -992,8 +1006,10 @@ export function NewChatComposer({
     setStep("edit");
     setTitle("");
     setPrompt("");
+    setImageAttachments([]);
     setCwd("");
     setWorkspaceless(false);
+    setAllowWorktree(false);
     setModelId("");
     setThinking(null);
     setModelFallbackNotice(null);
@@ -1082,6 +1098,8 @@ export function NewChatComposer({
       title?: string;
       model: string;
       thinking: string | null;
+      allowWorktree: boolean;
+      attachments: ImageAttachment[];
     }) =>
       createChat({
         requestId: payload.reqId,
@@ -1091,6 +1109,8 @@ export function NewChatComposer({
         title: payload.title,
         model: payload.model,
         thinking: payload.thinking,
+        allowWorktree: payload.allowWorktree,
+        attachments: payload.attachments,
       }),
     onSuccess: (res, payload) => {
       const { sentDraftEpoch, sentRawPrompt } = payload.token.snapshot;
@@ -1223,6 +1243,41 @@ export function NewChatComposer({
     scheduleDraftSave(buildCurrentDraft({ model: model.id, thinking: nextThinking }));
   };
 
+  const dispatchCreateNow = () => {
+    if (requestGuard.isLocked("create") || createMutation.isPending) return;
+    const existingCreated = settledCreateResults.get(requestId);
+    if (existingCreated) {
+      resetAllFieldsAndClearDraft();
+      toast.show(`已创建（去重保护）：${existingCreated.title}`, { variant: "success" });
+      onOpenChange(false);
+      onCreated(existingCreated);
+      return;
+    }
+    const chosenModel = selectedModel?.id ?? modelId.trim();
+    const chosenThinking =
+      selectedModel && thinking && selectedModel.thinkingLevels.includes(thinking)
+        ? thinking
+        : null;
+    const sentDraftEpoch = getComposeDraftEditEpoch();
+    const token = requestGuard.begin<CreateChatGuardSnapshot>(
+      "create",
+      { reqId: requestId, sentDraftEpoch, sentRawPrompt: prompt },
+      { lock: true },
+    );
+    createMutation.mutate({
+      token,
+      reqId: requestId,
+      cwd: workspaceless ? null : cwd.trim(),
+      workspaceless,
+      prompt: prompt.trim() || "请分析我附带的图片。",
+      title: title.trim() || undefined,
+      model: chosenModel,
+      thinking: chosenThinking,
+      allowWorktree,
+      attachments: imageAttachments,
+    });
+  };
+
   const handleProceedConfirm = () => {
     dismissAllOverlays();
     if (!workspaceless && !cwd.trim()) {
@@ -1230,7 +1285,7 @@ export function NewChatComposer({
       scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
     }
-    if (!prompt.trim()) {
+    if (!prompt.trim() && imageAttachments.length === 0) {
       setValidationError("请输入首条提示词。");
       scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
@@ -2085,6 +2140,13 @@ export function NewChatComposer({
         scrollEnabled={!isInputSelecting && !hasVisibleBackdrop}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode={focusedFieldId === "prompt" ? "none" : "on-drag"}
+        onScroll={(event) => {
+          const y = event.nativeEvent?.contentOffset?.y;
+          if (typeof y === "number" && Number.isFinite(y)) {
+            scrollYRef.current = Math.max(0, y);
+          }
+        }}
+        scrollEventThrottle={16}
         onScrollBeginDrag={dismissTransientOverlays}
       >
         <View
@@ -2241,43 +2303,10 @@ export function NewChatComposer({
                   styles.primaryBtn,
                   createMutation.isPending ? styles.primaryBtnDisabled : null,
                 ]}
-                onPress={() => {
-                  if (requestGuard.isLocked("create") || createMutation.isPending) return;
-                  const existingCreated = settledCreateResults.get(requestId);
-                  if (existingCreated) {
-                    // Idempotency guard: this exact request already created a chat — reuse result
-                    // and close cleanly instead of creating a duplicate session.
-                    resetAllFieldsAndClearDraft();
-                    toast.show(`已创建（去重保护）：${existingCreated.title}`, { variant: "success" });
-                    onOpenChange(false);
-                    onCreated(existingCreated);
-                    return;
-                  }
-                  const chosenModel = selectedModel?.id ?? modelId.trim();
-                  const chosenThinking =
-                    selectedModel && thinking && selectedModel.thinkingLevels.includes(thinking)
-                      ? thinking
-                      : null;
-                  const sentDraftEpoch = getComposeDraftEditEpoch();
-                  const token = requestGuard.begin<CreateChatGuardSnapshot>(
-                    "create",
-                    { reqId: requestId, sentDraftEpoch, sentRawPrompt: prompt },
-                    { lock: true },
-                  );
-                  createMutation.mutate({
-                    token,
-                    reqId: requestId,
-                    cwd: workspaceless ? null : cwd.trim(),
-                    workspaceless,
-                    prompt: prompt.trim(),
-                    title: title.trim() || undefined,
-                    model: chosenModel,
-                    thinking: chosenThinking,
-                  });
-                }}
+                onPress={() => dispatchCreateNow()}
               >
                 <Text style={styles.primaryBtnText}>
-                  {createMutation.isPending ? "正在创建…" : "确认创建并发送"}
+                  {createMutation.isPending ? "正在创建…" : "创建并发送"}
                 </Text>
               </Pressable>
             </View>
@@ -2333,6 +2362,7 @@ export function NewChatComposer({
                     workspaceless: true,
                   };
                   setWorkspaceless(true);
+                  setAllowWorktree(false);
                   setManualFolderMode(false);
                   setRequestId(createClientRequestId("new"));
                   scheduleDraftSave(buildCurrentDraft({ workspaceless: true }));
@@ -2366,6 +2396,7 @@ export function NewChatComposer({
                     };
                     setCwd(text);
                     setWorkspaceless(false);
+                    setAllowWorktree(true);
                     setRequestId(createClientRequestId("new"));
                     scheduleDraftSave(buildCurrentDraft({ cwd: text, workspaceless: false }));
                   }}
@@ -2426,6 +2457,7 @@ export function NewChatComposer({
                                 workspaceless: false,
                               };
                               setWorkspaceless(false);
+                              setAllowWorktree(Boolean(f.isWorktree));
                               setCwd(f.path);
                               setCwdRev((n) => n + 1);
                               setRequestId(createClientRequestId("new"));
@@ -2433,7 +2465,7 @@ export function NewChatComposer({
                             }}
                           >
                             <Text style={styles.pickerRowTitle} numberOfLines={1}>
-                              {f.name} · {f.sessionCount} 个对话
+                              {f.name} · {f.isWorktree ? "Git worktree（需显式选择）" : `${f.sessionCount} 个对话`}
                             </Text>
                             <Text style={styles.pickerRowSub} numberOfLines={1} ellipsizeMode="middle">
                               {f.path}
@@ -2480,6 +2512,18 @@ export function NewChatComposer({
                   scheduleDraftSave(buildCurrentDraft({ title: text }));
                 }}
               />
+              <ImageAttachmentPicker
+                workspaceFolder={workspaceless ? null : cwd.trim() || null}
+                attachments={imageAttachments}
+                onChange={(next) => {
+                  userTouchedDraftRef.current = true;
+                  bumpComposeDraftEditEpoch();
+                  setImageAttachments(next);
+                  setRequestId(createClientRequestId("new"));
+                }}
+                theme={theme}
+                compact={compact}
+              />
             </View>
 
             {/* Prompt */}
@@ -2497,6 +2541,19 @@ export function NewChatComposer({
                 onFocus={() => handleComposerFieldFocus("prompt")}
                 onBlur={() => handleComposerFieldBlur("prompt")}
                 onSelectionActiveChange={setIsInputSelecting}
+                onCaretEdgeChange={(caret) => {
+                  if (!caret.shouldReveal || !caret.direction) return;
+                  setTimeout(() => {
+                    if (caret.direction === "down") {
+                      scrollViewRef.current?.scrollToEnd?.({ animated: true });
+                    } else {
+                      scrollViewRef.current?.scrollTo?.({
+                        y: Math.max(0, scrollYRef.current - 56),
+                        animated: true,
+                      });
+                    }
+                  }, 0);
+                }}
                 onChangeText={(text) => {
                   userTouchedDraftRef.current = true;
                   bumpComposeDraftEditEpoch();
@@ -2928,9 +2985,13 @@ export function NewChatComposer({
             accessibilityRole="button"
             testID="vsc-new-next-confirm"
             style={styles.primaryBtn}
-            onPress={handleProceedConfirm}
+            onPress={() => handleProceedConfirm()}
           >
-            <Text style={styles.primaryBtnText}>下一步：确认创建</Text>
+            <Text style={styles.primaryBtnText}>
+              {createMutation.isPending
+                ? "正在创建…"
+                : "下一步：查看概览"}
+            </Text>
           </Pressable>
           {Platform.OS !== "web" || isKeyboardActive ? (
             <Pressable
