@@ -623,8 +623,10 @@ test("workspace image attachments validate containment, signatures, and the 2 MB
   );
   try {
     const listed = listWorkspaceImages({ workspaceFolder: root, limit: 10 });
-    assert.ok(listed.entries.some((entry) => entry.path === pngPath));
-    assert.ok(!listed.entries.some((entry) => entry.path === oversizedPath));
+    const canonicalPngPath = fs.realpathSync.native(pngPath);
+    const canonicalOversizedPath = fs.realpathSync.native(oversizedPath);
+    assert.ok(listed.entries.some((entry) => entry.path === canonicalPngPath));
+    assert.ok(!listed.entries.some((entry) => entry.path === canonicalOversizedPath));
     assert.equal(readWorkspaceImage({ workspaceFolder: root, path: pngPath }).sizeBytes, 562 * 1024);
     assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: badPath }), (error: unknown) => {
       assert.ok(error instanceof BridgeError);
