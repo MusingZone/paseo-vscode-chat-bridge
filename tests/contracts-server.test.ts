@@ -611,6 +611,7 @@ test("workspace inspection maps linked Git worktrees to the primary repository",
 
 test("workspace image attachments validate containment, signatures, and the 2 MB limit", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-image-attachments-"));
+  const aliasRoot = `${root}-alias`;
   const pngPath = path.join(root, "preview.png");
   const badPath = path.join(root, "pretend.png");
   const oversizedPath = path.join(root, "oversized.png");
@@ -621,6 +622,7 @@ test("workspace image attachments validate containment, signatures, and the 2 MB
     oversizedPath,
     Buffer.concat([pngPrefix, Buffer.alloc(2 * 1024 * 1024 + 1 - pngPrefix.length)]),
   );
+  fs.symlinkSync(root, aliasRoot, process.platform === "win32" ? "junction" : "dir");
   try {
     const listed = listWorkspaceImages({ workspaceFolder: root, limit: 10 });
     const canonicalPngPath = fs.realpathSync.native(pngPath);
@@ -628,6 +630,14 @@ test("workspace image attachments validate containment, signatures, and the 2 MB
     assert.ok(listed.entries.some((entry) => entry.path === canonicalPngPath));
     assert.ok(!listed.entries.some((entry) => entry.path === canonicalOversizedPath));
     assert.equal(readWorkspaceImage({ workspaceFolder: root, path: pngPath }).sizeBytes, 562 * 1024);
+    assert.equal(
+      readWorkspaceImage({
+        workspaceFolder: root,
+        path: path.join(aliasRoot, "preview.png"),
+      }).sizeBytes,
+      562 * 1024,
+      "an alternate filesystem path resolving inside the workspace must remain readable",
+    );
     assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: badPath }), (error: unknown) => {
       assert.ok(error instanceof BridgeError);
       assert.equal(error.code, "IMAGE_SIGNATURE_MISMATCH");
@@ -651,6 +661,7 @@ test("workspace image attachments validate containment, signatures, and the 2 MB
       return true;
     });
   } finally {
+    fs.rmSync(aliasRoot, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

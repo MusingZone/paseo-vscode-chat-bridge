@@ -174,17 +174,17 @@ export function readWorkspaceImage(input: {
 }): ImageAttachment {
   const root = canonicalDirectory(input.workspaceFolder);
   const candidate = path.resolve(input.path);
-  if (!isInside(root, candidate)) {
-    throw new BridgeError("图片路径越出当前工作区，已拒绝读取。", {
-      code: "IMAGE_OUTSIDE_WORKSPACE",
-    });
-  }
   let canonical: string;
   let stat: fs.Stats;
   try {
     canonical = fs.realpathSync.native(candidate);
     stat = fs.statSync(canonical);
   } catch {
+    if (!isInside(root, candidate)) {
+      throw new BridgeError("图片路径越出当前工作区，已拒绝读取。", {
+        code: "IMAGE_OUTSIDE_WORKSPACE",
+      });
+    }
     throw new BridgeError("图片不存在或已被移动、删除。", { code: "IMAGE_NOT_FOUND" });
   }
   if (!isInside(root, canonical)) {
