@@ -782,6 +782,7 @@ export async function evaluateCardFileSource(
             : snapshot === "invalid"
               ? "本机助手生成的快照文件格式无效。"
               : "本机助手尚未生成数据快照。",
+        refreshState: refreshing ? "refreshing" : refreshFailure ? "failed" : "idle",
         actionHint: spec.actionHint ?? null,
         observedAt: null,
         sourceLabel,
@@ -852,6 +853,7 @@ export async function evaluateCardFileSource(
       status,
       statusLabel: statusDisplayLabelForSource(status),
       statusMessage,
+      refreshState: refreshInFlight ? "refreshing" : refreshFailure || lastError ? "failed" : "idle",
       actionHint: card.actionHint ?? (status === "available" ? null : spec.actionHint ?? null),
       observedAt,
       sourceLabel: card.sourceLabel?.trim() || sourceLabel,
@@ -2642,7 +2644,8 @@ export async function handleGetUsageDashboard(
       configuredSourcesCache &&
       configuredSourcesCache.specsKey === specsKey &&
       nowMs >= configuredSourcesCache.atMs &&
-      nowMs - configuredSourcesCache.atMs < FOREGROUND_CACHE_TTL_MS
+      nowMs - configuredSourcesCache.atMs < FOREGROUND_CACHE_TTL_MS &&
+      !configuredSourcesCache.cards.some((card) => card.refreshState === "refreshing")
         ? configuredSourcesCache
         : null;
 
@@ -2794,14 +2797,39 @@ export async function handleGetUsageDashboard(
       ? Promise.resolve(null)
       : collectLocalSessionTelemetry(period, workspacePath, nowMs, opts?.endpointOptions),
   ]);
+  const mergedCards = mergeAndOrderSourceCards(sourcesBundle.cards);
+  const refreshingCards = mergedCards.filter((card) => card.refreshState === "refreshing");
+  const failedOrStaleCards = mergedCards.filter(
+    (card) =>
+      card.refreshState === "failed" ||
+      card.status === "stale" ||
+      card.status === "partial",
+  );
+  let sourcesCompleteness = sourcesBundle.completeness;
+  let pendingSourcesMessage = sourcesBundle.pendingMessage;
+  if (sourcesCompleteness === "complete" && refreshingCards.length > 0) {
+    sourcesCompleteness = "partial";
+    pendingSourcesMessage =
+      `${refreshingCards.length} 个额度来源仍在后台刷新，页面暂时显示上一份快照；完成后会自动补齐。`;
+  } else if (
+    sourcesCompleteness === "complete" &&
+    failedOrStaleCards.length > 0
+  ) {
+    sourcesCompleteness = "stale";
+    pendingSourcesMessage =
+      failedOrStaleCards
+        .map((card) => card.statusMessage)
+        .find((message): message is string => Boolean(message?.trim())) ??
+      `${failedOrStaleCards.length} 个额度来源刷新未完成，当前内容仍来自较早快照。`;
+  }
 
   const snapshot: UsageDashboardSnapshot = {
     period,
     updatedAt: sourcesBundle.snapshotUpdatedAtIso,
     configHintPath: USAGE_SOURCES_FILENAME,
-    sourcesCompleteness: sourcesBundle.completeness,
-    pendingSourcesMessage: sourcesBundle.pendingMessage,
-    sources: mergeAndOrderSourceCards(sourcesBundle.cards),
+    sourcesCompleteness,
+    pendingSourcesMessage,
+    sources: mergedCards,
     localTelemetry,
   };
   return snapshot;

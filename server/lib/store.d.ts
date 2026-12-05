@@ -68,4 +68,9 @@ export function extractToolFileTarget(
   args: unknown,
   fallbackMessage?: string,
 ): { filePath: string | null; lineStart: number | null; lineEnd: number | null };
+export function extractToolFilePaths(
+  args: unknown,
+  fallbackMessage?: string,
+  options?: { maxPaths?: number },
+): string[];
 export function extractToolDetail(args: unknown, fallbackMessage?: string): string | null;

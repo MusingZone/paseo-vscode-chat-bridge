@@ -434,23 +434,18 @@ export function defaultVscodeUiStateDbPaths() {
   const userData = defaultUserDataDir();
   if (!userData) return [];
   const userDir = path.join(userData, 'User');
-  const paths = [path.join(userDir, 'globalStorage', 'state.vscdb')];
-  const profilesDir = path.join(userDir, 'profiles');
-  try {
-    for (const entry of fs.readdirSync(profilesDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const profileDir = path.join(profilesDir, entry.name);
-      paths.push(path.join(profileDir, 'globalStorage', 'state.vscdb'));
-      if (entry.name !== 'builtin') continue;
-      for (const builtin of fs.readdirSync(profileDir, { withFileTypes: true })) {
-        if (!builtin.isDirectory()) continue;
-        paths.push(path.join(profileDir, builtin.name, 'globalStorage', 'state.vscdb'));
-      }
-    }
-  } catch {
-    // Profiles are optional.
+  const agentsProfileDb = path.join(
+    userDir,
+    'profiles',
+    'builtin',
+    'agents',
+    'globalStorage',
+    'state.vscdb',
+  );
+  if (computeSqliteDbSignature(agentsProfileDb)) {
+    return [agentsProfileDb];
   }
-  return [...new Set(paths)];
+  return [path.join(userDir, 'globalStorage', 'state.vscdb')];
 }
 
 export function defaultCopilotSessionStateDir() {
@@ -586,27 +581,59 @@ export function readVscodeAgentPinnedSessionsReadOnly({
       try {
         const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
         try {
-          const row = db
+          const addPinnedResource = (rawResource) => {
+            if (typeof rawResource !== 'string' || !rawResource || rawResource.length > 512) {
+              return;
+            }
+            pinned.add(rawResource);
+            const candidate = rawResource.startsWith('local-agent-host:')
+              ? rawResource.slice('local-agent-host:'.length)
+              : rawResource;
+            const separator = candidate.indexOf(':');
+            if (separator <= 0) return;
+            const scheme = candidate.slice(0, separator);
+            const remainder = candidate.slice(separator + 1);
+            if (
+              (scheme.startsWith('agent-host-') || scheme.startsWith('remote-')) &&
+              remainder.startsWith('/') &&
+              !remainder.includes('#')
+            ) {
+              pinned.add(candidate);
+              pinned.add(`ahp-session:${remainder}`);
+            }
+          };
+
+          const currentRow = db
+            .prepare('SELECT value FROM ItemTable WHERE key = ?')
+            .get('sessionsListControl.pinnedSessions');
+          const currentRaw =
+            typeof currentRow?.value === 'string'
+              ? currentRow.value
+              : currentRow?.value !== undefined && currentRow?.value !== null
+                ? Buffer.from(currentRow.value).toString('utf8')
+                : '';
+          if (currentRaw) {
+            const parsed = JSON.parse(currentRaw);
+            if (Array.isArray(parsed)) {
+              for (const resource of parsed) addPinnedResource(resource);
+            }
+          }
+
+          const legacyRow = db
             .prepare('SELECT value FROM ItemTable WHERE key = ?')
             .get('agentSessions.state.cache');
-          const raw = row?.value;
-          const text =
-            typeof raw === 'string'
-              ? raw
-              : raw !== undefined && raw !== null
-                ? Buffer.from(raw).toString('utf8')
+          const legacyRaw =
+            typeof legacyRow?.value === 'string'
+              ? legacyRow.value
+              : legacyRow?.value !== undefined && legacyRow?.value !== null
+                ? Buffer.from(legacyRow.value).toString('utf8')
                 : '';
-          if (!text) continue;
-          const parsed = JSON.parse(text);
-          if (!Array.isArray(parsed)) continue;
-          for (const entry of parsed) {
-            if (
-              entry &&
-              entry.pinned === true &&
-              typeof entry.resource === 'string' &&
-              entry.resource.length <= 512
-            ) {
-              pinned.add(entry.resource);
+          if (legacyRaw) {
+            const parsed = JSON.parse(legacyRaw);
+            if (Array.isArray(parsed)) {
+              for (const entry of parsed) {
+                if (entry?.pinned === true) addPinnedResource(entry.resource);
+              }
             }
           }
         } finally {
@@ -1002,11 +1029,13 @@ export function readSdkTranscript(sdkSessionId, { stateDir = defaultCopilotSessi
             addRunIdsFromList(current, extractExplicitLaunchAgyRunIdsFromValue(req.arguments));
           }
           const target = extractToolFileTarget(req.arguments);
+          const filePaths = extractToolFilePaths(req.arguments);
           const tc = {
             id: req.toolCallId || '',
             name: toolName,
             arg: summarizeToolArgs(req.arguments),
             ...(target.filePath ? { filePath: target.filePath } : {}),
+            ...(filePaths.length > 0 ? { filePaths } : {}),
             ...(target.lineStart ? { lineStart: target.lineStart } : {}),
             ...(target.lineEnd ? { lineEnd: target.lineEnd } : {}),
             ...(extractToolDetail(req.arguments) ? { detail: extractToolDetail(req.arguments) } : {}),
@@ -1039,6 +1068,7 @@ export function readSdkTranscript(sdkSessionId, { stateDir = defaultCopilotSessi
       if (existing) {
         if (!existing.arg) existing.arg = summarizeToolArgs(data.arguments);
         const target = extractToolFileTarget(data.arguments);
+        const filePaths = extractToolFilePaths(data.arguments);
         if (!existing.filePath && target.filePath) existing.filePath = target.filePath;
         if (!existing.lineStart && target.lineStart) existing.lineStart = target.lineStart;
         if (!existing.lineEnd && target.lineEnd) existing.lineEnd = target.lineEnd;
@@ -1047,15 +1077,20 @@ export function readSdkTranscript(sdkSessionId, { stateDir = defaultCopilotSessi
           if (det) existing.detail = det;
         }
         existing.status = 'running';
+        if (filePaths.length > 0) {
+          existing.filePaths = [...new Set([...(existing.filePaths || []), ...filePaths])].slice(0, 32);
+        }
         if (isLaunch) existing._isAgyLaunch = true;
       } else {
         const target = extractToolFileTarget(data.arguments);
+        const filePaths = extractToolFilePaths(data.arguments);
         const det = extractToolDetail(data.arguments);
         const tc = {
           id,
           name: toolName,
           arg: summarizeToolArgs(data.arguments),
           ...(target.filePath ? { filePath: target.filePath } : {}),
+          ...(filePaths.length > 0 ? { filePaths } : {}),
           ...(target.lineStart ? { lineStart: target.lineStart } : {}),
           ...(target.lineEnd ? { lineEnd: target.lineEnd } : {}),
           ...(det ? { detail: det } : {}),
@@ -1990,6 +2025,60 @@ export function extractToolFileTarget(args, fallbackMessage = '') {
   }
 
   return { filePath, lineStart, lineEnd };
+}
+
+export function extractToolFilePaths(args, fallbackMessage = '', { maxPaths = 32 } = {}) {
+  const paths = [];
+  const seen = new Set();
+  const addPath = (raw) => {
+    if (paths.length >= maxPaths || typeof raw !== 'string') return;
+    const clean = raw.trim();
+    if (!clean || clean.length > 2048 || clean.includes('\n') || clean.includes('\0')) return;
+    const parsed = extractToolFileTarget({ path: clean });
+    const value = parsed.filePath?.trim() || '';
+    if (!value) return;
+    const key = value.replaceAll('\\', '/').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    paths.push(value);
+  };
+  const primary = extractToolFileTarget(args, fallbackMessage);
+  if (primary.filePath) addPath(primary.filePath);
+
+  let root = args;
+  if (typeof root === 'string') {
+    const trimmed = root.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return paths;
+    try {
+      root = JSON.parse(trimmed);
+    } catch {
+      return paths;
+    }
+  }
+  const pathKeys = new Set([
+    'filePath', 'file_path', 'path', 'Path', 'targetPath', 'target_file',
+    'uri', 'resourceUri', 'file', 'link',
+  ]);
+  const visited = new Set();
+  const visit = (value, depth) => {
+    if (!value || depth > 8 || paths.length >= maxPaths) return;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item, depth + 1);
+        if (paths.length >= maxPaths) break;
+      }
+      return;
+    }
+    if (typeof value !== 'object' || visited.has(value)) return;
+    visited.add(value);
+    for (const [key, child] of Object.entries(value)) {
+      if (pathKeys.has(key) && typeof child === 'string') addPath(child);
+      else visit(child, depth + 1);
+      if (paths.length >= maxPaths) break;
+    }
+  };
+  visit(root, 0);
+  return paths;
 }
 
 export function extractToolDetail(args, fallbackMessage = '') {

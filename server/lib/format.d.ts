@@ -10,6 +10,7 @@ export interface NormalizedToolCall {
   contributorClientId?: string | null;
   errorMessage?: string | null;
   filePath?: string | null;
+  filePaths?: string[];
   lineStart?: number | null;
   lineEnd?: number | null;
   detail?: string | null;
@@ -51,7 +52,10 @@ export interface NormalizedTurn {
   state: string;
 }
 
-export function orderSessionsForList(sessions: AhpSessionSummary[]): AhpSessionSummary[];
+export function orderSessionsForList(
+  sessions: AhpSessionSummary[],
+  opts?: { prioritizePinned?: boolean },
+): AhpSessionSummary[];
 export function folderLabelForSession(session: AhpSessionSummary): string;
 export function fullFolderForSession(session: AhpSessionSummary): string;
 export interface ExtractAgyRunIdsOptions {

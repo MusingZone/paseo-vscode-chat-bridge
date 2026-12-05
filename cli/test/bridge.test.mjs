@@ -823,6 +823,22 @@ test('ls adapts to width, puts active chats first, and colours only when enabled
   assert.equal(wide.split('\n').filter((l) => l.includes('Old idle chat')).length, 1);
   for (const line of wide.split('\n')) assert.ok(displayWidth(line) <= 80, line);
 
+  const pinOrdering = [
+    { resource: 'ahp-session:/pinned-old', title: 'Pinned old', status: 33, isPinned: true },
+    { resource: 'ahp-session:/running-new', title: 'Running new', status: 8, isPinned: false },
+    { resource: 'ahp-session:/input-old', title: 'Input old', status: 24, isPinned: false },
+  ];
+  assert.deepEqual(
+    orderSessionsForList(pinOrdering).map((s) => s.resource),
+    ['ahp-session:/input-old', 'ahp-session:/pinned-old', 'ahp-session:/running-new'],
+    'CLI default retains explicit pin priority',
+  );
+  assert.deepEqual(
+    orderSessionsForList(pinOrdering, { prioritizePinned: false }).map((s) => s.resource),
+    ['ahp-session:/input-old', 'ahp-session:/running-new', 'ahp-session:/pinned-old'],
+    'plugin mode must not promote pinned sessions above newer running/recent rows',
+  );
+
   assert.doesNotMatch(narrow, /\x1b\[/);
   const coloured = formatSessionList(ordered, { width: 48, nowMs: now, style: createStyle(true) });
   assert.match(coloured, /\x1b\[33m!/);
@@ -1303,7 +1319,7 @@ test('AhpClient.dispatchActionAndWait rejects promptly when the socket closes be
 // ─── 12. Round-2: Default Model, Steer/Queue, Usage, Chat Drafts ────────────
 
 test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat draft storage work accurately', () => {
-  assert.equal(DEFAULT_MODEL_ID, 'claude-sonnet-4.5');
+  assert.equal(DEFAULT_MODEL_ID, 'mai-code-2');
 
   const steerAct = buildPendingMessageSetAction({
     id: 'steer-1',
@@ -3240,7 +3256,7 @@ test('findHostDefaultEligibleModel and extractTurnThinkingInfo pick eligible hos
   );
 });
 
-test('CLI supports read state plus native rename/archive and local pin metadata with privacy-safe push labels and intermediate backgroundWork wait suppression', async () => {
+test('CLI supports read state, native rename/archive and host pin sync with privacy-safe push labels and intermediate backgroundWork wait suppression', async () => {
   const {
     fetchBridgeSessions,
     setBridgeSessionArchived,
@@ -3249,7 +3265,13 @@ test('CLI supports read state plus native rename/archive and local pin metadata 
     setBridgeSessionTitle,
     waitForTurnOnClient,
   } = await import('../../server/lib/commands.mjs');
-  const { resolveSafePushSessionLabel, updateUiState, setPhonePushTransport, writeConfig } = await import('../../server/lib/runtime.mjs');
+  const {
+    resolveSafePushSessionLabel,
+    setPhonePushTransport,
+    setVscodePinSyncTransport,
+    updateUiState,
+    writeConfig,
+  } = await import('../../server/lib/runtime.mjs');
   const { ActionType, AhpClient, SessionStatus } = await import('../../server/lib/protocol.mjs');
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-cli-unread-'));
@@ -3448,6 +3470,15 @@ test('CLI supports read state plus native rename/archive and local pin metadata 
     pushes.push(req);
     return { ok: true, status: 'pushed', message: req.message };
   });
+  const pinSyncRequests = [];
+  const restorePinSync = setVscodePinSyncTransport((req) => {
+    pinSyncRequests.push(req);
+    return {
+      ok: true,
+      hostSynced: true,
+      isPinned: req.isPinned,
+    };
+  });
 
   try {
     // 1. Terminal Error session is NOT included in `active: true`
@@ -3498,14 +3529,16 @@ test('CLI supports read state plus native rename/archive and local pin metadata 
     const renamedList = await fetchBridgeSessions({ endpointOptions: { entriesDir } });
     assert.equal(renamedList.sessions.find((s) => s.resource === sessA)?.title, 'Renamed Alpha Session');
 
-    // 5. Pin is durable in Paseo UI state and participates in list metadata.
-    // VS Code AHP 1.2 has no pin action, so hostSynced must remain explicit false.
+    // 5. Pin is dispatched through the VS Code companion command bridge and
+    // remains optimistic locally until Agents workspace state catches up.
     const pinRes = await setBridgeSessionPinned(sessA, true, { endpointOptions: { entriesDir } });
     assert.equal(pinRes.isPinned, true);
-    assert.equal(pinRes.hostSynced, false);
+    assert.equal(pinRes.hostSynced, true);
+    assert.equal(pinRes.pinSource, 'vscode');
+    assert.equal(pinSyncRequests.at(-1)?.vscodeSessionUri, `agent-host-copilotcli:/${sessA.split('/').at(-1)}`);
     const pinnedList = await fetchBridgeSessions({ endpointOptions: { entriesDir } });
     assert.equal(pinnedList.sessions.find((s) => s.resource === sessA)?.isPinned, true);
-    assert.equal(pinnedList.sessions.find((s) => s.resource === sessA)?.pinSource, 'local');
+    assert.equal(pinnedList.sessions.find((s) => s.resource === sessA)?.pinSource, 'vscode');
 
     // 6. Archive is native; hidden from the ordinary list and recoverable via archived listing.
     const archiveRes = await setBridgeSessionArchived(sessA, true, {
@@ -3666,6 +3699,7 @@ test('CLI supports read state plus native rename/archive and local pin metadata 
     }
   } finally {
     restorePush();
+    restorePinSync();
     await new Promise((resolve) => srv.close(resolve));
     if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
@@ -3673,7 +3707,7 @@ test('CLI supports read state plus native rename/archive and local pin metadata 
   }
 });
 
-test('VS Code Agents pin cache is read strictly read-only from its profile state database', async () => {
+test('VS Code Agents workspace pin cache is read strictly read-only and mapped to AHP resources', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const {
     clearSessionIdentityAliasCache,
@@ -3687,8 +3721,14 @@ test('VS Code Agents pin cache is read strictly read-only from its profile state
     db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
       'agentSessions.state.cache',
       JSON.stringify([
-        { resource: 'ahp-session:/pinned', pinned: true, archived: false },
-        { resource: 'ahp-session:/plain', pinned: false, archived: false },
+        { resource: 'agent-host-copilotcli:/pinned', pinned: true, archived: false },
+        { resource: 'agent-host-copilotcli:/plain', pinned: false, archived: false },
+      ]),
+    );
+    db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+      'sessionsListControl.pinnedSessions',
+      JSON.stringify([
+        'local-agent-host:agent-host-copilotcli:/current-pinned',
       ]),
     );
   } finally {
@@ -3697,10 +3737,80 @@ test('VS Code Agents pin cache is read strictly read-only from its profile state
   try {
     clearSessionIdentityAliasCache();
     const pinned = readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [dbPath] });
+    assert.equal(pinned.has('agent-host-copilotcli:/pinned'), true);
     assert.equal(pinned.has('ahp-session:/pinned'), true);
     assert.equal(pinned.has('ahp-session:/plain'), false);
+    assert.equal(pinned.has('local-agent-host:agent-host-copilotcli:/current-pinned'), true);
+    assert.equal(pinned.has('ahp-session:/current-pinned'), true);
   } finally {
     clearSessionIdentityAliasCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('host-synced pin overrides survive storage lag then adopt later native VS Code changes', async () => {
+  const {
+    readUiState,
+    reconcileHostPinStateOverrides,
+    resolveStoredSessionPinState,
+    updateUiState,
+  } = await import('../../server/lib/runtime.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-pin-reconcile-'));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  const resource = 'ahp-session:/pin-reconcile';
+  try {
+    updateUiState({
+      pinStateOverride: {
+        sessionUri: resource,
+        record: {
+          isPinned: true,
+          hostSynced: true,
+          hostAcked: false,
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      },
+    });
+
+    const beforeFlush = reconcileHostPinStateOverrides(new Set());
+    assert.equal(beforeFlush.changed, false, 'stale workspace storage must not overwrite an accepted command');
+    assert.equal(readUiState().pinStateOverrides?.[resource]?.hostAcked, false);
+
+    const observed = reconcileHostPinStateOverrides(new Set([resource]));
+    assert.equal(observed.changed, true);
+    assert.equal(readUiState().pinStateOverrides?.[resource]?.hostAcked, true);
+
+    const nativeUnpin = reconcileHostPinStateOverrides(new Set());
+    assert.equal(nativeUnpin.changed, true);
+    assert.equal(readUiState().pinStateOverrides?.[resource], undefined);
+    assert.deepEqual(
+      resolveStoredSessionPinState(resource, new Set(), readUiState()),
+      { isPinned: false, pinSource: null },
+    );
+
+    updateUiState({
+      pinStateOverride: {
+        sessionUri: resource,
+        record: {
+          isPinned: true,
+          hostSynced: false,
+          hostPinnedAtWrite: false,
+          updatedAt: '2026-12-06T00:01:00.000Z',
+        },
+      },
+    });
+    assert.equal(reconcileHostPinStateOverrides(new Set()).changed, false);
+    assert.equal(readUiState().pinStateOverrides?.[resource]?.isPinned, true);
+    const nativePinDuringFallback = reconcileHostPinStateOverrides(new Set([resource]));
+    assert.equal(nativePinDuringFallback.changed, true);
+    assert.equal(readUiState().pinStateOverrides?.[resource], undefined);
+    assert.deepEqual(
+      resolveStoredSessionPinState(resource, new Set([resource]), readUiState()),
+      { isPinned: true, pinSource: 'vscode' },
+    );
+  } finally {
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

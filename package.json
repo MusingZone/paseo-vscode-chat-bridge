@@ -40,6 +40,7 @@
     "client/",
     "server/",
     "shared/",
+    "vscode-pin-bridge/",
     "cli/vsc.mjs",
     "cli/vsc.cmd"
   ],

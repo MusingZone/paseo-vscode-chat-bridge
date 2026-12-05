@@ -27,6 +27,7 @@ import {
   handleStopChat,
 } from "./server/bridge-handlers";
 import { handleFilePreview } from "./server/file-preview";
+import { listWorkspaceImages, readWorkspaceImage } from "./server/image-attachments";
 import {
   clearHealthMonitorState,
   setPaseoPluginNotificationSender,
@@ -58,6 +59,8 @@ import {
   getUiStateRpc,
   getUsageDashboardRpc,
   listSessionsRpc,
+  listWorkspaceImagesRpc,
+  readWorkspaceImageRpc,
   releaseActiveClientRpc,
   removePendingMessageRpc,
   renameSessionRpc,
@@ -184,6 +187,10 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("settings.save", () => handleSaveBridgeSettings(input)));
   server.handle(filePreviewRpc, (input) =>
     instrumentRpc("file.preview", () => handleFilePreview(input)));
+  server.handle(listWorkspaceImagesRpc, (input) =>
+    instrumentRpc("images.list", () => listWorkspaceImages(input)));
+  server.handle(readWorkspaceImageRpc, (input) =>
+    instrumentRpc("images.read", () => ({ attachment: readWorkspaceImage(input) })));
   server.handle(getUsageDashboardRpc, (input, ctx) =>
     instrumentRpc("usage.dashboard", () =>
       handleGetUsageDashboard(input, {

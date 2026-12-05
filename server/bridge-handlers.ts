@@ -21,10 +21,12 @@ import {
   type SerializedSessionSummary,
 } from "#bridge/commands";
 import { extractStringOrMarkdown } from "#bridge/format";
+import { inspectWorkspaceFolder } from "./workspace-paths";
 import {
   BridgeError,
   classifyStatus,
   DEFAULT_MODEL_ID,
+  DEFAULT_THINKING_LEVEL,
   extractModelDefaultThinking,
   extractModelThinkingLevels,
   findHostDefaultEligibleModel,
@@ -48,6 +50,7 @@ import {
   readUiState,
   readUiStateWithStatus,
   reconcileHostReadStateOverride,
+  resolveStoredSessionPinState,
   updateUiState,
   writeChatDraft,
   writeComposeDraft,
@@ -670,6 +673,14 @@ function buildBaseSessionSummary(
   if (authoritativeHost && !inFlight && ov && ov.isRead !== isRead) {
     reconcileHostReadStateOverride(s.resource, isRead, modifiedAt);
   }
+  const hostPinState = new Set(
+    s.isPinned ? [s.resource] : [],
+  );
+  const pinState = resolveStoredSessionPinState(
+    s.resource,
+    hostPinState,
+    uiState,
+  );
   return {
     resource: s.resource,
     defaultChat,
@@ -681,13 +692,8 @@ function buildBaseSessionSummary(
     active: computeSessionOngoing({ statusKey: st.key, chats }),
     isRead,
     isArchived: st.isArchived,
-    isPinned:
-      uiState?.pinStateOverrides?.[s.resource]?.isPinned ??
-      Boolean(s.isPinned),
-    pinSource:
-      uiState?.pinStateOverrides?.[s.resource]
-        ? "local"
-        : s.pinSource ?? (s.isPinned ? "vscode" : null),
+    isPinned: pinState.isPinned,
+    pinSource: pinState.pinSource ?? s.pinSource ?? null,
     folder: s.folder || "(workspaceless)",
     folderName: s.folderName ?? null,
     workspaceless: s.workspaceless,
@@ -813,6 +819,7 @@ export function mapNormalizedToolCall(tc: {
   contributorClientId?: string | null;
   errorMessage?: string | null;
   filePath?: string | null;
+  filePaths?: string[];
   lineStart?: number | null;
   lineEnd?: number | null;
   detail?: string | null;
@@ -843,6 +850,14 @@ export function mapNormalizedToolCall(tc: {
     contributorClientId: tc.contributorClientId ?? null,
     errorMessage: tc.errorMessage ?? null,
     ...(filePath ? { filePath } : {}),
+    ...(Array.isArray(tc.filePaths) && tc.filePaths.length > 0
+      ? {
+          filePaths: [...new Set(tc.filePaths.map((p) => String(p).trim()).filter(Boolean))].slice(
+            0,
+            32,
+          ),
+        }
+      : {}),
     ...(lineStart !== undefined ? { lineStart } : {}),
     ...(lineEnd !== undefined ? { lineEnd } : {}),
     ...(detail ? { detail } : {}),
@@ -908,6 +923,14 @@ export function mapSessionDetail(
   if (authoritativeHost && !inFlight && ov && ov.isRead !== isRead) {
     reconcileHostReadStateOverride(detail.resource, isRead, effModAt);
   }
+  const hostPinState = new Set(
+    detail.isPinned ? [detail.resource] : [],
+  );
+  const pinState = resolveStoredSessionPinState(
+    detail.resource,
+    hostPinState,
+    uiState,
+  );
 
   const mapped: SessionDetail = {
     resource: detail.resource,
@@ -920,13 +943,8 @@ export function mapSessionDetail(
     statusLabel: st.word,
     isRead,
     isArchived: st.isArchived,
-    isPinned:
-      uiState?.pinStateOverrides?.[detail.resource]?.isPinned ??
-      Boolean(detail.isPinned),
-    pinSource:
-      uiState?.pinStateOverrides?.[detail.resource]
-        ? "local"
-        : detail.pinSource ?? (detail.isPinned ? "vscode" : null),
+    isPinned: pinState.isPinned,
+    pinSource: pinState.pinSource ?? detail.pinSource ?? null,
     folder,
     folderName,
     workspaceless: detail.workspaceless,
@@ -1184,7 +1202,9 @@ export function armPhoneWatchdog(
       });
       return { nextDelayMs: outcome.nextDelayMs };
     },
-    watchdogOpts,
+    {
+      ...watchdogOpts,
+    },
   );
 }
 
@@ -1203,6 +1223,7 @@ export async function handleListSessions(
       all: true,
       includeArchived: true,
       updateLastLs: false,
+      prioritizePinned: false,
       endpointOptions,
     });
     const nowMs = Date.now();
@@ -1481,10 +1502,12 @@ export async function handleGetComposeOptions(
     (typeof cfg.defaultModel === "string" && cfg.defaultModel.trim()) || envDefaultModel || null;
   const defaultModelConfigured = Boolean(configuredDefaultModel);
   const offlineDefaultModel = configuredDefaultModel ?? DEFAULT_MODEL_ID;
-  const rawDefaultThinking =
+  const configuredDefaultThinking =
     typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
       ? cfg.defaultThinking.trim().toLowerCase()
       : null;
+  const rawDefaultThinking =
+    configuredDefaultThinking ?? (!configuredDefaultModel ? DEFAULT_THINKING_LEVEL : null);
 
   try {
     const ctx = await connectWithVersionCheck({
@@ -1494,6 +1517,7 @@ export async function handleGetComposeOptions(
     });
     try {
       if (ctx.fallback || !ctx.client) {
+        const inferred = input.workspaceHint ? inspectWorkspaceFolder(input.workspaceHint) : null;
         return {
           connected: false,
           hostError: ctx.versionCheck.reason || "Unsupported VS Code agent host protocol version",
@@ -1501,10 +1525,13 @@ export async function handleGetComposeOptions(
           defaultModel: offlineDefaultModel,
           defaultModelConfigured,
           recommendedDefaultModel: null,
-          defaultThinking: null,
+          defaultThinking: rawDefaultThinking,
+          confirmationPolicy: "high_risk_only",
           blockedModels,
           lastComposerSelection: uiState.lastComposerSelection,
           thinkingByModel: uiState.thinkingByModel,
+          recommendedFolder:
+            inferred?.isWorktree ? inferred.primaryPath : inferred?.path ?? input.workspaceHint ?? null,
           models: [],
           folders: [],
         };
@@ -1513,46 +1540,83 @@ export async function handleGetComposeOptions(
       const rawModels = ctx.client.getProviderModels(provider);
       const recommendedDefaultModel =
         findHostDefaultEligibleModel(rawModels, blockedModels)?.id ?? null;
+      const productDefaultModel =
+        rawModels.find(
+          (model) =>
+            model.id.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase() &&
+            isModelEligible(model, blockedModels),
+        )?.id ?? null;
+      const effectiveDefaultThinking =
+        configuredDefaultThinking ??
+        (productDefaultModel ? DEFAULT_THINKING_LEVEL : null);
       const effectiveDefaultModel =
-        configuredDefaultModel ?? recommendedDefaultModel ?? DEFAULT_MODEL_ID;
+        configuredDefaultModel ?? productDefaultModel ?? recommendedDefaultModel ?? DEFAULT_MODEL_ID;
       const models = mapEligibleModels(rawModels, effectiveDefaultModel, blockedModels);
       const defaultModelEntry =
         models.find((m) => m.id.toLowerCase() === effectiveDefaultModel.toLowerCase()) ?? null;
       const defaultThinking =
-        defaultModelEntry && rawDefaultThinking && defaultModelEntry.thinkingLevels.includes(rawDefaultThinking)
-          ? rawDefaultThinking
+        defaultModelEntry &&
+        effectiveDefaultThinking &&
+        defaultModelEntry.thinkingLevels.includes(effectiveDefaultThinking)
+          ? effectiveDefaultThinking
           : null;
       const droppedDefaultThinking =
-        rawDefaultThinking && !defaultThinking ? rawDefaultThinking : null;
+        effectiveDefaultThinking && !defaultThinking ? effectiveDefaultThinking : null;
 
       const sessions = await ctx.client.listSessions();
       const seen = new Map<string, FolderOption>();
+      const addFolder = (fsPath: string, modifiedAt: string | null, sessionCount: number) => {
+        const inspected = inspectWorkspaceFolder(fsPath);
+        const key = normalizeDirKey(inspected.path);
+        const existing = seen.get(key);
+        if (!existing) {
+          seen.set(key, {
+            name: pathBasenameCrossPlatform(inspected.path) || inspected.path,
+            path: inspected.path,
+            primaryPath: inspected.primaryPath,
+            isWorktree: inspected.isWorktree,
+            lastModified: modifiedAt,
+            sessionCount,
+          });
+        } else {
+          existing.sessionCount += sessionCount;
+          const prevMs = Date.parse(existing.lastModified || "");
+          const nextMs = Date.parse(modifiedAt || "");
+          if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) {
+            existing.lastModified = modifiedAt;
+          }
+        }
+        if (inspected.primaryPath) {
+          const primaryKey = normalizeDirKey(inspected.primaryPath);
+          if (!seen.has(primaryKey)) {
+            seen.set(primaryKey, {
+              name: pathBasenameCrossPlatform(inspected.primaryPath) || inspected.primaryPath,
+              path: inspected.primaryPath,
+              primaryPath: null,
+              isWorktree: false,
+              lastModified: modifiedAt,
+              sessionCount: 0,
+            });
+          }
+        }
+      };
       for (const s of sessions) {
         if (s._meta?.workspaceless) continue;
         for (const wd of s.workingDirectories || []) {
           const fsPath = vscodeUriToFsPath(wd);
-          const key = normalizeDirKey(fsPath);
-          const existing = seen.get(key);
-          if (!existing) {
-            seen.set(key, {
-              name: pathBasenameCrossPlatform(fsPath) || fsPath,
-              path: fsPath,
-              lastModified: s.modifiedAt ?? null,
-              sessionCount: 1,
-            });
-          } else {
-            existing.sessionCount += 1;
-            const prevMs = Date.parse(existing.lastModified || "");
-            const nextMs = Date.parse(s.modifiedAt || "");
-            if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) {
-              existing.lastModified = s.modifiedAt ?? null;
-            }
-          }
+          addFolder(fsPath, s.modifiedAt ?? null, 1);
         }
       }
+      const workspaceHint = input.workspaceHint?.trim() || "";
+      if (workspaceHint) {
+        addFolder(workspaceHint, null, 0);
+      }
       const folders = [...seen.values()].sort(
-        (a, b) => (Date.parse(b.lastModified || "") || 0) - (Date.parse(a.lastModified || "") || 0),
+        (a, b) =>
+          Number(Boolean(a.isWorktree)) - Number(Boolean(b.isWorktree)) ||
+          (Date.parse(b.lastModified || "") || 0) - (Date.parse(a.lastModified || "") || 0),
       );
+      const recommendedInspected = workspaceHint ? inspectWorkspaceFolder(workspaceHint) : null;
 
       return {
         connected: true,
@@ -1563,9 +1627,18 @@ export async function handleGetComposeOptions(
         recommendedDefaultModel,
         defaultThinking,
         droppedDefaultThinking,
+        confirmationPolicy: "high_risk_only",
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
         thinkingByModel: uiState.thinkingByModel,
+        recommendedFolder:
+          (recommendedInspected
+            ? recommendedInspected.isWorktree
+              ? recommendedInspected.primaryPath
+              : workspaceHint
+            : workspaceHint || folders.find((folder) => !folder.isWorktree)?.path) ??
+          folders.find((folder) => !folder.isWorktree)?.path ??
+          null,
         models,
         folders,
       };
@@ -1574,6 +1647,7 @@ export async function handleGetComposeOptions(
     }
   } catch (err) {
     if (isHostUnavailableError(err)) {
+      const inferred = input.workspaceHint ? inspectWorkspaceFolder(input.workspaceHint) : null;
       return {
         connected: false,
         hostError: safeErrorMessage(err),
@@ -1581,10 +1655,13 @@ export async function handleGetComposeOptions(
         defaultModel: offlineDefaultModel,
         defaultModelConfigured,
         recommendedDefaultModel: null,
-        defaultThinking: null,
+        defaultThinking: rawDefaultThinking,
+        confirmationPolicy: "high_risk_only",
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
         thinkingByModel: uiState.thinkingByModel,
+        recommendedFolder:
+          inferred?.isWorktree ? inferred.primaryPath : inferred?.path ?? input.workspaceHint ?? null,
         models: [],
         folders: [],
       };
@@ -1611,8 +1688,21 @@ export async function handleCreateChat(
     }
   }
 
-  const trimmedCwd = input.cwd?.trim() || "";
+  let trimmedCwd = input.cwd?.trim() || "";
   const workspaceless = Boolean(input.workspaceless || !trimmedCwd);
+  if (!workspaceless) {
+    const inspected = inspectWorkspaceFolder(trimmedCwd);
+    if (inspected.isWorktree && input.allowWorktree !== true) {
+      if (inspected.primaryPath) {
+        trimmedCwd = inspected.primaryPath;
+      } else {
+        throw new BridgeError(
+          "该目录是 Git worktree，但对应主工作区不可用；请明确确认 worktree 后再创建。",
+          { code: "WORKTREE_CONFIRMATION_REQUIRED" },
+        );
+      }
+    }
+  }
 
   const run = (async (): Promise<RpcOutput<typeof createChatRpc>> => {
     const created = await createBridgeChat({
@@ -1628,6 +1718,7 @@ export async function handleCreateChat(
             ? input.thinking.trim()
             : null,
       provider: input.provider?.trim() || undefined,
+      attachments: input.attachments,
       endpointOptions,
     });
     armPhoneWatchdog(created.resource, created.chatUri, endpointOptions);
@@ -1714,7 +1805,11 @@ export async function handleSendFollowUp(
   const requestedChatUri =
     typeof input.chatUri === "string" && input.chatUri.trim() ? input.chatUri.trim() : null;
   const effectiveMode: "send" | "steer" | "queue" = input.mode ?? "send";
-  const promptHash = hashPendingMessageText(input.prompt.trim());
+  const promptHash = hashPendingMessageText(
+    `${input.prompt.trim()}\0${(input.attachments || [])
+      .map((item) => `${item.id}:${item.mimeType}:${item.sizeBytes}:${item.dataBase64.length}`)
+      .join("|")}`,
+  );
   const replacePendingKey = buildReplacePendingKey(input.replacePending);
   const derivedIds = deriveSubmissionIds(input.requestId);
   const explicitTurnId = input.clientTurnId?.trim() || null;
@@ -1836,6 +1931,7 @@ export async function handleSendFollowUp(
   const run = (async (): Promise<RpcOutput<typeof sendFollowUpRpc>> => {
     const sent = await sendBridgeFollowUp(input.sessionUri, {
       prompt: input.prompt,
+      attachments: input.attachments,
       chat: input.chatUri ?? undefined,
       model: input.model?.trim() || undefined,
       thinking:
@@ -3030,7 +3126,11 @@ export async function handleSaveUiState(
       emitPinStateChange({
         sessionUri: input.pinStateOverride.sessionUri.trim(),
         isPinned: record?.isPinned ?? false,
-        pinSource: record ? "local" : null,
+        pinSource: record
+          ? record.hostSynced === true
+            ? "vscode"
+            : "local"
+          : null,
       });
     }
     return { saved: true, error: null };
@@ -3117,6 +3217,7 @@ export async function handleSetSessionPinned(
       isPinned: input.isPinned,
       pinSource: "local",
       hostSynced: false,
+      hostSyncError: safeErrorMessage(err),
       error: safeErrorMessage(err),
     };
   }
@@ -3188,13 +3289,49 @@ function buildSettingsSnapshot(params: {
   const hostDefaultModel = connected
     ? (findHostDefaultEligibleModel(rawModels, effectiveBlocked)?.id ?? null)
     : null;
+  const productDefaultModel = connected
+    ? (rawModels.find(
+        (model) =>
+          model.id.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase() &&
+          isModelEligible(model, effectiveBlocked),
+      )?.id ?? null)
+    : null;
+  const automaticDefaultModel =
+    defaultModelEnvOverride ||
+    productDefaultModel ||
+    hostDefaultModel ||
+    DEFAULT_MODEL_ID;
   const effectiveDefaultModel =
-    configuredDefaultModel || defaultModelEnvOverride || hostDefaultModel || DEFAULT_MODEL_ID;
+    configuredDefaultModel || automaticDefaultModel;
   const models = connected ? mapEligibleModels(rawModels, effectiveDefaultModel, effectiveBlocked) : [];
   const configuredDefaultThinking =
     typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
       ? cfg.defaultThinking.trim().toLowerCase()
       : null;
+  const defaultModelEntry =
+    models.find((model) => model.id.toLowerCase() === effectiveDefaultModel.toLowerCase()) ?? null;
+  const effectiveDefaultThinkingCandidate =
+    configuredDefaultThinking ??
+    (productDefaultModel &&
+    effectiveDefaultModel.toLowerCase() === productDefaultModel.toLowerCase()
+      ? DEFAULT_THINKING_LEVEL
+      : null);
+  const effectiveDefaultThinking =
+    defaultModelEntry &&
+    effectiveDefaultThinkingCandidate &&
+    defaultModelEntry.thinkingLevels.includes(effectiveDefaultThinkingCandidate)
+      ? effectiveDefaultThinkingCandidate
+      : null;
+  const automaticDefaultModelEntry =
+    models.find(
+      (model) => model.id.toLowerCase() === automaticDefaultModel.toLowerCase(),
+    ) ?? null;
+  const automaticDefaultThinking =
+    productDefaultModel &&
+    automaticDefaultModel.toLowerCase() === productDefaultModel.toLowerCase() &&
+    automaticDefaultModelEntry?.thinkingLevels.includes(DEFAULT_THINKING_LEVEL)
+      ? DEFAULT_THINKING_LEVEL
+      : automaticDefaultModelEntry?.defaultThinking ?? null;
 
   return {
     connected,
@@ -3203,8 +3340,11 @@ function buildSettingsSnapshot(params: {
     defaultModel: configuredDefaultModel,
     defaultModelEnvOverride,
     effectiveDefaultModel,
+    automaticDefaultModel,
     hostDefaultModel,
     defaultThinking: configuredDefaultThinking,
+    effectiveDefaultThinking,
+    automaticDefaultThinking,
     blockedModels: configuredBlocked,
     effectiveBlockedModels: effectiveBlocked,
     blockedModelsEnvOverride,

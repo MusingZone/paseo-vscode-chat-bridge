@@ -12,6 +12,7 @@ import {
   extractExplicitLaunchAgyRunIdsFromValue,
   extractToolDetail,
   extractToolFileTarget,
+  extractToolFilePaths,
   isAgyCapableToolName,
   isAgyLaunchCommand,
   isAgyReadonlyCommand,
@@ -246,12 +247,16 @@ function statusTone(st, style) {
   return style[STATUS_TONE[st.key]] || ((t) => t);
 }
 
-/** Needs input first, then pinned chats, running chats, and relative recency. */
-export function orderSessionsForList(sessions) {
+/** Needs input first, then optional pinned chats, running chats, and relative recency. */
+export function orderSessionsForList(sessions, { prioritizePinned = true } = {}) {
   return sessions
     .map((s, i) => {
       const statusPriority = LIST_PRIORITY[classifyStatus(s.status).key] ?? 3;
-      return { s, i, p: statusPriority === 0 ? 0 : s.isPinned ? 1 : statusPriority };
+      return {
+        s,
+        i,
+        p: statusPriority === 0 ? 0 : prioritizePinned && s.isPinned ? 1 : statusPriority,
+      };
     })
     .sort((a, b) => a.p - b.p || a.i - b.i)
     .map((x) => x.s);
@@ -636,6 +641,7 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
       }
       const fallbackMsg = invocationText || tc.intention || pastTenseText || '';
       const target = extractToolFileTarget(primaryInput, invocationText || pastTenseText || '');
+      const filePaths = extractToolFilePaths(primaryInput, invocationText || pastTenseText || '');
       const detailText = extractToolDetail(primaryInput, fallbackMsg);
       const rawErr = tc.error?.message || tc.result?.error?.message || (typeof tc.error === 'string' ? tc.error : null);
       const rawStatus = tc.status || 'completed';
@@ -652,6 +658,7 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
         contributorClientId: tc.contributor?.clientId || null,
         errorMessage: rawErr ? String(rawErr) : null,
         ...(target.filePath ? { filePath: target.filePath } : {}),
+        ...(filePaths.length > 0 ? { filePaths } : {}),
         ...(target.lineStart ? { lineStart: target.lineStart } : {}),
         ...(target.lineEnd ? { lineEnd: target.lineEnd } : {}),
         ...(detailText && detailText !== arg ? { detail: detailText } : {}),

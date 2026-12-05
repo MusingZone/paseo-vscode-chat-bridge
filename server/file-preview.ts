@@ -22,7 +22,7 @@ const HARD_MAX_LINES = 2000;
 const DEFAULT_MAX_BYTES = 262_144; // 256 KiB output content cap
 const HARD_MAX_BYTES = 1_048_576; // 1 MiB output content cap
 const MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB on-disk cap for line-windowed reading
-const MAX_IMAGE_BYTES = 512 * 1024; // 512 KiB for explicit user-tapped raster images
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES = 100;
 
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
@@ -337,6 +337,7 @@ interface DetailLikeForPreviewContext {
       name: string;
       arg?: string | null;
       filePath?: string | null;
+      filePaths?: string[];
       lineStart?: number | null;
       lineEnd?: number | null;
     }>;
@@ -431,6 +432,9 @@ export function collectSessionPreviewContextFromDetail(
       const target = inferToolCallFileTarget(tc);
       if (target) addRef(target.path);
       if (tc.filePath) addRef(tc.filePath);
+      for (const filePath of tc.filePaths || []) {
+        addExplicitLinkRef(filePath);
+      }
     }
   }
 
@@ -915,7 +919,7 @@ export async function handleFilePreview(
     });
   }
 
-  // Explicit user-tapped raster image preview (bounded to 512 KiB)
+  // Explicit user-tapped raster image preview (bounded to 2 MiB)
   const imageMime = RASTER_IMAGE_MIMES[ext];
   if (imageMime) {
     if (stat.size > MAX_IMAGE_BYTES) {
@@ -940,7 +944,7 @@ export async function handleFilePreview(
         content: null,
         imageDataUrl: null,
         scope,
-        error: `图片体积过大（${(stat.size / 1024).toFixed(0)} KB），超过手机端 512 KB 预览上限`,
+        error: `图片体积过大（${(stat.size / 1024).toFixed(0)} KB），超过手机端 2 MB 预览上限`,
         errorCode: "IMAGE_TOO_LARGE",
       };
     }

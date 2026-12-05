@@ -160,6 +160,9 @@ export interface ReadStateOverrideRecord {
 
 export interface PinStateOverrideRecord {
   isPinned: boolean;
+  hostSynced?: boolean;
+  hostAcked?: boolean;
+  hostPinnedAtWrite?: boolean;
   updatedAt: string;
 }
 
@@ -208,6 +211,25 @@ export interface UiStatePatch {
   };
 }
 
+export function resolveStoredSessionPinState(
+  sessionUri: string,
+  hostPinnedSessions: ReadonlySet<string>,
+  uiState?: UiStateRecord,
+): { isPinned: boolean; pinSource: 'local' | 'vscode' | null };
+
+export function reconcileHostPinStateOverrides(
+  hostPinnedSessions: ReadonlySet<string>,
+  opts?: { uiState?: UiStateRecord },
+): {
+  changed: boolean;
+  events: Array<{
+    sessionUri: string;
+    isPinned: boolean;
+    pinSource: 'vscode' | null;
+  }>;
+  error: string | null;
+};
+
 export function readConfig(): BridgeConfig;
 export function writeConfig(config: BridgeConfig): void;
 export function getBlockedModels(cfg?: BridgeConfig): string[];
@@ -250,6 +272,36 @@ export function runSilent(
   args: string[],
   opts?: { timeoutMs?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
 ): Promise<{ stdout: string; stderr: string }>;
+export function getVscodePinSyncDir(): string;
+export function buildVscodeAgentSessionResource(
+  sessionUri: string,
+  provider: string,
+): string | null;
+export interface VscodePinSyncRequest {
+  version: 1;
+  sessionUri: string;
+  provider: string;
+  vscodeSessionUri: string;
+  isPinned: boolean;
+}
+export interface VscodePinSyncResult {
+  ok: boolean;
+  hostSynced: boolean;
+  isPinned: boolean | null;
+  error?: string | null;
+}
+export type VscodePinSyncTransport = (
+  request: VscodePinSyncRequest,
+) => Promise<VscodePinSyncResult> | VscodePinSyncResult;
+export function setVscodePinSyncTransport(
+  transport: VscodePinSyncTransport | null,
+): () => void;
+export function syncVscodeAgentSessionPinned(input: {
+  sessionUri: string;
+  provider: string;
+  isPinned: boolean;
+  timeoutMs?: number;
+}): Promise<VscodePinSyncResult>;
 export const PASEO_PLUGIN_ID: string;
 export const PASEO_CHATS_SCREEN_ID: string;
 export const MAX_SESSION_URI_CHARS: number;

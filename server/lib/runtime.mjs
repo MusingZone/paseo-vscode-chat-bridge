@@ -297,12 +297,19 @@ function normalizeReadStateOverride(raw) {
 
 function normalizePinStateOverride(raw) {
   if (!isPlainObject(raw) || typeof raw.isPinned !== 'boolean') return null;
+  const hostSynced = typeof raw.hostSynced === 'boolean' ? raw.hostSynced : undefined;
+  const hostAcked = typeof raw.hostAcked === 'boolean' ? raw.hostAcked : undefined;
+  const hostPinnedAtWrite =
+    typeof raw.hostPinnedAtWrite === 'boolean' ? raw.hostPinnedAtWrite : undefined;
   const updatedAt =
     typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
       ? raw.updatedAt.trim().slice(0, 64)
       : new Date().toISOString();
   return {
     isPinned: raw.isPinned,
+    ...(hostSynced !== undefined ? { hostSynced } : {}),
+    ...(hostAcked !== undefined ? { hostAcked } : {}),
+    ...(hostPinnedAtWrite !== undefined ? { hostPinnedAtWrite } : {}),
     updatedAt,
   };
 }
@@ -406,6 +413,107 @@ export function reconcileHostReadStateOverride(sessionUri, hostIsRead, hostModif
   } catch {
     return false;
   }
+}
+
+/**
+ * Resolves a session's effective pin state. A local override remains authoritative
+ * while the VS Code command bridge is unavailable; once a command was accepted by
+ * the host, it is labeled as VS Code-owned while the persisted workspace state
+ * catches up.
+ */
+export function resolveStoredSessionPinState(
+  sessionUri,
+  hostPinnedSessions,
+  uiState = readUiState(),
+) {
+  const override = uiState?.pinStateOverrides?.[sessionUri] ?? null;
+  if (override) {
+    return {
+      isPinned: override.isPinned,
+      pinSource: override.hostSynced === true ? 'vscode' : 'local',
+    };
+  }
+  return hostPinnedSessions?.has(sessionUri)
+    ? { isPinned: true, pinSource: 'vscode' }
+    : { isPinned: false, pinSource: null };
+}
+
+/**
+ * Reconciles plugin-originated pin intents against VS Code's read-only workspace
+ * cache. A successful command stays as an optimistic override until storage shows
+ * the requested value once. After that acknowledgement, a later native VS Code
+ * change removes the override and becomes authoritative in Paseo.
+ */
+export function reconcileHostPinStateOverrides(
+  hostPinnedSessions,
+  { uiState } = {},
+) {
+  const source =
+    uiState ?? readUiStateWithStatus();
+  const state = source?.state ?? source;
+  const statusError = source && Object.hasOwn(source, 'ok') && source.ok === false
+    ? source.error
+    : null;
+  if (statusError) {
+    return { changed: false, events: [], error: statusError };
+  }
+  if (!state?.pinStateOverrides || !hostPinnedSessions) {
+    return { changed: false, events: [], error: null };
+  }
+
+  let changed = false;
+  const events = [];
+  for (const [sessionUri, record] of Object.entries(state.pinStateOverrides)) {
+    const hostIsPinned = hostPinnedSessions.has(sessionUri);
+    if (record.hostSynced !== true) {
+      if (record.hostPinnedAtWrite === undefined) {
+        updateUiState({
+          pinStateOverride: {
+            sessionUri,
+            record: { ...record, hostPinnedAtWrite: hostIsPinned },
+          },
+        });
+        changed = true;
+      } else if (hostIsPinned !== record.hostPinnedAtWrite) {
+        updateUiState({
+          pinStateOverride: {
+            sessionUri,
+            record: null,
+          },
+        });
+        changed = true;
+        events.push({
+          sessionUri,
+          isPinned: hostIsPinned,
+          pinSource: hostIsPinned ? 'vscode' : null,
+        });
+      }
+      continue;
+    }
+    if (hostIsPinned === record.isPinned && record.hostAcked !== true) {
+      updateUiState({
+        pinStateOverride: {
+          sessionUri,
+          record: { ...record, hostAcked: true },
+        },
+      });
+      changed = true;
+    } else if (hostIsPinned !== record.isPinned && record.hostAcked === true) {
+      updateUiState({
+        pinStateOverride: {
+          sessionUri,
+          record: null,
+        },
+      });
+      changed = true;
+      events.push({
+        sessionUri,
+        isPinned: hostIsPinned,
+        pinSource: hostIsPinned ? 'vscode' : null,
+      });
+    }
+  }
+  return { changed, events, error: null };
 }
 
 function normalizeSessionAliasRecord(raw) {
@@ -1209,6 +1317,184 @@ export function spawnCodeAgentLogs(sessionUri) {
     throw new BridgeError('VS Code CLI (`code`) not found.', { code: 'CODE_CLI_NOT_FOUND' });
   }
   return spawnSilent(codeCli, ['agent', 'logs', sessionUri]);
+}
+
+const VSCODE_PIN_SYNC_TIMEOUT_MS = 4000;
+const VSCODE_PIN_SYNC_EXPIRES_MS = 30_000;
+const PIN_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,80}$/i;
+let vscodePinSyncTransport = null;
+
+export function getVscodePinSyncDir() {
+  return path.join(getStateDir(), 'vscode-pin-sync');
+}
+
+export function buildVscodeAgentSessionResource(sessionUri, provider) {
+  const safeSession = sanitizeSessionUriParam(sessionUri);
+  const safeProvider =
+    typeof provider === 'string' && PIN_PROVIDER_RE.test(provider.trim())
+      ? provider.trim()
+      : '';
+  if (!safeSession || !safeProvider) return null;
+  try {
+    const parsed = new URL(safeSession);
+    if (parsed.protocol !== 'ahp-session:' || !parsed.pathname || parsed.pathname === '/') {
+      return null;
+    }
+    return `agent-host-${safeProvider}:${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function readPinSyncResponse(requestId) {
+  const responsePath = path.join(getVscodePinSyncDir(), 'responses', `${requestId}.json`);
+  try {
+    const raw = fs.readFileSync(responsePath, 'utf8');
+    if (Buffer.byteLength(raw, 'utf8') > 16 * 1024) return { error: 'invalid' };
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function waitForPinSyncResponse(requestId, timeoutMs) {
+  const deadline = Date.now() + Math.max(100, timeoutMs);
+  while (Date.now() < deadline) {
+    const response = readPinSyncResponse(requestId);
+    if (response !== null) {
+      if (
+        response?.version === 1 &&
+        response?.requestId === requestId &&
+        typeof response?.ok === 'boolean'
+      ) {
+        return response;
+      }
+      return {
+        version: 1,
+        requestId,
+        ok: false,
+        hostSynced: false,
+        error: 'VS Code pin sync returned an invalid response.',
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  return {
+    version: 1,
+    requestId,
+    ok: false,
+    hostSynced: false,
+    error: 'VS Code pin sync companion is not responding.',
+  };
+}
+
+export function setVscodePinSyncTransport(transport) {
+  const previous = vscodePinSyncTransport;
+  vscodePinSyncTransport = typeof transport === 'function' ? transport : null;
+  return () => {
+    vscodePinSyncTransport = previous;
+  };
+}
+
+export async function syncVscodeAgentSessionPinned({
+  sessionUri,
+  provider,
+  isPinned,
+  timeoutMs = VSCODE_PIN_SYNC_TIMEOUT_MS,
+}) {
+  const vscodeSessionUri = buildVscodeAgentSessionResource(sessionUri, provider);
+  const request = {
+    version: 1,
+    sessionUri,
+    provider,
+    vscodeSessionUri,
+    isPinned: Boolean(isPinned),
+  };
+  if (!vscodeSessionUri) {
+    return {
+      ok: false,
+      hostSynced: false,
+      isPinned: Boolean(isPinned),
+      error: 'Cannot map the Agent Host session to a VS Code Agents resource.',
+    };
+  }
+  if (vscodePinSyncTransport) {
+    try {
+      const result = await vscodePinSyncTransport(request);
+      if (result && typeof result.ok === 'boolean') return result;
+    } catch (err) {
+      return {
+        ok: false,
+        hostSynced: false,
+        isPinned: Boolean(isPinned),
+        error: err instanceof Error ? err.message : 'VS Code pin sync transport failed.',
+      };
+    }
+    return {
+      ok: false,
+      hostSynced: false,
+      isPinned: Boolean(isPinned),
+      error: 'VS Code pin sync transport returned an invalid result.',
+    };
+  }
+  if (isHermeticTestRuntime()) {
+    return {
+      ok: false,
+      hostSynced: false,
+      isPinned: Boolean(isPinned),
+      error: 'blocked:test-runner',
+    };
+  }
+  if (process.env.VSC_BRIDGE_PIN_SYNC === 'off') {
+    return {
+      ok: false,
+      hostSynced: false,
+      isPinned: Boolean(isPinned),
+      error: 'VS Code pin sync is disabled.',
+    };
+  }
+
+  const root = getVscodePinSyncDir();
+  const requestId = crypto.randomBytes(16).toString('hex');
+  const requestPath = path.join(root, 'requests', `${requestId}.json`);
+  const responsePath = path.join(root, 'responses', `${requestId}.json`);
+  const payload = {
+    ...request,
+    requestId,
+    expiresAtMs: Date.now() + VSCODE_PIN_SYNC_EXPIRES_MS,
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    fs.mkdirSync(path.join(root, 'requests'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'responses'), { recursive: true });
+    writeJsonAtomic(
+      requestPath,
+      payload,
+      'PIN_SYNC_STORAGE_ERROR',
+      'VS Code pin sync request',
+    );
+    return await waitForPinSyncResponse(requestId, timeoutMs);
+  } catch (err) {
+    return {
+      ok: false,
+      hostSynced: false,
+      isPinned: Boolean(isPinned),
+      error: err instanceof Error ? err.message : 'VS Code pin sync failed.',
+    };
+  } finally {
+    for (const file of [
+      requestPath,
+      `${requestPath}.claim`,
+      responsePath,
+    ]) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // Best-effort cleanup of this exact request only.
+      }
+    }
+  }
 }
 
 // ─── Phone push (status line ONLY: title + state, no chat content) ──────────

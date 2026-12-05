@@ -140,8 +140,8 @@ is persisted by Agent Host and updates VS Code.`,
        vsc unpin REF [--json]
 
 Pin or unpin in Paseo. VS Code Agents pin
-state is imported read-only because AHP 1.2
-does not expose a pin mutation.`,
+is synchronized when the optional Agents
+window companion extension is installed.`,
 
   archive: `Usage: vsc archive REF [--json]
        vsc unarchive REF [--json]

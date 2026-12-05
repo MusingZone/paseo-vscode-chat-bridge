@@ -122,6 +122,7 @@ export interface ModelSelection {
 
 export const ROOT_CHANNEL: string;
 export const DEFAULT_MODEL_ID: string;
+export const DEFAULT_THINKING_LEVEL: string;
 export const NO_RUNNING_HOST_MESSAGE: string;
 export const SessionStatus: {
   readonly Idle: number;
@@ -252,6 +253,7 @@ export function buildPendingMessageSetAction(opts: {
   kind?: 'steering' | 'queued';
   text: string;
   model?: ModelSelection | null;
+  attachments?: ReadonlyArray<Record<string, unknown>>;
 }): Record<string, unknown>;
 export function buildPendingMessageRemovedAction(opts: {
   id: string;

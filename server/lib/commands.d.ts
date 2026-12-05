@@ -267,6 +267,7 @@ export function fetchBridgeSessions(opts?: {
   limit?: number;
   all?: boolean;
   updateLastLs?: boolean;
+  prioritizePinned?: boolean;
   endpointOptions?: Record<string, unknown>;
 }): Promise<BridgeSessionListResult>;
 
@@ -299,6 +300,14 @@ export function createBridgeChat(opts: {
   title?: string;
   model?: string;
   thinking?: string | null;
+  attachments?: Array<{
+    id: string;
+    displayName: string;
+    path: string;
+    mimeType: string;
+    sizeBytes: number;
+    dataBase64: string;
+  }>;
   provider?: string;
   endpointOptions?: Record<string, unknown>;
 }): Promise<CreateBridgeChatResult>;
@@ -340,6 +349,14 @@ export function sendBridgeFollowUp(
     promptFile?: string;
     model?: string;
     thinking?: string | null;
+    attachments?: Array<{
+      id: string;
+      displayName: string;
+      path: string;
+      mimeType: string;
+      sizeBytes: number;
+      dataBase64: string;
+    }>;
     chat?: string;
     mode?: 'send' | 'steer' | 'queue';
     steer?: boolean;
@@ -413,8 +430,9 @@ export interface SetBridgeSessionPinnedResult {
   ok: boolean;
   resource: string;
   isPinned: boolean;
-  pinSource: 'local';
+  pinSource: 'local' | 'vscode';
   hostSynced: boolean;
+  hostSyncError?: string | null;
 }
 
 export interface SetBridgeSessionArchivedResult {

@@ -495,7 +495,7 @@ function Test-IsNonMainCodeCommandLine([string]$CmdLine) {
   if ($CmdLine -match '(?:^|\s)--ms-enable-electron-run-as-node(?:\s|$)') { return $true }
   # Strip the leading executable and path-valued flags before checking Node-mode script/runtime arguments
   $withoutExe = $CmdLine -replace '^\s*(?:"[^"]*"|\S+)\s*', ''
-  $scrubbed = $withoutExe -replace '(?:^|\s)--(?:user-data-dir|extensions-dir)(?:=|\s+)(?:"[^"]*"|\S+)', ' '
+  $scrubbed = $withoutExe -replace '(?:^|\s)--(?:user-data-dir|shared-data-dir|extensions-dir)(?:=|\s+)(?:"[^"]*"|\S+)', ' '
   if ($scrubbed -match '(?:^|\s)(?:--max-old-space-size|--expose-gc|--nolazy|--inspect(?:-brk)?|--eval|-e)(?:=|\s|$)') {
     return $true
   }
@@ -1061,6 +1061,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($isCustomUdd) {
       $launchArgs.Add("--user-data-dir")
       $launchArgs.Add($resolvedUdd)
+      # A custom profile must not touch ~/.vscode-shared: its safeStorage key cannot decrypt the default
+      # profile's GitHub sign-in stored there, and VS Code deletes secrets it cannot decrypt.
+      $launchArgs.Add("--shared-data-dir")
+      $launchArgs.Add((Join-Path $resolvedUdd "shared-data"))
     }
     if ($ExtensionsDir) {
       $launchArgs.Add("--extensions-dir")
@@ -1229,6 +1233,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($isCustomUdd) {
           $openArgs.Add("--user-data-dir")
           $openArgs.Add($resolvedUdd)
+          $openArgs.Add("--shared-data-dir")
+          $openArgs.Add((Join-Path $resolvedUdd "shared-data"))
         }
         if ($ExtensionsDir) {
           $openArgs.Add("--extensions-dir")

@@ -20,7 +20,8 @@ export const CLIENT_NAME = 'vscode-chat-bridge';
 export const CLIENT_VERSION = '0.5.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
-export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'claude-sonnet-4.5';
+export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'mai-code-2';
+export const DEFAULT_THINKING_LEVEL = 'max';
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['1.2.0', '1.0.0']);
 export const KNOWN_PROTOCOL_MAJOR = 1;
 export const KNOWN_PROTOCOL_MAX_MINOR = 2;
@@ -1419,7 +1420,7 @@ export function buildToolCallConfirmAction({
 
 // ─── Steer / Queue & client recovery action builders (AHP 1.2.0) ────────────
 
-export function buildPendingMessageSetAction({ id, kind = 'queued', text, model } = {}) {
+export function buildPendingMessageSetAction({ id, kind = 'queued', text, model, attachments } = {}) {
   if (!id || typeof id !== 'string') {
     throw new BridgeError('Missing pending message id for chat/pendingMessageSet.', { code: 'INVALID_ARGS' });
   }
@@ -1440,6 +1441,7 @@ export function buildPendingMessageSetAction({ id, kind = 'queued', text, model 
       text: body,
       origin: { kind: 'user' },
       ...(model ? { model } : {}),
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
     },
   };
 }

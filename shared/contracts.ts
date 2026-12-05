@@ -192,6 +192,7 @@ export const ToolCallSchema = z.object({
   contributorClientId: z.string().nullable().optional(),
   errorMessage: z.string().nullable().optional(),
   filePath: z.string().nullable().optional(),
+  filePaths: z.array(z.string().min(1).max(2048)).max(32).optional(),
   lineStart: z.number().int().positive().nullable().optional(),
   lineEnd: z.number().int().positive().nullable().optional(),
   detail: z.string().nullable().optional(),
@@ -391,10 +392,57 @@ export type ModelOption = z.infer<typeof ModelOptionSchema>;
 export const FolderOptionSchema = z.object({
   name: z.string(),
   path: z.string(),
+  primaryPath: z.string().nullable().optional(),
+  isWorktree: z.boolean().optional(),
   lastModified: z.string().nullable(),
   sessionCount: z.number(),
 });
 export type FolderOption = z.infer<typeof FolderOptionSchema>;
+
+export const ImageAttachmentSchema = z.object({
+  id: z.string().min(1).max(160),
+  displayName: z.string().min(1).max(256),
+  path: z.string().min(1).max(2048),
+  mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]),
+  sizeBytes: z.number().int().nonnegative().max(2 * 1024 * 1024),
+  dataBase64: z.string().min(1).max(3_000_000),
+});
+export type ImageAttachment = z.infer<typeof ImageAttachmentSchema>;
+
+export const WorkspaceImageEntrySchema = z.object({
+  path: z.string().min(1).max(2048),
+  relativePath: z.string().min(1).max(2048),
+  displayName: z.string().min(1).max(256),
+  mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]),
+  sizeBytes: z.number().int().nonnegative().max(2 * 1024 * 1024),
+  modifiedAt: z.string().nullable(),
+});
+export type WorkspaceImageEntry = z.infer<typeof WorkspaceImageEntrySchema>;
+
+export const listWorkspaceImagesRpc = defineRpc({
+  name: "vsc.images.list",
+  input: z.object({
+    workspaceFolder: z.string().min(1).max(2048),
+    query: z.string().max(160).optional(),
+    limit: z.number().int().min(1).max(48).optional(),
+  }),
+  output: z.object({
+    workspaceFolder: z.string(),
+    entries: z.array(WorkspaceImageEntrySchema),
+    truncated: z.boolean(),
+  }),
+});
+
+export const readWorkspaceImageRpc = defineRpc({
+  name: "vsc.images.read",
+  input: z.object({
+    workspaceFolder: z.string().min(1).max(2048),
+    path: z.string().min(1).max(2048),
+  }),
+  output: z.object({
+    attachment: ImageAttachmentSchema,
+  }),
+});
 
 export const PreservedComposeDraftSchema = z.object({
   id: z.string(),
@@ -609,6 +657,9 @@ export type ReadStateOverride = z.infer<typeof ReadStateOverrideSchema>;
 
 export const PinStateOverrideSchema = z.object({
   isPinned: z.boolean(),
+  hostSynced: z.boolean().optional(),
+  hostAcked: z.boolean().optional(),
+  hostPinnedAtWrite: z.boolean().optional(),
   updatedAt: z.string(),
 });
 export type PinStateOverride = z.infer<typeof PinStateOverrideSchema>;
@@ -635,6 +686,7 @@ export const getComposeOptionsRpc = defineRpc({
   name: "vsc.compose.options",
   input: z.object({
     provider: z.string().optional(),
+    workspaceHint: z.string().max(2048).optional(),
   }),
   output: z.object({
     connected: z.boolean(),
@@ -645,9 +697,11 @@ export const getComposeOptionsRpc = defineRpc({
     recommendedDefaultModel: z.string().nullable().optional(),
     defaultThinking: z.string().nullable(),
     droppedDefaultThinking: z.string().nullable().optional(),
+    confirmationPolicy: z.enum(["required", "high_risk_only"]).optional(),
     blockedModels: z.array(z.string()).optional(),
     lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
     thinkingByModel: z.record(z.string(), z.string().nullable()).optional(),
+    recommendedFolder: z.string().nullable().optional(),
     models: z.array(ModelOptionSchema),
     folders: z.array(FolderOptionSchema),
   }),
@@ -663,6 +717,8 @@ export const createChatRpc = defineRpc({
     title: z.string().optional(),
     model: z.string().min(1),
     thinking: z.string().nullable().optional(),
+    attachments: z.array(ImageAttachmentSchema).max(4).optional(),
+    allowWorktree: z.boolean().optional(),
     provider: z.string().optional(),
   }),
   output: z.object({
@@ -688,6 +744,7 @@ export const sendFollowUpRpc = defineRpc({
     prompt: z.string().min(1),
     model: z.string().optional(),
     thinking: z.string().nullable().optional(),
+    attachments: z.array(ImageAttachmentSchema).max(4).optional(),
     mode: z.enum(["send", "steer", "queue"]).optional(),
     clientTurnId: z.string().min(1).max(80).optional(),
     clientPendingId: z.string().min(1).max(80).optional(),
@@ -1016,6 +1073,7 @@ export const setSessionPinnedRpc = defineRpc({
     isPinned: z.boolean(),
     pinSource: z.enum(["local", "vscode"]).nullable(),
     hostSynced: z.boolean(),
+    hostSyncError: z.string().nullable().optional(),
     error: z.string().nullable().optional(),
   }),
 });
@@ -1121,8 +1179,11 @@ export const BridgeSettingsSnapshotSchema = z.object({
   defaultModel: z.string().nullable(),
   defaultModelEnvOverride: z.string().nullable(),
   effectiveDefaultModel: z.string().nullable(),
+  automaticDefaultModel: z.string().nullable().optional(),
   hostDefaultModel: z.string().nullable(),
   defaultThinking: z.string().nullable(),
+  effectiveDefaultThinking: z.string().nullable().optional(),
+  automaticDefaultThinking: z.string().nullable().optional(),
   blockedModels: z.array(z.string()),
   effectiveBlockedModels: z.array(z.string()),
   blockedModelsEnvOverride: z.boolean(),
@@ -1242,6 +1303,7 @@ export const UsageSourceCardSchema = z.object({
   status: UsageSourceStatusSchema,
   statusLabel: z.string(),
   statusMessage: z.string().nullable(),
+  refreshState: z.enum(["idle", "refreshing", "failed"]).optional(),
   actionHint: z.string().nullable().optional(),
   observedAt: z.string().nullable(),
   sourceLabel: z.string(),

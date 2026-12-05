@@ -127,11 +127,14 @@ import {
   applyAhpActionToDetail,
   closeAllActiveSubscriptions,
   detailSnapshotFingerprint,
+  diffSessionInputTransitions,
   handleChatWatch,
   handleSessionsWatch,
   resolveSessionPinState,
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
+import { inspectWorkspaceFolder } from "../server/workspace-paths";
+import { listWorkspaceImages, readWorkspaceImage } from "../server/image-attachments";
 import {
   boundCardFileRefreshWaitMs,
   buildConfiguredBudgetUsageSource,
@@ -561,6 +564,93 @@ test("filterSessionSummaries and model policy helpers behave accurately", () => 
     filterSessionSummaries(sessions, { query: "", filter: "all", folderPath: "C:\\work\\alpha\\" }).length,
     1,
   );
+});
+
+test("session list input transition diff detects only newly waiting live chats", () => {
+  const waiting = {
+    resource: "ahp-session:/input-background",
+    status: SessionStatus.InputNeeded,
+    statusKey: "input",
+    modifiedAt: "2026-12-05T00:00:00Z",
+    defaultChat: "ahp-chat:/main",
+    isArchived: false,
+  } as SessionSummary;
+  const first = diffSessionInputTransitions(new Map(), [waiting]);
+  assert.deepEqual(first.changed, [waiting.resource]);
+  assert.deepEqual(diffSessionInputTransitions(first.next, [waiting]).changed, []);
+  assert.deepEqual(
+    diffSessionInputTransitions(first.next, [
+      { ...waiting, modifiedAt: "2026-12-05T00:00:01Z" },
+    ]).changed,
+    [waiting.resource],
+  );
+  assert.deepEqual(
+    diffSessionInputTransitions(first.next, [{ ...waiting, isArchived: true }]).changed,
+    [],
+  );
+});
+
+test("workspace inspection maps linked Git worktrees to the primary repository", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-worktree-map-"));
+  const main = path.join(root, "repo");
+  const worktree = path.join(root, "repo.worktrees", "feature");
+  const gitMeta = path.join(main, ".git", "worktrees", "feature");
+  fs.mkdirSync(path.join(main, ".git"), { recursive: true });
+  fs.mkdirSync(worktree, { recursive: true });
+  fs.mkdirSync(gitMeta, { recursive: true });
+  fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${gitMeta}\n`, "utf8");
+  try {
+    const inspected = inspectWorkspaceFolder(worktree);
+    assert.equal(inspected.isWorktree, true);
+    assert.equal(path.resolve(inspected.primaryPath || ""), path.resolve(main));
+    assert.equal(inspectWorkspaceFolder(main).isWorktree, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace image attachments validate containment, signatures, and the 2 MB limit", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-image-attachments-"));
+  const pngPath = path.join(root, "preview.png");
+  const badPath = path.join(root, "pretend.png");
+  const oversizedPath = path.join(root, "oversized.png");
+  const pngPrefix = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  fs.writeFileSync(pngPath, Buffer.concat([pngPrefix, Buffer.alloc(562 * 1024 - pngPrefix.length)]));
+  fs.writeFileSync(badPath, Buffer.from("not-a-png"));
+  fs.writeFileSync(
+    oversizedPath,
+    Buffer.concat([pngPrefix, Buffer.alloc(2 * 1024 * 1024 + 1 - pngPrefix.length)]),
+  );
+  try {
+    const listed = listWorkspaceImages({ workspaceFolder: root, limit: 10 });
+    assert.ok(listed.entries.some((entry) => entry.path === pngPath));
+    assert.ok(!listed.entries.some((entry) => entry.path === oversizedPath));
+    assert.equal(readWorkspaceImage({ workspaceFolder: root, path: pngPath }).sizeBytes, 562 * 1024);
+    assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: badPath }), (error: unknown) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "IMAGE_SIGNATURE_MISMATCH");
+      return true;
+    });
+    assert.throws(
+      () =>
+        readWorkspaceImage({
+          workspaceFolder: root,
+          path: path.join(root, "..", "outside.png"),
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof BridgeError);
+        assert.equal(error.code, "IMAGE_OUTSIDE_WORKSPACE");
+        return true;
+      },
+    );
+    assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: oversizedPath }), (error: unknown) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "IMAGE_TOO_LARGE");
+      return true;
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("server handlers handle disconnected host, compose options filtering, create dedupe, follow-up running refusal, and live subscriptions teardown", async () => {
@@ -3061,9 +3151,9 @@ test("per-turn watchdog honors >6 min stall thresholds, rechecks after progress-
     timers.delete(earliestId);
     nowMs = entry.dueMs;
     entry.fn();
-    // Flush microtasks/async AHP socket I/O
-    for (let i = 0; i < 6; i += 1) {
-      await new Promise((r) => setTimeout(r, 10));
+    // Flush async AHP socket I/O long enough for the watchdog to re-arm.
+    for (let i = 0; i < 12; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
     }
     return true;
   };
@@ -16079,13 +16169,14 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     "utf8",
   );
 
-  // Tiny valid 1x1 PNG (67 bytes) & oversized fake PNG (> 512 KiB)
+  // Tiny valid PNG, a 562 KB phone image, and an oversized fake PNG (> 2 MiB)
   const tinyPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     "base64",
   );
   fs.writeFileSync(path.join(workspaceDir, "docs", "tiny.png"), tinyPng);
-  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.png"), Buffer.alloc(520 * 1024, 0x41));
+  fs.writeFileSync(path.join(workspaceDir, "docs", "phone.png"), Buffer.alloc(562 * 1024, 0x41));
+  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.png"), Buffer.alloc(2050 * 1024, 0x41));
 
   // Binary file with NUL bytes & known binary ext
   fs.writeFileSync(path.join(workspaceDir, "docs", "blob.txt"), Buffer.from([0x61, 0x00, 0x62, 0x00, 0x63]));
@@ -16239,6 +16330,14 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rImg.ok, true);
     assert.equal(rImg.kind, "image");
     assert.ok(rImg.imageDataUrl?.startsWith("data:image/png;base64,"));
+
+    const rPhone = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/phone.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rPhone.kind, "image", "562 KB phone images must remain previewable");
 
     const rHugeImg = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -16515,6 +16614,10 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     fs.writeFileSync(askDescFile, "# Ask Context\n", "utf8");
     const confirmToolFile = path.join(externalDir, "tool-target.md");
     fs.writeFileSync(confirmToolFile, "# Tool Confirm Target\n", "utf8");
+    const artifactOne = path.join(externalDir, "artifact-one.md");
+    const artifactTwo = path.join(externalDir, "artifact-two.html");
+    fs.writeFileSync(artifactOne, "# Artifact One\n", "utf8");
+    fs.writeFileSync(artifactTwo, "<h1>Artifact Two</h1>\n", "utf8");
 
     const manyTurns = Array.from({ length: 65 }, (_, i) => ({
       userText: i === 0 ? `Check [turn-1-report.md](${olderTurnFile})` : `turn ${i + 1}`,
@@ -16524,7 +16627,19 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
           : "ok",
       assistantParts: [],
       reasoningParts: [],
-      toolCalls: [],
+      toolCalls:
+        i === 64
+          ? [
+              {
+                id: "tool-with-artifacts",
+                name: "write_files",
+                displayName: "Write files",
+                arg: "",
+                status: "completed",
+                filePaths: [artifactOne, artifactTwo],
+              },
+            ]
+          : [],
     }));
     const extractedCtx = collectSessionPreviewContextFromDetail({
       workspaceless: false,
@@ -16564,7 +16679,14 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rImgLeak.ok, false, "escaped-bracket image must NOT authorize target file in handleFilePreview");
     assert.equal(rImgLeak.errorCode, "OUTSIDE_WORKSPACE");
 
-    for (const allowedFromContext of [olderTurnFile, planFilePath, askDescFile, confirmToolFile]) {
+    for (const allowedFromContext of [
+      olderTurnFile,
+      planFilePath,
+      askDescFile,
+      confirmToolFile,
+      artifactOne,
+      artifactTwo,
+    ]) {
       const rAllowed = FilePreviewResultSchema.parse(
         await handleFilePreview(
           { sessionUri: "ahp-session:/fp-ctx-allow", rawPath: allowedFromContext },
@@ -17229,6 +17351,7 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     { id: "auto", name: "Auto Router", policyState: "enabled", isDefault: false },
     { id: "claude-opus-4.5", name: "Claude Opus 4.5", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["medium", "max"] } } } },
     { id: "deepseek-chat", name: "DeepSeek Chat", policyState: "enabled", isDefault: false },
+    { id: "mai-code-2", name: "MAI Code 2", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium", "high", "xhigh", "max"], default: "medium" } } } },
   ];
   assert.equal(findHostDefaultEligibleModel(catalog, ["blocked-model-x", "^auto"])?.id, "gpt-5.1");
   assert.equal(findHostDefaultEligibleModel(catalog, ["blocked-model-x", "gpt-5.1"])?.id, "gpt-4.1");
@@ -17456,15 +17579,15 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
   try {
     clearServerDedupeState();
 
-    // 3a. Compose options automatically resolves eligible host default + native default tier metadata
+    // 3a. Compose options prefer the MAI Code 2/max product default over the host default.
     const opts = await handleGetComposeOptions({});
     assert.equal(opts.connected, true);
-    assert.equal(opts.defaultModel, "gpt-5.1");
+    assert.equal(opts.defaultModel, "mai-code-2");
     assert.equal(opts.defaultModelConfigured, false);
     assert.equal(opts.recommendedDefaultModel, "gpt-5.1");
-    assert.equal(opts.defaultThinking, null);
+    assert.equal(opts.defaultThinking, "max");
     assert.equal(opts.models.some((m) => m.id === "blocked-model-x" || m.id === "auto"), false);
-    const defaultOpt = opts.models.find((m) => m.id === "gpt-5.1");
+    const defaultOpt = opts.models.find((m) => m.id === "mai-code-2");
     assert.equal(defaultOpt?.isDefault, true);
     assert.equal(defaultOpt?.defaultThinking, "medium");
 
@@ -17551,14 +17674,14 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
       config: { reasoningEffort: "high" },
     });
 
-    // 3e. Follow-up on Retired Model session falls back cleanly to eligible host default + native default!
+    // 3e. Follow-up on a Retired Model session falls back to the current automatic product default.
     const sentRetired = await handleSendFollowUp({
       requestId: "inherit-retired-1",
       sessionUri: "ahp-session:/chat-retired-model",
       prompt: "continue retired",
     });
-    assert.equal(sentRetired.model, "gpt-5.1");
-    assert.equal(sentRetired.thinking, null);
+    assert.equal(sentRetired.model, "mai-code-2");
+    assert.equal(sentRetired.thinking, "max");
 
     // 3e-auto-tier. Saving Auto defaultModel (null) + explicit defaultThinking ("high") persists & applies cleanly (Audit Finding #4)
     const savedAutoTier = await handleSaveBridgeSettings({
@@ -17580,6 +17703,9 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     const gotSettings = await handleGetBridgeSettings({});
     assert.equal(gotSettings.connected, true);
     assert.equal(gotSettings.hostDefaultModel, "gpt-5.1");
+    assert.equal(gotSettings.effectiveDefaultModel, "mai-code-2");
+    assert.equal(gotSettings.automaticDefaultModel, "mai-code-2");
+    assert.equal(gotSettings.automaticDefaultThinking, "max");
     assert.equal(gotSettings.pushStatus, "custom");
 
     const blockedRes = await handleSaveBridgeSettings({ defaultModel: "blocked-model-x" });
@@ -22672,6 +22798,75 @@ test("card_file helper exits and hangs reach explicit terminal states without bl
   }
 });
 
+test("usage dashboard surfaces card_file refresh-in-flight and terminal failure in overall completeness", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-card-file-dashboard-state-"));
+  const file = path.join(tmp, "snapshot.json");
+  const generatedAt = "2026-12-06T00:00:00.000Z";
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      generatedAt,
+      cards: [
+        {
+          id: "budget",
+          title: "Budget",
+          windows: [
+            {
+              id: "premium",
+              label: "Premium",
+              used: 20,
+              limit: 100,
+              remaining: 80,
+              percentUsed: 20,
+              percentRemaining: 80,
+              unit: "%",
+              periodLabel: null,
+              resetsAt: null,
+            },
+          ],
+          facts: [],
+        },
+      ],
+    }),
+  );
+  const spec = {
+    id: "portal-state",
+    title: "Portal State",
+    kind: "card_file" as const,
+    file,
+    refreshCommand: [process.execPath, "-e", "setTimeout(() => process.exit(7), 180)"],
+    refreshWaitMs: 5,
+  };
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => Date.parse("2026-12-06T00:05:00.000Z"),
+    allowCardFileRefresh: true,
+    readConfiguredSources: () => [spec],
+    cardFileRefreshHardTimeoutMs: 2_000,
+  });
+  try {
+    const refreshing = await handleGetUsageDashboard(
+      { forceRefresh: true, includeLocalTelemetry: false },
+      { paseo: null },
+    );
+    assert.equal(refreshing.sourcesCompleteness, "partial");
+    assert.equal(refreshing.sources[0].refreshState, "refreshing");
+    assert.match(refreshing.pendingSourcesMessage ?? "", /后台刷新/);
+
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const failed = await handleGetUsageDashboard(
+      { includeLocalTelemetry: false },
+      { paseo: null },
+    );
+    assert.equal(failed.sourcesCompleteness, "stale");
+    assert.equal(failed.sources[0].refreshState, "failed");
+    assert.match(failed.pendingSourcesMessage ?? "", /退出码 7/);
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in quota card and orders cards", () => {
   const card = (over: Partial<UsageSourceCard>): UsageSourceCard => ({
     id: "x",
@@ -22779,6 +22974,17 @@ test("resolveSessionPinState keeps local overrides authoritative and imports VS 
       },
     },
   };
+  const hostSyncedPinned: NonNullable<Parameters<typeof resolveSessionPinState>[1]> = {
+    ...emptyState,
+    pinStateOverrides: {
+      [resource]: {
+        isPinned: true,
+        hostSynced: true,
+        hostAcked: false,
+        updatedAt: "2026-12-04T12:00:00Z",
+      },
+    },
+  };
 
   assert.deepEqual(resolveSessionPinState(resource, emptyState, new Set([resource])), {
     isPinned: true,
@@ -22791,6 +22997,10 @@ test("resolveSessionPinState keeps local overrides authoritative and imports VS 
   assert.deepEqual(resolveSessionPinState(resource, localPinned, new Set()), {
     isPinned: true,
     pinSource: "local",
+  });
+  assert.deepEqual(resolveSessionPinState(resource, hostSyncedPinned, new Set()), {
+    isPinned: true,
+    pinSource: "vscode",
   });
 });
 
@@ -22808,6 +23018,8 @@ test("live list and detail subscriptions detect cross-process pin-file changes w
 
   const sessionUri = "ahp-session:/pin-external-sync";
   const chatUri = "ahp-chat:/pin-external-sync-chat";
+  const newerSessionUri = "ahp-session:/pin-external-sync-newer";
+  const newerChatUri = "ahp-chat:/pin-external-sync-newer-chat";
   const pipePath =
     process.platform === "win32"
       ? `\\\\.\\pipe\\vsc-pin-sync-${process.pid}-${Date.now()}`
@@ -22849,6 +23061,22 @@ test("live list and detail subscriptions detect cross-process pin-file changes w
             id: msg.id,
             result: {
               items: [
+                {
+                  resource: newerSessionUri,
+                  defaultChat: newerChatUri,
+                  provider: "copilotcli",
+                  title: "Newer unpinned",
+                  status: SessionStatus.Idle | SessionStatus.IsRead,
+                  modifiedAt: "2026-12-04T13:00:00Z",
+                  workingDirectories: [],
+                  chats: [
+                    {
+                      resource: newerChatUri,
+                      title: "Main",
+                      status: SessionStatus.Idle | SessionStatus.IsRead,
+                    },
+                  ],
+                },
                 {
                   resource: sessionUri,
                   defaultChat: chatUri,
@@ -22948,7 +23176,14 @@ test("live list and detail subscriptions detect cross-process pin-file changes w
     const initialList = listEvents.filter((event) => event.type === "snapshot").at(-1);
     const initialDetail = detailEvents.filter((event) => event.type === "snapshot").at(-1);
     assert.equal(
-      initialList?.type === "snapshot" ? initialList.sessions[0]?.isPinned : undefined,
+      initialList?.type === "snapshot" ? initialList.sessions[0]?.resource : undefined,
+      newerSessionUri,
+      "Paseo list snapshots must begin in host recency order",
+    );
+    assert.equal(
+      initialList?.type === "snapshot"
+        ? initialList.sessions.find((session) => session.resource === sessionUri)?.isPinned
+        : undefined,
       false,
     );
     assert.equal(initialDetail?.type === "snapshot" ? initialDetail.detail.isPinned : undefined, false);
@@ -22973,15 +23208,30 @@ test("live list and detail subscriptions detect cross-process pin-file changes w
     await waitUntil(() => {
       const latestList = listEvents.filter((event) => event.type === "snapshot").at(-1);
       const latestDetail = detailEvents.filter((event) => event.type === "snapshot").at(-1);
+      const pinned = latestList?.type === "snapshot"
+        ? latestList.sessions.find((session) => session.resource === sessionUri)
+        : undefined;
       return (
         latestList?.type === "snapshot" &&
-        latestList.sessions[0]?.isPinned === true &&
-        latestList.sessions[0]?.pinSource === "local" &&
+        latestList.sessions[0]?.resource === newerSessionUri &&
+        pinned?.isPinned === true &&
+        pinned?.pinSource === "local" &&
         latestDetail?.type === "snapshot" &&
         latestDetail.detail.isPinned === true &&
         latestDetail.detail.pinSource === "local"
       );
     });
+    const oneShotList = await handleListSessions({}, { entriesDir });
+    assert.equal(
+      oneShotList.sessions[0]?.resource,
+      newerSessionUri,
+      "Paseo one-shot list must not promote a locally pinned older session",
+    );
+    assert.equal(
+      oneShotList.sessions.find((session) => session.resource === sessionUri)?.isPinned,
+      true,
+      "one-shot list must retain the synchronized pin marker without sorting by it",
+    );
   } finally {
     listAbort.abort();
     detailAbort.abort();

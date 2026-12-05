@@ -26,6 +26,7 @@ import {
   checkProtocolVersion,
   classifyStatus,
   DEFAULT_MODEL_ID,
+  DEFAULT_THINKING_LEVEL,
   extractModelThinkingLevels,
   findHostDefaultEligibleModel,
   fsPathToVscodeUri,
@@ -51,13 +52,16 @@ import {
   readConfig,
   readLastLs,
   readUiState,
+  reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
+  resolveStoredSessionPinState,
   resolveSafePushSessionLabel,
   runCodeAgentPs,
   runCodeAgentStop,
   sanitizeSessionUriParam,
   sendPhonePush,
   spawnCodeAgentLogs,
+  syncVscodeAgentSessionPinned,
   updateUiState,
   writeConfig,
   writeLastLs,
@@ -182,6 +186,26 @@ function isRawSessionOngoing(s) {
   return false;
 }
 
+function buildAhpImageAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  return attachments.slice(0, 4).map((item) => ({
+    type: 'blob',
+    displayName: String(item?.displayName || 'image').slice(0, 256),
+    mimeType: String(item?.mimeType || 'image/png').slice(0, 128),
+    data: String(item?.dataBase64 || ''),
+  }));
+}
+
+function appendImageFileReferences(prompt, attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return prompt;
+  const refs = attachments
+    .map((item) => (typeof item?.path === 'string' ? item.path.trim() : ''))
+    .filter(Boolean)
+    .slice(0, 4);
+  if (refs.length === 0) return prompt;
+  return `${prompt}\n\nAttached images:\n${refs.map((item) => `- \`${item}\``).join('\n')}`;
+}
+
 function resolveStoredSessionIsRead(
   sessionUri,
   statusBits,
@@ -282,7 +306,13 @@ export function serializeSessionSummary(s, index = 0, uiState = null, { authorit
     isRead,
     isArchived: st.isArchived,
     isPinned,
-    pinSource: pinOverride ? 'local' : Boolean(s.isPinned) ? 'vscode' : null,
+    pinSource: pinOverride
+      ? pinOverride.hostSynced === true
+        ? 'vscode'
+        : 'local'
+      : Boolean(s.isPinned)
+        ? 'vscode'
+        : null,
     folder: fullFolderForSession(s),
     folderName: folderLabelForSession(s) || null,
     workspaceless: Boolean(s._meta?.workspaceless),
@@ -303,19 +333,21 @@ export async function fetchBridgeSessions(opts = {}) {
     endpointOptions: opts.endpointOptions || {},
   });
   try {
-    const uiState = readUiState();
     const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
-    const allSessions = (await fetchAllSessions(ctx)).map((session) => ({
-      ...session,
-      isPinned:
-        uiState.pinStateOverrides?.[session.resource]?.isPinned ??
-        hostPinnedSessions.has(session.resource),
-      pinSource: uiState.pinStateOverrides?.[session.resource]
-        ? 'local'
-        : hostPinnedSessions.has(session.resource)
-          ? 'vscode'
-          : null,
-    }));
+    reconcileHostPinStateOverrides(hostPinnedSessions);
+    const uiState = readUiState();
+    const allSessions = (await fetchAllSessions(ctx)).map((session) => {
+      const pinState = resolveStoredSessionPinState(
+        session.resource,
+        hostPinnedSessions,
+        uiState,
+      );
+      return {
+        ...session,
+        isPinned: pinState.isPinned,
+        pinSource: pinState.pinSource,
+      };
+    });
     const authoritativeHost = !ctx.fallback;
     const filtered = orderSessionsForList(
       filterSessions(
@@ -330,6 +362,7 @@ export async function fetchBridgeSessions(opts = {}) {
         },
         uiState,
       ),
+      { prioritizePinned: opts.prioritizePinned !== false },
     );
     const limit = opts.all ? filtered.length : (opts.limit || DEFAULT_LS_LIMIT);
     const shown = filtered.slice(0, limit);
@@ -699,18 +732,17 @@ export async function fetchSessionDetail(ref, opts = {}) {
       }
     }
 
-    const uiState = readUiState();
     const authoritativeHost = !ctx.fallback;
     const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
-    const pinOverride = uiState?.pinStateOverrides?.[detail.resource] ?? null;
-    detail.isPinned = pinOverride
-      ? pinOverride.isPinned
-      : hostPinnedSessions.has(detail.resource);
-    detail.pinSource = pinOverride
-      ? 'local'
-      : hostPinnedSessions.has(detail.resource)
-        ? 'vscode'
-        : null;
+    reconcileHostPinStateOverrides(hostPinnedSessions);
+    const uiState = readUiState();
+    const pinState = resolveStoredSessionPinState(
+      detail.resource,
+      hostPinnedSessions,
+      uiState,
+    );
+    detail.isPinned = pinState.isPinned;
+    detail.pinSource = pinState.pinSource;
     return {
       detail,
       sessions: sessions.map((s, i) =>
@@ -1398,7 +1430,10 @@ export async function createBridgeChat(opts = {}) {
     dirUri = fsPathToVscodeUri(cwdPath);
   }
 
-  const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+  const prompt = appendImageFileReferences(
+    readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile }),
+    opts.attachments,
+  );
   const config = readConfig();
   const blockedModels = getBlockedModels(config);
   const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
@@ -1419,8 +1454,8 @@ export async function createBridgeChat(opts = {}) {
     const client = ctx.client;
     const availableModels = client.getProviderModels(provider);
     const dynamicFallbackModel =
-      findHostDefaultEligibleModel(availableModels, blockedModels)?.id ||
       availableModels.find((m) => m.id.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase() && isModelEligible(m, blockedModels))?.id ||
+      findHostDefaultEligibleModel(availableModels, blockedModels)?.id ||
       DEFAULT_MODEL_ID;
     const requestedModel = explicitRequestedModel || dynamicFallbackModel;
     const resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
@@ -1430,7 +1465,12 @@ export async function createBridgeChat(opts = {}) {
         : resolveOptionalConfigThinking(
             resolvedModel,
             null,
-            !opts.model ? config.defaultThinking : null,
+            !opts.model
+              ? config.defaultThinking ||
+                (resolvedModel.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase()
+                  ? DEFAULT_THINKING_LEVEL
+                  : null)
+              : null,
             availableModels
           );
     const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
@@ -1473,6 +1513,9 @@ export async function createBridgeChat(opts = {}) {
           text: prompt,
           origin: { kind: 'user' },
           model: modelSelection,
+          ...(opts.attachments?.length
+            ? { attachments: buildAhpImageAttachments(opts.attachments) }
+            : {}),
         },
       });
     } catch (err) {
@@ -1583,7 +1626,10 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
 
   let ctx = null;
   try {
-    const prompt = readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile });
+    const prompt = appendImageFileReferences(
+      readPromptOption({ prompt: opts.prompt, promptFile: opts.promptFile }),
+      opts.attachments,
+    );
     const mode = opts.mode || (opts.steer ? 'steer' : opts.queue ? 'queue' : 'send');
     if (!['send', 'steer', 'queue'].includes(mode)) {
       throw new BridgeError(`Invalid send mode "${mode}" (expected send, steer, or queue).`, { code: 'INVALID_ARGS' });
@@ -1702,8 +1748,8 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
         const fallbackEntry =
           findEligibleInCatalog(config.defaultModel) ||
           findEligibleInCatalog(envDefaultModel) ||
-          findHostDefaultEligibleModel(availableModels, blockedModels) ||
           findEligibleInCatalog(DEFAULT_MODEL_ID) ||
+          findHostDefaultEligibleModel(availableModels, blockedModels) ||
           null;
         const fallbackId = fallbackEntry?.id || config.defaultModel || envDefaultModel || DEFAULT_MODEL_ID;
         resolvedModel = validateModelPolicy(fallbackId, availableModels, { blockedModels });
@@ -1716,7 +1762,12 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
             : resolveOptionalConfigThinking(
                 resolvedModel,
                 null,
-                !fellBackFromConfiguredDefault ? config.defaultThinking : null,
+                !fellBackFromConfiguredDefault
+                  ? config.defaultThinking ||
+                    (resolvedModel.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase()
+                      ? DEFAULT_THINKING_LEVEL
+                      : null)
+                  : null,
                 availableModels
               );
       }
@@ -1780,6 +1831,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
             kind,
             text: prompt,
             model: modelSelection,
+            attachments: buildAhpImageAttachments(opts.attachments),
           });
         })()
       : (() => {
@@ -1792,6 +1844,9 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
               text: prompt,
               origin: { kind: 'user' },
               model: modelSelection,
+              ...(opts.attachments?.length
+                ? { attachments: buildAhpImageAttachments(opts.attachments) }
+                : {}),
             },
           };
         })();
@@ -2502,16 +2557,25 @@ export async function fetchEligibleModels(opts = {}) {
     const provider = opts.provider || DEFAULT_PROVIDER;
     const allowed = ctx.client.getProviderModels(provider).filter((m) => isModelEligible(m, blockedModels));
     const recommendedDefaultModel = findHostDefaultEligibleModel(allowed, blockedModels)?.id || null;
+    const productDefaultModel =
+      allowed.find((m) => m.id.toLowerCase() === DEFAULT_MODEL_ID.toLowerCase())?.id || null;
     const defaultModelConfigured = Boolean(
       (typeof cfg.defaultModel === 'string' && cfg.defaultModel.trim()) ||
         (process.env.VSC_DEFAULT_MODEL && process.env.VSC_DEFAULT_MODEL.trim())
     );
     return {
       provider,
-      defaultModel: cfg.defaultModel || process.env.VSC_DEFAULT_MODEL?.trim() || recommendedDefaultModel || DEFAULT_MODEL_ID,
+      defaultModel:
+        cfg.defaultModel ||
+        process.env.VSC_DEFAULT_MODEL?.trim() ||
+        productDefaultModel ||
+        recommendedDefaultModel ||
+        DEFAULT_MODEL_ID,
       defaultModelConfigured,
       recommendedDefaultModel,
-      defaultThinking: cfg.defaultThinking || null,
+      defaultThinking:
+        cfg.defaultThinking ||
+        (!defaultModelConfigured && productDefaultModel ? DEFAULT_THINKING_LEVEL : null),
       blockedModels,
       models: allowed,
     };
@@ -2778,6 +2842,7 @@ export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
   const targetPinned = Boolean(isPinned);
   const directUri = sanitizeSessionUriParam(ref);
   let resolvedUri = directUri || null;
+  let resolvedProvider = null;
   let ctx = null;
   try {
     ctx = await connectWithVersionCheck({
@@ -2787,7 +2852,12 @@ export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
       includeCodeVersion: false,
     });
     const sessions = await fetchAllSessions(ctx);
-    resolvedUri = resolveSessionRef(ref, sessions, readLastLs()).session.resource;
+    const resolved = resolveSessionRef(ref, sessions, readLastLs()).session;
+    resolvedUri = resolved.resource;
+    resolvedProvider =
+      typeof resolved.provider === 'string' && resolved.provider.trim()
+        ? resolved.provider.trim()
+        : null;
   } catch (err) {
     if (!directUri) throw err;
   } finally {
@@ -2796,11 +2866,27 @@ export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
   if (!resolvedUri) {
     throw new BridgeError(`Session not found: ${ref}`, { code: 'SESSION_NOT_FOUND' });
   }
+  const hostWasPinned = readVscodeAgentPinnedSessionsReadOnly().has(resolvedUri);
+  const syncResult = resolvedProvider
+    ? await syncVscodeAgentSessionPinned({
+        sessionUri: resolvedUri,
+        provider: resolvedProvider,
+        isPinned: targetPinned,
+      })
+    : {
+        ok: false,
+        hostSynced: false,
+        error: 'The VS Code Agent Host provider is unavailable.',
+      };
+  const hostSynced = syncResult.ok === true && syncResult.hostSynced === true;
   updateUiState({
     pinStateOverride: {
       sessionUri: resolvedUri,
       record: {
         isPinned: targetPinned,
+        hostSynced,
+        ...(!hostSynced ? { hostPinnedAtWrite: hostWasPinned } : {}),
+        ...(hostSynced ? { hostAcked: false } : {}),
         updatedAt: new Date().toISOString(),
       },
     },
@@ -2809,8 +2895,9 @@ export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
     ok: true,
     resource: resolvedUri,
     isPinned: targetPinned,
-    pinSource: 'local',
-    hostSynced: false,
+    pinSource: hostSynced ? 'vscode' : 'local',
+    hostSynced,
+    hostSyncError: hostSynced ? null : syncResult.error || null,
   };
 }
 
@@ -2922,7 +3009,7 @@ export async function cmdPin(ref, opts = {}, io = { stdout: process.stdout }) {
     io.stdout.write(JSON.stringify(res, null, 2) + '\n');
   } else {
     io.stdout.write(
-      `${res.isPinned ? 'Pinned' : 'Unpinned'} ${res.resource} in Paseo${res.hostSynced ? ' and VS Code' : ' (VS Code pin write is not exposed)'}.\n`,
+      `${res.isPinned ? 'Pinned' : 'Unpinned'} ${res.resource} in Paseo${res.hostSynced ? ' and VS Code' : ' (VS Code pin sync companion unavailable)'}.\n`,
     );
   }
   return 0;

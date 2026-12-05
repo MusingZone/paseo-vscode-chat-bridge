@@ -36,7 +36,9 @@ import {
 import {
   getInFlightReadMutation,
   readUiState,
+  reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
+  resolveStoredSessionPinState,
 } from "#bridge/runtime";
 import {
   extractToolDetail,
@@ -125,14 +127,7 @@ export function resolveSessionPinState(
   uiState: ReturnType<typeof readUiState> = readUiState(),
   hostPinnedSessions: ReadonlySet<string> = readVscodeAgentPinnedSessionsReadOnly(),
 ): { isPinned: boolean; pinSource: "local" | "vscode" | null } {
-  const override = uiState.pinStateOverrides?.[sessionUri];
-  if (override) {
-    return { isPinned: override.isPinned, pinSource: "local" };
-  }
-  if (hostPinnedSessions.has(sessionUri)) {
-    return { isPinned: true, pinSource: "vscode" };
-  }
-  return { isPinned: false, pinSource: null };
+  return resolveStoredSessionPinState(sessionUri, hostPinnedSessions, uiState);
 }
 
 export function pinStateFingerprint(
@@ -141,7 +136,18 @@ export function pinStateFingerprint(
 ): string {
   const local = Object.entries(uiState.pinStateOverrides ?? {})
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([resource, record]) => [resource, record.isPinned, record.updatedAt]);
+    .map(([resource, record]) => [
+      resource,
+      record.isPinned,
+      record.hostSynced === true ? 1 : 0,
+      record.hostAcked === true ? 1 : 0,
+      record.hostPinnedAtWrite === true
+        ? 1
+        : record.hostPinnedAtWrite === false
+          ? 0
+          : "unknown",
+      record.updatedAt,
+    ]);
   return JSON.stringify({
     local,
     vscode: [...hostPinnedSessions].sort(),
@@ -290,6 +296,21 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
       ].join("~"),
     )
     .join("|");
+}
+
+export function diffSessionInputTransitions(
+  previous: ReadonlyMap<string, string>,
+  sessions: readonly SessionSummary[],
+): { next: Map<string, string>; changed: string[] } {
+  const next = new Map<string, string>();
+  const changed: string[] = [];
+  for (const session of sessions) {
+    if (session.isArchived || session.statusKey !== "input") continue;
+    const signature = `${session.status}:${session.modifiedAt ?? ""}:${session.defaultChat ?? ""}`;
+    next.set(session.resource, signature);
+    if (previous.get(session.resource) !== signature) changed.push(session.resource);
+  }
+  return { next, changed };
 }
 
 function normalizeNonAlertHealthDetail(detail: string | null | undefined): string {
@@ -2043,6 +2064,7 @@ export async function handleSessionsWatch(
           all: true,
           includeArchived: true,
           updateLastLs: false,
+          prioritizePinned: false,
           endpointOptions,
         });
         if (!signal.aborted) {
@@ -2074,6 +2096,8 @@ export async function handleSessionsWatch(
       let listFetchSeq = 0;
       let lastPushedFingerprint: string | null = null;
       let lastPinFingerprint: string | null = null;
+      let inputBaselineEstablished = false;
+      let lastInputStateBySession = new Map<string, string>();
 
       const closeAttempt = () => {
         if (attemptClosed) return;
@@ -2099,8 +2123,9 @@ export async function handleSessionsWatch(
         const seq = ++listFetchSeq;
         const raw = await client.listSessions();
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
-        const uiState = readUiState();
         const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+        reconcileHostPinStateOverrides(hostPinnedSessions);
+        const uiState = readUiState();
         lastPinFingerprint = pinStateFingerprint(uiState, hostPinnedSessions);
         const ordered = orderSessionsForList(
           raw.map((session) => {
@@ -2115,6 +2140,7 @@ export async function handleSessionsWatch(
               pinSource: pinState.pinSource,
             };
           }),
+          { prioritizePinned: false },
         );
         const nowMs = options?.now ? options.now() : Date.now();
         const agyRuns = scanRecentAgyRuns(nowMs);
@@ -2132,6 +2158,33 @@ export async function handleSessionsWatch(
           nowMs,
         });
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
+        const inputDiff = diffSessionInputTransitions(lastInputStateBySession, mapped);
+        if (inputBaselineEstablished) {
+          for (const sessionUri of inputDiff.changed) {
+            void buildDetailSnapshotOnClient(client, sessionUri, null, 5, { nowMs })
+              .then(({ detail }) => {
+                if (attemptClosed || signal.aborted) return;
+                if (detail.isArchived || detail.statusKey !== "input" || detail.inputNeeded.length === 0) {
+                  return;
+                }
+                return notifyInputNeededWithDiagnostic(detail, {
+                  source: "live_transition",
+                  nowMs: options?.now ? options.now() : Date.now(),
+                  onDiagnostic: options?.onDiagnostic,
+                });
+              })
+              .catch((err: unknown) => {
+                if (!attemptClosed && !signal.aborted) {
+                  console.warn(
+                    "[vscode-chat-bridge] list-level input notification probe failed:",
+                    err instanceof Error ? err.message : String(err),
+                  );
+                }
+              });
+          }
+        }
+        inputBaselineEstablished = true;
+        lastInputStateBySession = inputDiff.next;
         const fp = sessionsFingerprint(mapped);
         if (!force && fp === lastPushedFingerprint) {
           return true;
@@ -2235,9 +2288,11 @@ export async function handleSessionsWatch(
           });
           pinSyncTimer = setInterval(() => {
             if (attemptClosed || signal.aborted) return;
+            const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+            reconcileHostPinStateOverrides(hostPinnedSessions);
             const nextPinFingerprint = pinStateFingerprint(
               readUiState(),
-              readVscodeAgentPinnedSessionsReadOnly(),
+              hostPinnedSessions,
             );
             if (nextPinFingerprint !== lastPinFingerprint) {
               lastPinFingerprint = nextPinFingerprint;
@@ -3341,7 +3396,13 @@ export async function handleChatWatch(
         }
         pinSyncTimer = setInterval(() => {
           if (attemptClosed || signal.aborted) return;
-          const pinState = resolveSessionPinState(liveDetail.resource);
+          const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+          reconcileHostPinStateOverrides(hostPinnedSessions);
+          const pinState = resolveSessionPinState(
+            liveDetail.resource,
+            readUiState(),
+            hostPinnedSessions,
+          );
           if (
             pinState.isPinned === liveDetail.isPinned &&
             pinState.pinSource === liveDetail.pinSource
