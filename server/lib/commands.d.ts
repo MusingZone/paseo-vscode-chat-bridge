@@ -295,6 +295,7 @@ export function createBridgeChat(opts: {
   cwd?: string | null;
   workspaceless?: boolean;
   noFolder?: boolean;
+  allowWorktree?: boolean;
   prompt?: string;
   promptFile?: string;
   title?: string;

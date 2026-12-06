@@ -678,7 +678,10 @@ const DEMO_DETAIL_E2E = {
       startedAt: new Date(Date.now() - 8 * 60_000).toISOString(),
       userText: "定位结账页偶发超时的根因，并重跑 E2E 套件验证修复。",
       model: "claude-sonnet-4.5",
+      thinking: "high",
+      thinkingSource: "explicit",
       usage: {
+        model: "claude-sonnet-4.5",
         credits: 1.3,
         sessionCredits: 1.3,
         inputTokens: 18400,
@@ -686,6 +689,7 @@ const DEMO_DETAIL_E2E = {
         cacheReadTokens: 14200,
         cost: null,
         durationMs: 6400,
+        modelCallCount: 3,
       },
       toolCalls: [
         {

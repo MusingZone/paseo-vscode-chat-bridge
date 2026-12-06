@@ -177,6 +177,11 @@ export interface SessionAliasStoredRecord {
   updatedAt: string;
 }
 
+export interface InputPushDeliveryRecord {
+  delivery: 'delivered' | 'queued';
+  updatedAt: string;
+}
+
 export interface UiStateRecord {
   version: 1;
   lastComposerSelection: ComposerSelectionPreferenceRecord | null;
@@ -186,6 +191,7 @@ export interface UiStateRecord {
   readStateOverrides?: Record<string, ReadStateOverrideRecord>;
   pinStateOverrides?: Record<string, PinStateOverrideRecord>;
   sessionAliases?: Record<string, SessionAliasStoredRecord>;
+  inputPushDeliveries?: Record<string, InputPushDeliveryRecord>;
 }
 
 export interface UiStatePatch {
@@ -208,6 +214,10 @@ export interface UiStatePatch {
   sessionAlias?: {
     sessionUri: string;
     alias: string | null;
+  };
+  inputPushDelivery?: {
+    key: string;
+    record: InputPushDeliveryRecord;
   };
 }
 

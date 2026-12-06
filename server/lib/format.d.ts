@@ -25,6 +25,7 @@ export interface NormalizedTurnUsage {
   sessionCredits: number | null;
   cost: number | null;
   durationMs: number | null;
+  modelCallCount?: number | null;
 }
 
 export type TurnThinkingSource = 'explicit' | 'default' | 'host_unexposed';

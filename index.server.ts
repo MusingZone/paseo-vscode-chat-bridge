@@ -37,6 +37,7 @@ import {
   closeAllActiveSubscriptions,
   handleChatWatch,
   handleSessionsWatch,
+  startInputAttentionWatch,
 } from "./server/subscriptions";
 import {
   buildConfiguredBudgetUsageSource,
@@ -136,6 +137,7 @@ export default function contribute(server: PluginServerContext) {
       : null;
   const restoreNotificationSender = setPaseoPluginNotificationSender(nativeSend);
   const stopEventLoopLagMonitor = startEventLoopLagMonitor();
+  const stopInputAttentionWatch = startInputAttentionWatch();
 
   server.handle(listSessionsRpc, (input) =>
     instrumentRpc("sessions.list", () => handleListSessions(input)));
@@ -207,6 +209,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(chatWatchSub, (input, ctx) => handleChatWatch(input, ctx));
 
   return () => {
+    stopInputAttentionWatch();
     stopEventLoopLagMonitor();
     restoreNotificationSender();
     closeAllActiveSubscriptions();

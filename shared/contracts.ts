@@ -208,6 +208,7 @@ export const TurnUsageSchema = z.object({
   sessionCredits: z.number().nullable(),
   cost: z.number().nullable(),
   durationMs: z.number().nullable(),
+  modelCallCount: z.number().int().positive().nullable().optional(),
 });
 export type TurnUsage = z.infer<typeof TurnUsageSchema>;
 
@@ -670,6 +671,12 @@ export const SessionAliasRecordSchema = z.object({
 });
 export type SessionAliasRecord = z.infer<typeof SessionAliasRecordSchema>;
 
+export const InputPushDeliverySchema = z.object({
+  delivery: z.enum(["delivered", "queued"]),
+  updatedAt: z.string(),
+});
+export type InputPushDelivery = z.infer<typeof InputPushDeliverySchema>;
+
 export const UiStateSchema = z.object({
   version: z.literal(1),
   lastComposerSelection: ComposerSelectionPreferenceSchema.nullable(),
@@ -679,6 +686,7 @@ export const UiStateSchema = z.object({
   readStateOverrides: z.record(z.string(), ReadStateOverrideSchema).optional(),
   pinStateOverrides: z.record(z.string(), PinStateOverrideSchema).optional(),
   sessionAliases: z.record(z.string(), SessionAliasRecordSchema).optional(),
+  inputPushDeliveries: z.record(z.string(), InputPushDeliverySchema).optional(),
 });
 export type UiState = z.infer<typeof UiStateSchema>;
 

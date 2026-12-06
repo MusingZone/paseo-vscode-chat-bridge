@@ -192,6 +192,7 @@ export function VscodeChatsShell({
   openUsageOnMount,
   onOpenSettings,
 }: VscodeChatsShellProps) {
+  const effectiveWorkspaceDirectory = workspaceDirectory?.trim() || null;
   const effectiveOpenSettings = onOpenSettings ?? pluginSettingsOpener ?? undefined;
   const hasExplicitRawInitialSession = typeof initialSessionUri === "string";
   const safeInitialSessionUri = hasExplicitRawInitialSession
@@ -648,7 +649,7 @@ export function VscodeChatsShell({
           theme={theme}
           compact={compact}
           bottomInset={bottomInset}
-          preferredFolder={workspaceDirectory}
+          preferredFolder={effectiveWorkspaceDirectory}
           onCreated={handleCreated}
           onDraftPresenceChange={setHasComposeDraft}
           onRegisterBackHandler={registerChildBackHandler}
@@ -681,7 +682,7 @@ export function VscodeChatsShell({
             theme={theme}
             compact
             selectedSessionUri={selectedSessionUri}
-            workspaceDirectory={workspaceDirectory}
+            workspaceDirectory={effectiveWorkspaceDirectory}
             refreshNonce={listRefreshNonce}
             hasDraft={hasComposeDraft}
             query={listQuery}
@@ -704,7 +705,7 @@ export function VscodeChatsShell({
               theme={theme}
               compact={false}
               selectedSessionUri={selectedSessionUri}
-              workspaceDirectory={workspaceDirectory}
+              workspaceDirectory={effectiveWorkspaceDirectory}
               refreshNonce={listRefreshNonce}
               hasDraft={hasComposeDraft}
               query={listQuery}

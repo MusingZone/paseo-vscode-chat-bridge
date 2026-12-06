@@ -559,6 +559,8 @@ const CARD_FILE_MAX_REFRESH_WAIT_MS = 8_000;
 const CARD_FILE_MIN_SPAWN_INTERVAL_MS = 60_000;
 const CARD_FILE_MAX_BYTES = 512 * 1024;
 const CARD_FILE_HARD_REFRESH_TIMEOUT_MS = 30_000;
+const CARD_FILE_BUSY_EXIT_CODE = 75;
+const CARD_FILE_EXTERNAL_BUSY_GRACE_MS = 60_000;
 
 const SnapshotCardSchema = z.object({
   id: z.string().min(1).max(80),
@@ -587,7 +589,7 @@ type CardFileRefreshResult =
   | { ok: true; completedAtMs: number }
   | {
       ok: false;
-      kind: "exit" | "error" | "timeout";
+      kind: "busy" | "exit" | "error" | "timeout";
       completedAtMs: number;
       exitCode?: number | null;
     };
@@ -597,6 +599,7 @@ interface CardFileRefreshState {
   done: Promise<CardFileRefreshResult> | null;
   lastSpawnMs: number;
   lastResult: CardFileRefreshResult | null;
+  baselineSnapshotMtimeMs: number | null;
 }
 const cardFileRefreshStates = new Map<string, CardFileRefreshState>();
 
@@ -618,6 +621,7 @@ function terminateCardFileRefreshProcess(child: ReturnType<typeof spawn>): void 
 
 function describeCardFileRefreshFailure(result: CardFileRefreshResult): string {
   if (result.ok) return "";
+  if (result.kind === "busy") return "另一个助手刷新进程仍在运行，当前仍在等待它写入结果。";
   if (result.kind === "timeout") return "最近一次助手刷新超时，进程已终止。";
   if (result.kind === "error") return "最近一次助手刷新未能启动。";
   return `最近一次助手刷新异常退出${result.exitCode === null || result.exitCode === undefined ? "" : `（退出码 ${result.exitCode}）`}。`;
@@ -635,6 +639,7 @@ function startCardFileRefresh(
     done: null,
     lastSpawnMs: 0,
     lastResult: null,
+    baselineSnapshotMtimeMs: null,
   };
   cardFileRefreshStates.set(spec.id, state);
   if (state.child && state.done) return state.done;
@@ -642,6 +647,11 @@ function startCardFileRefresh(
   state.lastSpawnMs = nowMs;
   try {
     const [bin, ...args] = argv.map((part, index) => (index === 0 ? expandHomePath(part) : part));
+    try {
+      state.baselineSnapshotMtimeMs = fs.statSync(expandHomePath(spec.file ?? "")).mtimeMs;
+    } catch {
+      state.baselineSnapshotMtimeMs = null;
+    }
     const child = spawn(bin, args, {
       windowsHide: true,
       stdio: "ignore",
@@ -666,6 +676,13 @@ function startCardFileRefresh(
         finish(
           code === 0
             ? { ok: true, completedAtMs: Date.now() }
+            : code === CARD_FILE_BUSY_EXIT_CODE
+              ? {
+                  ok: false,
+                  kind: "busy",
+                  completedAtMs: Date.now(),
+                  exitCode: code,
+                }
             : { ok: false, kind: "exit", completedAtMs: Date.now(), exitCode: code },
         );
       });
@@ -708,16 +725,20 @@ async function readCardSnapshot(
   }
 }
 
+async function readCardSnapshotMtimeMs(filePath: string): Promise<number | null> {
+  try {
+    const stat = await fs.promises.stat(filePath);
+    return stat.isFile() ? stat.mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
 export function boundCardFileRefreshWaitMs(configured: number | null | undefined): number {
   const raw = typeof configured === "number" && Number.isFinite(configured)
     ? configured
     : CARD_FILE_DEFAULT_REFRESH_WAIT_MS;
   return Math.max(0, Math.min(CARD_FILE_MAX_REFRESH_WAIT_MS, Math.floor(raw)));
-}
-
-function parseUsageObservedAtMs(raw: string | null): number {
-  if (!raw) return Number.NaN;
-  return Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.999Z` : raw);
 }
 
 export async function evaluateCardFileSource(
@@ -755,13 +776,42 @@ export async function evaluateCardFileSource(
     }
   }
   const refreshState = cardFileRefreshStates.get(spec.id);
-  const refreshStillRunning = refreshState?.child != null;
-  const refreshFailure = refreshState?.lastResult?.ok === false ? refreshState.lastResult : null;
+  const snapshotMtimeMs = await readCardSnapshotMtimeMs(filePath);
+  if (
+    refreshState?.lastResult &&
+    !refreshState.lastResult.ok &&
+    refreshState.lastResult.kind === "busy" &&
+    refreshState.baselineSnapshotMtimeMs !== snapshotMtimeMs &&
+    (snapshotMtimeMs !== null || refreshState.baselineSnapshotMtimeMs === null)
+  ) {
+    refreshState.lastResult = {
+      ok: true,
+      completedAtMs: nowMs,
+    };
+  }
+  const busyAgeMs =
+    refreshState?.lastResult && !refreshState.lastResult.ok && refreshState.lastResult.kind === "busy"
+      ? Math.max(0, nowMs - refreshState.lastResult.completedAtMs)
+      : Number.POSITIVE_INFINITY;
+  const refreshExternallyBusy =
+    busyAgeMs >= 0 && busyAgeMs < CARD_FILE_EXTERNAL_BUSY_GRACE_MS;
+  const refreshStillRunning = refreshState?.child != null || refreshExternallyBusy;
+  const refreshBusyResult =
+    refreshExternallyBusy &&
+    refreshState?.lastResult &&
+    !refreshState.lastResult.ok &&
+    refreshState.lastResult.kind === "busy"
+      ? refreshState.lastResult
+      : null;
+  const refreshFailure =
+    refreshState?.lastResult?.ok === false && !refreshExternallyBusy
+      ? refreshState.lastResult
+      : null;
 
   const baseLimitations = Array.isArray(spec.limitations) ? [...spec.limitations] : [];
   const sourceLabel = spec.sourceLabel?.trim() || "本机助手快照";
   if (typeof snapshot !== "object" || snapshot.cards.length === 0) {
-    const refreshing = refreshState?.child != null;
+    const refreshing = refreshStillRunning;
     const status: UsageSourceStatus =
       refreshing ? "loading" : refreshFailure || snapshot === "invalid" ? "error" : "unavailable";
     return [
@@ -774,7 +824,9 @@ export async function evaluateCardFileSource(
         status,
         statusLabel: statusDisplayLabelForSource(status),
         statusMessage: refreshing
-          ? "正在后台登录并拉取数据，稍后点「刷新」查看。"
+          ? refreshBusyResult
+            ? describeCardFileRefreshFailure(refreshBusyResult)
+            : "正在后台登录并拉取数据，完成后自动继续读取。"
           : refreshFailure
             ? describeCardFileRefreshFailure(refreshFailure)
             : typeof snapshot === "object" && snapshot.lastError
@@ -798,26 +850,22 @@ export async function evaluateCardFileSource(
   const refreshInFlight = refreshStillRunning;
   return snapshot.cards.map((card): UsageSourceCard => {
     const observedAt = card.observedAt ?? snapshot.generatedAt ?? null;
-    const observedAtMs = parseUsageObservedAtMs(observedAt);
-    const dataStale =
-      !Number.isFinite(observedAtMs) || !Number.isFinite(snapshotGeneratedAtMs)
-        ? true
-        : nowMs - observedAtMs >= staleAfterMs;
     const isSnapshotStale =
       !Number.isFinite(snapshotGeneratedAtMs) ||
       nowMs - snapshotGeneratedAtMs >= staleAfterMs;
     let status: UsageSourceStatus = card.status ?? "available";
     let statusMessage = card.statusMessage ?? null;
-    if (status === "available" && refreshInFlight) {
-      status = "stale";
+    if (status === "available" && refreshInFlight && !isSnapshotStale) {
       statusMessage = [
         observedAt ? `数据截至 ${observedAt}` : "缺少数据截止时间",
-        "当前刷新仍在后台执行；先显示上一份已读取快照。",
+        refreshBusyResult
+          ? describeCardFileRefreshFailure(refreshBusyResult)
+          : "当前刷新仍在后台执行；这次已成功读取的快照仍可用，完成后自动更新。",
         statusMessage,
       ]
         .filter(Boolean)
         .join("\n");
-    } else if (status === "available" && (dataStale || isSnapshotStale)) {
+    } else if (status === "available" && isSnapshotStale) {
       status = "stale";
       statusMessage = [
         observedAt ? `数据截至 ${observedAt}` : "缺少数据截止时间",
@@ -840,7 +888,7 @@ export async function evaluateCardFileSource(
     const limitations = [...(card.limitations ?? []), ...baseLimitations];
     if (refreshInFlight) {
       limitations.unshift(
-        "当前配额页面返回历史快照，助手刷新完成后可再次手动刷新；页面不会为单个助手进程阻塞超过 8 秒。",
+        "当前读取的是上一份已成功拉取的快照，后台助手仍在更新；完成后会自动继续检查，不需要反复手动刷新。",
       );
     }
     const breakdowns: UsageBreakdown[] | undefined = card.breakdowns?.length ? card.breakdowns : undefined;
@@ -2799,6 +2847,20 @@ export async function handleGetUsageDashboard(
   ]);
   const mergedCards = mergeAndOrderSourceCards(sourcesBundle.cards);
   const refreshingCards = mergedCards.filter((card) => card.refreshState === "refreshing");
+  const visibleUnsettledCards = mergedCards.filter(
+    (card) =>
+      card.refreshState === "refreshing" ||
+      card.refreshState === "failed" ||
+      card.status === "loading" ||
+      card.status === "stale" ||
+      card.status === "partial" ||
+      card.status === "expired_auth" ||
+      card.status === "sso_required" ||
+      card.status === "permission_denied" ||
+      card.status === "offline" ||
+      card.status === "unavailable" ||
+      card.status === "error",
+  );
   const failedOrStaleCards = mergedCards.filter(
     (card) =>
       card.refreshState === "failed" ||
@@ -2807,7 +2869,14 @@ export async function handleGetUsageDashboard(
   );
   let sourcesCompleteness = sourcesBundle.completeness;
   let pendingSourcesMessage = sourcesBundle.pendingMessage;
-  if (sourcesCompleteness === "complete" && refreshingCards.length > 0) {
+  if (
+    (sourcesCompleteness === "stale" || sourcesCompleteness === "error") &&
+    mergedCards.length > 0 &&
+    visibleUnsettledCards.length === 0
+  ) {
+    sourcesCompleteness = "complete";
+    pendingSourcesMessage = null;
+  } else if (sourcesCompleteness === "complete" && refreshingCards.length > 0) {
     sourcesCompleteness = "partial";
     pendingSourcesMessage =
       `${refreshingCards.length} 个额度来源仍在后台刷新，页面暂时显示上一份快照；完成后会自动补齐。`;

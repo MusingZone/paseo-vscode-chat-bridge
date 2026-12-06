@@ -415,22 +415,27 @@ export function extractTurnUsage(rawUsage) {
   const rawTotals = Array.isArray(meta.turnTokenTotals)
     ? meta.turnTokenTotals
     : (Array.isArray(rawUsage.turnTokenTotals) ? rawUsage.turnTokenTotals : null);
+  let modelCallCount = modelCall ? 1 : null;
   if (rawTotals && rawTotals.length > 0) {
     let sumIn = 0;
     let sumOut = 0;
     let sumCache = 0;
     let any = false;
+    let validCalls = 0;
     for (const row of rawTotals) {
       if (!row || typeof row !== 'object') continue;
-      if (typeof row.inputTokens === 'number' && Number.isFinite(row.inputTokens)) { sumIn += row.inputTokens; any = true; }
-      if (typeof row.outputTokens === 'number' && Number.isFinite(row.outputTokens)) { sumOut += row.outputTokens; any = true; }
+      let validRow = false;
+      if (typeof row.inputTokens === 'number' && Number.isFinite(row.inputTokens)) { sumIn += row.inputTokens; any = true; validRow = true; }
+      if (typeof row.outputTokens === 'number' && Number.isFinite(row.outputTokens)) { sumOut += row.outputTokens; any = true; validRow = true; }
       const cTok = typeof row.cachedTokens === 'number' ? row.cachedTokens : row.cacheReadTokens;
-      if (typeof cTok === 'number' && Number.isFinite(cTok)) { sumCache += cTok; any = true; }
+      if (typeof cTok === 'number' && Number.isFinite(cTok)) { sumCache += cTok; any = true; validRow = true; }
+      if (validRow) validCalls += 1;
     }
     if (any) {
       inputTokens = sumIn;
       outputTokens = sumOut;
       cacheReadTokens = sumCache;
+      modelCallCount = validCalls;
     }
   }
 
@@ -473,6 +478,7 @@ export function extractTurnUsage(rawUsage) {
     sessionCredits,
     cost,
     durationMs,
+    modelCallCount,
   };
 }
 

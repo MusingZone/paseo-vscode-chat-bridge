@@ -250,6 +250,7 @@ const MAX_UI_STATE_ACKNOWLEDGED_FAILURES = 200;
 const MAX_UI_STATE_READ_OVERRIDES = 400;
 const MAX_UI_STATE_PIN_OVERRIDES = 400;
 const MAX_UI_STATE_SESSION_ALIASES = 200;
+const MAX_UI_STATE_INPUT_PUSH_DELIVERIES = 200;
 
 let uiStateFileCache = null;
 
@@ -272,6 +273,9 @@ function cloneUiStateRecord(state) {
     ),
     sessionAliases: Object.fromEntries(
       Object.entries(state.sessionAliases || {}).map(([k, v]) => [k, { ...v }]),
+    ),
+    inputPushDeliveries: Object.fromEntries(
+      Object.entries(state.inputPushDeliveries || {}).map(([k, v]) => [k, { ...v }]),
     ),
   };
 }
@@ -618,6 +622,7 @@ function normalizeUiStateRecord(raw) {
     readStateOverrides: {},
     pinStateOverrides: {},
     sessionAliases: {},
+    inputPushDeliveries: {},
   };
   if (!isPlainObject(raw)) return base;
   base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
@@ -689,6 +694,30 @@ function normalizeUiStateRecord(raw) {
     const trimmed = valid.slice(-MAX_UI_STATE_PIN_OVERRIDES);
     for (const [k, norm] of trimmed) {
       base.pinStateOverrides[k] = norm;
+    }
+  }
+  if (isPlainObject(raw.inputPushDeliveries)) {
+    const valid = [];
+    for (const [k, v] of Object.entries(raw.inputPushDeliveries)) {
+      if (
+        !k ||
+        k.length > 2048 ||
+        FORBIDDEN_OBJECT_KEYS.has(k) ||
+        !isPlainObject(v) ||
+        (v.delivery !== 'delivered' && v.delivery !== 'queued') ||
+        typeof v.updatedAt !== 'string' ||
+        !v.updatedAt.trim()
+      ) {
+        continue;
+      }
+      valid.push([
+        k,
+        { delivery: v.delivery, updatedAt: v.updatedAt.trim().slice(0, 64) },
+      ]);
+    }
+    const trimmed = valid.slice(-MAX_UI_STATE_INPUT_PUSH_DELIVERIES);
+    for (const [k, norm] of trimmed) {
+      base.inputPushDeliveries[k] = norm;
     }
   }
   return base;
@@ -789,6 +818,7 @@ export function updateUiState(patch) {
     readStateOverrides: { ...(current.readStateOverrides || {}) },
     pinStateOverrides: { ...(current.pinStateOverrides || {}) },
     sessionAliases: { ...(current.sessionAliases || {}) },
+    inputPushDeliveries: { ...(current.inputPushDeliveries || {}) },
   };
   if (isPlainObject(patch)) {
     if (patch.lastComposerSelection !== undefined) {
@@ -953,6 +983,35 @@ export function updateUiState(patch) {
             for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_SESSION_ALIASES)) {
               delete next.sessionAliases[drop];
             }
+          }
+        }
+      }
+    }
+    if (isPlainObject(patch.inputPushDelivery)) {
+      const key =
+        typeof patch.inputPushDelivery.key === 'string'
+          ? patch.inputPushDelivery.key.trim()
+          : '';
+      const record = patch.inputPushDelivery.record;
+      if (
+        key &&
+        key.length <= 2048 &&
+        !FORBIDDEN_OBJECT_KEYS.has(key) &&
+        isPlainObject(record) &&
+        (record.delivery === 'delivered' || record.delivery === 'queued')
+      ) {
+        delete next.inputPushDeliveries[key];
+        next.inputPushDeliveries[key] = {
+          delivery: record.delivery,
+          updatedAt:
+            typeof record.updatedAt === 'string' && record.updatedAt.trim()
+              ? record.updatedAt.trim().slice(0, 64)
+              : new Date().toISOString(),
+        };
+        const keys = Object.keys(next.inputPushDeliveries);
+        if (keys.length > MAX_UI_STATE_INPUT_PUSH_DELIVERIES) {
+          for (const drop of keys.slice(0, keys.length - MAX_UI_STATE_INPUT_PUSH_DELIVERIES)) {
+            delete next.inputPushDeliveries[drop];
           }
         }
       }

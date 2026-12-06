@@ -836,7 +836,7 @@ const ChatInputCard = memo(function ChatInputCard({
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <Icon name="HelpCircle" size={18} color={theme.colors.statusWarning} />
-          <Text style={styles.title}>
+          <Text selectable style={styles.title}>
             {item.title || item.planReview?.title || (hasQuestions ? "待回答问题" : "待确认请求")}
           </Text>
         </View>
@@ -898,7 +898,7 @@ const ChatInputCard = memo(function ChatInputCard({
       {item.planReview ? (
         <View style={styles.descBox} testID={`vsc-input-plan-${item.requestId || item.id}`}>
           <View style={styles.planHeader}>
-            <Text style={styles.qTitle}>{item.planReview.title || "待审阅方案"}</Text>
+            <Text selectable style={styles.qTitle}>{item.planReview.title || "待审阅方案"}</Text>
             {item.planReview.planUri ? (() => {
               const planFileRef = onOpenFileLink
                 ? parseFileLinkTarget(item.planReview.planUri, { explicitLink: true })
@@ -917,6 +917,7 @@ const ChatInputCard = memo(function ChatInputCard({
                     onPress={() => onOpenFileLink(planFileRef)}
                   >
                     <Text
+                      selectable
                       style={[
                         styles.planUriText,
                         { color: theme.colors.accent, textDecorationLine: "underline" },
@@ -930,7 +931,7 @@ const ChatInputCard = memo(function ChatInputCard({
                 );
               }
               return (
-                <Text style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
+                <Text selectable style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
                   {item.planReview.planUri}
                 </Text>
               );
@@ -949,10 +950,10 @@ const ChatInputCard = memo(function ChatInputCard({
 
       {item.shellAuth ? (
         <View style={styles.descBox} testID={`vsc-input-shell-auth-${item.requestId || item.id}`}>
-          <Text style={styles.qTitle}>
+          <Text selectable style={styles.qTitle}>
             终端认证请求{item.shellAuth.program ? `（${item.shellAuth.program}）` : ""}
           </Text>
-          {item.shellAuth.prompt ? <Text style={styles.mutedText}>{item.shellAuth.prompt}</Text> : null}
+          {item.shellAuth.prompt ? <Text selectable style={styles.mutedText}>{item.shellAuth.prompt}</Text> : null}
           {item.shellAuth.command ? (
             <Text selectable style={styles.urlText}>
               {item.shellAuth.command}
@@ -981,7 +982,7 @@ const ChatInputCard = memo(function ChatInputCard({
 
         return (
           <View key={q.id} style={styles.questionBlock} testID={`vsc-input-question-${q.id}`}>
-            <Text style={styles.qTitle}>
+            <Text selectable style={styles.qTitle}>
               {questions.length > 1 ? `${qIdx + 1}. ` : ""}
               {q.title && q.title !== q.message ? `${q.title}：` : ""}
               {q.message}
@@ -1027,8 +1028,8 @@ const ChatInputCard = memo(function ChatInputCard({
                         {selected ? <Icon name="Check" size={13} color={theme.colors.accentForeground} /> : null}
                       </View>
                       <View style={styles.optionBody}>
-                        <Text style={styles.optionLabel}>{opt.label}</Text>
-                        {opt.description ? <Text style={styles.optionDesc}>{opt.description}</Text> : null}
+                        <Text selectable style={styles.optionLabel}>{opt.label}</Text>
+                        {opt.description ? <Text selectable style={styles.optionDesc}>{opt.description}</Text> : null}
                       </View>
                     </Pressable>
                   );
@@ -1089,8 +1090,8 @@ const ChatInputCard = memo(function ChatInputCard({
                         {selected ? <Icon name="Check" size={13} color={theme.colors.accentForeground} /> : null}
                       </View>
                       <View style={styles.optionBody}>
-                        <Text style={styles.optionLabel}>{opt.label}</Text>
-                        {opt.description ? <Text style={styles.optionDesc}>{opt.description}</Text> : null}
+                        <Text selectable style={styles.optionLabel}>{opt.label}</Text>
+                        {opt.description ? <Text selectable style={styles.optionDesc}>{opt.description}</Text> : null}
                       </View>
                     </Pressable>
                   );
@@ -1169,7 +1170,7 @@ const ChatInputCard = memo(function ChatInputCard({
 
       {errorMsg ? (
         <View style={styles.errorBox} testID="vsc-input-error" accessibilityRole="alert">
-          <Text style={styles.errorText}>{errorMsg}</Text>
+          <Text selectable style={styles.errorText}>{errorMsg}</Text>
         </View>
       ) : null}
 
@@ -1625,14 +1626,14 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
         </View>
         {item.toolName ? (
           <View style={styles.toolTag}>
-            <Text style={styles.toolTagText} numberOfLines={1}>
+            <Text selectable style={styles.toolTagText} numberOfLines={1}>
               {item.toolName}
             </Text>
           </View>
         ) : null}
       </View>
 
-      <Text style={styles.desc}>{heading}</Text>
+      <Text selectable style={styles.desc}>{heading}</Text>
 
       {item.confirmationMessage && item.confirmationMessage !== heading ? (
         <View style={styles.mdBox} testID={`vsc-tool-confirm-msg-${item.toolCallId || item.id}`}>
@@ -1665,7 +1666,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
 
       {item.riskAssessment ? (
         <View style={styles.warnNote} testID={`vsc-tool-confirm-risk-${item.toolCallId || item.id}`}>
-          <Text style={styles.warnText}>{item.riskAssessment}</Text>
+          <Text selectable style={styles.warnText}>{item.riskAssessment}</Text>
         </View>
       ) : null}
 
@@ -1715,7 +1716,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
 
       {errorMsg ? (
         <View style={styles.errorBox} accessibilityRole="alert">
-          <Text style={styles.errorText}>{errorMsg}</Text>
+          <Text selectable style={styles.errorText}>{errorMsg}</Text>
         </View>
       ) : null}
 
@@ -1742,6 +1743,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
                 >
                   <View style={{ alignItems: "center" }}>
                     <Text
+                      selectable
                       style={
                         deny
                           ? styles.denyText
@@ -1758,6 +1760,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
                     </Text>
                     {opt.description ? (
                       <Text
+                        selectable
                         testID={`vsc-tool-opt-desc-${item.toolCallId || item.id}-${opt.id}`}
                         style={[
                           styles.optionDescText,
@@ -1902,10 +1905,10 @@ export const InputRequestPanel = memo(function InputRequestPanel({
       <View style={styles.pcOnlyCard} testID="vsc-detail-input-needed">
         <View style={styles.pcOnlyHeader}>
           <Icon name="AlertTriangle" size={18} color={theme.colors.statusWarning} />
-          <Text style={styles.pcOnlyTitle}>当前处于只读降级模式，暂无法在手机提交回答/确认</Text>
+          <Text selectable style={styles.pcOnlyTitle}>当前处于只读降级模式，暂无法在手机提交回答/确认</Text>
         </View>
         {items.map((item, idx) => (
-          <Text key={`${sessionUri}:${item.id}-${idx}`} style={styles.pcOnlyText}>
+          <Text selectable key={`${sessionUri}:${item.id}-${idx}`} style={styles.pcOnlyText}>
             • {item.label}
           </Text>
         ))}
@@ -1960,9 +1963,9 @@ export const InputRequestPanel = memo(function InputRequestPanel({
           <View key={`${sessionUri}:${item.id}`} style={styles.pcOnlyCard}>
             <View style={styles.pcOnlyHeader}>
               <Icon name="AlertTriangle" size={18} color={theme.colors.statusWarning} />
-              <Text style={styles.pcOnlyTitle}>需要电脑端 VS Code 处理</Text>
+              <Text selectable style={styles.pcOnlyTitle}>需要电脑端 VS Code 处理</Text>
             </View>
-            <Text style={styles.pcOnlyText}>{item.label}</Text>
+            <Text selectable style={styles.pcOnlyText}>{item.label}</Text>
           </View>
         );
       })}

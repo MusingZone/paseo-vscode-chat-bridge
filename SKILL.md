@@ -34,7 +34,7 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 | Read status, pending prompts, and last `N` turns | `vsc show REF [-n 5] [-v] [--json]` |
 | Stream live events until Ctrl+C | `vsc tail REF [--duration S] [--raw]` |
 | Wait until a turn finishes or requests input | `vsc wait REF [--timeout S] [--push] [--json]` |
-| Start a native VS Code chat (folder or workspaceless) | `vsc new [--cwd DIR \| --no-folder] --prompt-file F [--model M] [--thinking L] [--json]` |
+| Start a native VS Code chat (folder or workspaceless) | `vsc new [--cwd DIR \| --no-folder] --prompt-file F [--model M] [--thinking L] [--allow-worktree] [--json]` |
 | Answer a pending `ask_user` / `inputRequest` prompt | `vsc answer REF [ANSWER] [--answers-json JSON] [--decline \| --cancel] [--json]` |
 | Approve or deny a pending tool confirmation | `vsc approve REF [--option ID] [--json]` / `vsc deny REF [--reason TEXT] [--json]` |
 | Send a follow-up to an idle chat | `vsc send REF --prompt-file F [--json]` |
@@ -50,6 +50,8 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 
 **Pin sync:** AHP 1.2 has no pin write action. Install and enable the companion under `vscode-pin-bridge/` in the VS Code Agents window. It executes the native `sessionsViewPane.pinSession` / `unpinSession` commands through a same-user request directory; Paseo reads the Agents profile `sessionsListControl.pinnedSessions` state read-only. If the companion is unavailable, pin remains a local fallback and returns `hostSynced: false`; rename, read/unread, and archive/restore are native Agent Host actions. Inside Paseo's All list, Star is a filter and row marker rather than a top sort/group; this does not change VS Code Agents' native pin layout.
 
+**Attention priority:** Waiting-for-user-input pushes are mandatory and independent of `notifyOnStall`. The Paseo daemon keeps one in-process input-only AHP subscription so transitions are not missed merely because the list/detail screen is unmounted, the app is foreground/background, or the model stops quickly. Delivered/queued input keys persist locally for once-only recovery across daemon reloads.
+
 ## Agent playbook
 
 ### Dispatch a task into VS Code
@@ -57,6 +59,7 @@ Call `node` directly with `--json` when driving from an AI agent. On Windows, av
 1. **Resolve target folder or workspaceless mode:**
    - If no folder is needed, pass `--no-folder`.
    - Otherwise run `vsc folders --json` to match an existing project path. Never guess or auto-create directories (`new --cwd` requires an existing directory).
+   - Linked Git worktrees resolve to the corresponding primary checkout by default. Use `--allow-worktree` only when the user explicitly requested that isolated worktree.
 2. **Confirm model & thinking level:**
    - Read `vsc config show` or `vsc models --json` and respect any configured `blockedModels`.
    - Pass `--thinking <level>` only when advertised in the model's `configSchema.properties.thinkingLevel.enum`.

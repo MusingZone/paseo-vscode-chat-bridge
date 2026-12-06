@@ -35,6 +35,7 @@ import {
 } from "#bridge/protocol";
 import {
   getInFlightReadMutation,
+  isHermeticTestRuntime,
   readUiState,
   reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
@@ -120,6 +121,7 @@ export interface WatchRuntimeOptions {
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   onDiagnostic?: (diag: HealthNotifyDiagnostic) => void;
+  inputAttentionOnly?: boolean;
 }
 
 export function resolveSessionPinState(
@@ -262,6 +264,117 @@ function resolveWatchOptions(options?: WatchRuntimeOptions): {
       typeof options?.maxReconnectAttempts === "number" && options.maxReconnectAttempts >= 0
         ? options.maxReconnectAttempts
         : DEFAULT_MAX_RECONNECT_ATTEMPTS,
+  };
+}
+
+function waitingInputSignature(detail: SessionDetail): string {
+  return detail.inputNeeded.map((item) => item.id || item.kind || "default").join("|");
+}
+
+interface InputPushRetryCoordinator {
+  trigger: (source: HealthNotifySource, expectedSignature?: string) => void;
+  cancel: () => void;
+}
+
+function createInputPushRetryCoordinator(options: {
+  resolveDetail: () => Promise<SessionDetail | null>;
+  isCancelled: () => boolean;
+  nowMs: () => number;
+  setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer: (handle: ReturnType<typeof setTimeout>) => void;
+  retryCooldownMs: number;
+  maxAttempts: number;
+  onDiagnostic?: (diag: HealthNotifyDiagnostic) => void;
+  onSettled?: (decision: HealthNotifyDiagnostic["decision"]) => void;
+}): InputPushRetryCoordinator {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let generation = 0;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      options.clearTimer(timer);
+      timer = null;
+    }
+  };
+
+  const cancel = () => {
+    generation += 1;
+    clearTimer();
+  };
+
+  const shouldRetry = (decision: HealthNotifyDiagnostic["decision"], attempts: number) =>
+    (decision === "push_failed" || decision === "suppressed_retry_backoff") &&
+    attempts < options.maxAttempts;
+
+  const run = (
+    source: HealthNotifySource,
+    expectedSignature: string | undefined,
+    token: number,
+    resolveFailures = 0,
+  ) => {
+    if (options.isCancelled() || token !== generation) return;
+    void options.resolveDetail()
+      .then(async (detail): Promise<void> => {
+        if (options.isCancelled() || token !== generation) return;
+        if (!detail) throw new Error("input detail unavailable");
+        if (detail.isArchived || detail.statusKey !== "input" || detail.inputNeeded.length === 0) {
+          options.onSettled?.("suppressed_healthy");
+          return;
+        }
+        const currentSignature = waitingInputSignature(detail);
+        if (expectedSignature && currentSignature !== expectedSignature) {
+          options.onSettled?.("suppressed_healthy");
+          return;
+        }
+
+        const result = await notifyInputNeededWithDiagnostic(detail, {
+          source,
+          nowMs: options.nowMs(),
+          maxAttempts: options.maxAttempts,
+          retryCooldownMs: options.retryCooldownMs,
+          onDiagnostic: options.onDiagnostic,
+        });
+        const ownerResult =
+          result.diagnostic.decision === "suppressed_in_flight" && result.inFlightPromise
+            ? await result.inFlightPromise
+            : result;
+        if (options.isCancelled() || token !== generation) return;
+        const attempts = ownerResult.diagnostic.attempt ?? 1;
+        if (shouldRetry(ownerResult.diagnostic.decision, attempts)) {
+          clearTimer();
+          timer = options.setTimer(() => {
+            timer = null;
+            run("live_tick", currentSignature, token);
+          }, options.retryCooldownMs);
+          (timer as { unref?: () => void })?.unref?.();
+          return;
+        }
+        options.onSettled?.(ownerResult.diagnostic.decision);
+      })
+      .catch(() => {
+        if (options.isCancelled() || token !== generation) return;
+        if (resolveFailures + 1 < options.maxAttempts) {
+          clearTimer();
+          timer = options.setTimer(() => {
+            timer = null;
+            run("live_tick", expectedSignature, token, resolveFailures + 1);
+          }, options.retryCooldownMs);
+          (timer as { unref?: () => void })?.unref?.();
+          return;
+        }
+        console.warn(
+          "[vscode-chat-bridge] input_notification_probe_failed after bounded retries",
+        );
+        options.onSettled?.("push_failed");
+      });
+  };
+
+  return {
+    trigger(source, expectedSignature) {
+      cancel();
+      run(source, expectedSignature, generation);
+    },
+    cancel,
   };
 }
 
@@ -1999,6 +2112,19 @@ export async function handleSessionsWatch(
   options?: WatchRuntimeOptions,
 ): Promise<void> {
   const { endpointOptions, backoffMs, maxAttempts } = resolveWatchOptions(options);
+  const nowFn = options?.now ?? (() => Date.now());
+  const setWatchTimer = options?.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearWatchTimer = options?.clearTimer ?? ((h: ReturnType<typeof setTimeout>) => clearTimeout(h));
+  const inputRetryDelayMs =
+    typeof options?.inputRetryDelayMs === "number" && options.inputRetryDelayMs > 0
+      ? options.inputRetryDelayMs
+      : DEFAULT_PUSH_RETRY_COOLDOWN_MS;
+  const inputMaxAttempts =
+    typeof options?.inputMaxAttempts === "number" && options.inputMaxAttempts > 0
+      ? options.inputMaxAttempts
+      : DEFAULT_MAX_PUSH_ATTEMPTS;
+  let inputBaselineEstablished = false;
+  let lastInputStateBySession = new Map<string, string>();
   let activeCleanup: (() => void) | null = null;
 
   const abortAll = () => {
@@ -2096,8 +2222,7 @@ export async function handleSessionsWatch(
       let listFetchSeq = 0;
       let lastPushedFingerprint: string | null = null;
       let lastPinFingerprint: string | null = null;
-      let inputBaselineEstablished = false;
-      let lastInputStateBySession = new Map<string, string>();
+      const inputPushCoordinators = new Map<string, InputPushRetryCoordinator>();
 
       const closeAttempt = () => {
         if (attemptClosed) return;
@@ -2110,6 +2235,10 @@ export async function handleSessionsWatch(
           clearInterval(pinSyncTimer);
           pinSyncTimer = null;
         }
+        for (const coordinator of inputPushCoordinators.values()) {
+          coordinator.cancel();
+        }
+        inputPushCoordinators.clear();
         try {
           client.close();
         } catch {
@@ -2142,8 +2271,8 @@ export async function handleSessionsWatch(
           }),
           { prioritizePinned: false },
         );
-        const nowMs = options?.now ? options.now() : Date.now();
-        const agyRuns = scanRecentAgyRuns(nowMs);
+        const nowMs = nowFn();
+        const agyRuns = options?.inputAttentionOnly ? [] : scanRecentAgyRuns(nowMs);
         const baseMapped = mapSessionSummariesWithClaims(
           ordered.map((s, i) =>
             serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
@@ -2152,35 +2281,56 @@ export async function handleSessionsWatch(
           nowMs,
           { authoritativeHost: true },
         );
-        const mapped = await enrichRunningSessionsHealthOnClient(client, baseMapped, agyRuns, {
-          ...(typeof options?.stallThresholdMs === "number" ? { stallThresholdMs: options.stallThresholdMs } : {}),
-          ...(typeof options?.clientToolStallMs === "number" ? { clientToolStallMs: options.clientToolStallMs } : {}),
-          nowMs,
-        });
+        const mapped = options?.inputAttentionOnly
+          ? baseMapped
+          : await enrichRunningSessionsHealthOnClient(client, baseMapped, agyRuns, {
+              ...(typeof options?.stallThresholdMs === "number" ? { stallThresholdMs: options.stallThresholdMs } : {}),
+              ...(typeof options?.clientToolStallMs === "number" ? { clientToolStallMs: options.clientToolStallMs } : {}),
+              nowMs,
+            });
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
         const inputDiff = diffSessionInputTransitions(lastInputStateBySession, mapped);
-        if (inputBaselineEstablished) {
+        if (inputBaselineEstablished || options?.inputAttentionOnly) {
           for (const sessionUri of inputDiff.changed) {
-            void buildDetailSnapshotOnClient(client, sessionUri, null, 5, { nowMs })
-              .then(({ detail }) => {
-                if (attemptClosed || signal.aborted) return;
-                if (detail.isArchived || detail.statusKey !== "input" || detail.inputNeeded.length === 0) {
-                  return;
+            inputPushCoordinators.get(sessionUri)?.cancel();
+            let coordinator: InputPushRetryCoordinator;
+            coordinator = createInputPushRetryCoordinator({
+              resolveDetail: async () => {
+                const resolved = await buildDetailSnapshotOnClient(
+                  client,
+                  sessionUri,
+                  null,
+                  5,
+                  { nowMs: nowFn() },
+                );
+                return resolved.detail;
+              },
+              isCancelled: () =>
+                attemptClosed ||
+                signal.aborted ||
+                inputPushCoordinators.get(sessionUri) !== coordinator,
+              nowMs: nowFn,
+              setTimer: setWatchTimer,
+              clearTimer: clearWatchTimer,
+              retryCooldownMs: inputRetryDelayMs,
+              maxAttempts: inputMaxAttempts,
+              onDiagnostic: options?.onDiagnostic,
+              onSettled: () => {
+                if (inputPushCoordinators.get(sessionUri) === coordinator) {
+                  inputPushCoordinators.delete(sessionUri);
                 }
-                return notifyInputNeededWithDiagnostic(detail, {
-                  source: "live_transition",
-                  nowMs: options?.now ? options.now() : Date.now(),
-                  onDiagnostic: options?.onDiagnostic,
-                });
-              })
-              .catch((err: unknown) => {
-                if (!attemptClosed && !signal.aborted) {
-                  console.warn(
-                    "[vscode-chat-bridge] list-level input notification probe failed:",
-                    err instanceof Error ? err.message : String(err),
-                  );
-                }
-              });
+              },
+            });
+            inputPushCoordinators.set(sessionUri, coordinator);
+            coordinator.trigger(
+              inputBaselineEstablished ? "live_transition" : "live_initial",
+            );
+          }
+        }
+        for (const [sessionUri, coordinator] of inputPushCoordinators) {
+          if (!inputDiff.next.has(sessionUri)) {
+            coordinator.cancel();
+            inputPushCoordinators.delete(sessionUri);
           }
         }
         inputBaselineEstablished = true;
@@ -2209,6 +2359,10 @@ export async function handleSessionsWatch(
         closedEarly = true;
       });
       try {
+        if (options?.inputAttentionOnly) {
+          inputBaselineEstablished = false;
+          lastInputStateBySession = new Map();
+        }
         const pushed = await pushFreshList(true);
         if (!pushed || signal.aborted) {
           closeAttempt();
@@ -2286,20 +2440,22 @@ export async function handleSessionsWatch(
           const offClose = client.onClose(() => {
             finish(signal.aborted ? null : "与 VS Code Agent Host 的连接已断开");
           });
-          pinSyncTimer = setInterval(() => {
-            if (attemptClosed || signal.aborted) return;
-            const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
-            reconcileHostPinStateOverrides(hostPinnedSessions);
-            const nextPinFingerprint = pinStateFingerprint(
-              readUiState(),
-              hostPinnedSessions,
-            );
-            if (nextPinFingerprint !== lastPinFingerprint) {
-              lastPinFingerprint = nextPinFingerprint;
-              scheduleRefresh();
-            }
-          }, Math.max(10, options?.pinSyncTickMs ?? PIN_SYNC_POLL_MS));
-          pinSyncTimer.unref?.();
+          if (!options?.inputAttentionOnly) {
+            pinSyncTimer = setInterval(() => {
+              if (attemptClosed || signal.aborted) return;
+              const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+              reconcileHostPinStateOverrides(hostPinnedSessions);
+              const nextPinFingerprint = pinStateFingerprint(
+                readUiState(),
+                hostPinnedSessions,
+              );
+              if (nextPinFingerprint !== lastPinFingerprint) {
+                lastPinFingerprint = nextPinFingerprint;
+                scheduleRefresh();
+              }
+            }, Math.max(10, options?.pinSyncTickMs ?? PIN_SYNC_POLL_MS));
+            pinSyncTimer.unref?.();
+          }
           signal.addEventListener("abort", onAbort, { once: true });
         });
       } catch (err) {
@@ -2349,6 +2505,41 @@ export async function handleSessionsWatch(
     signal.removeEventListener("abort", abortAll);
     activeClosers.delete(abortAll);
   }
+}
+
+export function startInputAttentionWatch(
+  options?: Omit<WatchRuntimeOptions, "inputAttentionOnly">,
+): () => void {
+  if (
+    isHermeticTestRuntime() ||
+    process.env.VSC_DISABLE_PHONE_PUSH === "1" ||
+    process.env.VSC_DISABLE_INPUT_PUSH === "1"
+  ) {
+    return () => {};
+  }
+
+  const controller = new AbortController();
+  void handleSessionsWatch(
+    { nonce: 0 },
+    {
+      paseo: {} as never,
+      signal: controller.signal,
+      push: async () => {},
+    },
+    {
+      ...options,
+      inputAttentionOnly: true,
+      maxReconnectAttempts: Number.POSITIVE_INFINITY,
+    },
+  ).catch((err: unknown) => {
+    if (!controller.signal.aborted) {
+      console.warn(
+        "[vscode-chat-bridge] input_attention_watch_error code=" +
+          (err instanceof Error ? err.name.replace(/[^A-Za-z0-9_.-]/g, "") : "unknown"),
+      );
+    }
+  });
+  return () => controller.abort();
 }
 
 // ─── Subscription 2: Live single chat detail (mounted-only) ─────────────────
@@ -2767,7 +2958,7 @@ export async function handleChatWatch(
       let resyncNeeded = false;
       let healthTickTimer: ReturnType<typeof setInterval> | null = null;
       let pinSyncTimer: ReturnType<typeof setInterval> | null = null;
-      let inputRetryTimer: ReturnType<typeof setTimeout> | null = null;
+      let inputPushRetryCoordinator: InputPushRetryCoordinator | null = null;
       let completeRetryTimer: ReturnType<typeof setTimeout> | null = null;
       let attemptClosed = false;
       let closedEarly = false;
@@ -2775,10 +2966,7 @@ export async function handleChatWatch(
       let resyncRetriesInBurst = 0;
 
       const clearInputRetryTimer = () => {
-        if (inputRetryTimer !== null) {
-          clearWatchTimer(inputRetryTimer);
-          inputRetryTimer = null;
-        }
+        inputPushRetryCoordinator?.cancel();
       };
 
       const clearCompleteRetryTimer = () => {
@@ -2973,61 +3161,16 @@ export async function handleChatWatch(
           }
         };
 
-        const triggerInputNeededPush = (source: HealthNotifySource, expectedSig: string) => {
-          clearInputRetryTimer();
-          if (attemptClosed || signal.aborted) return;
-          if (liveDetail.statusKey !== "input" || liveDetail.inputNeeded.length === 0) return;
-          const curSig = liveDetail.inputNeeded.map((item) => item.id).join("|");
-          if (curSig !== expectedSig) return;
-
-          const scheduleRetryIfStillWaiting = (
-            decision: HealthNotifyDiagnostic["decision"],
-            attempts: number,
-          ) => {
-            if (attemptClosed || signal.aborted) return;
-            if (liveDetail.statusKey !== "input" || liveDetail.inputNeeded.length === 0) return;
-            const latestSig = liveDetail.inputNeeded.map((item) => item.id).join("|");
-            if (latestSig !== expectedSig) return;
-            // Schedule bounded retry on transient push failure while the session
-            // remains static waiting for input (stops on success, queued_by_helper,
-            // exhaustion, input resolution, disconnect, or abort/disposal).
-            if (
-              (decision === "push_failed" || decision === "suppressed_retry_backoff") &&
-              attempts < inputMaxAttempts
-            ) {
-              clearInputRetryTimer();
-              const handle = setWatchTimer(() => {
-                inputRetryTimer = null;
-                triggerInputNeededPush("live_tick", expectedSig);
-              }, inputRetryDelayMs);
-              (handle as { unref?: () => void })?.unref?.();
-              inputRetryTimer = handle;
-            }
-          };
-
-          void notifyInputNeededWithDiagnostic(liveDetail, {
-            source,
-            nowMs: nowFn(),
-            maxAttempts: inputMaxAttempts,
-            retryCooldownMs: inputRetryDelayMs,
-            onDiagnostic: options?.onDiagnostic,
-          }).then((res) => {
-            if (attemptClosed || signal.aborted) return;
-            if (res.diagnostic.decision === "suppressed_in_flight" && res.inFlightPromise) {
-              // Another subscriber owns the in-flight push; observe its settlement so if
-              // that owner closes before a failed transport completes, this still-open
-              // subscriber takes over the bounded retry without duplicating sends.
-              void res.inFlightPromise.then((ownerRes) => {
-                scheduleRetryIfStillWaiting(
-                  ownerRes.diagnostic.decision,
-                  ownerRes.diagnostic.attempt ?? 0,
-                );
-              });
-              return;
-            }
-            scheduleRetryIfStillWaiting(res.diagnostic.decision, res.diagnostic.attempt ?? 0);
-          });
-        };
+        inputPushRetryCoordinator = createInputPushRetryCoordinator({
+          resolveDetail: async () => liveDetail,
+          isCancelled: () => attemptClosed || signal.aborted,
+          nowMs: nowFn,
+          setTimer: setWatchTimer,
+          clearTimer: clearWatchTimer,
+          retryCooldownMs: inputRetryDelayMs,
+          maxAttempts: inputMaxAttempts,
+          onDiagnostic: options?.onDiagnostic,
+        });
 
         const triggerTurnCompletePush = (source: HealthNotifySource, expectedTurnId: string) => {
           clearCompleteRetryTimer();
@@ -3231,13 +3374,15 @@ export async function handleChatWatch(
           // with bounded subscription-scoped retries on transient push failure.
           // Initial mount NEVER emits a historical push.
           if (liveDetail.statusKey === "input" && liveDetail.inputNeeded.length > 0) {
-            const inputSig = liveDetail.inputNeeded.map((item) => item.id).join("|");
+            const inputSig = waitingInputSignature(liveDetail);
             if (notifySource === "live_initial") {
-              // Record pre-existing historical input so follow-up resyncs do not push it either.
+              // The in-process attention watch and detail mount recover a missed initial
+              // transition; persisted delivery keys suppress only exact repeats.
               activeInputNotifySig = inputSig;
+              inputPushRetryCoordinator?.trigger("live_initial", inputSig);
             } else if (inputSig !== activeInputNotifySig) {
               activeInputNotifySig = inputSig;
-              triggerInputNeededPush("live_transition", inputSig);
+              inputPushRetryCoordinator?.trigger("live_transition", inputSig);
             }
           } else {
             activeInputNotifySig = "";

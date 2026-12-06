@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -2005,24 +2005,6 @@ export function ChatList({
                     </Pressable>
                   ) : null}
 
-                  <Pressable
-                    accessibilityRole="button"
-                    testID="vsc-session-action-copy-id"
-                    style={styles.actionGroupRow}
-                    onPress={() => {
-                      void copyText(actionMenuSession.resource)
-                        .then(() => toast.show("已复制对话 ID", { variant: "success" }))
-                        .catch(() => toast.error("复制对话 ID 失败"));
-                      setActionMenuSession(null);
-                    }}
-                  >
-                    <Icon name="Copy" size={17} color={theme.colors.foregroundMuted} />
-                    <View style={styles.actionGroupRowText}>
-                      <Text style={styles.actionGroupTitle}>复制对话 ID</Text>
-                      <Text style={styles.actionGroupHint}>{shortIdFromUri(actionMenuSession.resource)}</Text>
-                    </View>
-                    <Icon name="ChevronRight" size={15} color={theme.colors.foregroundMuted} />
-                  </Pressable>
                 </View>
               </View>
             )}

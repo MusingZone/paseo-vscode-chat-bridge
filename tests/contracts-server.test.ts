@@ -590,6 +590,249 @@ test("session list input transition diff detects only newly waiting live chats",
   );
 });
 
+test("input-attention session watch pushes fresh waiting input without a mounted UI and retries probe/delivery failures", async () => {
+  clearHealthMonitorState();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-input-attention-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-input-attention-${crypto.randomUUID()}`
+      : path.join(tmp, "input-attention.sock");
+  const token = "input-attention-token";
+  const sessionUri = "ahp-session:/attention-input-1";
+  const chatUri = "ahp-chat:/attention-input-1";
+  const nowMs = Date.parse("2026-12-06T08:00:00Z");
+  const modifiedAt = new Date(nowMs - 5_000).toISOString();
+  const previousEndpointDir = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  writeConfig({ notifyOnStall: false });
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "input-attention",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let detailProbeFailures = 1;
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq: 1,
+              snapshots: [],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "Input Priority",
+                  status: SessionStatus.InputNeeded,
+                  modifiedAt,
+                  chats: [
+                    {
+                      resource: chatUri,
+                      title: "Input Priority",
+                      status: SessionStatus.InputNeeded,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || msg.params?.resource || "");
+        if (channel.startsWith("ahp-session:")) {
+          if (detailProbeFailures > 0) {
+            detailProbeFailures -= 1;
+            api.sendText(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: "transient detail probe failure" },
+              }),
+            );
+            return;
+          }
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    title: "Input Priority",
+                    status: SessionStatus.InputNeeded,
+                    modifiedAt,
+                    defaultChat: chatUri,
+                    chats: [
+                      {
+                        resource: chatUri,
+                        title: "Input Priority",
+                        status: SessionStatus.InputNeeded,
+                      },
+                    ],
+                    inputNeeded: [
+                      {
+                        id: "req-attention",
+                        kind: "chatInput",
+                        chat: chatUri,
+                        turnId: "turn-attention",
+                        request: {
+                          id: "request-attention",
+                          questions: [
+                            {
+                              id: "answer",
+                              kind: "text",
+                              message: "What next?",
+                              required: true,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          api.sendText(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                snapshot: {
+                  resource: channel,
+                  fromSeq: 1,
+                  state: {
+                    status: SessionStatus.InputNeeded,
+                    modifiedAt,
+                    turns: [],
+                  },
+                },
+              },
+            }),
+          );
+        }
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      }
+    };
+  });
+
+  const pushes: PhonePushRequest[] = [];
+  const retryResults = [
+    { ok: false, status: "failed:transient" },
+    { ok: true, status: "pushed" },
+  ];
+  const restorePush = setPhonePushTransport((request) => {
+    pushes.push(request);
+    return retryResults.shift() ?? { ok: true, status: "pushed" };
+  });
+  let simulatedNowMs = nowMs;
+  let nextTimerId = 1;
+  const retryTimers = new Map<number, { fn: () => void; dueMs: number }>();
+  const setRetryTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = nextTimerId++;
+    retryTimers.set(id, { fn, dueMs: simulatedNowMs + ms });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const clearRetryTimer = (handle: ReturnType<typeof setTimeout>) => {
+    retryTimers.delete(handle as unknown as number);
+  };
+  const abort = new AbortController();
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    const watchPromise = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abort.signal,
+        push: async () => {},
+      },
+      {
+        endpointOptions: { entriesDir },
+        now: () => simulatedNowMs,
+        setTimer: setRetryTimer,
+        clearTimer: clearRetryTimer,
+        inputRetryDelayMs: 30_000,
+        inputAttentionOnly: true,
+      },
+    );
+    const deadline = Date.now() + 2_000;
+    while (retryTimers.size === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(pushes.length, 0);
+    assert.equal(retryTimers.size, 1, "daemon-wide input attention must retry transient probe failure");
+    const firstRetry = retryTimers.values().next().value as { fn: () => void; dueMs: number };
+    retryTimers.clear();
+    simulatedNowMs = firstRetry.dueMs;
+    firstRetry.fn();
+    const deliveryRetryDeadline = Date.now() + 1_000;
+    while (pushes.length < 1 && Date.now() < deliveryRetryDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(pushes.length, 1, "detail retry should reach the push transport");
+    assert.equal(retryTimers.size, 1, "daemon-wide input attention must retry transient delivery failure");
+
+    const secondRetry = retryTimers.values().next().value as { fn: () => void; dueMs: number };
+    retryTimers.clear();
+    simulatedNowMs = secondRetry.dueMs;
+    secondRetry.fn();
+    const successDeadline = Date.now() + 1_000;
+    while (pushes.length < 2 && Date.now() < successDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(pushes.length, 2, "watcher-owned retry must deliver after transient failure");
+    assert.match(pushes[1].message, /等待你的回答/);
+    assert.equal(pushes[1].sessionUri, sessionUri);
+    assert.equal(retryTimers.size, 0);
+    abort.abort();
+    await watchPromise;
+  } finally {
+    abort.abort();
+    restorePush();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (previousEndpointDir === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = previousEndpointDir;
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("workspace inspection maps linked Git worktrees to the primary repository", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-worktree-map-"));
   const main = path.join(root, "repo");
@@ -598,12 +841,26 @@ test("workspace inspection maps linked Git worktrees to the primary repository",
   fs.mkdirSync(path.join(main, ".git"), { recursive: true });
   fs.mkdirSync(worktree, { recursive: true });
   fs.mkdirSync(gitMeta, { recursive: true });
+  fs.mkdirSync(path.join(main, "src"), { recursive: true });
+  fs.mkdirSync(path.join(worktree, "src"), { recursive: true });
   fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${gitMeta}\n`, "utf8");
   try {
     const inspected = inspectWorkspaceFolder(worktree);
     assert.equal(inspected.isWorktree, true);
     assert.equal(path.resolve(inspected.primaryPath || ""), path.resolve(main));
+    assert.equal(
+      path.resolve(inspectWorkspaceFolder(path.join(worktree, "src")).primaryPath || ""),
+      path.resolve(path.join(main, "src")),
+      "workspace subdirectories must retain their relative path in the primary checkout",
+    );
     assert.equal(inspectWorkspaceFolder(main).isWorktree, false);
+    const namingOnly = path.join(root, "ordinary.worktrees", "feature");
+    fs.mkdirSync(namingOnly, { recursive: true });
+    assert.equal(
+      inspectWorkspaceFolder(namingOnly).isWorktree,
+      false,
+      "authoritative server inspection must not infer a worktree from its folder name alone",
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2909,6 +3166,7 @@ test("delivery-aware deduplication never marks failed/skipped pushes as delivere
   clearHealthMonitorState();
   const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
   const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
+  const previousConfig = readConfig();
   delete process.env.VSC_DISABLE_STALL_PUSH;
   delete process.env.VSC_DISABLE_INPUT_PUSH;
 
@@ -3115,7 +3373,53 @@ test("delivery-aware deduplication never marks failed/skipped pushes as delivere
     });
     assert.equal(in3.diagnostic.decision, "suppressed_deduped");
 
-    // 6. Privacy check across ALL recorded diagnostics (ring buffer + logger): zero conversation/title/token leakage!
+    // 6. Input priority is independent from the stall switch, including initial mounts.
+    writeConfig({ ...previousConfig, notifyOnStall: false });
+    const freshInput = makeDetail("fresh-initial-input", {
+      modifiedAt: new Date(t0).toISOString(),
+      sessionModifiedAt: new Date(t0).toISOString(),
+      status: SessionStatus.InputNeeded,
+      statusKey: "input",
+      statusLabel: "input",
+      inputNeeded: [
+        {
+          id: "req-fresh-initial",
+          kind: "chatInput",
+          chatUri: "ahp-chat:/fresh-initial-input",
+          label: "fresh question",
+        },
+      ],
+    });
+    mode = "ok";
+    const freshInitial = await notifyInputNeededWithDiagnostic(freshInput, {
+      source: "live_initial",
+      nowMs: t0 + 10_000,
+    });
+    assert.equal(freshInitial.pushed, true);
+    assert.equal(freshInitial.diagnostic.decision, "pushed");
+
+    const stillWaitingInitial = await notifyInputNeededWithDiagnostic(
+      makeDetail("stale-initial-input", {
+        status: SessionStatus.InputNeeded,
+        statusKey: "input",
+        inputNeeded: [
+          {
+            id: "req-stale-initial",
+            kind: "chatInput",
+            chatUri: "ahp-chat:/stale-initial-input",
+            label: "old question",
+          },
+        ],
+      }),
+      {
+        source: "live_initial",
+        nowMs: t0 + 5 * 60_000,
+      },
+    );
+    assert.equal(stillWaitingInitial.pushed, true);
+    assert.equal(stillWaitingInitial.diagnostic.decision, "pushed");
+
+    // 7. Privacy check across ALL recorded diagnostics (ring buffer + logger): zero conversation/title/token leakage!
     const allDiags = [...logged, ...getRecentHealthDiagnostics()];
     assert.ok(allDiags.length > 0);
     const serialized = JSON.stringify(allDiags);
@@ -3130,6 +3434,7 @@ test("delivery-aware deduplication never marks failed/skipped pushes as delivere
     else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
     if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
     else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+    writeConfig(previousConfig);
   }
 });
 
@@ -3899,7 +4204,7 @@ test("in-flight push deduplication prevents concurrent duplicate sends on health
   }
 });
 
-test("handleChatWatch retries failed input-needed push on static session with fake clock/transport, skips initial historical mount, and stops on success, resolution, abort, or exhaustion", async () => {
+test("handleChatWatch retries failed input-needed push on static session with fake clock/transport, pushes the initial waiting state once, and stops on success, resolution, abort, or exhaustion", async () => {
   clearHealthMonitorState();
   const prevDisableInput = process.env.VSC_DISABLE_INPUT_PUSH;
   const prevDisableStall = process.env.VSC_DISABLE_STALL_PUSH;
@@ -4092,7 +4397,7 @@ test("handleChatWatch retries failed input-needed push on static session with fa
 
   await new Promise<void>((resolve) => server.listen(pipePath, resolve));
   try {
-    // 1. Initial mount already in `input` state -> ZERO historical pushes!
+    // 1. Initial mount already in `input` state -> recover it immediately once
     const abortHist = new AbortController();
     const pHist = handleChatWatch(
       { sessionUri: "ahp-session:/inretry-1", maxTurns: 5, nonce: 0 },
@@ -4106,8 +4411,11 @@ test("handleChatWatch retries failed input-needed push on static session with fa
         clearTimer: fakeClearTimer,
       },
     );
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(pushCalls, 0, "initial mount in input state must NOT emit a historical push");
+    const initialDeadline = Date.now() + 500;
+    while (pushCalls === 0 && Date.now() < initialDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(pushCalls, 1, "initial mount in input state must recover the missed notification");
     assert.equal(timers.size, 0);
     abortHist.abort();
     await pHist.catch(() => {});
@@ -11970,6 +12278,15 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
       },
     });
     assert.equal(saved1.saved, true);
+    updateUiState({
+      inputPushDelivery: {
+        key: "ahp-session:/chat-a:turn-1:input:req-1",
+        record: {
+          delivery: "delivered",
+          updatedAt: "2026-11-29T12:00:01Z",
+        },
+      },
+    });
 
     const gotA = await handleGetUiState({ sessionKey: "ahp-session:/chat-a" });
     assert.equal(gotA.ok, true);
@@ -11980,6 +12297,10 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
     assert.equal(gotA.state.lastComposerSelection?.thinking, "max");
     assert.equal(gotA.state.thinkingByModel["claude-opus-4.5"], "max");
     assert.equal(gotA.state.pinStateOverrides?.["ahp-session:/chat-a"]?.isPinned, true);
+    assert.deepEqual(
+      gotA.state.inputPushDeliveries?.["ahp-session:/chat-a:turn-1:input:req-1"],
+      { delivery: "delivered", updatedAt: "2026-11-29T12:00:01Z" },
+    );
 
     // 3. Explicit thinking: null ("默认档") clears model's remembered thinking while keeping model
     await handleSaveUiState({
@@ -18218,7 +18539,7 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
     assert.equal(stageDiag.diagnostic.decision, "suppressed_stage_chat");
     assert.equal(pushes.length, 0);
 
-    // 2. Stage chat input/stall MUST ALSO be suppressed
+    // 2. A stage chat that genuinely waits for the user is still input-priority
     const stageInputDiag = await notifyInputNeededWithDiagnostic(
       makeDetail({
         chatUri: stageChatUri,
@@ -18228,9 +18549,10 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
       }),
       { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:02Z") },
     );
-    assert.equal(stageInputDiag.pushed, false);
-    assert.equal(stageInputDiag.diagnostic.decision, "suppressed_stage_chat");
-    assert.equal(pushes.length, 0);
+    assert.equal(stageInputDiag.pushed, true);
+    assert.equal(stageInputDiag.diagnostic.decision, "pushed");
+    assert.equal(pushes.length, 1);
+    assert.match(pushes[0].message, /等待你的回答/);
 
     // 3. Intermediate complete turn while backgroundWork or pendingMessages or delegated_running still active MUST NOT push
     const intermediateBgDiag = await notifyFinalTurnCompleteWithDiagnostic(
@@ -18258,7 +18580,7 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
     );
     assert.equal(intermediateDelegatedDiag.pushed, false);
     assert.equal(intermediateDelegatedDiag.diagnostic.decision, "suppressed_intermediate_stage");
-    assert.equal(pushes.length, 0);
+    assert.equal(pushes.length, 1);
 
     // 4. Genuine final answer pushes ONCE with privacy-safe #shortId (zero raw title/folder/prompt), then deduplicates exact (sessionUri, turnId)
     const finalDiag1 = await notifyFinalTurnCompleteWithDiagnostic(
@@ -18266,16 +18588,16 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
       { source: "live_transition", nowMs: Date.parse("2026-12-01T11:00:10Z") },
     );
     assert.equal(finalDiag1.pushed, true);
-    assert.equal(pushes.length, 1);
-    assert.equal(pushes[0].message, "对话 #bbbb4444 — 已完成回复");
-    assert.equal(pushes[0].cwd, null);
-    assert.ok(!JSON.stringify(pushes[0]).includes(secretTitle));
-    assert.ok(!JSON.stringify(pushes[0]).includes(secretFolder));
-    assert.ok(!JSON.stringify(pushes[0]).includes(secretPrompt));
-    assert.equal(pushes[0].pluginData?.kind, "plugin");
-    assert.equal(pushes[0].pluginData?.open.screenId, "chats");
-    assert.equal(pushes[0].pluginData?.open.params.session, sessionUri);
-    assert.equal(pushes[0].pluginData?.data.reason, "done");
+    assert.equal(pushes.length, 2);
+    assert.equal(pushes[1].message, "对话 #bbbb4444 — 已完成回复");
+    assert.equal(pushes[1].cwd, null);
+    assert.ok(!JSON.stringify(pushes[1]).includes(secretTitle));
+    assert.ok(!JSON.stringify(pushes[1]).includes(secretFolder));
+    assert.ok(!JSON.stringify(pushes[1]).includes(secretPrompt));
+    assert.equal(pushes[1].pluginData?.kind, "plugin");
+    assert.equal(pushes[1].pluginData?.open.screenId, "chats");
+    assert.equal(pushes[1].pluginData?.open.params.session, sessionUri);
+    assert.equal(pushes[1].pluginData?.data.reason, "done");
 
     const finalDiagDup = await notifyFinalTurnCompleteWithDiagnostic(
       makeDetail({}),
@@ -18283,7 +18605,7 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
     );
     assert.equal(finalDiagDup.pushed, false);
     assert.equal(finalDiagDup.diagnostic.decision, "suppressed_deduped");
-    assert.equal(pushes.length, 1);
+    assert.equal(pushes.length, 2);
 
     // 5. Next turn (turn-final-2) with user-approved non-sensitive alias uses alias + #shortId
     await handleSaveUiState({
@@ -18312,9 +18634,9 @@ test("Workstream 4 server regressions: final-answer push suppresses stage/subage
       { source: "live_transition", nowMs: Date.parse("2026-12-01T11:02:30Z") },
     );
     assert.equal(finalDiagTurn2.pushed, true);
-    assert.equal(pushes.length, 2);
-    assert.equal(pushes[1].message, "模块验收单 (#bbbb4444) — 已完成回复");
-    assert.ok(!JSON.stringify(pushes[1]).includes(secretTitle));
+    assert.equal(pushes.length, 3);
+    assert.equal(pushes[2].message, "模块验收单 (#bbbb4444) — 已完成回复");
+    assert.ok(!JSON.stringify(pushes[2]).includes(secretTitle));
   } finally {
     restorePush();
     clearHealthMonitorState();
@@ -22614,7 +22936,7 @@ console.log("NON_HERMETIC_OK");
   }
 });
 
-test("card_file usage sources expand helper snapshots into prefixed cards with breakdowns and mark stale snapshots", async () => {
+test("card_file usage sources expand helper snapshots, preserve upstream cutoffs, and mark genuinely stale snapshots", async () => {
   assert.equal(boundCardFileRefreshWaitMs(undefined), 5_000);
   assert.equal(boundCardFileRefreshWaitMs(15_000), 8_000);
   assert.equal(boundCardFileRefreshWaitMs(2_500), 2_500);
@@ -22696,9 +23018,8 @@ test("card_file usage sources expand helper snapshots into prefixed cards with b
     freshGeneratedButOldData.cards[0].observedAt = "2026-12-01T08:00:00.000Z";
     fs.writeFileSync(file, JSON.stringify(freshGeneratedButOldData));
     const oldData = await evaluateCardFileSource(spec, nowIso);
-    assert.equal(oldData[0].status, "stale");
-    assert.match(oldData[0].statusMessage ?? "", /数据截至 2026-12-01/);
-    assert.match(oldData[0].statusMessage ?? "", /不代表上游门户数据已经更新/);
+    assert.equal(oldData[0].status, "available");
+    assert.equal(oldData[0].observedAt, "2026-12-01T08:00:00.000Z");
 
     const dateOnlyToday = JSON.parse(snapshot("2026-12-02T07:50:00.000Z"));
     dateOnlyToday.cards[0].observedAt = "2026-12-02";
@@ -22798,7 +23119,8 @@ test("card_file helper exits and hangs reach explicit terminal states without bl
       refreshWaitMs: 5,
     };
     const pending = await evaluateCardFileSource(hangingSpec, nowIso, true);
-    assert.equal(pending[0].status, "stale");
+    assert.equal(pending[0].status, "available");
+    assert.equal(pending[0].refreshState, "refreshing");
     assert.match(pending[0].statusMessage ?? "", /仍在后台执行/);
 
     await new Promise((resolve) => setTimeout(resolve, 650));
@@ -22807,6 +23129,127 @@ test("card_file helper exits and hangs reach explicit terminal states without bl
     assert.match(timedOut[0].statusMessage ?? "", /超时.*终止/);
   } finally {
     restoreHooks();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("card_file freshness follows snapshot generation, not upstream data cutoff, and handles a live refresh lock", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-card-file-freshness-"));
+  const file = path.join(tmp, "snapshot.json");
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const oldDataDate = new Date(nowMs - 24 * 3600_000).toISOString().slice(0, 10);
+  const writeSnapshot = (generatedAt: string, observedAt: string) => {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        generatedAt,
+        cards: [
+          {
+            id: "daily",
+            title: "Daily portal",
+            observedAt,
+            status: "available",
+            windows: [
+              {
+                id: "budget",
+                label: "Budget",
+                used: 1,
+                limit: 10,
+                remaining: 9,
+                percentUsed: 10,
+                percentRemaining: 90,
+                unit: "USD",
+                periodLabel: "month",
+                resetsAt: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  };
+  const restoreHooks = setUsageDashboardTestHooks({
+    allowCardFileRefresh: true,
+    cardFileRefreshHardTimeoutMs: 2_000,
+  });
+  try {
+    writeSnapshot(new Date(nowMs - 5 * 60_000).toISOString(), oldDataDate);
+    const freshLocalSnapshot = await evaluateCardFileSource(
+      {
+        id: "old-cutoff-fresh-snapshot",
+        title: "Old cutoff",
+        kind: "card_file",
+        file,
+        refreshAfterSeconds: 3600,
+        staleAfterSeconds: 21600,
+      },
+      nowIso,
+    );
+    assert.equal(
+      freshLocalSnapshot[0].status,
+      "available",
+      "an old upstream placedAsOf date must not stale a freshly fetched local snapshot",
+    );
+    assert.equal(freshLocalSnapshot[0].refreshState, "idle");
+
+    const staleGeneratedAt = new Date(nowMs - 8 * 3600_000).toISOString();
+    writeSnapshot(staleGeneratedAt, staleGeneratedAt);
+    const genuinelyStale = await evaluateCardFileSource(
+      {
+        id: "stale-generated-at",
+        title: "Stale snapshot",
+        kind: "card_file",
+        file,
+        refreshAfterSeconds: 3600,
+        staleAfterSeconds: 21600,
+      },
+      nowIso,
+    );
+    assert.equal(genuinelyStale[0].status, "stale");
+    assert.match(genuinelyStale[0].statusMessage ?? "", /数据截至/);
+
+    writeSnapshot(new Date(nowMs - 60_000).toISOString(), oldDataDate);
+    const busy = await evaluateCardFileSource(
+      {
+        id: "external-refresh-lock",
+        title: "External refresh",
+        kind: "card_file",
+        file,
+        refreshAfterSeconds: 3600,
+        staleAfterSeconds: 21600,
+        refreshCommand: [process.execPath, "-e", "process.exit(75)"],
+        refreshWaitMs: 1_000,
+      },
+      nowIso,
+      true,
+    );
+    assert.equal(busy[0].status, "available");
+    assert.equal(busy[0].refreshState, "refreshing");
+    assert.match(busy[0].statusMessage ?? "", /另一个助手刷新进程仍在运行/);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    writeSnapshot(new Date(nowMs + 5_000).toISOString(), new Date(nowMs).toISOString().slice(0, 10));
+    const futureMtime = new Date(Date.now() + 2_000);
+    fs.utimesSync(file, futureMtime, futureMtime);
+    const settled = await evaluateCardFileSource(
+      {
+        id: "external-refresh-lock",
+        title: "External refresh",
+        kind: "card_file",
+        file,
+        refreshAfterSeconds: 3600,
+        staleAfterSeconds: 21600,
+        refreshCommand: [process.execPath, "-e", "process.exit(75)"],
+        refreshWaitMs: 1_000,
+      },
+      new Date(nowMs + 5_000).toISOString(),
+    );
+    assert.equal(settled[0].status, "available");
+    assert.equal(settled[0].refreshState, "idle");
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -22865,7 +23308,7 @@ test("usage dashboard surfaces card_file refresh-in-flight and terminal failure 
     assert.equal(refreshing.sources[0].refreshState, "refreshing");
     assert.match(refreshing.pendingSourcesMessage ?? "", /后台刷新/);
 
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await new Promise((resolve) => setTimeout(resolve, 650));
     const failed = await handleGetUsageDashboard(
       { includeLocalTelemetry: false },
       { paseo: null },
@@ -22873,6 +23316,103 @@ test("usage dashboard surfaces card_file refresh-in-flight and terminal failure 
     assert.equal(failed.sourcesCompleteness, "stale");
     assert.equal(failed.sources[0].refreshState, "failed");
     assert.match(failed.pendingSourcesMessage ?? "", /退出码 7/);
+  } finally {
+    restoreHooks();
+    clearUsageDashboardCache();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("usage dashboard ignores a stale/failed source after a richer visible card absorbs it", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-usage-absorbed-failure-"));
+  const file = path.join(tmp, "snapshot.json");
+  const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      generatedAt: new Date(nowMs).toISOString(),
+      cards: [
+        {
+          id: "copilot-enterprise",
+          title: "Enterprise Copilot",
+          provider: "copilot",
+          absorbProviders: ["copilot"],
+          observedAt: "2026-12-06",
+          status: "available",
+          windows: [
+            {
+              id: "premium",
+              label: "Premium",
+              used: 20,
+              limit: 100,
+              remaining: 80,
+              percentUsed: 20,
+              percentRemaining: 80,
+              unit: "%",
+              periodLabel: null,
+              resetsAt: null,
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  let shouldFailHostUsage = false;
+  const restoreHooks = setUsageDashboardTestHooks({
+    now: () => nowMs,
+    readConfiguredSources: () => [
+      {
+        id: "enterprise-portal",
+        title: "Enterprise Portal",
+        kind: "card_file",
+        file,
+        category: "enterprise_portal",
+      },
+    ],
+    listPaseoUsage: async () =>
+      shouldFailHostUsage
+        ? Promise.reject(new Error("host quota provider failed"))
+        : [
+            {
+              id: "copilot:default",
+              sourceId: "copilot",
+              providerId: "copilot",
+              observedAt: new Date(nowMs).toISOString(),
+              report: {
+                status: "available",
+                observedAt: new Date(nowMs).toISOString(),
+                windows: [
+                  {
+                    id: "premium",
+                    label: "Premium",
+                    usedPct: 20,
+                    remainingPct: 80,
+                    durationSeconds: 2_592_000,
+                    tone: "ok",
+                  },
+                ],
+              },
+            },
+          ],
+  });
+  shouldFailHostUsage = false;
+  try {
+    const initial = await handleGetUsageDashboard(
+      { includeLocalTelemetry: false, forceRefresh: true },
+      { paseo: null },
+    );
+    assert.equal(initial.sourcesCompleteness, "complete");
+    assert.equal(initial.sources.length, 1);
+    shouldFailHostUsage = true;
+    const snapshot = await handleGetUsageDashboard(
+      { includeLocalTelemetry: false, forceRefresh: true },
+      { paseo: null },
+    );
+    assert.equal(snapshot.sourcesCompleteness, "complete");
+    assert.equal(snapshot.pendingSourcesMessage, null);
+    assert.equal(snapshot.sources.length, 1);
+    assert.equal(snapshot.sources[0].id, "enterprise-portal:copilot-enterprise");
+    assert.equal(snapshot.sources[0].status, "available");
   } finally {
     restoreHooks();
     clearUsageDashboardCache();

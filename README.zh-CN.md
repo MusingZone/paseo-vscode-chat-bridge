@@ -35,14 +35,14 @@
 
 | 功能 | 你能获得什么 |
 | --- | --- |
-| **待处理优先与会话管理** | 长按会话参考邮件 App 的分层操作面板：打开/已读/星标/重命名放在紧凑的常用动作格中；归档、复制 ID、已阅异常放在更低调的分组列表。Paseo 的“已星标”只作为筛选项和行内标记，不调整“全部”列表顺序，也不额外占用顶部分组。右滑切换已读/未读，左滑切换星标，并避开系统边缘返回手势区域。启用 companion 后，星标与 VS Code 原生 Pin 仍双向联动。 |
+| **待处理优先与会话管理** | 长按会话参考邮件 App 的分层操作面板：打开/已读/星标/重命名放在紧凑的常用动作格中；归档、已阅异常放在更低调的分组列表。Paseo 的“已星标”只作为筛选项和行内标记，不调整“全部”列表顺序，也不额外占用顶部分组。右滑切换已读/未读，左滑切换星标，并避开系统边缘返回手势区域。启用 companion 后，星标与 VS Code 原生 Pin 仍双向联动。 |
 | **一键回答与审批** | 在手机上回答 Agent 的提问（单选、多选、自由文本、布尔、数值、计划审阅）并允许或拒绝工具调用。 |
-| **手机阅读与文件/HTML 预览** | Markdown 默认渲染；同一轮同时包含工具前“中间过程”和工具后结论时，会自动分成低强调的过程卡片和带分隔线的“最终结果”，复制/引用只取最终结果。普通单段回复保持原布局。`.html` 文件与代码块使用安全阅读器，Markdown/HTML/图片支持沉浸式全屏，图片可放大至 5 倍；图片预览上限为 2 MB。 |
+| **手机阅读与文件/HTML 预览** | Markdown 默认渲染；标题、段落、列表、引用和安全可解析的行内格式全部使用原生可选文本，小字元数据、问题、工具详情、进度文本同样可选取。复杂宿主 Markdown 提供“复制此段”兜底，GFM 表格提供“复制表格”，代码块、提示词、整条回复仍保留专用复制入口。同一轮同时包含工具前“中间过程”和工具后结论时，会自动分成低强调的过程卡片和带分隔线的“最终结果”，复制/引用只取最终结果。普通单段回复保持原布局。`.html` 文件与代码块使用安全阅读器，Markdown/HTML/图片支持沉浸式全屏，图片可放大至 5 倍；图片预览上限为 2 MB。 |
 | **新建、图片、插队与确认** | 新建对话可用时默认 **MAI Code 2 / max**，追问、插队、排队、重试与编辑重发沿用该对话前一轮有效模型/档位。创建新对话时先进入简洁概览页，再点一次完成创建；“排队”与编辑排队项时的“排队修改”均只点一次，插队和破坏性操作仍明确确认。服务端声明 `high_risk_only` 时，普通追问发送仍保留原按钮二次轻点。新建与追问支持每张 ≤2 MB、最多 4 张图片；Paseo 0.17.4 的 picker 限制只在选择弹窗内说明。隐式 linked worktree 会映射回主工作区，只有明确选择才保留。 |
 | **用量与额度看板** | Copilot 保持首位，有效的 Intel 团队/Gemini 卡会替代重复内置卡；标题是“刷新于”，每卡显示真实“数据截至”。超过 100% 的比例数字保留、仅进度条封顶；团队只显示预算、Copilot 人均、Gemini 人均三组，说明全部折叠到最底部。 |
 | **草稿可读与双份保留** | 可继续发送的追问与排队编辑会正常恢复。已结束问题的回答草稿继续完整保存，但不再自动打开编辑器、显示列表草稿徽标或常驻提示条；需要时从详情 **⋯ → 其他操作** 找回、复制或删除。回执丢失时保留内存；磁盘已确认相同内容后，旧的红色“保存失败”提示自动消除。 |
 | **回合健康、历史已阅与脱敏推送** | 自动区分正常工具、异步脚本、后台委派与真正卡死；会话一进入“等待你回答”，即使你正在看别的对话/页面也会立刻推送并显示“是否切换过去”的应用内提示。推送仅含 `VS Code · #短ID`（或用户别名）与简短状态，不泄露标题、正文或路径。 |
-| **零依赖 `vsc` 命令行** | 纯 Node.js 内置模块实现（`cli/vsc.mjs`），自动适配手机窄屏终端与中文宽字符对齐，支持 `--json` 供脚本和 AI 助手调用。 |
+| **零依赖 `vsc` 命令行** | 纯 Node.js 内置模块实现（`cli/vsc.mjs`），自动适配手机窄屏终端与中文宽字符对齐，支持 `--json` 供脚本和 AI 助手调用。`vsc new` 默认把 linked worktree 映射回主工作区；只有明确需要隔离目录时才传 `--allow-worktree`。 |
 
 | 流式对话详情与委派进度 | 防丢草稿的新建对话界面 |
 | :---: | :---: |
@@ -69,7 +69,7 @@
 paseo plugin install github:MusingZone/paseo-vscode-chat-bridge
 
 # 或固定到指定版本 tag
-paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.6.0
+paseo plugin install github:MusingZone/paseo-vscode-chat-bridge --ref v0.6.1
 
 paseo plugin ls
 ```
@@ -100,7 +100,7 @@ paseo plugin ls
 | `defaultModel` / `VSC_DEFAULT_MODEL` | 自动（可用时为 `mai-code-2`） | **新建对话**的产品默认模型（可通过 `vsc config set-model <id>` 或 Paseo 设置页覆盖）；MAI 不可用时安全回退宿主默认。已有对话追问独立沿用各自上次有效模型。 |
 | `blockedModels` / `VSC_BLOCKED_MODELS` | `[]` | 不允许使用的模型 ID、名称片段或 `^前缀` 规则（不区分大小写），`vsc` 和对话输入界面都会拒绝（`vsc config set-blocked-models <p1,p2\|off>`）。 |
 | `defaultThinking` | MAI 使用 `max`；其他模型跟随原生默认 | 默认思考强度（`low` \| `medium` \| `high` \| `xhigh` \| `max`），在所选模型支持该档位时生效（`vsc config set-thinking <level\|off>`）。 |
-| `notifyOnStall` | `true` | 配置 `pushScript` 后，在对话卡顿或等待输入时发送脱敏推送提醒（可在 Paseo 设置页开关）。 |
+| `notifyOnStall` | `true` | 仅控制配置 `pushScript` 后的“对话卡顿”提醒；“等待输入”独立运行且优先级更高，不受这个开关影响。 |
 | `notifyOnComplete` | `false` | 可选开启：在关注的对话最终完整回复结束时发送一次脱敏推送（自动抑制子代理/阶段会话及仍有后台任务的中间轮次）。 |
 | `pushScript` / `VSC_PUSH_SCRIPT` | 未设置（自动检查状态目录） | 可选本机推送辅助脚本路径（`vsc config set-push-script <path\|auto\|off>`）。未配置或设为 `"off"` 时自动跳过推送且不报错。 |
 | `delegatedRunsDir` / `VSC_DELEGATED_RUNS_DIR` | 平台状态目录 | 可选后台委派任务目录路径（`vsc config set-runs-dir <path\|auto\|off>`）。目录不存在或设为 `"off"` 时自动隐藏面板且不报错。 |
@@ -166,7 +166,7 @@ paseo plugin ls
 ```
 
 - 所有外部源严格仅在打开页面或点击手动刷新时请求（无后台轮询），支持系统根证书（`tls.getCACertificates("system")`）与 `keyFile` / `keyEnv` 鉴权且不记录凭据，绝不提取浏览器 Cookie 或模拟交互式 SSO 登录。
-- **`card_file`（本机助手快照）**：需要本人登录流程的门户，可由受控脚本写出带 `generatedAt`、可选 `lastError` 与每卡 `observedAt` 的 JSON。插件只读文件，`refreshWaitMs` 默认 5000、硬上限 8000；助手进程最长继续 30 秒，随后强制终止，页面期间显示明确标注的历史快照，非零退出或超时会明确变为 `partial` / `error`，不会假装成功。卡片支持 `order`、`absorbProviders` 与 `breakdown.collapsedRows`；说明和行内细节去重后收在底部折叠区。
+- **`card_file`（本机助手快照）**：需要本人登录流程的门户，可由受控脚本写出带 `generatedAt`、可选 `lastError` 与每卡 `observedAt` 的 JSON。`generatedAt` 表示本机快照拉取时间，`observedAt` 仍是上游门户数据截止时间，后者不会单独把刚拉取成功的本机快照判为过期。`refreshWaitMs` 默认 5000、硬上限 8000；若助手仍在运行，页面继续显示上一份成功卡片并最多自动跟踪 30 秒，不需要反复点刷新。非零退出或超时会明确变为 `partial` / `error`；退出码 `75` 表示同源助手已经在运行，插件会按“忙碌/同步中”继续等待而不是误报成功。卡片支持 `order`、`absorbProviders` 与 `breakdown.collapsedRows`。
 - **卡片顺序**：任意数据源或快照卡片可设置数字 `order`，按升序排列；未设置的卡片排在其后并保持原有相对顺序。
 
 </details>

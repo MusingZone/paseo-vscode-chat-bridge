@@ -115,6 +115,7 @@ import {
   collectUsageNotes,
   formatQuotaWindowMetricsText,
   formatUsageMetricNumber,
+  resolveUsageAutoContinuePolicy,
   UsageBreakdownBlock,
   UsageDashboardPanel,
   UsageDashboardScreen,
@@ -122,10 +123,7 @@ import {
 } from "../client/usage-dashboard";
 import { MarkdownView } from "../client/markdown-view";
 import type { ParsedFileLinkRef } from "../shared/file-links";
-import {
-  inferPrimaryWorkspacePath,
-  resolveRecommendedWorkspaceFolder,
-} from "../shared/workspaces";
+import { resolveRecommendedWorkspaceFolder } from "../shared/workspaces";
 import {
   clearMemoryComposeDraft,
   hasMemoryComposeDraft,
@@ -299,7 +297,11 @@ function assertAllTextThemed(root: ReactTestInstance, theme: PluginTheme) {
   assert.ok(texts.length > 0, "expected rendered Text nodes");
   for (const node of texts) {
     const st = flattenStyle(node.props.style);
-    assert.equal(typeof st.color, "string", `Text missing theme color: ${JSON.stringify(node.props.children)}`);
+    const diagnostic =
+      (typeof node.props.testID === "string" && `testID=${node.props.testID}`) ||
+      collectNodeText(node).slice(0, 120) ||
+      "(empty)";
+    assert.equal(typeof st.color, "string", `Text missing theme color: ${diagnostic}`);
     assert.ok(allowed.has(st.color as string), `Text color ${st.color} not from active theme.colors`);
   }
 }
@@ -672,9 +674,14 @@ test("compact UI renders themed list, switches to detail, toggles Markdown Previ
   assert.ok(renderer.root.findByProps({ testID: "vsc-chat-detail" }));
   assert.ok(renderer.root.findByProps({ testID: "vsc-detail-input-needed" }));
 
-  // Markdown Preview is default and passes sanitized content to host <Markdown>
+  // Markdown Preview renders ordinary text natively selectable; only table/HTML remains in host <Markdown>
+  const preview = renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" });
+  assert.match(collectNodeText(preview), /摘要/);
+  const selectableSummary = preview
+    .findAllByType(Text)
+    .find((n) => collectNodeText(n).includes("摘要"));
+  assert.equal(selectableSummary?.props.selectable, true);
   const hostMd = renderer.root.findByType("HostMarkdown" as never);
-  assert.match(hostMd.props.markdown, /## 摘要/);
   assert.match(hostMd.props.markdown, /\| 测试 \| 通过 \|/);
   assert.match(hostMd.props.markdown, /\[图片: tracker\]\(https:\/\/evil\.example\/p\.png\)/);
   assert.doesNotMatch(hostMd.props.markdown, /!\[tracker\]/);
@@ -795,6 +802,19 @@ test("TurnCard visually separates intermediate assistant output from the final r
         startedAt: "2026-12-06T04:20:00Z",
         userText: "检查并修复",
         model: "mai-code-2",
+        thinking: "max",
+        thinkingSource: "explicit",
+        usage: {
+          model: "mai-code-2",
+          inputTokens: 2000,
+          outputTokens: 400,
+          cacheReadTokens: 1600,
+          credits: 1.5,
+          sessionCredits: 1.5,
+          cost: null,
+          durationMs: 3200,
+          modelCallCount: 3,
+        },
         toolCalls: [
           {
             id: "tool-check",
@@ -820,6 +840,8 @@ test("TurnCard visually separates intermediate assistant output from the final r
         startedAt: "2026-12-06T04:21:00Z",
         userText: "再确认一次",
         model: "mai-code-2",
+        thinking: null,
+        thinkingSource: "host_unexposed",
         toolCalls: [],
         assistantParts: ["普通单段回复不需要额外分隔。"],
         finalAssistantText: "普通单段回复不需要额外分隔。",
@@ -898,6 +920,35 @@ test("TurnCard visually separates intermediate assistant output from the final r
   assert.equal(
     view.renderer.root.findAllByProps({ testID: "vsc-turn-intermediate-1" }).length,
     0,
+  );
+  assert.equal(
+    collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" }),
+    ),
+    "模型 mai-code-2 · 档位 max（指定）",
+  );
+  assert.match(
+    collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-metrics-0" }),
+    ),
+    /1\.5 credits.*入 2\.00k \/ 出 400.*缓存80%.*调用×3/,
+  );
+  assert.equal(
+    collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-duration-0" }),
+    ),
+    "3.2s",
+  );
+  assert.equal(
+    collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-1" }),
+    ),
+    "模型 mai-code-2 · 档位未公开",
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-metrics-1" }).length,
+    0,
+    "identity metadata remains visible even when no usage metrics were exposed",
   );
   await act(async () => {
     view.renderer.root.findByProps({ testID: "vsc-copy-reply-0" }).props.onPress();
@@ -6947,11 +6998,14 @@ test("Accept2 New Issue #1 regression: ImeSafeTextInput resets selectionActiveRe
     });
   });
   const mdPreview = view.renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" });
-  const hostMd = mdPreview.findByType("HostMarkdown" as never);
-  assert.match(
-    String(hostMd.props.markdown),
-    /选字重置后实时恢复的新回复/,
-    "streaming updates must resume immediately after resetRevision",
+  const refreshedReplyText = mdPreview
+    .findAllByType(Text)
+    .find((node) => collectNodeText(node).includes("选字重置后实时恢复的新回复"));
+  assert.ok(refreshedReplyText, "streaming updates must resume immediately after resetRevision");
+  assert.equal(
+    refreshedReplyText.props.selectable,
+    true,
+    "ordinary assistant output must remain directly selectable even in compact text",
   );
 
   act(() => {
@@ -18964,7 +19018,14 @@ test("Header decluttering & overflow menu Preview/Source: narrow widths (320/360
     act(() => {
       view.renderer.root.findByProps({ testID: "vsc-mode-preview" }).props.onPress();
     });
-    assert.ok(view.renderer.root.findByType("HostMarkdown" as never));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" }));
+    assert.ok(
+      view.renderer.root
+        .findByProps({ testID: "vsc-turn-md-0-preview" })
+        .findAllByType(Text)
+        .some((node) => node.props.selectable === true),
+      "Preview must expose native selectable assistant text",
+    );
 
     act(() => {
       view.renderer.unmount();
@@ -19209,7 +19270,6 @@ test("Composer scoped model & reasoning-tier policy: host/configured default for
 
   const mainPath = "C:\\work\\paseo-vscode-chat-bridge";
   const linkedPath = `${mainPath}.worktrees\\feature-phone`;
-  assert.equal(inferPrimaryWorkspacePath(linkedPath), mainPath);
   assert.equal(
     resolveRecommendedWorkspaceFolder({
       preferredFolder: linkedPath,
@@ -19236,6 +19296,14 @@ test("Composer scoped model & reasoning-tier policy: host/configured default for
     }),
     "",
     "unresolved linked worktrees must not become an implicit default",
+  );
+  assert.equal(
+    resolveRecommendedWorkspaceFolder({
+      preferredFolder: "C:\\work\\ordinary.worktrees\\feature-phone",
+      folders: [],
+    }),
+    "C:\\work\\ordinary.worktrees\\feature-phone",
+    "client naming conventions alone must not rewrite an unverified workspace",
   );
 
   const models = [
@@ -19668,6 +19736,132 @@ test("Composer scoped model & reasoning-tier policy: host/configured default for
     if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test("New Chat canonicalizes implicit worktree hints and restored drafts before dispatch", async () => {
+  const mainPath = "C:\\work\\paseo-vscode-chat-bridge";
+  const linkedPath = `${mainPath}.worktrees\\feature-phone`;
+  let composeWorkspaceHint: string | undefined;
+  const createdPayloads: Array<Record<string, unknown>> = [];
+
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.compose.options") {
+        composeWorkspaceHint = (input as { workspaceHint?: string }).workspaceHint;
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultModelConfigured: true,
+          recommendedDefaultModel: "mai-code-2",
+          defaultThinking: "max",
+          recommendedFolder: mainPath,
+          blockedModels: [],
+          models: [
+            {
+              id: "mai-code-2",
+              name: "MAI Code 2",
+              policyState: "enabled",
+              isDefault: true,
+              thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
+              defaultThinking: "medium",
+            },
+          ],
+          folders: [
+            {
+              name: "paseo-vscode-chat-bridge",
+              path: mainPath,
+              primaryPath: null,
+              isWorktree: false,
+              lastModified: null,
+              sessionCount: 1,
+            },
+            {
+              name: "feature-phone",
+              path: linkedPath,
+              primaryPath: mainPath,
+              isWorktree: true,
+              lastModified: null,
+              sessionCount: 1,
+            },
+          ],
+        };
+      }
+      if (method === "vsc.draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.draft.save") {
+        return { saved: true, reason: "ok", currentRevision: 1 };
+      }
+      if (method === "vsc.chat.create") {
+        createdPayloads.push(input as Record<string, unknown>);
+        return {
+          title: "Worktree-safe chat",
+          resource: "ahp-session:/worktree-safe",
+          chatUri: "ahp-chat:/worktree-safe",
+          provider: "copilotcli",
+          model: "mai-code-2 · max",
+          modelId: "mai-code-2",
+          thinking: "max",
+          workspaceless: false,
+          folder: mainPath,
+          deduplicated: false,
+        };
+      }
+      return {};
+    },
+  });
+  syncMemoryComposeDraft({
+    title: "Worktree-safe chat",
+    prompt: "检查主仓库",
+    cwd: linkedPath,
+    workspaceless: false,
+    model: "mai-code-2",
+    thinking: "max",
+    updatedAt: new Date().toISOString(),
+  });
+
+  const view = renderWithQuery(
+    React.createElement(VscodeChatsShell, {
+      theme: DARK_THEME,
+      compact: true,
+      workspaceDirectory: linkedPath,
+      openComposeOnMount: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    assert.equal(
+      composeWorkspaceHint,
+      linkedPath,
+      "the client must pass the raw workspace hint so the daemon performs authoritative worktree inspection",
+    );
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-new-selected-cwd" })),
+      /paseo-vscode-chat-bridge/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-new-selected-cwd" })),
+      /\.worktrees/,
+    );
+
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-new-next-confirm" }).props.onPress();
+    });
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-new-submit" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(createdPayloads[0]?.cwd, mainPath);
+    assert.equal(createdPayloads[0]?.allowWorktree, false);
+  } finally {
+    act(() => {
+      view.renderer.unmount();
+    });
   }
 });
 
@@ -27257,8 +27451,12 @@ test("Failed-chat acknowledgement UX (ChatList & ChatDetail): dismisses red emph
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-health-acknowledge" }).length, 0);
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-header-health-badge" }).length, 0);
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-health-acknowledged-note" }));
-    const hostMd = shell.renderer.root.findByType("HostMarkdown" as never);
-    assert.match(hostMd.props.markdown, /保留的完整历史消息内容/, "acknowledging failure must preserve full turn history");
+    const preservedHistoryText = shell.renderer.root
+      .findByProps({ testID: "vsc-turn-md-0-preview" })
+      .findAllByType(Text)
+      .find((node) => collectNodeText(node).includes("保留的完整历史消息内容"));
+    assert.ok(preservedHistoryText, "acknowledging failure must preserve full turn history");
+    assert.equal(preservedHistoryText.props.selectable, true);
 
     // 3. Unmount & remount (simulating navigation/restart) -> A stays calm & non-red; B stays red; C stays active!
     act(() => {
@@ -30033,10 +30231,26 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   });
   assert.equal(openedRefs[1].path, "C:\\Work\\Cloud Sync - Corp\\notes.md");
   assert.equal(openedRefs[1].lineStart, 5);
+  const copyTableBtn = mdView.renderer.root.findAll(
+    (n) => n.props?.accessibilityLabel === "复制表格 Markdown 内容",
+  )[0];
+  assert.ok(resolveMinHeight(copyTableBtn.props.style) >= 44, "Copy Table touch target must be >= 44px");
+  await act(async () => {
+    copyTableBtn.props.onPress();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  assert.equal(
+    copied[copied.length - 1],
+    [
+      "| 文件 | 备注 |",
+      "| --- | --- |",
+      "| [notes.md](file:///C:/Work/Cloud Sync - Corp/notes.md#L5) | 表格内链接 |",
+    ].join("\n"),
+  );
 
   // 2. Per-block Copy Code copies verbatim fenced code and honors >= 44px touch target
   const copyCodeBtn = mdView.renderer.root.findAll(
-    (n) => typeof n.props?.testID === "string" && n.props.testID.endsWith("-copy"),
+    (n) => n.props?.accessibilityLabel === "复制代码",
   )[0];
   assert.ok(copyCodeBtn, "fenced code block must expose Copy Code button");
   assert.ok(resolveMinHeight(copyCodeBtn.props.style) >= 44, "Copy Code button touch target must be >= 44px");
@@ -30081,10 +30295,49 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     mdView.renderer.unmount();
   });
 
+  // 3a. Ordinary small-font list/paragraph output is native selectable Text, not host-renderer text.
+  const selectableView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: "## 质量结论\n\n- 这条模型输出使用了较小字号，但最后一句也必须能选取复制。",
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-selectable-output",
+      onOpenFileLink: () => {},
+    }),
+  );
+  assert.equal(
+    selectableView.renderer.root.findAllByType("HostMarkdown" as never).length,
+    0,
+    "simple assistant Markdown must not depend on host selection",
+  );
+  const selectableLastSentence = selectableView.renderer.root
+    .findAllByType(Text)
+    .find((node) => collectNodeText(node).includes("最后一句也必须能选取复制"));
+  assert.ok(selectableLastSentence);
+  assert.equal(selectableLastSentence.props.selectable, true);
+  act(() => {
+    selectableView.renderer.unmount();
+  });
+
   // 3b. MarkdownView without onOpenFileLink keeps lossless formatting & links around fenced code blocks
   const noLinkView = renderWithQuery(
     React.createElement(MarkdownView, {
-      markdown: "## 标题\n\n查看 [guide.md](docs/guide.md) 与 **粗体** 和 [Paseo](https://paseo.sh)\n\n```ts\nconst x = 1;\n```",
+      markdown: [
+        "## 标题",
+        "",
+        "查看 [guide.md](docs/guide.md) 与 **粗体** 和 [Paseo](https://paseo.sh)",
+        "",
+        "| 项目 | 状态 |",
+        "| --- | --- |",
+        "| 复制 | 可用 |",
+        "",
+        "表格后的文字不应进入“复制表格”。",
+        "",
+        "```ts",
+        "const x = 1;",
+        "```",
+      ].join("\n"),
       mode: "preview",
       theme: DARK_THEME,
       compact: true,
@@ -30096,6 +30349,17 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   assert.match(String(hostMdNodes[0].props.markdown), /## 标题/);
   assert.match(String(hostMdNodes[0].props.markdown), /\*\*粗体\*\*/);
   assert.match(String(hostMdNodes[0].props.markdown), /\[Paseo\]\(https:\/\/paseo\.sh\)/);
+  const noLinkTableCopy = noLinkView.renderer.root.findAll(
+    (n) => n.props?.accessibilityLabel === "复制表格 Markdown 内容",
+  )[0];
+  await act(async () => {
+    noLinkTableCopy.props.onPress();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  assert.equal(
+    copied[copied.length - 1],
+    ["| 项目 | 状态 |", "| --- | --- |", "| 复制 | 可用 |"].join("\n"),
+  );
   act(() => {
     noLinkView.renderer.unmount();
   });
@@ -32469,6 +32733,11 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-actions-menu" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-archive" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }));
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-session-action-copy-id" }).length,
+      0,
+      "conversation long-press must not offer a redundant copy-session-ID action",
+    );
     assert.match(
       collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-session-action-star" })),
       /加入星标/,
@@ -34013,7 +34282,7 @@ test("Usage refresh keeps an explicit in-progress state until late sources settl
     );
 
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 1200));
     });
     assert.ok(continuationCalls >= 1);
     const completedButton = panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
@@ -34028,6 +34297,56 @@ test("Usage refresh keeps an explicit in-progress state until late sources settl
       panel.renderer.unmount();
     });
   }
+});
+
+test("Usage refresh extends continuation only for an actually refreshing source", () => {
+  const base: UsageDashboardSnapshot = {
+    period: "30d",
+    updatedAt: "2026-12-06T06:00:00.000Z",
+    configHintPath: "usage-sources.json",
+    sourcesCompleteness: "partial",
+    pendingSourcesMessage: "同步中",
+    sources: [],
+    localTelemetry: null,
+  };
+  assert.deepEqual(resolveUsageAutoContinuePolicy(base), {
+    maxPasses: 8,
+    intervalMs: 750,
+  });
+  assert.deepEqual(
+    resolveUsageAutoContinuePolicy({
+      ...base,
+      sources: [
+        {
+          id: "portal",
+          title: "Portal",
+          subtitle: null,
+          category: "enterprise_portal",
+          provider: "portal",
+          status: "available",
+          statusLabel: "正常可用",
+          statusMessage: "后台刷新中",
+          refreshState: "refreshing",
+          observedAt: "2026-12-05",
+          sourceLabel: "card_file",
+          limitations: [],
+          windows: [],
+          facts: [],
+        },
+      ],
+    }),
+    {
+      maxPasses: 90,
+      intervalMs: 1000,
+    },
+  );
+  assert.equal(
+    resolveUsageAutoContinuePolicy({
+      ...base,
+      sourcesCompleteness: "stale",
+    }),
+    null,
+  );
 });
 
 test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideState on authoritative isRead:false snapshot without intervening true snapshot, and UsageDashboardView auto-completes progressive external Paseo sources", async () => {

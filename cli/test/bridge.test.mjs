@@ -1212,13 +1212,75 @@ test('CLI supports workspaceless `vsc new`, `vsc answer`, and `vsc approve`/`vsc
     assert.equal(createSessionCalls.length, 1);
     assert.equal('workingDirectories' in createSessionCalls[0], false);
 
-    // 2. Combining --cwd and --no-folder is refused
+    // 2. Implicit linked-worktree paths resolve to the primary checkout, but an
+    // explicit opt-in preserves the worktree.
+    const primary = path.join(tmp, 'repo');
+    const linked = path.join(tmp, 'repo.worktrees', 'feature-phone');
+    const gitMeta = path.join(primary, '.git', 'worktrees', 'feature-phone');
+    fs.mkdirSync(gitMeta, { recursive: true });
+    fs.mkdirSync(linked, { recursive: true });
+    fs.writeFileSync(path.join(linked, '.git'), `gitdir: ${gitMeta}\n`, 'utf8');
+
+    const ioLinked = captureIo();
+    const rcLinked = await runCli([
+      'new',
+      '--cwd',
+      linked,
+      '--prompt',
+      'linked implicit',
+      '--json',
+    ], ioLinked);
+    assert.equal(rcLinked, 0, ioLinked.getErr());
+    assert.equal(path.resolve(JSON.parse(ioLinked.getOut()).folder), path.resolve(primary));
+    assert.deepEqual(
+      createSessionCalls[1].workingDirectories,
+      [fsPathToVscodeUri(primary)],
+    );
+
+    const ioExplicit = captureIo();
+    const rcExplicit = await runCli([
+      'new',
+      '--cwd',
+      linked,
+      '--allow-worktree',
+      '--prompt',
+      'linked explicit',
+      '--json',
+    ], ioExplicit);
+    assert.equal(rcExplicit, 0, ioExplicit.getErr());
+    assert.equal(path.resolve(JSON.parse(ioExplicit.getOut()).folder), path.resolve(linked));
+    assert.deepEqual(
+      createSessionCalls[2].workingDirectories,
+      [fsPathToVscodeUri(linked)],
+    );
+
+    const orphan = path.join(tmp, 'orphan-worktree');
+    fs.mkdirSync(orphan);
+    fs.writeFileSync(
+      path.join(orphan, '.git'),
+      `gitdir: ${path.join(tmp, 'missing-primary', '.git', 'worktrees', 'orphan')}\n`,
+      'utf8',
+    );
+    const ioOrphan = captureIo();
+    const rcOrphan = await runCli([
+      'new',
+      '--cwd',
+      orphan,
+      '--prompt',
+      'must not guess',
+      '--json',
+    ], ioOrphan);
+    assert.equal(rcOrphan, 1);
+    assert.match(ioOrphan.getErr(), /primary checkout is unavailable/);
+    assert.equal(createSessionCalls.length, 3, "unresolved implicit worktrees must never reach Agent Host");
+
+    // 3. Combining --cwd and --no-folder is refused
     const ioBad = captureIo();
     const rcBad = await runCli(['new', '--cwd', tmp, '--no-folder', '--prompt', 'hi'], ioBad);
     assert.equal(rcBad, 1);
     assert.match(ioBad.getErr(), /Cannot combine/);
 
-    // 3. `vsc show` renders pending question options and tool confirmation hints
+    // 4. `vsc show` renders pending question options and tool confirmation hints
     const ioShow = captureIo();
     const rcShow = await runCli(['show', '99990001'], ioShow);
     assert.equal(rcShow, 0, ioShow.getErr());
@@ -1365,6 +1427,7 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
   assert.equal(u1.cacheReadTokens, 800);
   assert.equal(u1.cost, 3);
   assert.equal(u1.durationMs, 4200);
+  assert.equal(u1.modelCallCount, 1);
 
   // BYOK model with _meta.turnTokenTotals array but no copilotUsage credits
   const uByok = extractTurnUsage({
@@ -1382,6 +1445,7 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
   assert.equal(uByok.outputTokens, 900);
   assert.equal(uByok.cacheReadTokens, 4000);
   assert.equal(uByok.durationMs, 1850);
+  assert.equal(uByok.modelCallCount, 2);
 
   // Turn error & failed toolCall extraction
   const errTurn = normalizeAhpTurn({

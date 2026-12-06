@@ -8,6 +8,7 @@ import {
   formatFileSizeShort,
   formatRelativeTimeZh,
   formatSessionUsageLine,
+  formatTurnIdentityLine,
   formatTurnUsageLine,
   getTurnDisplayParts,
   getTurnReasoningText,
@@ -758,6 +759,77 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
     "",
   );
   assert.equal(formatRelativeTimeZh("not-a-date"), "");
+  assert.equal(
+    formatTurnIdentityLine({
+      model: "claude-opus-4.6",
+      thinking: "high",
+      thinkingSource: "explicit",
+      usage: {
+        model: "claude-opus-4.6",
+        inputTokens: 2000,
+        outputTokens: 400,
+        cacheReadTokens: 1600,
+        credits: 1.5,
+        sessionCredits: 1.5,
+        cost: null,
+        durationMs: 3200,
+        modelCallCount: 3,
+      },
+    }),
+    "模型 claude-opus-4.6 · 档位 high（指定）",
+  );
+  assert.equal(
+    formatTurnIdentityLine({
+      model: "mai-code-2",
+      thinking: null,
+      thinkingSource: "host_unexposed",
+      usage: null,
+    }),
+    "模型 mai-code-2 · 档位未公开",
+  );
+  assert.equal(
+    formatTurnUsageLine({
+      model: "claude-opus-4.6",
+      inputTokens: 2000,
+      outputTokens: 400,
+      cacheReadTokens: 1600,
+      credits: 1.5,
+      sessionCredits: 1.5,
+      cost: null,
+      durationMs: 3200,
+      modelCallCount: 3,
+    }),
+    "1.5 credits · 入 2.00k / 出 400 · 缓存80% · 调用×3 · 3.2s",
+  );
+  assert.equal(
+    formatTurnUsageLine({
+      model: "m",
+      inputTokens: 5000,
+      outputTokens: 10,
+      cacheReadTokens: 1,
+      credits: 0.01,
+      sessionCredits: null,
+      cost: null,
+      durationMs: 100,
+    }),
+    "0.01 credits · 入 5.00k / 出 10 · 缓存<1%",
+  );
+  assert.equal(
+    formatTurnUsageLine(
+      {
+        model: "m",
+        inputTokens: 5,
+        outputTokens: 1,
+        cacheReadTokens: null,
+        credits: 0,
+        sessionCredits: null,
+        cost: null,
+        durationMs: 2500,
+      },
+      { includeDuration: false },
+    ),
+    "0 credits · 入 5 / 出 1",
+  );
 
   // 5. Root path "/" is preserved rather than stripped to ""
   assert.equal(normalizePathForMatch("/"), "/");
@@ -982,6 +1054,22 @@ test("splitMarkdownIntoInteractiveBlocks extracts code blocks, inline/reference/
   // extractFileLinksFromMarkdown matches split.fileRefs without code fence leakage
   const extracted = extractFileLinksFromMarkdown(md);
   assert.equal(extracted.length, split.fileRefs.length);
+
+  const unsupported = [
+    "_italic_ and __bold__",
+    "<https://paseo.sh>",
+    "[shortcut-reference]",
+    "",
+    "- [x] completed task",
+    "",
+    "[shortcut-reference]: https://paseo.sh/docs",
+  ].join("\n");
+  const hostFallback = splitMarkdownIntoInteractiveBlocks(unsupported);
+  assert.equal(
+    hostFallback.blocks.every((block) => block.kind === "markdown"),
+    true,
+    "unsupported CommonMark/GFM constructs must stay with the sanitized host renderer",
+  );
 
   // inferToolCallFileTarget + summarizeToolCallsZh + formatFileSizeShort
   const explicitTarget = inferToolCallFileTarget({

@@ -1441,6 +1441,21 @@ function isMarkdownTableBlock(blockLines: string[]): boolean {
   return false;
 }
 
+export function extractMarkdownTables(markdown: string): string[] {
+  const lines = markdown.replaceAll("\r\n", "\n").split("\n");
+  const tables: string[] = [];
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    if (!lines[i].includes("|") || !isTableSeparatorLine(lines[i + 1])) continue;
+    let end = i + 2;
+    while (end < lines.length && lines[end].trim() && lines[end].includes("|")) {
+      end += 1;
+    }
+    tables.push(lines.slice(i, end).join("\n"));
+    i = end - 1;
+  }
+  return tables;
+}
+
 const MAX_INLINE_FORMAT_DEPTH = 3;
 
 function isFileSchemeAt(s: string, p: number): boolean {
@@ -1955,6 +1970,71 @@ function parseRichLine(
   return { rich: { kind: "paragraph", segments }, hasFileLink };
 }
 
+function requiresHostMarkdownRendering(lines: readonly string[]): boolean {
+  let previousWasListItem = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const isListItem = /^(?:[-*+]|\d+[.)])\s+/.test(trimmed);
+    const isTaskItem = /^(?:[-*+]|\d+[.)])\s+\[[ xX]\](?:\s|$)/.test(trimmed);
+    const isIndentedContinuation =
+      previousWasListItem &&
+      /^(?:\t| {2,})\S/.test(line) &&
+      !isListItem;
+    const indented = line.startsWith("\t") || /^ {4,}\S/.test(line);
+    if (isTaskItem || isIndentedContinuation || (indented && !isListItem)) return true;
+
+    if (i > 0 && /^(?:=+|-+)$/.test(trimmed)) return true;
+
+    if (
+      /<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s|\/?>)/.test(line) ||
+      /<!doctype\b|<!--/i.test(line)
+    ) {
+      return true;
+    }
+    if (/(?:<https?:\/\/|<mailto:)/i.test(line) || / {2}$/.test(line)) return true;
+
+    let inCodeSpan = false;
+    let escapeNext = false;
+    let openBracket = -1;
+    for (let p = 0; p < line.length; p += 1) {
+      const ch = line[p];
+      if (escapeNext) {
+        escapeNext = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escapeNext = true;
+        continue;
+      }
+      if (ch === "`") {
+        inCodeSpan = !inCodeSpan;
+        continue;
+      }
+      if (inCodeSpan) continue;
+      if (ch === "_") return true;
+      if (
+        ch === "[" &&
+        line[p - 1] !== "!" &&
+        line[p - 1] !== "]" &&
+        line[p + 1] !== "^"
+      ) {
+        if (openBracket < 0) openBracket = p;
+      } else if (
+        ch === "]" &&
+        openBracket >= 0
+      ) {
+        if (line[p + 1] !== "(" && line[p + 1] !== "[") return true;
+        openBracket = -1;
+      }
+    }
+    previousWasListItem = isListItem;
+  }
+  return false;
+}
+
 /**
  * Extract all unique file links and mentions from a Markdown string (skipping
  * fenced code blocks, images, and unsafe URL schemes) in linear O(n) time.
@@ -1967,10 +2047,10 @@ export function extractFileLinksFromMarkdown(markdown: string): ParsedFileLinkRe
 /**
  * Partition Markdown into interactive blocks:
  * - Fenced code blocks (`kind: "code"`) for per-block Copy Code + language header
- * - Non-table text blocks that contain file links/mentions (`kind: "rich"`) so
- *   file links & inline code paths are directly tappable inside the sentence
- * - Plain Markdown & GFM table blocks (`kind: "markdown"`) delegated straight
- *   to Paseo's host `<Markdown>` renderer (sanitized via `sanitizeMarkdownForPreview`)
+ * - Safely representable text blocks (`kind: "rich"`) use native selectable
+ *   React Native text, including inline file links/mentions.
+ * - Complex Markdown & GFM table blocks (`kind: "markdown"`) are delegated to
+ *   Paseo's host `<Markdown>` renderer (sanitized via `sanitizeMarkdownForPreview`)
  *
  * Also returns deduplicated `fileRefs` extracted from ALL non-fenced text
  * (including GFM tables!) for quick-tap file chips.
@@ -2140,9 +2220,11 @@ export function splitMarkdownIntoInteractiveBlocks(
         parsedLines.push(rich);
       }
 
-      if (groupHasFileLink) {
+      if (!requiresHostMarkdownRendering(nonRefDefLines)) {
         flushPendingMarkdown();
-        hasInteractiveInlineLinks = true;
+        if (groupHasFileLink) {
+          hasInteractiveInlineLinks = true;
+        }
         blocks.push({ kind: "rich", lines: parsedLines });
       } else {
         pushMarkdownChunk(group.join("\n"));

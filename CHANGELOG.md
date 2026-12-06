@@ -5,6 +5,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-06
+
+### Changed
+- **Richer per-turn usage footer:** Each response footer now shows the actual model and reasoning tier (including default/explicit provenance or an honest host-unexposed label), plus cache-read share and multi-call model count when available. The existing credits, token, and duration fields remain compact in a second line.
+- **Reliable stale-cache refresh:** `card_file` freshness now uses the helper snapshot's `generatedAt`, while upstream `observedAt` remains a visible business-data cutoff. Long-running helpers continue through background polling for their full 30-second lifetime, and concurrent-helper exit code `75` is treated as busy rather than a false success.
+- **Leaner conversation actions:** Removed the redundant Copy Session ID row from the chat-list long-press sheet; archive/restore and historical-error acknowledgement remain available.
+
+### Fixed
+- **Copyable rich model output:** Safely representable Markdown now renders as native selectable text, including small list/quote/metadata lines. Static questions, tool details, delegated progress, errors, and risk text are selectable; complex host Markdown exposes Copy Section and GFM tables expose Copy Table. Existing copy controls for whole replies, prompts, code blocks, drafts, and raw Markdown remain intact.
+- **Unified implicit-worktree guard:** Paseo workspace hints, restored New Chat drafts, the Tap UI/server path, and `vsc new` now all remap linked Git worktrees to the corresponding primary checkout by default. Only an explicit worktree selection or CLI `--allow-worktree` preserves an isolated checkout.
+- **Reliable waiting-input pushes:** A single in-process input-attention subscription remains active inside the Paseo daemon regardless of which plugin screen is open. Fresh waiting states, reconnect gaps, and stage-chat input use the delivery-aware push path; waiting-input notifications are no longer coupled to the `notifyOnStall` switch or suppressed merely because an initial subscription opened.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
@@ -17,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Product defaults and worktree safety:** New chats prefer MAI Code 2 / max, follow-ups inherit per-conversation model/tier, and implicit linked worktrees resolve to the primary checkout unless explicitly allowed.
 - **More appropriate action flow:** New Chat always shows a concise overview before the final create action, Queue and “Queue modification” dispatch on one tap, and normal follow-up Send alone keeps the negotiated same-button second tap under `high_risk_only`. Steer, stop, overwrite, delete, and other high-risk/destructive actions remain explicitly confirmed.
 - **Compact attachment composer:** The image-format/size explanation moves into the picker modal and accessibility label instead of occupying a permanent row below the add button.
-- **Mail-style conversation actions:** Long-press now presents common actions as a compact grid and groups lower-priority archive/copy/acknowledge rows. The rename field is deferred until Rename is selected.
+- **Mail-style conversation actions:** Long-press now presents common actions as a compact grid and groups lower-priority archive/acknowledge rows. The rename field is deferred until Rename is selected.
 - **Input attention:** A chat transitioning to needs-input now triggers the shared deduplicated phone push path and an in-app switch prompt even while another screen/chat is active.
 - **Clear process/result separation:** When a turn contains assistant output before a later tool call plus a post-tool result, Paseo renders the earlier text in a muted “中间过程” card and introduces the “最终结果” with a labeled divider. Ordinary single-stage replies keep the existing compact layout, while copy/quote uses only the final result.
 
@@ -118,7 +130,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.3.0...v0.4.0

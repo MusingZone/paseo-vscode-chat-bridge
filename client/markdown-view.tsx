@@ -4,6 +4,7 @@ import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
+  extractMarkdownTables,
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
   splitMarkdownIntoInteractiveBlocks,
@@ -233,6 +234,87 @@ const CodeBlockCard = memo(function CodeBlockCard({
   );
 });
 
+interface HostMarkdownBlockProps {
+  markdown: string;
+  theme: PluginTheme;
+  testID?: string;
+}
+
+const HostMarkdownBlock = memo(function HostMarkdownBlock({
+  markdown,
+  theme,
+  testID,
+}: HostMarkdownBlockProps) {
+  const toast = useToast();
+  const mountedRef = useRef(true);
+  const tables = useMemo(() => extractMarkdownTables(markdown), [markdown]);
+  const isTable = tables.length > 0;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleCopyTable = useCallback(() => {
+    const copyMarkdown = isTable ? tables.join("\n\n") : markdown;
+    void copyText(copyMarkdown)
+      .then(() => {
+        if (mountedRef.current) {
+          toast.show(isTable ? "已复制表格" : "已复制内容", { variant: "success" });
+        }
+      })
+      .catch(() => {
+        if (mountedRef.current) {
+          toast.error(isTable ? "复制表格失败" : "复制内容失败");
+        }
+      });
+  }, [isTable, markdown, tables, toast]);
+
+  return (
+    <View
+      testID={testID ? `${testID}-${isTable ? "table" : "copy"}-block` : undefined}
+      style={{ gap: 2 }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={isTable ? "复制表格 Markdown 内容" : "复制此段 Markdown 内容"}
+        testID={
+          testID
+            ? `${testID}-${isTable ? "table" : "block"}-copy`
+            : isTable
+              ? "vsc-markdown-table-copy"
+              : "vsc-markdown-block-copy"
+        }
+        style={{
+          minHeight: MIN_TOUCH_TARGET,
+          alignSelf: "flex-end",
+          paddingHorizontal: 10,
+          borderRadius: 8,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 5,
+        }}
+        onPress={handleCopyTable}
+      >
+        <Icon name="Copy" size={13} color={theme.colors.foregroundMuted} />
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            fontWeight: "600",
+          }}
+        >
+          {isTable ? "复制表格" : "复制此段"}
+        </Text>
+      </Pressable>
+      <Markdown>{markdown}</Markdown>
+    </View>
+  );
+});
+
 /**
  * Renders assistant replies and rich question/confirmation descriptions using
  * Paseo's host `<Markdown>` renderer in Preview mode (splitting out fenced code
@@ -415,17 +497,22 @@ export const MarkdownView = memo(function MarkdownView({
     [theme, compact],
   );
 
-  const renderInlineSegments = (segments: InlineRichSegment[], keyPrefix: string) =>
+  const renderInlineSegments = (
+    segments: InlineRichSegment[],
+    keyPrefix: string,
+    textColor: string,
+  ) =>
     segments.map((seg, sIdx) => {
       const k = `${keyPrefix}-${sIdx}`;
       switch (seg.kind) {
         case "text":
-          return <Text key={k}>{seg.text}</Text>;
+          return <Text key={k} style={{ color: textColor }}>{seg.text}</Text>;
         case "bold":
           return (
             <Text
               key={k}
               style={{
+                color: textColor,
                 fontWeight: "700",
                 ...(seg.italic ? { fontStyle: "italic" as const } : {}),
                 ...(seg.strike ? { textDecorationLine: "line-through" as const } : {}),
@@ -439,6 +526,7 @@ export const MarkdownView = memo(function MarkdownView({
             <Text
               key={k}
               style={{
+                color: textColor,
                 fontStyle: "italic",
                 ...(seg.bold ? { fontWeight: "700" as const } : {}),
                 ...(seg.strike ? { textDecorationLine: "line-through" as const } : {}),
@@ -452,6 +540,7 @@ export const MarkdownView = memo(function MarkdownView({
             <Text
               key={k}
               style={{
+                color: textColor,
                 textDecorationLine: "line-through",
                 ...(seg.bold ? { fontWeight: "700" as const } : {}),
                 ...(seg.italic ? { fontStyle: "italic" as const } : {}),
@@ -536,7 +625,7 @@ export const MarkdownView = memo(function MarkdownView({
             fontWeight: "700",
           }}
         >
-          {renderInlineSegments(line.segments, k)}
+          {renderInlineSegments(line.segments, k, theme.colors.foreground)}
         </Text>
       );
     }
@@ -544,7 +633,7 @@ export const MarkdownView = memo(function MarkdownView({
       return (
         <View key={k} style={styles.richQuoteBox}>
           <Text selectable style={styles.richQuoteText}>
-            {renderInlineSegments(line.segments, k)}
+            {renderInlineSegments(line.segments, k, theme.colors.foregroundMuted)}
           </Text>
         </View>
       );
@@ -555,14 +644,14 @@ export const MarkdownView = memo(function MarkdownView({
         <View key={k} style={[styles.richListRow, padLeft > 0 ? { paddingLeft: padLeft } : null]}>
           <Text style={styles.richListMarker}>{line.marker || "•"}</Text>
           <Text selectable style={[styles.richParagraph, { flex: 1 }]}>
-            {renderInlineSegments(line.segments, k)}
+            {renderInlineSegments(line.segments, k, theme.colors.foreground)}
           </Text>
         </View>
       );
     }
     return (
       <Text key={k} selectable style={styles.richParagraph}>
-        {renderInlineSegments(line.segments, k)}
+        {renderInlineSegments(line.segments, k, theme.colors.foreground)}
       </Text>
     );
   };
@@ -612,7 +701,11 @@ export const MarkdownView = memo(function MarkdownView({
   if (blocks.length === 1 && blocks[0].kind === "markdown" && !renderChips) {
     return (
       <View style={styles.previewWrap} testID={testID ? `${testID}-preview` : "markdown-preview"}>
-        <Markdown>{blocks[0].markdown}</Markdown>
+        <HostMarkdownBlock
+          markdown={blocks[0].markdown}
+          theme={theme}
+          testID={testID ? `${testID}-block-0` : "markdown-block-0"}
+        />
       </View>
     );
   }
@@ -624,7 +717,14 @@ export const MarkdownView = memo(function MarkdownView({
       ) : null}
       {blocks.map((block, bIdx) => {
         if (block.kind === "markdown") {
-          return <Markdown key={`md-${bIdx}`}>{block.markdown}</Markdown>;
+          return (
+            <HostMarkdownBlock
+              key={`md-${bIdx}`}
+              markdown={block.markdown}
+              theme={theme}
+              testID={testID ? `${testID}-block-${bIdx}` : `markdown-block-${bIdx}`}
+            />
+          );
         }
         if (block.kind === "code") {
           return (

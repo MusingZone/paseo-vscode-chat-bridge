@@ -1182,7 +1182,7 @@ export function armPhoneWatchdog(
   if (process.env.VSC_DISABLE_PHONE_PUSH === "1") return () => {};
   const cfg = readConfig();
   const stallDisabled = process.env.VSC_DISABLE_STALL_PUSH === "1" || cfg.notifyOnStall === false;
-  const inputDisabled = process.env.VSC_DISABLE_INPUT_PUSH === "1" || cfg.notifyOnStall === false;
+  const inputDisabled = process.env.VSC_DISABLE_INPUT_PUSH === "1";
   const completeDisabled =
     process.env.VSC_DISABLE_COMPLETE_PUSH === "1" ||
     (watchdogOpts?.notifyOnComplete !== undefined
@@ -1718,6 +1718,7 @@ export async function handleCreateChat(
             ? input.thinking.trim()
             : null,
       provider: input.provider?.trim() || undefined,
+      allowWorktree: input.allowWorktree === true,
       attachments: input.attachments,
       endpointOptions,
     });

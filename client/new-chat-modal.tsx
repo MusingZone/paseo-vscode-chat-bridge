@@ -817,18 +817,23 @@ export function NewChatComposer({
     let nextModelId = modelId;
     let nextThinking = thinking;
 
-    if (!workspaceless && !cwd.trim()) {
+    if (!workspaceless) {
+      const restoredFolder = cwd.trim();
       const initialFolder = resolveRecommendedWorkspaceFolder({
-        preferredFolder,
-        recommendedFolder: data.recommendedFolder,
+        preferredFolder: restoredFolder || preferredFolder,
+        recommendedFolder: restoredFolder ? null : data.recommendedFolder,
         folders: data.folders,
       });
       if (initialFolder) {
         nextCwd = initialFolder;
         setCwd(initialFolder);
         setCwdRev((n) => n + 1);
+        setAllowWorktree(false);
       } else {
+        nextCwd = "";
         nextWorkspaceless = true;
+        setCwd("");
+        setCwdRev((n) => n + 1);
         setWorkspaceless(true);
         setAllowWorktree(false);
       }
@@ -2405,7 +2410,7 @@ export function NewChatComposer({
               ) : (
                 <>
                   {!workspaceless && cwd ? (
-                    <View style={styles.selectedBox}>
+                    <View testID="vsc-new-selected-cwd" style={styles.selectedBox}>
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text style={styles.pickerRowTitle} numberOfLines={1}>
                           已选目录

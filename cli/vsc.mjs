@@ -157,6 +157,9 @@ and start its first turn. Never creates
 folders; enforces configured blockedModels.
 
   --cwd DIR           existing folder
+  --allow-worktree    explicitly keep a linked Git
+                      worktree instead of using the
+                      primary checkout
   --no-folder         workspaceless chat
   --prompt-file F     UTF-8 prompt ('-' =
                       stdin); preferred
@@ -457,6 +460,7 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: proces
           new Map([
             ['--no-folder', 'noFolder'],
             ['--workspaceless', 'workspaceless'],
+            ['--allow-worktree', 'allowWorktree'],
             ['--wait', 'wait'],
             ['--push', 'push'],
             ['--json', 'json'],

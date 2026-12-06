@@ -389,12 +389,12 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
       <View style={styles.headerRow}>
         <View style={styles.headerLeft}>
           <Icon name={statusMeta.icon} size={16} color={statusMeta.color} />
-          <Text style={styles.title}>后台委派任务</Text>
+          <Text selectable style={styles.title}>后台委派任务</Text>
           <View
             testID="vsc-agy-status-pill"
             style={[styles.statusPill, { borderColor: statusMeta.color }]}
           >
-            <Text style={[styles.statusPillText, { color: statusMeta.color }]}>
+            <Text selectable style={[styles.statusPillText, { color: statusMeta.color }]}>
               {statusMeta.label}
             </Text>
           </View>
@@ -434,7 +434,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         {convChipLabel ? (
           <View style={styles.weakTag} testID="vsc-agy-conv-chip">
             <Text
-              selectable={conversationState === "ready"}
+              selectable
               style={
                 conversationState === "not_found"
                   ? styles.errText
@@ -447,24 +447,24 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         ) : null}
         {activeStage ? (
           <View style={styles.weakTag} testID="vsc-agy-stage-chip">
-            <Text style={styles.weakTagText}>阶段: {activeStage}</Text>
+            <Text selectable style={styles.weakTagText}>阶段: {activeStage}</Text>
           </View>
         ) : null}
         {agyRun.matchConfidence === "weak" ? (
           <View style={styles.weakTag} testID="vsc-agy-weak-match">
-            <Text style={styles.weakTagText}>按目录关联</Text>
+            <Text selectable style={styles.weakTagText}>按目录关联</Text>
           </View>
         ) : null}
       </View>
 
       {statParts.length > 0 ? (
-        <Text style={styles.metaText} testID="vsc-agy-stats">
+        <Text selectable style={styles.metaText} testID="vsc-agy-stats">
           {statParts.join(" · ")}
         </Text>
       ) : null}
 
       {alive ? (
-        <Text style={styles.activeLine} numberOfLines={1} testID="vsc-agy-active">
+        <Text selectable style={styles.activeLine} numberOfLines={1} testID="vsc-agy-active">
           当前：{activeActivity || "后台运行中…"}
         </Text>
       ) : null}
@@ -472,7 +472,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
       {showSummaryBox ? (
         <View style={styles.summaryBox} testID="vsc-agy-summary-status">
           {!alive ? (
-            <Text style={styles.summaryText}>
+            <Text selectable style={styles.summaryText}>
               结果状态：{status}
               {finishedReason ? `（${finishedReason}）` : ""}
             </Text>
@@ -489,7 +489,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
           ) : null}
           {warnings.length > 0 ? (
             <View testID="vsc-agy-warnings" style={{ gap: 2 }}>
-              <Text style={styles.warnText}>告警（{warnings.length}）：</Text>
+              <Text selectable style={styles.warnText}>告警（{warnings.length}）：</Text>
               {warnings.map((w, idx) => (
                 <Text key={`${idx}-${sliceCodePoints(w, 24)}`} selectable style={styles.warnText}>
                   · {w}
@@ -527,11 +527,11 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
                     : styles.entryKind;
               return (
                 <View key={`${ent.seq ?? idx}-${ent.ts ?? idx}`} style={styles.entryRow}>
-                  <Text style={styles.entryClock}>
+                  <Text selectable style={styles.entryClock}>
                     {formatElapsedClock(ent.elapsedSeconds, ent.ts)}
                   </Text>
-                  <Text style={kindStyle}>{progressKindLabel(ent.kind)}</Text>
-                  <Text style={styles.entrySummary} numberOfLines={2}>
+                  <Text selectable style={kindStyle}>{progressKindLabel(ent.kind)}</Text>
+                  <Text selectable style={styles.entrySummary} numberOfLines={2}>
                     {ent.summary}
                   </Text>
                 </View>
@@ -539,7 +539,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
             })}
           </ScrollView>
         ) : agyRun.lastLine ? (
-          <Text style={styles.metaText} numberOfLines={2} testID="vsc-agy-last-line">
+          <Text selectable style={styles.metaText} numberOfLines={2} testID="vsc-agy-last-line">
             最新进度：{agyRun.lastLine}
           </Text>
         ) : null}

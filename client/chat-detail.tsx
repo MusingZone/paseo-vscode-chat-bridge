@@ -65,6 +65,8 @@ import {
   formatDurationZh,
   formatRelativeTimeZh,
   formatSessionUsageLine,
+  formatTurnDuration,
+  formatTurnIdentityLine,
   formatTurnUsageLine,
   getTurnDisplayParts,
   hasMoreGraphemesThan,
@@ -1127,7 +1129,9 @@ const TurnCard = memo(function TurnCard({
           ? "已中断"
           : "";
 
-  const usageLine = formatTurnUsageLine(turn.usage);
+  const usageLine = formatTurnUsageLine(turn.usage, { includeDuration: false });
+  const usageDuration = formatTurnDuration(turn.usage);
+  const turnIdentityLine = formatTurnIdentityLine(turn);
 
   return (
     <View
@@ -1153,16 +1157,17 @@ const TurnCard = memo(function TurnCard({
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
+          <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
             第 {turnNumber} 轮
           </Text>
           {turn.startedAt ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {formatClockHm(turn.startedAt)}
             </Text>
           ) : null}
           {turnStateLabel ? (
             <Text
+              selectable
               style={{
                 fontSize: 12,
                 fontWeight: "600",
@@ -1180,6 +1185,7 @@ const TurnCard = memo(function TurnCard({
         </View>
         {turn.model ? (
           <Text
+            selectable
             style={{ color: theme.colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}
             numberOfLines={1}
           >
@@ -1344,6 +1350,7 @@ const TurnCard = memo(function TurnCard({
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
               <Icon name="Wrench" size={15} color={theme.colors.foregroundMuted} />
               <Text
+                selectable
                 style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}
                 numberOfLines={1}
               >
@@ -1414,12 +1421,12 @@ const TurnCard = memo(function TurnCard({
                       {st.symbol}
                     </Text>
                     <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                      <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
                         {tc.displayName || tc.name} · {st.label}
                       </Text>
                       {shownArg ? (
                         <Text
-                          selectable={detailOpen}
+                          selectable
                           testID={detailOpen ? `vsc-tool-detail-${idx}-${tIdx}` : undefined}
                           style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}
                           numberOfLines={detailOpen ? undefined : 2}
@@ -1428,7 +1435,7 @@ const TurnCard = memo(function TurnCard({
                         </Text>
                       ) : null}
                       {tc.errorMessage ? (
-                        <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 17 }}>
+                        <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 17 }}>
                           {tc.errorMessage}
                         </Text>
                       ) : null}
@@ -1559,7 +1566,7 @@ const TurnCard = memo(function TurnCard({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>等待输入</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{req}</Text>
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{req}</Text>
             </View>
           ))
         : null}
@@ -1577,7 +1584,7 @@ const TurnCard = memo(function TurnCard({
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>执行出错</Text>
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{errMsg}</Text>
+          <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{errMsg}</Text>
         </View>
       ))}
 
@@ -1784,7 +1791,7 @@ const TurnCard = memo(function TurnCard({
             testID="vsc-live-activity"
           >
             <Icon name="Clock" size={15} color={theme.colors.accent} />
-            <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}>
+            <Text selectable style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}>
               {liveActivity || "模型正在生成回复，请稍候…"}
             </Text>
           </View>
@@ -1799,15 +1806,15 @@ const TurnCard = memo(function TurnCard({
               gap: 4,
             }}
           >
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700" }}>
+            <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700" }}>
               本轮因工具异常终止（无回复内容）
             </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+            <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
               {failedTools[failedTools.length - 1].errorMessage}
             </Text>
           </View>
         ) : (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
             {turn.state === "cancelled" ? "(本轮已中断，未生成文本回复)" : "(本轮暂无文本回复)"}
           </Text>
         )}
@@ -1826,28 +1833,81 @@ const TurnCard = memo(function TurnCard({
             testID="vsc-live-activity"
           >
             <Icon name="Clock" size={13} color={theme.colors.accent} />
-            <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+            <Text selectable style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
               {liveActivity}
             </Text>
           </View>
         ) : null}
       </View>
 
-      {usageLine ? (
+      {turnIdentityLine || usageLine || usageDuration ? (
         <View
           testID={`vsc-turn-usage-${idx}`}
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "flex-end",
             paddingTop: 6,
             borderTopWidth: 1,
             borderTopColor: theme.colors.border,
+            gap: 4,
           }}
         >
-          <Text style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11 }}>
-            {usageLine}
-          </Text>
+          {turnIdentityLine || usageDuration ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              {turnIdentityLine ? (
+                <Text
+                  selectable
+                  testID={`vsc-turn-usage-identity-${idx}`}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    color: theme.colors.foregroundMuted,
+                    fontFamily: MONO_FONT,
+                    fontSize: 11,
+                    lineHeight: 16,
+                  }}
+                >
+                  {turnIdentityLine}
+                </Text>
+              ) : (
+                <View style={{ flex: 1 }} />
+              )}
+              {usageDuration ? (
+                <Text
+                  selectable
+                  testID={`vsc-turn-usage-duration-${idx}`}
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontFamily: MONO_FONT,
+                    fontSize: 11,
+                    lineHeight: 16,
+                  }}
+                >
+                  {usageDuration}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+          {usageLine ? (
+            <Text
+              selectable
+              testID={`vsc-turn-usage-metrics-${idx}`}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontFamily: MONO_FONT,
+                fontSize: 11,
+                lineHeight: 16,
+                textAlign: "right",
+              }}
+            >
+              {usageLine}
+            </Text>
+          ) : null}
         </View>
       ) : null}
     </View>

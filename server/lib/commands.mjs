@@ -90,6 +90,7 @@ import {
   truncateWidth,
 } from './format.mjs';
 import { resolveSessionRef } from './ref.mjs';
+import { inspectGitWorkspaceFolder } from './workspaces.mjs';
 
 const DEFAULT_PROVIDER = 'copilotcli';
 const DEFAULT_LS_LIMIT = 15;
@@ -1426,6 +1427,17 @@ export async function createBridgeChat(opts = {}) {
     }
     if (!stat.isDirectory()) {
       throw new BridgeError(`Not a directory: ${cwdPath}`, { code: 'CWD_NOT_DIR' });
+    }
+    const inspected = inspectGitWorkspaceFolder(cwdPath);
+    if (inspected.isWorktree && opts.allowWorktree !== true) {
+      if (!inspected.primaryPath) {
+        throw new BridgeError(
+          `Git worktree cannot be used implicitly because its primary checkout is unavailable: ${cwdPath}. ` +
+          'Pass --allow-worktree only after explicitly choosing the worktree.',
+          { code: 'WORKTREE_CONFIRMATION_REQUIRED' }
+        );
+      }
+      cwdPath = inspected.primaryPath;
     }
     dirUri = fsPathToVscodeUri(cwdPath);
   }

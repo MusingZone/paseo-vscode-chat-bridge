@@ -500,7 +500,46 @@ export function formatCredits(credits: number | null | undefined): string {
   return `${credits.toFixed(1)} credits`;
 }
 
-export function formatTurnUsageLine(usage: TurnUsage | null | undefined): string {
+export function formatTurnIdentityLine(
+  turn: Pick<Turn, "model" | "thinking" | "thinkingSource" | "usage">,
+): string {
+  const parts: string[] = [];
+  const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
+  if (model) {
+    parts.push(`模型 ${model}`);
+  }
+  if (turn.thinking) {
+    const sourceLabel =
+      turn.thinkingSource === "default"
+        ? "默认"
+        : turn.thinkingSource === "explicit"
+          ? "指定"
+          : null;
+    parts.push(`档位 ${turn.thinking}${sourceLabel ? `（${sourceLabel}）` : ""}`);
+  } else if (turn.thinkingSource === "host_unexposed" || turn.thinkingSource === undefined) {
+    parts.push("档位未公开");
+  }
+  return parts.join(" · ");
+}
+
+export function formatTurnDuration(
+  usage: TurnUsage | null | undefined,
+): string {
+  if (
+    !usage ||
+    typeof usage.durationMs !== "number" ||
+    !Number.isFinite(usage.durationMs) ||
+    usage.durationMs < 500
+  ) {
+    return "";
+  }
+  return `${(usage.durationMs / 1000).toFixed(1)}s`;
+}
+
+export function formatTurnUsageLine(
+  usage: TurnUsage | null | undefined,
+  opts: { includeDuration?: boolean } = {},
+): string {
   if (!usage) return "";
   const parts: string[] = [];
   const creditsStr = formatCredits(usage.credits);
@@ -516,11 +555,42 @@ export function formatTurnUsageLine(usage: TurnUsage | null | undefined): string
       typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens > 0
         ? formatTokenCount(usage.cacheReadTokens)
         : "";
-    const cacheStr = cacheCount ? ` (缓存 ${cacheCount})` : "";
-    parts.push(`输入 ${inStr || "?"} / 输出 ${outStr || "?"}${cacheStr}`);
+    let cacheRatio: number | null = null;
+    if (
+      cacheCount &&
+      typeof usage.inputTokens === "number" &&
+      Number.isFinite(usage.inputTokens) &&
+      usage.inputTokens > 0 &&
+      typeof usage.cacheReadTokens === "number" &&
+      Number.isFinite(usage.cacheReadTokens) &&
+      usage.cacheReadTokens >= 0 &&
+      usage.cacheReadTokens <= usage.inputTokens
+    ) {
+      cacheRatio = (usage.cacheReadTokens / usage.inputTokens) * 100;
+    }
+    const cacheRatioLabel =
+      cacheRatio === null
+        ? ""
+        : cacheRatio > 0 && cacheRatio < 1
+          ? "<1%"
+          : `${Math.round(cacheRatio)}%`;
+    const cacheStr = cacheCount
+      ? cacheRatio === null
+        ? ` · 缓存 ${cacheCount}`
+        : ` · 缓存${cacheRatioLabel}`
+      : "";
+    parts.push(`入 ${inStr || "?"} / 出 ${outStr || "?"}${cacheStr}`);
   }
-  if (typeof usage.durationMs === "number" && Number.isFinite(usage.durationMs) && usage.durationMs >= 500) {
-    parts.push(`${(usage.durationMs / 1000).toFixed(1)}s`);
+  if (
+    typeof usage.modelCallCount === "number" &&
+    Number.isInteger(usage.modelCallCount) &&
+    usage.modelCallCount > 1
+  ) {
+    parts.push(`调用×${usage.modelCallCount}`);
+  }
+  const duration = formatTurnDuration(usage);
+  if (opts.includeDuration !== false && duration) {
+    parts.push(duration);
   }
   return parts.join(" · ");
 }

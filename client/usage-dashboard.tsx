@@ -289,9 +289,32 @@ function factToneColor(tone: UsageQuotaWindow["tone"], theme: PluginTheme): stri
   }
 }
 
-const MAX_AUTO_CONTINUE_PASSES = 8;
-const AUTO_CONTINUE_INTERVAL_MS = 750;
+const DEFAULT_MAX_AUTO_CONTINUE_PASSES = 8;
+const DEFAULT_AUTO_CONTINUE_INTERVAL_MS = 750;
+const REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS = 1_000;
+// Covers the server's 30s hard refresh plus its 60s external-busy grace window.
+const REFRESHING_SOURCE_AUTO_CONTINUE_WINDOW_MS = 90_000;
+const REFRESHING_SOURCE_MAX_AUTO_CONTINUE_PASSES =
+  REFRESHING_SOURCE_AUTO_CONTINUE_WINDOW_MS / REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS;
 const DASHBOARD_QUERY_KEY = ["vsc-usage-dashboard", "current-month"] as const;
+
+export function resolveUsageAutoContinuePolicy(
+  snapshot: UsageDashboardSnapshot | null | undefined,
+): { maxPasses: number; intervalMs: number } | null {
+  if (!snapshot || snapshot.sourcesCompleteness !== "partial") return null;
+  const hasRefreshingSource = snapshot.sources.some(
+    (source) => source.refreshState === "refreshing",
+  );
+  return hasRefreshingSource
+    ? {
+        maxPasses: REFRESHING_SOURCE_MAX_AUTO_CONTINUE_PASSES,
+        intervalMs: REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS,
+      }
+    : {
+        maxPasses: DEFAULT_MAX_AUTO_CONTINUE_PASSES,
+        intervalMs: DEFAULT_AUTO_CONTINUE_INTERVAL_MS,
+      };
+}
 
 type UsageRefreshFeedback =
   | { kind: "running"; message: string }
@@ -477,13 +500,14 @@ export function UsageDashboardView({
 
   // While Paseo's provider quota is still arriving, quietly re-ask a few times.
   useEffect(() => {
-    if (snapshot?.sourcesCompleteness !== "partial") {
+    const continuePolicy = resolveUsageAutoContinuePolicy(snapshot);
+    if (!continuePolicy) {
       passCountRef.current = 0;
       return;
     }
     if (
       manualRefreshCycleRef.current &&
-      passCountRef.current >= MAX_AUTO_CONTINUE_PASSES &&
+      passCountRef.current >= continuePolicy.maxPasses &&
       !manualRefreshing &&
       !continuing
     ) {
@@ -500,7 +524,7 @@ export function UsageDashboardView({
       manualRefreshing ||
       continuing ||
       refreshError !== null ||
-      passCountRef.current >= MAX_AUTO_CONTINUE_PASSES
+      passCountRef.current >= continuePolicy.maxPasses
     ) {
       return;
     }
@@ -508,7 +532,7 @@ export function UsageDashboardView({
       if (!mountedRef.current) return;
       passCountRef.current += 1;
       void load(false);
-    }, AUTO_CONTINUE_INTERVAL_MS);
+    }, continuePolicy.intervalMs);
     return () => clearTimeout(timer);
   }, [snapshot, dashboardQuery.isFetching, manualRefreshing, continuing, refreshError, load]);
 

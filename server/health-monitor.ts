@@ -10,6 +10,7 @@ import {
   readUiState,
   resolveSafePushSessionLabel,
   sendPhonePush,
+  updateUiState,
   type AcknowledgedFailureRecord,
   type PushDeliveryState,
 } from "#bridge/runtime";
@@ -2463,6 +2464,33 @@ function pruneMapCap<K, V>(map: Map<K, V>, max: number): void {
   }
 }
 
+function persistInputPushDelivery(
+  dedupeKey: string,
+  delivery: "delivered" | "queued",
+  nowMs: number,
+): void {
+  if (isHermeticTestRuntime()) return;
+  try {
+    updateUiState({
+      inputPushDelivery: {
+        key: dedupeKey,
+        record: {
+          delivery,
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      },
+    });
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code || "unknown").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80)
+        : err instanceof Error
+          ? err.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80)
+          : "unknown";
+    console.warn(`[vscode-chat-bridge] input_push_ledger_write_error code=${code}`);
+  }
+}
+
 async function attemptDeliveryTrackedPush(params: {
   dedupeKey: string;
   detail: SessionDetail;
@@ -2511,6 +2539,16 @@ async function attemptDeliveryTrackedPush(params: {
   const priorDelivery = deliveredAlerts.get(dedupeKey);
   if (priorDelivery) {
     return emit(false, false, "suppressed_deduped", { deliveryState: priorDelivery });
+  }
+  if (channel === "input" && !isHermeticTestRuntime()) {
+    const persisted = readUiState().inputPushDeliveries?.[dedupeKey];
+    if (persisted) {
+      deliveredAlerts.set(dedupeKey, persisted.delivery);
+      pruneMapCap(deliveredAlerts, 200);
+      return emit(false, false, "suppressed_deduped", {
+        deliveryState: persisted.delivery,
+      });
+    }
   }
 
   // Deduplicate concurrent in-flight attempts for the exact same alert key
@@ -2586,6 +2624,9 @@ async function attemptDeliveryTrackedPush(params: {
 
       if (delivery === "delivered") {
         deliveredAlerts.set(dedupeKey, "delivered");
+        if (channel === "input") {
+          persistInputPushDelivery(dedupeKey, "delivered", nowMs);
+        }
         pruneMapCap(deliveredAlerts, 200);
         failedAlertAttempts.delete(dedupeKey);
         await maybeSendOptInPaseoDesktopNotification();
@@ -2601,6 +2642,9 @@ async function attemptDeliveryTrackedPush(params: {
         // Record as handed off so we do not enqueue duplicates, while reporting
         // `queued_by_helper` distinctly from immediate Expo delivery.
         deliveredAlerts.set(dedupeKey, "queued");
+        if (channel === "input") {
+          persistInputPushDelivery(dedupeKey, "queued", nowMs);
+        }
         pruneMapCap(deliveredAlerts, 200);
         failedAlertAttempts.delete(dedupeKey);
         await maybeSendOptInPaseoDesktopNotification();
@@ -2828,20 +2872,9 @@ export async function notifyInputNeededWithDiagnostic(
   if (process.env.VSC_DISABLE_PHONE_PUSH === "1" || process.env.VSC_DISABLE_INPUT_PUSH === "1") {
     return finish("suppressed_disabled");
   }
-  if (isDetailStageOrSubagentChat(detail)) {
-    return finish("suppressed_stage_chat");
-  }
   if (!latestInput || detail.inputNeeded.length === 0) {
     return finish("suppressed_healthy");
   }
-  if (source === "live_initial") {
-    return finish("suppressed_initial_historical");
-  }
-  const cfg = readConfig();
-  if (cfg.notifyOnStall === false) {
-    return finish("suppressed_config");
-  }
-
   const lastTurnId = detail.turns.length > 0 ? detail.turns[detail.turns.length - 1].id : "none";
   const pendingInputSig = detail.inputNeeded
     .map((item) => item.id || item.kind || "default")
@@ -3137,7 +3170,8 @@ export function computeNextWatchdogDelayMs(
  * deadlines, rechecks automatically if the turn made progress before the first
  * check, retries transiently failed push deliveries boundedly, and stops as
  * soon as the turn completes, is cancelled, alerts, or is disposed.
- * No always-on global watcher or Windows scheduled task.
+ * The turn watchdog is per-session and self-stopping; the separate input-only
+ * daemon subscription has no stall polling or external process.
  */
 export function scheduleTurnWatchdog(
   sessionUri: string,

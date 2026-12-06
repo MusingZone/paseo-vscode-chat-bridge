@@ -78,9 +78,9 @@ export const bridgeMessages = defineTranslations({
         blockedModelsPlaceholder: "preview-model, ^auto",
         blockedModelsEnvNotice:
           "VSC_BLOCKED_MODELS environment variable is currently overriding config.json ({{rules}}).",
-        notifyOnStallLabel: "Stall & input watchdog alerts",
+        notifyOnStallLabel: "Stall watchdog alerts",
         notifyOnStallHint:
-          "Send privacy-safe alerts (#shortId or alias only, never raw titles/prompts) when a turn waits for input or stalls.",
+          "Send privacy-safe alerts when a turn stalls. Waiting-for-input alerts stay mandatory and are sent immediately, even when this stall switch is off.",
         notifyOnCompleteLabel: "Final-answer completion push",
         notifyOnCompleteHint:
           "Notify once when a watched prompt's final answer completes (never for intermediate subagent/helper stages).",
@@ -185,9 +185,9 @@ export const bridgeMessages = defineTranslations({
         blockedModelsPlaceholder: "preview-model, ^auto",
         blockedModelsEnvNotice:
           "当前由环境变量 VSC_BLOCKED_MODELS 覆盖 config.json（{{rules}}）。",
-        notifyOnStallLabel: "卡顿与待输入提醒",
+        notifyOnStallLabel: "卡顿提醒",
         notifyOnStallHint:
-          "运行中的对话等待输入或卡住时发送脱敏提醒（仅含 #短ID 或自设非敏感别名，绝不发送原始标题与正文）。",
+          "仅控制对话卡住时的脱敏提醒；“等待输入”是最高优先级，关闭本开关也不会关闭它。",
         notifyOnCompleteLabel: "最终回复完成推送",
         notifyOnCompleteHint:
           "当正在关注的对话最终完整回复结束时推送一次（自动屏蔽子代理与中间小阶段完成）。",
