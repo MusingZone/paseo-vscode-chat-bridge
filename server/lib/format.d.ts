@@ -38,8 +38,10 @@ export interface TurnThinkingInfo {
 export interface NormalizedTurn {
   id: string;
   startedAt: string | null;
+  completedAt?: string | null;
   userText: string;
   model: string | null;
+  requestedModel?: string | null;
   thinking?: string | null;
   thinkingSource?: TurnThinkingSource;
   usage?: NormalizedTurnUsage | null;

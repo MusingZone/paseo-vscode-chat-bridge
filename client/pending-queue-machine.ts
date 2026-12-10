@@ -26,6 +26,14 @@ export interface OptimisticPendingAdd {
   model?: string | null;
   thinking?: string | null;
   knownIdsBeforeSend: ReadonlySet<string>;
+  /**
+   * Deterministic pending ID derived from `clientRequestId` BEFORE `vsc.chat.send` resolves.
+   * Allows exact 1:1 reconciliation when `vsc.chat.watch` delivers the new item ahead of
+   * the RPC ack, preventing transient duplicate rows or inflated counts.
+   */
+  expectedServerPendingId?: string | null;
+  /** Number of earlier still-optimistic queued items ahead of this add at send time. */
+  priorOptimisticCount?: number;
   /** Authoritative pending ID returned by `vsc.chat.send` once RPC resolves (if queued/steering). */
   serverPendingId?: string | null;
   /**
@@ -231,8 +239,8 @@ function isRemoveSlowInFlight(rem: OptimisticPendingRemove, nowMs: number | unde
   );
 }
 
-function shouldKeepOptimisticAdd(
-  add: OptimisticPendingAdd,
+function filterActiveOptimisticAdds(
+  adding: readonly OptimisticPendingAdd[],
   serverIdSet: ReadonlySet<string>,
   ctx: {
     statusKey?: SessionDetail["statusKey"] | null;
@@ -242,67 +250,104 @@ function shouldKeepOptimisticAdd(
     postConfirmGraceMs?: number;
     ttlMs?: number;
   },
-): boolean {
-  if (serverIdSet.has(add.id)) return false;
+): OptimisticPendingAdd[] {
+  if (adding.length === 0) return adding as OptimisticPendingAdd[];
 
-  // 1. In-flight RPC: NEVER drop on elapsed clock time, transient reconnect `forceClear`,
-  //    unrelated desktop items (`q_pc`), or streaming `ChatDelta` snapshots — only RPC
-  //    settlement, explicit failure/cancel, exact ID arrival, or chat/session RESET clears it.
-  if (add.inFlight === true) {
-    return true;
+  // Pass 1: claim server IDs already matched by exact keyed optimistic adds so
+  // unkeyed fallback adds never double-consume those server IDs.
+  const claimedServerIds = new Set<string>();
+  for (const add of adding) {
+    if (serverIdSet.has(add.id)) {
+      claimedServerIds.add(add.id);
+    }
+    if (add.expectedServerPendingId && serverIdSet.has(add.expectedServerPendingId)) {
+      claimedServerIds.add(add.expectedServerPendingId);
+    }
+    if (add.inFlight !== true && add.serverPendingId && serverIdSet.has(add.serverPendingId)) {
+      claimedServerIds.add(add.serverPendingId);
+    }
   }
 
-  if (ctx.forceClear) return false;
-
-  // 2. Confirmed RPC (or legacy fixture without `inFlight: true`):
+  // Pass 2: evaluate adds in FIFO order.
+  // - Exact `id` / `expectedServerPendingId` reconciles immediately (even while `inFlight === true`)
+  //   so a watch snapshot arriving ahead of the RPC ack never creates a duplicate row.
+  // - Otherwise `inFlight === true` NEVER drops on clock time, `forceClear`, unrelated desktop items,
+  //   or streaming deltas.
+  // - Unkeyed confirmed adds consume at most ONE unclaimed newly-appeared server ID each (1:1 FIFO),
+  //   so a single arriving server item (`[p1]`) NEVER prunes a second queued optimistic add (`opt2`).
   const graceMs = resolvePostConfirmGraceMs(ctx);
-  if (
-    typeof ctx.nowMs === "number" &&
-    typeof add.confirmedAtMs === "number" &&
-    ctx.nowMs - add.confirmedAtMs >= graceMs
-  ) {
-    return false;
-  }
+  const remaining: OptimisticPendingAdd[] = [];
 
-  // Exact authoritative `serverPendingId` match:
-  // Multi-queue turn-advance guard (Low-1): when a `queued` message was sent behind
-  // `K = knownIdsBeforeSend.size` existing queued items, advancing `totalTurns` by 1
-  // merely means a preceding item was consumed — do NOT drop this later confirmed item
-  // until `totalTurns > turnCountAtSend + K` (or the session returns to `idle` / grace expires).
-  const priorQueueDepth = add.kind === "steering" ? 0 : add.knownIdsBeforeSend.size;
-  if (add.serverPendingId) {
-    if (serverIdSet.has(add.serverPendingId)) return false;
+  for (const add of adding) {
+    if (serverIdSet.has(add.id)) continue;
+    if (add.expectedServerPendingId && serverIdSet.has(add.expectedServerPendingId)) continue;
+
+    if (add.inFlight === true) {
+      remaining.push(add);
+      continue;
+    }
+
+    if (ctx.forceClear) continue;
+
+    if (
+      typeof ctx.nowMs === "number" &&
+      typeof add.confirmedAtMs === "number" &&
+      ctx.nowMs - add.confirmedAtMs >= graceMs
+    ) {
+      continue;
+    }
+
+    // Multi-queue turn-advance guard: count both server items AND earlier optimistic queued
+    // items ahead of this entry so consuming an earlier item never prematurely prunes this one.
+    const priorQueueDepth =
+      add.kind === "steering"
+        ? 0
+        : add.knownIdsBeforeSend.size + Math.max(0, add.priorOptimisticCount ?? 0);
+
+    if (add.serverPendingId) {
+      if (serverIdSet.has(add.serverPendingId)) continue;
+      if (typeof add.confirmedAtMs === "number") {
+        if (ctx.statusKey === "idle") continue;
+        if (
+          typeof add.turnCountAtSend === "number" &&
+          typeof ctx.totalTurns === "number" &&
+          ctx.totalTurns > add.turnCountAtSend + priorQueueDepth
+        ) {
+          continue;
+        }
+      }
+      remaining.push(add);
+      continue;
+    }
+
+    // Confirmed without `serverPendingId` (older server / mock):
     if (typeof add.confirmedAtMs === "number") {
-      if (ctx.statusKey === "idle") return false;
+      if (ctx.statusKey === "idle") continue;
       if (
         typeof add.turnCountAtSend === "number" &&
         typeof ctx.totalTurns === "number" &&
         ctx.totalTurns > add.turnCountAtSend + priorQueueDepth
       ) {
-        return false;
+        continue;
       }
     }
-    return true;
+
+    let matchedUnclaimedSid: string | null = null;
+    for (const sid of serverIdSet) {
+      if (!add.knownIdsBeforeSend.has(sid) && !claimedServerIds.has(sid)) {
+        matchedUnclaimedSid = sid;
+        break;
+      }
+    }
+    if (matchedUnclaimedSid !== null) {
+      claimedServerIds.add(matchedUnclaimedSid);
+      continue;
+    }
+
+    remaining.push(add);
   }
 
-  // Confirmed without `serverPendingId` (older server / mock):
-  if (typeof add.confirmedAtMs === "number") {
-    if (ctx.statusKey === "idle") return false;
-    if (
-      typeof add.turnCountAtSend === "number" &&
-      typeof ctx.totalTurns === "number" &&
-      ctx.totalTurns > add.turnCountAtSend + priorQueueDepth
-    ) {
-      return false;
-    }
-  }
-
-  for (const sid of serverIdSet) {
-    if (!add.knownIdsBeforeSend.has(sid)) {
-      return false;
-    }
-  }
-  return true;
+  return remaining.length === adding.length ? (adding as OptimisticPendingAdd[]) : remaining;
 }
 
 function shouldKeepOptimisticRemove(
@@ -350,8 +395,7 @@ export function pruneOptimisticPendingAdding(
 ): OptimisticPendingAdd[] {
   if (adding.length === 0) return adding as OptimisticPendingAdd[];
   const serverIdSet = new Set(ctx.serverItems.map((pm) => pm.id));
-  const remaining = adding.filter((add) => shouldKeepOptimisticAdd(add, serverIdSet, ctx));
-  return remaining.length === adding.length ? (adding as OptimisticPendingAdd[]) : remaining;
+  return filterActiveOptimisticAdds(adding, serverIdSet, ctx);
 }
 
 /**
@@ -466,7 +510,9 @@ export function reducePendingQueueState(
               ? {
                   ...item,
                   inFlight: false,
-                  ...(returnedPendingId ? { serverPendingId: returnedPendingId } : {}),
+                  ...(returnedPendingId
+                    ? { serverPendingId: returnedPendingId, expectedServerPendingId: returnedPendingId }
+                    : {}),
                   ...(event.mode === "steering" || event.mode === "queued"
                     ? { kind: event.mode }
                     : {}),
@@ -683,13 +729,11 @@ export function reconcilePendingQueue(
     }
   }
 
-  // Filter active optimistic adds first so we can pair active replacements accurately.
-  const activeAdds: OptimisticPendingAdd[] = [];
+  // Filter active optimistic adds first (with 1:1 FIFO unkeyed reconciliation) so we can pair active replacements accurately.
+  const activeAdds = filterActiveOptimisticAdds(optimisticAdding, serverIdSet, ctx ?? {});
   const activeAddIds = new Set<string>();
   const replacingByOriginId = new Map<string, string>();
-  for (const add of optimisticAdding) {
-    if (!shouldKeepOptimisticAdd(add, serverIdSet, ctx ?? {})) continue;
-    activeAdds.push(add);
+  for (const add of activeAdds) {
     activeAddIds.add(add.id);
     if (add.replacingOriginId && removingById.has(add.replacingOriginId)) {
       replacingByOriginId.set(add.replacingOriginId, add.id);

@@ -49,6 +49,10 @@ import {
 } from "../shared/formatters";
 import { isHostUnavailableError, mapSessionSummariesWithClaims } from "./bridge-handlers";
 import { scanRecentAgyRuns } from "./health-monitor";
+import {
+  findLatestAgyQuotaResetEvidence,
+  type AgyQuotaResetEvidence,
+} from "./agy-runs";
 
 export const USAGE_SOURCES_FILENAME = "usage-sources.json";
 export const SELF_USAGE_SOURCE_IDS = new Set([
@@ -558,9 +562,9 @@ const CARD_FILE_DEFAULT_REFRESH_WAIT_MS = 5_000;
 const CARD_FILE_MAX_REFRESH_WAIT_MS = 8_000;
 const CARD_FILE_MIN_SPAWN_INTERVAL_MS = 60_000;
 const CARD_FILE_MAX_BYTES = 512 * 1024;
-const CARD_FILE_HARD_REFRESH_TIMEOUT_MS = 30_000;
+const CARD_FILE_HARD_REFRESH_TIMEOUT_MS = 120_000;
 const CARD_FILE_BUSY_EXIT_CODE = 75;
-const CARD_FILE_EXTERNAL_BUSY_GRACE_MS = 60_000;
+const CARD_FILE_EXTERNAL_BUSY_GRACE_MS = 150_000;
 
 const SnapshotCardSchema = z.object({
   id: z.string().min(1).max(80),
@@ -780,7 +784,7 @@ export async function evaluateCardFileSource(
   if (
     refreshState?.lastResult &&
     !refreshState.lastResult.ok &&
-    refreshState.lastResult.kind === "busy" &&
+    typeof snapshot === "object" &&
     refreshState.baselineSnapshotMtimeMs !== snapshotMtimeMs &&
     (snapshotMtimeMs !== null || refreshState.baselineSnapshotMtimeMs === null)
   ) {
@@ -2845,7 +2849,10 @@ export async function handleGetUsageDashboard(
       ? Promise.resolve(null)
       : collectLocalSessionTelemetry(period, workspacePath, nowMs, opts?.endpointOptions),
   ]);
-  const mergedCards = mergeAndOrderSourceCards(sourcesBundle.cards);
+  const mergedCards = augmentAntigravityQuotaReset(
+    mergeAndOrderSourceCards(sourcesBundle.cards),
+    findLatestAgyQuotaResetEvidence(nowMs),
+  );
   const refreshingCards = mergedCards.filter((card) => card.refreshState === "refreshing");
   const visibleUnsettledCards = mergedCards.filter(
     (card) =>
@@ -2906,6 +2913,171 @@ export async function handleGetUsageDashboard(
 
 function configuredCardsFromCache(cache: { cards: UsageSourceCard[] }): UsageSourceCard[] {
   return cache.cards;
+}
+
+function formatAgyQuotaResetLocal(resetAt: string): string {
+  const date = new Date(resetAt);
+  const local = `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  return `${local} 本机时间`;
+}
+
+export function augmentAntigravityQuotaReset(
+  cards: UsageSourceCard[],
+  evidence: AgyQuotaResetEvidence | null,
+): UsageSourceCard[] {
+  const copilotCard = cards.find((card) => {
+    const id = card.id.toLowerCase();
+    return id === "copilot-budget" || id.endsWith(":copilot-budget");
+  });
+  const personalCopilotUsed =
+    copilotCard?.windows.find((window) => window.id === "copilot-cap")?.used ?? null;
+
+  return cards.map((card) => {
+    const cardId = card.id.toLowerCase();
+    if (cardId === "team" || cardId.endsWith(":team")) {
+      const teamGeminiNote: UsageDetailFact = {
+        id: "gemini-team-coverage",
+        label: "Gemini 团队口径",
+        value: "不展示人均：Tokens 月账与个人 7 天周额度不是同一统计口径",
+        tone: "warning",
+        prominence: "secondary",
+      };
+      const breakdowns = (card.breakdowns ?? [])
+        .filter((breakdown) => !breakdown.id.startsWith("avg-gemini-"))
+        .map((breakdown) => {
+          if (breakdown.id === "budget") {
+            return {
+              ...breakdown,
+              title: "AI 总预算账本（Tokens · 多工具）",
+              rows: breakdown.rows.map((row) => ({
+                ...row,
+                label: row.label
+                  .replace("（+1 团队）", " · 直属团队")
+                  .replace("（+2 组织）", " · 上级组织"),
+              })),
+            };
+          }
+          if (breakdown.id.startsWith("avg-copilot-")) {
+            return {
+              ...breakdown,
+              title: "GitHub Copilot：本月实际花费 / 贡献者",
+              rows: breakdown.rows.map((row) => {
+                if (row.id === "me" && personalCopilotUsed !== null) {
+                  return {
+                    ...row,
+                    value: personalCopilotUsed,
+                    valueLabel: `$${personalCopilotUsed.toFixed(2)}`,
+                    sublabel: "Copa · 当前个人实际花费",
+                  };
+                }
+                return {
+                  ...row,
+                  label: row.label
+                    .replace(" 人均（+1）", " · 人均")
+                    .replace(" 人均（+2）", " · 人均"),
+                };
+              }),
+            };
+          }
+          return breakdown;
+        })
+        .sort((a, b) => {
+          const rank = (id: string) =>
+            id.startsWith("avg-copilot-") ? 0 : id === "budget" ? 1 : 2;
+          return rank(a.id) - rank(b.id);
+        });
+      return {
+        ...card,
+        subtitle: "个人 · 直属团队 · 上级组织",
+        facts: [
+          ...(card.facts ?? []).filter((item) => item.id !== teamGeminiNote.id),
+          teamGeminiNote,
+        ],
+        breakdowns,
+        limitations: [
+          ...(card.limitations ?? []).filter(
+            (item) => !item.includes("无法诚实换算为团队当前人均"),
+          ),
+          "Gemini 月账把席位费、估算 token 成本和个人滚动/周额度混在不同周期里，无法诚实换算为团队当前人均，所以只保留口径说明，不再展示 Gemini 团队人均。",
+          "AI 总预算账本是 Tokens 的多工具分配/消耗快照，不是 Copilot Spending Cap 的实时余额；GitHub Copilot 实际花费优先以 Copa 为准。",
+        ],
+      };
+    }
+    if (cardId !== "antigravity" && !cardId.endsWith(":antigravity")) return card;
+    const portalFacts = (card.facts ?? []).filter(
+      (item) =>
+        item.id !== "agy-weekly-reset-observed" &&
+        item.id !== "agy-weekly-limit" &&
+        item.id !== "cli-limit-status" &&
+        item.id !== "estimated-reset" &&
+        item.id !== "estimated-cycle" &&
+        item.id !== "reset-confidence",
+    );
+    let rollingEstimate = portalFacts.find((item) => item.id === "rolling-estimate");
+    if (!rollingEstimate) {
+      const used = card.windows?.[0]?.used;
+      if (used !== null && used !== undefined && Number.isFinite(used)) {
+        rollingEstimate = {
+          id: "rolling-estimate",
+          label: "Tokens 近 7 天估算花费",
+          value: `$${used.toFixed(2)}（非 CLI 限额计量）`,
+          tone: "default",
+          prominence: evidence ? "secondary" : "primary",
+        };
+      }
+    }
+    const stablePortalFacts = [
+      ...(rollingEstimate ? [rollingEstimate] : []),
+      ...portalFacts.filter((item) => item.id !== "rolling-estimate"),
+    ].map((item) =>
+      item.id === "daily-pace" || (evidence && item.id === "rolling-estimate")
+        ? { ...item, prominence: "secondary" as const }
+        : item,
+    );
+    const resetFact: UsageDetailFact | null = evidence
+      ? {
+          id: "agy-weekly-reset-observed",
+          label: "CLI 周额度重置",
+          value: formatAgyQuotaResetLocal(evidence.resetsAt),
+          tone: "warning",
+          prominence: "primary",
+        }
+      : null;
+    const cliFact: UsageDetailFact = evidence
+      ? {
+          id: "agy-weekly-limit",
+          label: "Antigravity CLI 周额度",
+          value: "已用尽",
+          tone: "danger",
+          prominence: "primary",
+        }
+      : {
+          id: "cli-limit-status",
+          label: "Antigravity CLI 周额度",
+          value: "尚未由限额响应确认状态",
+          tone: "default",
+          prominence: "secondary",
+        };
+    const limitations = [
+      ...(card.limitations ?? []).filter(
+        (item) =>
+          !item.includes("CLI 本地限额响应") &&
+          !item.includes("限额响应中的倒计时"),
+      ),
+      "CLI 周限额拒绝只提供用尽状态和倒计时，不提供已消耗美元；Tokens 的 7 天美元是独立估算，不能套入 $50 算剩余。",
+    ];
+    return {
+      ...card,
+      subtitle: evidence
+        ? "Antigravity · CLI 周额度已用尽"
+        : "Antigravity · Tokens 估算用量 · CLI 额度状态",
+      windows: [],
+      facts: resetFact
+        ? [cliFact, resetFact, ...stablePortalFacts]
+        : [ ...stablePortalFacts, cliFact],
+      limitations,
+    };
+  });
 }
 
 const BudgetAccountInputSchema = z.object({

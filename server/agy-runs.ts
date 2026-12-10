@@ -120,6 +120,49 @@ export interface AgyReadOptions {
   checkPid?: (pid: number) => boolean;
 }
 
+export interface AgyQuotaResetEvidence {
+  runId: string;
+  observedAt: string;
+  resetsAt: string;
+  remainingSeconds: number;
+  detail: string;
+}
+
+export function parseAgyQuotaResetCountdown(
+  detail: unknown,
+  observedAt: unknown,
+): Omit<AgyQuotaResetEvidence, "runId"> | null {
+  if (typeof detail !== "string" || typeof observedAt !== "string") return null;
+  const normalized = detail.replace(/\s+/g, " ").trim();
+  if (!/weekly/i.test(normalized) || !/usage limit|quota limit/i.test(normalized)) return null;
+  const match = /\bresets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(
+    normalized,
+  );
+  if (!match) return null;
+  const hours = Number(match[1] ?? 0);
+  const minutes = Number(match[2] ?? 0);
+  const seconds = Number(match[3] ?? 0);
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds) ||
+    minutes >= 60 ||
+    seconds >= 60
+  ) {
+    return null;
+  }
+  const remainingSeconds = hours * 3600 + minutes * 60 + seconds;
+  if (remainingSeconds <= 0 || remainingSeconds > 14 * 24 * 3600) return null;
+  const observedMs = Date.parse(observedAt);
+  if (!Number.isFinite(observedMs)) return null;
+  return {
+    observedAt: new Date(observedMs).toISOString(),
+    resetsAt: new Date(observedMs + remainingSeconds * 1000).toISOString(),
+    remainingSeconds,
+    detail: normalized.slice(0, 600),
+  };
+}
+
 const AGY_OLD_COMPLETED_REVERIFY_MS = 60_000;
 
 interface CachedAgyDirIndexEntry {
@@ -267,6 +310,62 @@ function readJsonFileSafe(
       }
     }
   }
+}
+
+export function findLatestAgyQuotaResetEvidence(
+  nowMs = Date.now(),
+  opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> = {},
+): AgyQuotaResetEvidence | null {
+  const runsDir = opts.runsDir ?? getAgyRunsDir();
+  if (!runsDir || !Number.isFinite(nowMs)) return null;
+  const resolvedBase = path.resolve(runsDir);
+  let realBase: string;
+  try {
+    realBase = fs.realpathSync(resolvedBase);
+  } catch {
+    return null;
+  }
+
+  const limit = Math.max(1, Math.min(opts.maxEntries ?? 256, 2048));
+  const candidates: Array<{ runId: string; dirPath: string; mtimeMs: number }> = [];
+  try {
+    for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !isValidAgyRunId(entry.name)) continue;
+      const dirPath = resolveSafeAgyRunDirWithRealBase(entry.name, resolvedBase, realBase);
+      if (!dirPath) continue;
+      const summaryStat = statRegularFileSafe(path.join(dirPath, "summary.json"));
+      if (!summaryStat) continue;
+      candidates.push({
+        runId: entry.name,
+        dirPath,
+        mtimeMs: summaryStat.mtimeMs,
+      });
+    }
+  } catch {
+    return null;
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const candidate of candidates.slice(0, limit)) {
+    const summary = readJsonFileSafe(path.join(candidate.dirPath, "summary.json"));
+    if (!summary) continue;
+    const detail =
+      (typeof summary.error === "string" && summary.error.trim()) ||
+      (typeof summary.detail === "string" && summary.detail.trim()) ||
+      null;
+    if (!detail) continue;
+    const meta = readJsonFileSafe(path.join(candidate.dirPath, "run_meta.json"));
+    const observedAt =
+      (typeof meta?.finished_at === "string" && meta.finished_at) ||
+      (typeof summary.finished_at === "string" && summary.finished_at) ||
+      new Date(candidate.mtimeMs).toISOString();
+    const parsed = parseAgyQuotaResetCountdown(detail, observedAt);
+    if (!parsed) continue;
+    const resetsMs = Date.parse(parsed.resetsAt);
+    if (!Number.isFinite(resetsMs) || resetsMs <= nowMs) continue;
+    return { runId: candidate.runId, ...parsed };
+  }
+  return null;
 }
 
 function sanitizeSingleLine(text: string, maxChars: number): string {

@@ -22,6 +22,7 @@ import {
 } from "#bridge/commands";
 import { extractStringOrMarkdown } from "#bridge/format";
 import { inspectWorkspaceFolder } from "./workspace-paths";
+import { resolveAttachmentsForSend } from "./attachments";
 import {
   BridgeError,
   classifyStatus,
@@ -118,6 +119,7 @@ import {
   computeNextWatchdogDelayMs,
   countSameFolderActiveSessions,
   emitFailureAckChange,
+  emitPendingMessageChange,
   emitPinStateChange,
   emitReadStateChange,
   evaluateDetailHealth,
@@ -254,6 +256,12 @@ function tagDefiniteSendError(err: unknown): unknown {
 
 const createDedupe = new Map<string, DedupeEntry<RpcOutput<typeof createChatRpc>>>();
 const sendDedupe = new Map<string, SendDedupeEntry>();
+const SENT_MODEL_REQUEST_TTL_MS = 24 * 60 * 60_000;
+const MAX_SENT_MODEL_REQUESTS = 500;
+const sentModelRequests = new Map<
+  string,
+  { requestedModel: string; createdAtMs: number }
+>();
 const editPendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof editPendingMessageRpc>>>();
 const removePendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof removePendingMessageRpc>>>();
 const answerDedupe = new Map<string, DedupeEntry<RpcOutput<typeof answerInputRpc>>>();
@@ -312,6 +320,50 @@ export function clearServerDedupeState(): void {
   confirmDedupe.clear();
   lastComposeDraftWriteMeta = null;
   lastChatDraftWriteMeta.clear();
+  sentModelRequests.clear();
+}
+
+function sentModelRequestKey(sessionUri: string, turnId: string): string {
+  return `${sessionUri}\0${turnId}`;
+}
+
+function rememberSentModelRequest(
+  sessionUri: string,
+  turnId: string | null | undefined,
+  requestedModel: string | null | undefined,
+): void {
+  const model = requestedModel?.trim() ?? "";
+  if (!turnId || !model) return;
+  const nowMs = Date.now();
+  const key = sentModelRequestKey(sessionUri, turnId);
+  sentModelRequests.delete(key);
+  sentModelRequests.set(key, { requestedModel: model, createdAtMs: nowMs });
+  for (const [candidate, entry] of sentModelRequests) {
+    if (nowMs - entry.createdAtMs > SENT_MODEL_REQUEST_TTL_MS) {
+      sentModelRequests.delete(candidate);
+    }
+  }
+  while (sentModelRequests.size > MAX_SENT_MODEL_REQUESTS) {
+    const oldest = sentModelRequests.keys().next().value;
+    if (oldest === undefined) break;
+    sentModelRequests.delete(oldest);
+  }
+}
+
+export function resolveSentTurnRequestedModel(
+  sessionUri: string,
+  turnId: string | null | undefined,
+  hostRequestedModel: string | null | undefined,
+): string | null {
+  if (!turnId) return hostRequestedModel?.trim() || null;
+  const nowMs = Date.now();
+  const key = sentModelRequestKey(sessionUri, turnId);
+  const recorded = sentModelRequests.get(key);
+  if (recorded && nowMs - recorded.createdAtMs <= SENT_MODEL_REQUEST_TTL_MS) {
+    return recorded.requestedModel;
+  }
+  if (recorded) sentModelRequests.delete(key);
+  return hostRequestedModel?.trim() || null;
 }
 
 const VALID_QUESTION_KINDS = new Set<InputQuestionKind>([
@@ -892,8 +944,14 @@ export function mapSessionDetail(
     id: t.id,
     turnNumber: turnOffset + idx + 1,
     startedAt: t.startedAt ?? null,
+    completedAt: t.completedAt ?? null,
     userText: t.userText || "",
     model: t.model ?? null,
+    requestedModel: resolveSentTurnRequestedModel(
+      detail.resource,
+      t.id,
+      t.requestedModel ?? null,
+    ),
     thinking: t.thinking ?? null,
     thinkingSource: t.thinkingSource ?? "host_unexposed",
     usage: t.usage ?? null,
@@ -1705,10 +1763,11 @@ export async function handleCreateChat(
   }
 
   const run = (async (): Promise<RpcOutput<typeof createChatRpc>> => {
+    const resolvedAttachments = await resolveAttachmentsForSend(input.attachments);
     const created = await createBridgeChat({
       cwd: workspaceless ? undefined : trimmedCwd,
       workspaceless,
-      prompt: input.prompt,
+      prompt: `${input.prompt}${resolvedAttachments.promptSuffix}`,
       title: input.title?.trim() || undefined,
       model: input.model.trim(),
       thinking:
@@ -1719,7 +1778,7 @@ export async function handleCreateChat(
             : null,
       provider: input.provider?.trim() || undefined,
       allowWorktree: input.allowWorktree === true,
-      attachments: input.attachments,
+      attachments: resolvedAttachments.images,
       endpointOptions,
     });
     armPhoneWatchdog(created.resource, created.chatUri, endpointOptions);
@@ -1770,6 +1829,15 @@ async function executeReplacePending(
           : rmRes.removed
             ? "removed"
             : "remove_failed";
+    if (rmStatus === "removed") {
+      emitPendingMessageChange({
+        action: "remove",
+        sessionUri: rmRes.resource || sessionUri,
+        chatUri: rmRes.chatUri || chatUri || null,
+        id: rp.id,
+        kind: rp.kind,
+      });
+    }
     const rmMessage =
       rmStatus === "already_consumed"
         ? "原排队项已被执行，请注意重复。"
@@ -1808,7 +1876,7 @@ export async function handleSendFollowUp(
   const effectiveMode: "send" | "steer" | "queue" = input.mode ?? "send";
   const promptHash = hashPendingMessageText(
     `${input.prompt.trim()}\0${(input.attachments || [])
-      .map((item) => `${item.id}:${item.mimeType}:${item.sizeBytes}:${item.dataBase64.length}`)
+      .map((item) => `${item.id}:${item.source}:${item.path}:${item.sizeBytes}`)
       .join("|")}`,
   );
   const replacePendingKey = buildReplacePendingKey(input.replacePending);
@@ -1900,6 +1968,20 @@ export async function handleSendFollowUp(
             reconciled: true,
             ...(replacedPending ? { replacedPending } : {}),
           };
+          if (matchedPending) {
+            emitPendingMessageChange({
+              action: "upsert",
+              sessionUri: probe.detail.resource,
+              chatUri: resolvedChat || null,
+              item: {
+                id: matchedPending.id,
+                kind: matchedPending.kind,
+                text: matchedPending.text,
+                model: matchedPending.model ?? reconciledVal.model ?? null,
+                thinking: matchedPending.thinking ?? reconciledVal.thinking ?? null,
+              },
+            });
+          }
           sendDedupe.set(input.requestId, {
             createdAtMs: Date.now(),
             sessionUri: existing.sessionUri,
@@ -1930,9 +2012,11 @@ export async function handleSendFollowUp(
 
   let sentIsDefaultChat: boolean | undefined;
   const run = (async (): Promise<RpcOutput<typeof sendFollowUpRpc>> => {
+    const resolvedAttachments = await resolveAttachmentsForSend(input.attachments);
+    const effectivePrompt = `${input.prompt}${resolvedAttachments.promptSuffix}`;
     const sent = await sendBridgeFollowUp(input.sessionUri, {
-      prompt: input.prompt,
-      attachments: input.attachments,
+      prompt: effectivePrompt,
+      attachments: resolvedAttachments.images,
       chat: input.chatUri ?? undefined,
       model: input.model?.trim() || undefined,
       thinking:
@@ -1946,7 +2030,24 @@ export async function handleSendFollowUp(
       pendingId: effectivePendingId,
       endpointOptions,
     });
+    if (sent.mode === "turn" && sent.turnId) {
+      rememberSentModelRequest(sent.resource, sent.turnId, input.model);
+    }
     sentIsDefaultChat = sent.isDefaultChat;
+    if ((sent.mode === "queued" || sent.mode === "steering") && sent.pendingId) {
+      emitPendingMessageChange({
+        action: "upsert",
+        sessionUri: sent.resource,
+        chatUri: sent.chatUri || null,
+        item: {
+          id: sent.pendingId,
+          kind: sent.mode,
+          text: effectivePrompt.trim(),
+          model: sent.model ?? null,
+          thinking: sent.thinking ?? null,
+        },
+      });
+    }
     armPhoneWatchdog(sent.resource, sent.chatUri, endpointOptions);
 
     // Server-coordinated post-send replacement of an edited queued/steering item:
@@ -2121,6 +2222,15 @@ export async function handleRemovePendingMessage(
       chat: input.chatUri ?? undefined,
       endpointOptions,
     });
+    if (res.removed) {
+      emitPendingMessageChange({
+        action: "remove",
+        sessionUri: res.resource || input.sessionUri,
+        chatUri: res.chatUri || input.chatUri || null,
+        id: res.id,
+        kind: res.kind,
+      });
+    }
     const message =
       res.status === "already_consumed"
         ? "该排队项已不在队列中（可能已被宿主开始执行），未执行移除。"
@@ -2388,6 +2498,57 @@ function normalizePreservedComposeDrafts(
   return valid.length > 0 ? valid : undefined;
 }
 
+const FORBIDDEN_DRAFT_OBJECT_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+function normalizeInputDrafts(
+  raw: unknown,
+): NonNullable<RpcOutput<typeof getChatDraftRpc>["draft"]>["inputDrafts"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, Record<string, {
+    selected?: string;
+    selectedMany?: string[];
+    freeform?: string;
+    text?: string;
+    booleanValue?: boolean;
+  }>> = {};
+  for (const [reqId, reqVal] of Object.entries(raw as Record<string, unknown>)) {
+    if (!reqId || FORBIDDEN_DRAFT_OBJECT_KEYS.has(reqId)) continue;
+    if (!reqVal || typeof reqVal !== "object" || Array.isArray(reqVal)) continue;
+    const reqOut: Record<string, {
+      selected?: string;
+      selectedMany?: string[];
+      freeform?: string;
+      text?: string;
+      booleanValue?: boolean;
+    }> = {};
+    for (const [qId, qVal] of Object.entries(reqVal as Record<string, unknown>)) {
+      if (!qId || FORBIDDEN_DRAFT_OBJECT_KEYS.has(qId)) continue;
+      if (!qVal || typeof qVal !== "object" || Array.isArray(qVal)) continue;
+      const qRec = qVal as Record<string, unknown>;
+      const cleanQ: {
+        selected?: string;
+        selectedMany?: string[];
+        freeform?: string;
+        text?: string;
+        booleanValue?: boolean;
+      } = {};
+      if (typeof qRec.selected === "string") cleanQ.selected = qRec.selected;
+      if (Array.isArray(qRec.selectedMany)) {
+        const strs = qRec.selectedMany.filter((item): item is string => typeof item === "string");
+        if (strs.length > 0 || qRec.selectedMany.length === 0) cleanQ.selectedMany = strs;
+      }
+      if (typeof qRec.freeform === "string") cleanQ.freeform = qRec.freeform;
+      if (typeof qRec.text === "string") cleanQ.text = qRec.text;
+      if (typeof qRec.booleanValue === "boolean") cleanQ.booleanValue = qRec.booleanValue;
+      reqOut[qId] = cleanQ;
+    }
+    if (Object.keys(reqOut).length > 0) {
+      out[reqId] = reqOut;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeChatConflictSnapshots(
   rawList: unknown,
 ): NonNullable<NonNullable<RpcOutput<typeof getChatDraftRpc>["draft"]>["conflictSnapshots"]> | undefined {
@@ -2402,6 +2563,7 @@ function normalizeChatConflictSnapshots(
     if (typeof rec.id !== "string" || !rec.id) continue;
     const preservedEdits = normalizePreservedEdits(rec.preservedEdits);
     const sourcePending = normalizePendingOrigin(rec.sourcePending);
+    const inputDrafts = normalizeInputDrafts(rec.inputDrafts);
     valid.push({
       id: rec.id,
       prompt: typeof rec.prompt === "string" ? rec.prompt : "",
@@ -2410,10 +2572,7 @@ function normalizeChatConflictSnapshots(
       ...(rec.thinkingExplicit === true ? { thinkingExplicit: true } : {}),
       mode: rec.mode === "steer" || rec.mode === "queue" || rec.mode === "send" ? rec.mode : undefined,
       ...(sourcePending ? { sourcePending } : {}),
-      inputDrafts:
-        rec.inputDrafts && typeof rec.inputDrafts === "object"
-          ? (rec.inputDrafts as Item["inputDrafts"])
-          : undefined,
+      ...(inputDrafts ? { inputDrafts } : {}),
       preservedEdits,
       savedAt: typeof rec.savedAt === "string" ? rec.savedAt : new Date().toISOString(),
       ...(typeof rec.sourceRevision === "number" && Number.isInteger(rec.sourceRevision) && rec.sourceRevision >= 0
@@ -2468,7 +2627,7 @@ function normalizeChatDraftRecord(
     mode: raw.mode === "steer" || raw.mode === "queue" || raw.mode === "send" ? raw.mode : undefined,
     ...(sourcePending ? { sourcePending } : {}),
     ...(activePreservedEditId ? { activePreservedEditId } : {}),
-    inputDrafts: raw.inputDrafts && typeof raw.inputDrafts === "object" ? raw.inputDrafts : undefined,
+    inputDrafts: normalizeInputDrafts(raw.inputDrafts),
     preservedEdits,
     ...(conflictSnapshots ? { conflictSnapshots } : {}),
     revision:
@@ -3040,7 +3199,7 @@ export async function handleSaveChatDraft(
     mode: draft.mode,
     ...(sourcePending ? { sourcePending } : {}),
     ...(activePreservedEditId ? { activePreservedEditId } : {}),
-    inputDrafts: draft.inputDrafts,
+    inputDrafts: normalizeInputDrafts(draft.inputDrafts),
     preservedEdits,
     ...(conflictSnapshots ? { conflictSnapshots } : {}),
     revision: storedRev,

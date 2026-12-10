@@ -1,10 +1,17 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
 import {
-  extractMarkdownTables,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
   splitMarkdownIntoInteractiveBlocks,
@@ -15,11 +22,17 @@ import {
 import { countGraphemes, hasMoreGraphemesThan, sliceGraphemes } from "../shared/formatters";
 import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
+import { SelectableOutputText } from "./selectable-output-text";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 export type MarkdownDisplayMode = "preview" | "raw";
 
 const RAW_PREVIEW_CHAR_CAP = 262_144;
+
+/** Past this many rich lines, plain content falls back to the host Markdown renderer. */
+export const MAX_PLAIN_RICH_LINES = 120;
+const MAX_RICH_SELECTION_LINES = 24;
+const MAX_RICH_SELECTION_CHARS = 1800;
 
 export interface MarkdownViewProps {
   markdown: string;
@@ -27,10 +40,19 @@ export interface MarkdownViewProps {
   theme: PluginTheme;
   compact: boolean;
   testID?: string;
+  /**
+   * Long document reading (file preview): only paragraphs containing file links stay as
+   * tappable rich lines; everything else renders through host Markdown in merged chunks.
+   */
+  documentMode?: boolean;
   /** Invoked when the user taps a parsed local file link, inline file mention, or quick-tap file chip. */
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   /** Optional hook notified after copying a fenced code block. */
   onCopyCode?: (code: string, language: string) => void;
+  /** Reports native read-only range selection so enclosing scroll views stop competing with handles. */
+  onSelectionActiveChange?: (active: boolean) => void;
+  /** Intermediate/process output trades paragraph blank lines for a denser log-like layout. */
+  compactParagraphSpacing?: boolean;
   /** Whether to show deduplicated quick-tap file chips below the message (default true when onOpenFileLink is set). */
   showFileChips?: boolean;
 }
@@ -40,6 +62,25 @@ function isSafeExternalHref(url: string): boolean {
   return lower.startsWith("https://") || lower.startsWith("http://");
 }
 
+function inlineSegmentsToSelectionText(segments: InlineRichSegment[]): string {
+  return segments
+    .map((segment) => {
+      if (segment.kind === "file-link") {
+        const lineBadge = formatLineRangeBadge(
+          segment.ref.lineStart,
+          segment.ref.lineEnd,
+        );
+        const alreadyHasLine =
+          lineBadge &&
+          (segment.label.includes(lineBadge) ||
+            segment.label.includes(`:${segment.ref.lineStart}`));
+        return `${segment.label}${lineBadge && !alreadyHasLine ? ` (${lineBadge})` : ""}`;
+      }
+      return "label" in segment ? segment.label : segment.text;
+    })
+    .join("");
+}
+
 interface CodeBlockCardProps {
   language: string;
   code: string;
@@ -47,6 +88,7 @@ interface CodeBlockCardProps {
   compact: boolean;
   testID?: string;
   onCopyCode?: (code: string, language: string) => void;
+  onSelectionActiveChange?: (active: boolean) => void;
 }
 
 const CodeBlockCard = memo(function CodeBlockCard({
@@ -56,6 +98,7 @@ const CodeBlockCard = memo(function CodeBlockCard({
   compact,
   testID,
   onCopyCode,
+  onSelectionActiveChange,
 }: CodeBlockCardProps) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
@@ -217,17 +260,19 @@ const CodeBlockCard = memo(function CodeBlockCard({
           nestedScrollEnabled
           contentContainerStyle={{ padding: compact ? 10 : 12 }}
         >
-          <Text
-            selectable
+          <SelectableOutputText
+            text={code}
+            noWrap
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            testID={testID ? `${testID}-selectable-code` : "vsc-code-selectable"}
             style={{
               color: theme.colors.foreground,
               fontFamily: MONO_FONT,
               fontSize: compact ? 12 : 13,
               lineHeight: compact ? 18 : 20,
             }}
-          >
-            {code}
-          </Text>
+          />
         </ScrollView>
       )}
     </View>
@@ -236,81 +281,19 @@ const CodeBlockCard = memo(function CodeBlockCard({
 
 interface HostMarkdownBlockProps {
   markdown: string;
-  theme: PluginTheme;
   testID?: string;
 }
 
 const HostMarkdownBlock = memo(function HostMarkdownBlock({
   markdown,
-  theme,
   testID,
 }: HostMarkdownBlockProps) {
-  const toast = useToast();
-  const mountedRef = useRef(true);
-  const tables = useMemo(() => extractMarkdownTables(markdown), [markdown]);
-  const isTable = tables.length > 0;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const handleCopyTable = useCallback(() => {
-    const copyMarkdown = isTable ? tables.join("\n\n") : markdown;
-    void copyText(copyMarkdown)
-      .then(() => {
-        if (mountedRef.current) {
-          toast.show(isTable ? "已复制表格" : "已复制内容", { variant: "success" });
-        }
-      })
-      .catch(() => {
-        if (mountedRef.current) {
-          toast.error(isTable ? "复制表格失败" : "复制内容失败");
-        }
-      });
-  }, [isTable, markdown, tables, toast]);
-
+  // Collapse 2+ consecutive blank lines to 1 before passing to SDK <Markdown>,
+  // which adds its own paragraph spacing that amplifies the visual gap.
+  const collapsed = markdown.replace(/\n{3,}/g, "\n\n");
   return (
-    <View
-      testID={testID ? `${testID}-${isTable ? "table" : "copy"}-block` : undefined}
-      style={{ gap: 2 }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={isTable ? "复制表格 Markdown 内容" : "复制此段 Markdown 内容"}
-        testID={
-          testID
-            ? `${testID}-${isTable ? "table" : "block"}-copy`
-            : isTable
-              ? "vsc-markdown-table-copy"
-              : "vsc-markdown-block-copy"
-        }
-        style={{
-          minHeight: MIN_TOUCH_TARGET,
-          alignSelf: "flex-end",
-          paddingHorizontal: 10,
-          borderRadius: 8,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 5,
-        }}
-        onPress={handleCopyTable}
-      >
-        <Icon name="Copy" size={13} color={theme.colors.foregroundMuted} />
-        <Text
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12,
-            fontWeight: "600",
-          }}
-        >
-          {isTable ? "复制表格" : "复制此段"}
-        </Text>
-      </Pressable>
-      <Markdown>{markdown}</Markdown>
+    <View testID={testID ? `${testID}-host` : undefined}>
+      <Markdown>{collapsed}</Markdown>
     </View>
   );
 });
@@ -330,8 +313,11 @@ export const MarkdownView = memo(function MarkdownView({
   theme,
   compact,
   testID,
+  documentMode = false,
   onOpenFileLink,
   onCopyCode,
+  onSelectionActiveChange,
+  compactParagraphSpacing = false,
   showFileChips,
 }: MarkdownViewProps) {
   const toast = useToast();
@@ -356,8 +342,34 @@ export const MarkdownView = memo(function MarkdownView({
       // while preserving 100% lossless native Markdown formatting/links around code blocks.
       return splitMarkdownIntoInteractiveBlocks(previewMarkdown, { extractCodeBlocksOnly: true });
     }
-    return splitMarkdownIntoInteractiveBlocks(previewMarkdown);
-  }, [previewMarkdown, mode, onOpenFileLink]);
+    const full = splitMarkdownIntoInteractiveBlocks(previewMarkdown);
+    return full.plainRichLineCount > MAX_PLAIN_RICH_LINES
+      ? splitMarkdownIntoInteractiveBlocks(previewMarkdown, { richOnlyForFileLinks: true })
+      : full;
+  }, [previewMarkdown, mode, onOpenFileLink, documentMode]);
+
+  const externalLinks = useMemo(() => {
+    const seen = new Set<string>();
+    const links: Array<{ label: string; url: string }> = [];
+    for (const block of interactive?.blocks ?? []) {
+      if (block.kind !== "rich") continue;
+      for (const line of block.lines) {
+        for (const segment of line.segments) {
+          if (
+            segment.kind !== "external-link" ||
+            !isSafeExternalHref(segment.url) ||
+            seen.has(segment.url)
+          ) {
+            continue;
+          }
+          seen.add(segment.url);
+          links.push({ label: segment.label, url: segment.url });
+          if (links.length >= 12) return links;
+        }
+      }
+    }
+    return links;
+  }, [interactive]);
 
   const handleOpenExternalUrl = useCallback(
     (url: string) => {
@@ -615,9 +627,12 @@ export const MarkdownView = memo(function MarkdownView({
       const fontSize =
         level === 1 ? (compact ? 18 : 20) : level === 2 ? (compact ? 16 : 18) : compact ? 15 : 16;
       return (
-        <Text
+        <SelectableOutputText
           key={k}
-          selectable
+          text={inlineSegmentsToSelectionText(line.segments)}
+          selectionColor={theme.colors.accent}
+          onSelectionActiveChange={onSelectionActiveChange}
+          testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
           style={{
             color: theme.colors.foreground,
             fontSize,
@@ -626,15 +641,21 @@ export const MarkdownView = memo(function MarkdownView({
           }}
         >
           {renderInlineSegments(line.segments, k, theme.colors.foreground)}
-        </Text>
+        </SelectableOutputText>
       );
     }
     if (line.kind === "quote") {
       return (
         <View key={k} style={styles.richQuoteBox}>
-          <Text selectable style={styles.richQuoteText}>
+          <SelectableOutputText
+            text={inlineSegmentsToSelectionText(line.segments)}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
+            style={styles.richQuoteText}
+          >
             {renderInlineSegments(line.segments, k, theme.colors.foregroundMuted)}
-          </Text>
+          </SelectableOutputText>
         </View>
       );
     }
@@ -642,18 +663,118 @@ export const MarkdownView = memo(function MarkdownView({
       const padLeft = (line.level ?? 0) * 14;
       return (
         <View key={k} style={[styles.richListRow, padLeft > 0 ? { paddingLeft: padLeft } : null]}>
-          <Text style={styles.richListMarker}>{line.marker || "•"}</Text>
-          <Text selectable style={[styles.richParagraph, { flex: 1 }]}>
+          {Platform.OS === "ios" ? null : (
+            <Text style={styles.richListMarker}>{line.marker || "•"}</Text>
+          )}
+          <SelectableOutputText
+            text={`${Platform.OS === "ios" ? `${line.marker || "•"} ` : ""}${inlineSegmentsToSelectionText(line.segments)}`}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
+            style={[styles.richParagraph, { flex: 1 }]}
+          >
             {renderInlineSegments(line.segments, k, theme.colors.foreground)}
-          </Text>
+          </SelectableOutputText>
         </View>
       );
     }
     return (
-      <Text key={k} selectable style={styles.richParagraph}>
+      <SelectableOutputText
+        key={k}
+        text={inlineSegmentsToSelectionText(line.segments)}
+        selectionColor={theme.colors.accent}
+        onSelectionActiveChange={onSelectionActiveChange}
+        testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
+        style={styles.richParagraph}
+      >
         {renderInlineSegments(line.segments, k, theme.colors.foreground)}
-      </Text>
+      </SelectableOutputText>
     );
+  };
+
+  const hasInteractiveSegment = (line: RichMarkdownLine) =>
+    line.segments.some(
+      (segment) => segment.kind === "file-link" || segment.kind === "external-link",
+    );
+
+  const richLineToSelectionText = (line: RichMarkdownLine) => {
+    if (line.kind === "blank") return "";
+    const body = inlineSegmentsToSelectionText(line.segments);
+    if (line.kind === "list-item") {
+      return `${"  ".repeat(Math.min(3, line.level ?? 0))}${line.marker || "•"} ${body}`;
+    }
+    if (line.kind === "quote") return `> ${body}`;
+    if (line.kind === "heading") return body;
+    if (line.kind === "hr") return "────────";
+    return body;
+  };
+
+  const isPlainSelectableLine = (line: RichMarkdownLine) =>
+    line.kind !== "hr" && !hasInteractiveSegment(line);
+
+  const renderRichLines = (lines: RichMarkdownLine[], bIdx: number): ReactNode[] => {
+    const rendered: ReactNode[] = [];
+    let index = 0;
+    while (index < lines.length) {
+      const line = lines[index];
+      if (!line || !isPlainSelectableLine(line)) {
+        rendered.push(renderRichLine(line, bIdx, index));
+        index += 1;
+        continue;
+      }
+
+      const start = index;
+      const grouped: RichMarkdownLine[] = [];
+      let groupedChars = 0;
+      while (index < lines.length) {
+        const candidate = lines[index];
+        if (!candidate || !isPlainSelectableLine(candidate)) break;
+        const candidateLength =
+          candidate.kind === "blank"
+            ? 1
+            : richLineToSelectionText(candidate).length + 1;
+        if (
+          grouped.length > 0 &&
+          (grouped.length >= MAX_RICH_SELECTION_LINES ||
+            groupedChars + candidateLength > MAX_RICH_SELECTION_CHARS)
+        ) {
+          break;
+        }
+        grouped.push(candidate);
+        groupedChars += candidateLength;
+        index += 1;
+      }
+      const displayLines = compactParagraphSpacing
+        ? grouped.filter((item) => item.kind !== "blank")
+        : grouped;
+      const textParts = displayLines.map(richLineToSelectionText);
+      const text = textParts.join("\n");
+      if (!text.trim()) continue;
+      rendered.push(
+        <SelectableOutputText
+          key={`rb-${bIdx}-l-${start}`}
+          text={text}
+          selectionColor={theme.colors.accent}
+          onSelectionActiveChange={onSelectionActiveChange}
+          testID={testID ? `${testID}-rich-text-${bIdx}-${start}` : undefined}
+          style={styles.richParagraph}
+        >
+          {displayLines.map((item, groupedIndex) => (
+            <Text key={`${bIdx}-${start}-${groupedIndex}`}>
+              {groupedIndex > 0 ? "\n" : null}
+              {item.kind === "blank"
+                ? ""
+                : renderInlineSegments(
+                    item.segments,
+                    `rb-${bIdx}-l-${start + groupedIndex}`,
+                    theme.colors.foreground,
+                  )}
+            </Text>
+          ))}
+        </SelectableOutputText>,
+      );
+    }
+    return rendered;
   };
 
   if (!markdown.trim()) {
@@ -672,9 +793,13 @@ export const MarkdownView = memo(function MarkdownView({
     const totalRawChars = isHugeRaw && !rawExpanded ? countGraphemes(markdown) : 0;
     return (
       <View style={styles.rawBox} testID={testID ? `${testID}-raw` : "markdown-raw"}>
-        <Text selectable style={styles.rawText}>
-          {shownRaw}
-        </Text>
+        <SelectableOutputText
+          text={shownRaw}
+          selectionColor={theme.colors.accent}
+          onSelectionActiveChange={onSelectionActiveChange}
+          testID={testID ? `${testID}-raw-selectable` : "markdown-raw-selectable"}
+          style={styles.rawText}
+        />
         {isHugeRaw ? (
           <Pressable
             accessibilityRole="button"
@@ -703,7 +828,6 @@ export const MarkdownView = memo(function MarkdownView({
       <View style={styles.previewWrap} testID={testID ? `${testID}-preview` : "markdown-preview"}>
         <HostMarkdownBlock
           markdown={blocks[0].markdown}
-          theme={theme}
           testID={testID ? `${testID}-block-0` : "markdown-block-0"}
         />
       </View>
@@ -721,7 +845,6 @@ export const MarkdownView = memo(function MarkdownView({
             <HostMarkdownBlock
               key={`md-${bIdx}`}
               markdown={block.markdown}
-              theme={theme}
               testID={testID ? `${testID}-block-${bIdx}` : `markdown-block-${bIdx}`}
             />
           );
@@ -736,6 +859,7 @@ export const MarkdownView = memo(function MarkdownView({
               compact={compact}
               testID={testID ? `${testID}-code-${bIdx}` : `vsc-code-${bIdx}`}
               onCopyCode={onCopyCode}
+              onSelectionActiveChange={onSelectionActiveChange}
             />
           );
         }
@@ -745,7 +869,7 @@ export const MarkdownView = memo(function MarkdownView({
             style={styles.richBlock}
             testID={testID ? `${testID}-rich-${bIdx}` : undefined}
           >
-            {block.lines.map((line, lIdx) => renderRichLine(line, bIdx, lIdx))}
+            {renderRichLines(block.lines, bIdx)}
           </View>
         );
       })}
@@ -772,6 +896,25 @@ export const MarkdownView = memo(function MarkdownView({
               </Pressable>
             );
           })}
+        </View>
+      ) : null}
+      {Platform.OS === "ios" && showFileChips !== false && externalLinks.length > 0 ? (
+        <View style={styles.chipsWrap} testID={testID ? `${testID}-external-links` : "vsc-external-links"}>
+          {externalLinks.map((link, index) => (
+            <Pressable
+              key={`${link.url}-${index}`}
+              accessibilityRole="link"
+              accessibilityLabel={`打开外部链接 ${link.label}`}
+              testID={testID ? `${testID}-external-chip-${index}` : `vsc-external-chip-${index}`}
+              style={styles.fileChip}
+              onPress={() => handleOpenExternalUrl(link.url)}
+            >
+              <Icon name="ExternalLink" size={13} color={theme.colors.accent} />
+              <Text style={styles.fileChipText} numberOfLines={1}>
+                {link.label}
+              </Text>
+            </Pressable>
+          ))}
         </View>
       ) : null}
     </View>

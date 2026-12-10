@@ -270,9 +270,9 @@ const SessionRow = memo(function SessionRow({
         onMoveShouldSetPanResponder: (_event, gesture) =>
           canCaptureChatRowSwipe(gesture.x0, gesture.dx, gesture.dy) &&
           Boolean(onToggleReadState || onTogglePinned),
-        onMoveShouldSetPanResponderCapture: (_event, gesture) =>
-          canCaptureChatRowSwipe(gesture.x0, gesture.dx, gesture.dy, true) &&
-          Boolean(onToggleReadState || onTogglePinned),
+        // Let child controls and native text selection win first. Row swipes
+        // should only claim a gesture after the child declines the responder.
+        onMoveShouldSetPanResponderCapture: () => false,
         onPanResponderMove: (_event, gesture) => {
           const bounded = Math.max(-96, Math.min(96, gesture.dx));
           swipeX.setValue(bounded);
@@ -301,8 +301,8 @@ const SessionRow = memo(function SessionRow({
             useNativeDriver: true,
           }).start();
         },
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
+        onPanResponderTerminationRequest: () => true,
+        onShouldBlockNativeResponder: () => false,
       }),
     [isUnread, item, onTogglePinned, onToggleReadState, swipeX],
   );

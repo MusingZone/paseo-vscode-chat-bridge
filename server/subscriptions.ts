@@ -73,6 +73,7 @@ import {
   mapSessionDetail,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
+  resolveSentTurnRequestedModel,
   safeErrorMessage,
 } from "./bridge-handlers";
 import {
@@ -94,10 +95,12 @@ import {
   notifyInputNeededWithDiagnostic,
   scanRecentAgyRuns,
   subscribeFailureAckChanges,
+  subscribePendingMessageChanges,
   subscribePinStateChanges,
   subscribeReadStateChanges,
   type HealthNotifyDiagnostic,
   type HealthNotifySource,
+  type PendingMessageChangeEvent,
 } from "./health-monitor";
 
 const DELTA_THROTTLE_MS = 150;
@@ -897,6 +900,72 @@ function reconcileDetailStatusFromSubchatsWhenPrimaryIdle(detail: SessionDetail)
   ) {
     setDetailStatus(detail, preservedStatusFlags(detail.status) | SessionStatus.Idle);
   }
+}
+
+export function applyPendingMessageChangeToDetail(
+  current: SessionDetail,
+  event: PendingMessageChangeEvent,
+): { detail: SessionDetail; changed: boolean } {
+  if (event.sessionUri !== current.resource) {
+    return { detail: current, changed: false };
+  }
+  if (event.chatUri && current.chatUri && event.chatUri !== current.chatUri) {
+    return { detail: current, changed: false };
+  }
+  const prevList = current.pendingMessages || [];
+  if (event.action === "upsert") {
+    const item = event.item;
+    if (!item.id) return { detail: current, changed: false };
+    const list: PendingMessage[] = [];
+    const seenIds = new Set<string>();
+    for (const existing of prevList) {
+      if (!existing.id || seenIds.has(existing.id)) continue;
+      seenIds.add(existing.id);
+      list.push(existing);
+    }
+    const existingIdx = list.findIndex((x) => x.id === item.id);
+    if (existingIdx >= 0) {
+      const prevItem = list[existingIdx];
+      if (
+        prevItem.kind === item.kind &&
+        prevItem.text === item.text &&
+        (prevItem.model ?? null) === (item.model ?? null) &&
+        (prevItem.thinking ?? null) === (item.thinking ?? null) &&
+        list.length === prevList.length
+      ) {
+        return { detail: current, changed: false };
+      }
+      list[existingIdx] = item;
+    } else if (item.kind === "steering") {
+      list.unshift(item);
+    } else {
+      list.push(item);
+    }
+    return {
+      detail: {
+        ...current,
+        pendingMessages: list,
+        modifiedAt: new Date().toISOString(),
+      },
+      changed: true,
+    };
+  }
+
+  const removeId = event.id.trim();
+  const removeKind = event.kind ?? null;
+  if (!removeId) return { detail: current, changed: false };
+  const filtered = prevList.filter((x) => !(x.id === removeId && (!removeKind || x.kind === removeKind)));
+  if (filtered.length === prevList.length) {
+    return { detail: current, changed: false };
+  }
+  return {
+    detail: {
+      ...current,
+      pendingMessages: filtered,
+      modifiedAt: new Date().toISOString(),
+    },
+    changed: true,
+  };
 }
 
 /**
@@ -2694,8 +2763,14 @@ async function buildDetailSnapshotOnClient(
         id: t.id,
         turnNumber: turnOffset + idx + 1,
         startedAt: t.startedAt ?? null,
+        completedAt: t.completedAt ?? null,
         userText: t.userText || "",
         model: t.model ?? null,
+        requestedModel: resolveSentTurnRequestedModel(
+          detail.resource,
+          t.id,
+          t.requestedModel ?? null,
+        ),
         thinking: t.thinking ?? null,
         thinkingSource: t.thinkingSource ?? "host_unexposed",
         usage: t.usage ?? null,
@@ -2757,8 +2832,14 @@ async function buildDetailSnapshotOnClient(
               id: t.id,
               turnNumber: turnOffset + idx + 1,
               startedAt: t.startedAt ?? null,
+              completedAt: t.completedAt ?? null,
               userText: t.userText || "",
               model: t.model ?? null,
+              requestedModel: resolveSentTurnRequestedModel(
+                detail.resource,
+                t.id,
+                t.requestedModel ?? null,
+              ),
               thinking: t.thinking ?? null,
               thinkingSource: t.thinkingSource ?? "host_unexposed",
               usage: null,
@@ -2963,6 +3044,7 @@ export async function handleChatWatch(
       let attemptClosed = false;
       let closedEarly = false;
       let liveMutationSeq = 0;
+      let snapshotSeq = 0;
       let resyncRetriesInBurst = 0;
 
       const clearInputRetryTimer = () => {
@@ -3395,12 +3477,14 @@ export async function handleChatWatch(
             return;
           }
           lastPushedSnapshotFp = snapFp;
+          snapshotSeq += 1;
           void push({
             type: "snapshot",
             detail: liveDetail,
             fallback: false,
             versionWarning: null,
             updatedAt: new Date(nowFn()).toISOString(),
+            snapshotSeq,
           }).catch(() => {
             // Ignore push error if subscription aborted concurrently
           });
@@ -3579,11 +3663,24 @@ export async function handleChatWatch(
             offAck();
             offRead();
             offPin();
+            offPending();
             offClose();
             signal.removeEventListener("abort", onAbort);
             resolve(reason);
           };
           const onAbort = () => finish(null);
+          const offPending = subscribePendingMessageChanges((ev) => {
+            if (attemptClosed || signal.aborted) return;
+            const { detail: nextDetail, changed } = applyPendingMessageChangeToDetail(liveDetail, ev);
+            if (!changed) return;
+            liveMutationSeq += 1;
+            liveDetail = nextDetail;
+            if (deltaTimer) {
+              clearTimeout(deltaTimer);
+              deltaTimer = null;
+            }
+            emitSnapshot(true);
+          });
           const offAck = subscribeFailureAckChanges((ev) => {
             if (attemptClosed || signal.aborted) return;
             if (ev.sessionUri !== liveDetail.resource) return;

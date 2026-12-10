@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 import type { Turn } from "../shared/contracts";
@@ -9,6 +9,7 @@ import {
   formatRelativeTimeZh,
   formatSessionUsageLine,
   formatTurnIdentityLine,
+  formatTurnIdentityWithThinking,
   formatTurnUsageLine,
   getTurnDisplayParts,
   getTurnReasoningText,
@@ -16,6 +17,7 @@ import {
   hasMoreGraphemesThan,
   hashPendingMessageText,
   normalizePathForMatch,
+  resolveTurnModelMismatch,
   setBoundedMapEntry,
   sliceCodePoints,
   sliceGraphemes,
@@ -36,6 +38,22 @@ import {
 import { resolveBottomSafeAreaPadding } from "../client/keyboard-layout";
 import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
+
+test("richOnlyForFileLinks keeps long documents as merged host Markdown and only file-link paragraphs as rich lines", () => {
+  const plain = Array.from({ length: 300 }, (_, i) => `Paragraph ${i} plain text.`).join("\n\n");
+  const markdown = `${plain}\n\nSee [report](docs/report.md#L3) for details.\n\n${plain}`;
+
+  const full = splitMarkdownIntoInteractiveBlocks(markdown);
+  assert.ok(full.plainRichLineCount >= 600);
+
+  const doc = splitMarkdownIntoInteractiveBlocks(markdown, { richOnlyForFileLinks: true });
+  const rich = doc.blocks.filter((block) => block.kind === "rich");
+  assert.equal(rich.length, 1);
+  assert.equal(doc.plainRichLineCount, 0);
+  assert.ok(doc.hasInteractiveInlineLinks);
+  assert.ok(doc.blocks.length <= 3, `expected merged markdown chunks, got ${doc.blocks.length}`);
+  assert.equal(doc.fileRefs[0]?.path, "docs/report.md");
+});
 
 test("resolveFileLinkPathFromBase keeps relative document links anchored to the opened file", () => {
   assert.equal(
@@ -90,6 +108,14 @@ test("looksLikeHtmlDocument ignores complete HTML examples inside Markdown fence
     looksLikeHtmlDocument(`${markdown}\n\n<section>正文中的真实 HTML</section><article>真实区块</article>`),
     true,
   );
+});
+
+test("htmlToSafeMarkdown caps phone preview work at 32K characters", () => {
+  const rendered = htmlToSafeMarkdown(
+    `<main><p>${"手机报告".repeat(20_000)}</p></main>`,
+  );
+  assert.ok(rendered.length < 40_000);
+  assert.match(rendered, /HTML 内容超过 32K 字符/);
 });
 
 test("sanitizeMarkdownForPreview preserves genuine GFM headings, emphasis, links, lists, fenced code, and tables", () => {
@@ -281,7 +307,7 @@ test("getTurnReasoningText and getTurnReplyText combine reasoningParts and inlin
     finalAssistantText: "检查完成。",
   };
   assert.equal(getTurnReasoningText(t3), "工具调用前的思考");
-  assert.equal(getTurnReplyText(t3), "正在检查文件…\n\n检查完成。");
+  assert.equal(getTurnReplyText(t3), "正在检查文件…\n检查完成。");
 });
 
 /**
@@ -601,12 +627,12 @@ test("turn display parts separate assistant process output from the final post-t
   const split = getTurnDisplayParts(base);
   assert.equal(
     split.intermediate,
-    "我先检查数据来源。\n\n已找到服务端排序覆盖客户端。",
+    "我先检查数据来源。\n已找到服务端排序覆盖客户端。",
   );
   assert.equal(split.final, "## 最终结果\n\n问题已修复。");
   assert.equal(
     split.reply,
-    "我先检查数据来源。\n\n已找到服务端排序覆盖客户端。\n\n## 最终结果\n\n问题已修复。",
+    "我先检查数据来源。\n已找到服务端排序覆盖客户端。\n## 最终结果\n\n问题已修复。",
   );
   assert.equal(split.reasoning, "需要定位排序层");
   assert.equal(getTurnReplyText(base), split.reply, "full reply remains monotonic");
@@ -632,7 +658,7 @@ test("turn display parts separate assistant process output from the final post-t
     "",
     "a non-suffix final must not be guessed as an exact boundary",
   );
-  assert.equal(fallback.final, "过程 A\n\n结果 B");
+  assert.equal(fallback.final, "过程 A\n结果 B");
 });
 
 test("sanitizeMarkdownForPreview neutralizes HTML-entity, hex, named-entity, backslash, and control-whitespace encoded unsafe URL schemes without breaking safe https links or fences", () => {
@@ -776,7 +802,7 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
         modelCallCount: 3,
       },
     }),
-    "模型 claude-opus-4.6 · 档位 high（指定）",
+    "claude-opus-4.6 · high",
   );
   assert.equal(
     formatTurnIdentityLine({
@@ -785,7 +811,106 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
       thinkingSource: "host_unexposed",
       usage: null,
     }),
-    "模型 mai-code-2 · 档位未公开",
+    "mai-code-2",
+  );
+  // formatTurnIdentityWithThinking — model+tier grouped with parens
+  assert.equal(
+    formatTurnIdentityWithThinking({
+      model: "claude-opus-4.6",
+      thinking: "xhigh",
+      usage: { model: "claude-opus-4.6" } as any,
+    }),
+    "claude-opus-4.6 (xhigh)",
+  );
+  assert.equal(
+    formatTurnIdentityWithThinking({
+      model: "mai-code-2",
+      thinking: null,
+      usage: null,
+    }),
+    "mai-code-2",
+  );
+  assert.equal(
+    formatTurnIdentityWithThinking({
+      model: "",
+      thinking: "high",
+      usage: null,
+    }),
+    "",
+  );
+  assert.equal(
+    formatTurnIdentityWithThinking({
+      model: ["customendpoint", "test-vendor/model-x"].join("/"),
+      thinking: "high",
+      usage: { model: ["customendpoint", "test-vendor/model-x"].join("/") } as any,
+    }),
+    "model-x (high)",
+  );
+  assert.deepEqual(
+    resolveTurnModelMismatch({
+      requestedModel: ["customendpoint", "test-vendor/model-pro"].join("/"),
+      model: "mai-code-2",
+      usage: {
+        model: "mai-code-2",
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadTokens: 0,
+        credits: 1,
+        sessionCredits: 1,
+        cost: 1,
+        durationMs: 1,
+      },
+    }),
+    {
+      requestedModel: ["customendpoint", "test-vendor/model-pro"].join("/"),
+      actualModel: "mai-code-2",
+    },
+  );
+  assert.equal(
+    resolveTurnModelMismatch({
+      requestedModel: ["customendpoint", "test-vendor/model-pro"].join("/"),
+      model: "test-vendor/model-pro",
+      usage: {
+        model: "test-vendor/model-pro",
+        inputTokens: null,
+        outputTokens: null,
+        cacheReadTokens: null,
+        credits: null,
+        sessionCredits: null,
+        cost: null,
+        durationMs: null,
+      },
+    }),
+    null,
+    "customendpoint prefix normalization must not create a false mismatch",
+  );
+  assert.equal(
+    resolveTurnModelMismatch({
+      requestedModel: "auto",
+      model: "mai-code-2",
+      usage: null,
+    }),
+    null,
+    "Auto routing to a concrete host model is intentional",
+  );
+  assert.equal(
+    formatTurnIdentityLine({
+      requestedModel: ["customendpoint", "test-vendor/model-pro"].join("/"),
+      model: "mai-code-2",
+      thinking: null,
+      thinkingSource: "host_unexposed",
+      usage: {
+        model: "mai-code-2",
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadTokens: 0,
+        credits: 1,
+        sessionCredits: 1,
+        cost: 1,
+        durationMs: 1,
+      },
+    }),
+    "mai-code-2",
   );
   assert.equal(
     formatTurnUsageLine({
@@ -829,6 +954,23 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
       { includeDuration: false },
     ),
     "0 credits · 入 5 / 出 1",
+  );
+  assert.equal(
+    formatTurnUsageLine(
+      {
+        model: "m",
+        inputTokens: 2000,
+        outputTokens: 400,
+        cacheReadTokens: 1600,
+        credits: 1.5,
+        sessionCredits: 1.5,
+        cost: null,
+        durationMs: 3200,
+        modelCallCount: 3,
+      },
+      { includeDuration: false, includeTokenCounts: false },
+    ),
+    "1.5 credits · 缓存80% · 调用×3",
   );
 
   // 5. Root path "/" is preserved rather than stripped to ""
@@ -1079,6 +1221,7 @@ test("splitMarkdownIntoInteractiveBlocks extracts code blocks, inline/reference/
     lineStart: 10,
     lineEnd: 20,
   });
+
   assert.ok(explicitTarget);
   assert.equal(explicitTarget.path, "docs/ARCHITECTURE.md");
   assert.equal(explicitTarget.lineStart, 10);
@@ -1113,6 +1256,56 @@ test("splitMarkdownIntoInteractiveBlocks extracts code blocks, inline/reference/
   assert.equal(formatFileSizeShort(512), "512 B");
   assert.equal(formatFileSizeShort(2048), "2.0 KB");
   assert.equal(formatFileSizeShort(2 * 1024 * 1024), "2.00 MB");
+});
+
+test("splitMarkdownIntoInteractiveBlocks coalesces adjacent plain paragraphs for cross-paragraph native selection", () => {
+  const split = splitMarkdownIntoInteractiveBlocks(
+    [
+      "## 标题也在同一选区",
+      "",
+      "第一段可以自由选择。",
+      "",
+      "- 列表段不能切断。",
+      "> 引用段不能切断。",
+      "",
+      "第三段同样连续。",
+    ].join("\n"),
+  );
+  const rich = split.blocks.filter((block) => block.kind === "rich");
+  assert.equal(rich.length, 1);
+  assert.deepEqual(
+    rich[0]?.kind === "rich"
+      ? rich[0].lines.map((line) =>
+          line.kind === "blank"
+            ? ""
+            : line.segments
+                .map((segment) =>
+                  segment.kind === "external-link" || segment.kind === "file-link"
+                    ? segment.label
+                    : segment.text,
+                )
+                .join(""),
+        )
+      : [],
+    [
+      "标题也在同一选区",
+      "",
+      "第一段可以自由选择。",
+      "",
+      "列表段不能切断。",
+      "引用段不能切断。",
+      "",
+      "第三段同样连续。",
+    ],
+  );
+
+  const interrupted = splitMarkdownIntoInteractiveBlocks(
+    ["普通第一段", "", "含 [链接](https://paseo.sh) 的段落", "", "普通第二段"].join("\n"),
+  );
+  assert.ok(
+    interrupted.blocks.filter((block) => block.kind === "rich").length >= 2,
+    "interactive link paragraphs must remain their own tappable boundary",
+  );
 });
 
 test("shared/file-links Fix Round 1: unencoded-space file:// links, slash commands, bare file:// roots, image alt escape neutralization, and bold/strike/italic file mentions", () => {

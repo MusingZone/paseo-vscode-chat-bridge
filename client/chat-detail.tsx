@@ -41,7 +41,7 @@ import {
   type ChatSummary,
   type ChatWatchEvent,
   type InputNeededItem,
-  type ImageAttachment,
+  type MessageAttachment,
   type ModelOption,
   type PendingMessage,
   type PendingMessageOrigin,
@@ -62,18 +62,21 @@ import {
   countGraphemes,
   deriveSubmissionIds,
   formatClockHm,
+  formatCredits,
   formatDurationZh,
   formatRelativeTimeZh,
   formatSessionUsageLine,
-  formatTurnDuration,
-  formatTurnIdentityLine,
+  formatTurnThinkingDetail,
+  formatTurnIdentityWithThinking,
   formatTurnUsageLine,
+  formatModelIdentityForDisplay,
   getTurnDisplayParts,
   hasMoreGraphemesThan,
   hashPendingMessageText,
   isPolicyBlockedModelId,
   isUncertainFollowUpSendError,
   partitionSessionChats,
+  resolveTurnModelMismatch,
   setBoundedMapEntry,
   shortIdFromUri,
   sliceGraphemes,
@@ -96,10 +99,13 @@ import {
   bumpChatPreservedEditEpoch,
   bumpChatPromptDraftEpoch,
   cancelDebouncedChatDraftSave,
+  classifyDraftLoadError,
   cloneInputDrafts,
   createChatDraftSnapshot,
+  DRAFT_LOAD_AUTO_RETRY_DELAYS_MS,
   enqueueSerializedChatDraftSave,
   flushDebouncedChatDraftSave,
+  formatDraftLoadErrorMessage,
   getChatDraftClearSeq,
   getChatInputDraftClearSeqs,
   getChatPreservedEditEpoch,
@@ -120,10 +126,13 @@ import {
   scheduleDebouncedChatDraftSave,
   setMemoryChatDraft,
   setMemoryDraftSaveWarning,
+  shouldClearStaleDraftSaveWarningOnAuthoritativeGet,
   shouldDropStaleDraftGet,
   subscribeChatDraftExternalClear,
+  subscribeChatDraftSaveSettled,
   subscribeMemoryDraftSaveWarning,
   type ChatDraftSaveWarning,
+  type ClassifiedDraftLoadError,
   type DraftSaveRpcOutcome,
 } from "./chat-draft-store";
 import { AgyTaskPanel } from "./agy-task-panel";
@@ -156,7 +165,7 @@ import {
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
 import { useInlineActionConfirmation } from "./inline-action-confirmation";
-import { ImageAttachmentPicker } from "./image-attachment-picker";
+import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
 import { FilePreviewModal } from "./file-preview-modal";
 import { InputRequestPanel } from "./input-request-panel";
 import {
@@ -165,6 +174,10 @@ import {
   useMeasuredKeyboardOffset,
 } from "./keyboard-layout";
 import { MarkdownView, type MarkdownDisplayMode } from "./markdown-view";
+import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+} from "./selectable-output-text";
 import {
   EMPTY_PENDING_QUEUE_STATE,
   OPTIMISTIC_PENDING_TTL_MS,
@@ -277,6 +290,8 @@ export interface ChatDetailProps {
 const DEFAULT_TURNS = 8;
 export const MAX_LOADABLE_TURNS = 50;
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
+const MOMENTUM_HANDOFF_GRACE_MS = 120;
+const EMPTY_TURN_SNAPSHOT_GRACE_MS = 700;
 const HEADER_TOP_EXPAND_THRESHOLD_PX = 4;
 const HEADER_SHORT_CONTENT_MARGIN_PX = 16;
 
@@ -680,6 +695,8 @@ export function areTurnsEqual(a: Turn, b: Turn): boolean {
     a.id === b.id &&
     a.turnNumber === b.turnNumber &&
     a.startedAt === b.startedAt &&
+    (a.completedAt ?? null) === (b.completedAt ?? null) &&
+    (a.requestedModel ?? null) === (b.requestedModel ?? null) &&
     a.userText === b.userText &&
     a.model === b.model &&
     (a.thinking ?? null) === (b.thinking ?? null) &&
@@ -1016,6 +1033,7 @@ interface DetailStreamState {
   retryAttempt: number | null;
   retryMaxAttempts: number | null;
   updatedAt: string | null;
+  snapshotSeq?: number | null;
   receivedOnce: boolean;
   requestedMaxTurns: number | null;
 }
@@ -1029,6 +1047,7 @@ const INITIAL_DETAIL_STATE: DetailStreamState = {
   retryAttempt: null,
   retryMaxAttempts: null,
   updatedAt: null,
+  snapshotSeq: null,
   receivedOnce: false,
   requestedMaxTurns: null,
 };
@@ -1053,6 +1072,7 @@ interface TurnCardProps {
   onTogglePrompt: (turnId: string) => void;
   onCopyReply: (text: string, label: string) => void;
   onQuoteReply?: (text: string) => void;
+  onSelectionActiveChange?: (active: boolean) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onOpenStageChat: (chatUri: string) => void;
 }
@@ -1075,10 +1095,13 @@ const TurnCard = memo(function TurnCard({
   onTogglePrompt,
   onCopyReply,
   onQuoteReply,
+  onSelectionActiveChange,
   onOpenFileLink,
   onOpenStageChat,
 }: TurnCardProps) {
   const [expandedToolDetails, setExpandedToolDetails] = useState<Record<string, boolean>>({});
+  const [usageDetailsHovered, setUsageDetailsHovered] = useState(false);
+  const [usageDetailsPinned, setUsageDetailsPinned] = useState(false);
   const {
     reply: replyText,
     reasoning: reasoningText,
@@ -1129,9 +1152,26 @@ const TurnCard = memo(function TurnCard({
           ? "已中断"
           : "";
 
-  const usageLine = formatTurnUsageLine(turn.usage, { includeDuration: false });
-  const usageDuration = formatTurnDuration(turn.usage);
-  const turnIdentityLine = formatTurnIdentityLine(turn);
+  const usageDetailLine = [
+    formatTurnUsageLine(turn.usage, {
+      includeDuration: false,
+    }),
+  ].filter(Boolean).join(" · ");
+  const creditLine =
+    formatCredits(turn.usage?.credits) ||
+    (typeof turn.usage?.cost === "number" && turn.usage.cost > 0
+      ? `${turn.usage.cost}x`
+      : "");
+  const completedClock = turn.state === "running" || !turn.completedAt
+    ? ""
+    : formatClockHm(turn.completedAt);
+  const turnIdentityLine = formatTurnIdentityWithThinking(turn);
+  const turnFooterLine = [turnIdentityLine, creditLine, completedClock]
+    .filter(Boolean)
+    .join(" · ");
+  const modelMismatch = resolveTurnModelMismatch(turn);
+  const hasUsageDetails = Boolean(usageDetailLine);
+  const showUsageDetails = hasUsageDetails && (usageDetailsHovered || usageDetailsPinned);
 
   return (
     <View
@@ -1157,17 +1197,25 @@ const TurnCard = memo(function TurnCard({
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>
-            第 {turnNumber} 轮
-          </Text>
+          <SelectableOutputText
+            text={`第 ${turnNumber} 轮`}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}
+          />
           {turn.startedAt ? (
-            <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {formatClockHm(turn.startedAt)}
-            </Text>
+            <SelectableOutputText
+              text={formatClockHm(turn.startedAt)}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+            />
           ) : null}
           {turnStateLabel ? (
-            <Text
-              selectable
+            <SelectableOutputText
+              text={turnStateLabel}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
               style={{
                 fontSize: 12,
                 fontWeight: "600",
@@ -1178,21 +1226,48 @@ const TurnCard = memo(function TurnCard({
                       ? theme.colors.accent
                       : theme.colors.statusWarning,
               }}
-            >
-              {turnStateLabel}
-            </Text>
+            />
           ) : null}
         </View>
         {turn.model ? (
-          <Text
-            selectable
+          <SelectableOutputText
+            text={turn.model}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
             style={{ color: theme.colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}
             numberOfLines={1}
-          >
-            {turn.model}
-          </Text>
+          />
         ) : null}
       </View>
+      {modelMismatch ? (
+        <View
+          testID={`vsc-turn-model-mismatch-${idx}`}
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 8,
+            borderRadius: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            backgroundColor: theme.colors.surface2,
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.statusWarning,
+          }}
+        >
+          <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+          <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: 12, lineHeight: 17 }}>
+            模型未按选择执行：请求{" "}
+            <Text style={{ fontWeight: "700" }}>
+              {formatModelIdentityForDisplay(modelMismatch.requestedModel)}
+            </Text>
+            ，宿主实际运行{" "}
+            <Text style={{ fontWeight: "700" }}>
+              {formatModelIdentityForDisplay(modelMismatch.actualModel)}
+            </Text>
+            。结果不应被视为指定模型产出。
+          </Text>
+        </View>
+      ) : null}
 
       <View
         style={{
@@ -1230,12 +1305,21 @@ const TurnCard = memo(function TurnCard({
             </Pressable>
           ) : null}
         </View>
-        <Text
-          selectable
-          testID={`vsc-prompt-text-${idx}`}
-          style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}
-        >
-          {promptParsed?.hasFileLink && onOpenFileLink
+        {Platform.OS === "ios" ? (
+          <SelectableOutputText
+            text={shownPrompt || "(空提示)"}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            testID={`vsc-prompt-text-${idx}`}
+            style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}
+          />
+        ) : (
+          <Text
+            selectable
+            testID={`vsc-prompt-text-${idx}`}
+            style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}
+          >
+            {promptParsed?.hasFileLink && onOpenFileLink
             ? promptParsed.segments.map((seg, sIdx) =>
                 seg.kind === "file-link" ? (
                   <Text
@@ -1257,8 +1341,9 @@ const TurnCard = memo(function TurnCard({
                   <Text key={`pt-${sIdx}`}>{seg.text}</Text>
                 ),
               )
-            : shownPrompt || "(空提示)"}
-        </Text>
+              : shownPrompt || "(空提示)"}
+          </Text>
+        )}
         {promptFileChips.length > 0 && onOpenFileLink ? (
           <View
             style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}
@@ -1328,14 +1413,11 @@ const TurnCard = memo(function TurnCard({
 
       {turn.toolCalls.length > 0 ? (
         <View style={{ gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: toolsOpen }}
-            testID={`vsc-tools-toggle-${idx}`}
+          <View
             style={{
               minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
+              paddingLeft: 12,
+              paddingVertical: 4,
               borderRadius: 10,
               borderWidth: 1,
               borderColor: failedTools.length > 0 && !replyText ? theme.colors.statusDanger : theme.colors.border,
@@ -1345,31 +1427,46 @@ const TurnCard = memo(function TurnCard({
               justifyContent: "space-between",
               gap: 8,
             }}
-            onPress={() => onToggleTools(turn.id)}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
               <Icon name="Wrench" size={15} color={theme.colors.foregroundMuted} />
-              <Text
-                selectable
+              <SelectableOutputText
+                text={`工具调用 (${turn.toolCalls.length})${
+                  runningTool
+                    ? ` · ${runningTool.displayName}`
+                    : failedTools.length > 0
+                      ? ` · ${failedTools.length} 项失败`
+                      : toolGroupSummary
+                        ? ` · ${toolGroupSummary}`
+                        : ""
+                }`}
+                selectionColor={theme.colors.accent}
+                onSelectionActiveChange={onSelectionActiveChange}
                 style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}
                 numberOfLines={1}
-              >
-                工具调用 ({turn.toolCalls.length})
-                {runningTool
-                  ? ` · ${runningTool.displayName}`
-                  : failedTools.length > 0
-                    ? ` · ${failedTools.length} 项失败`
-                    : toolGroupSummary
-                      ? ` · ${toolGroupSummary}`
-                      : ""}
-              </Text>
+              />
             </View>
-            <Icon
-              name={toolsOpen ? "ChevronDown" : "ChevronRight"}
-              size={18}
-              color={theme.colors.foregroundMuted}
-            />
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: toolsOpen }}
+              accessibilityLabel={toolsOpen ? "收起工具详情" : "展开工具详情"}
+              testID={`vsc-tools-toggle-${idx}`}
+              style={{
+                minWidth: MIN_TOUCH_TARGET,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: 10,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              onPress={() => onToggleTools(turn.id)}
+            >
+              <Icon
+                name={toolsOpen ? "ChevronDown" : "ChevronRight"}
+                size={18}
+                color={theme.colors.foregroundMuted}
+              />
+            </Pressable>
+          </View>
 
           {toolsOpen ? (
             <View style={{ gap: 6, paddingLeft: 4 }} testID={`vsc-tools-list-${idx}`}>
@@ -1421,23 +1518,29 @@ const TurnCard = memo(function TurnCard({
                       {st.symbol}
                     </Text>
                     <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                      <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                        {tc.displayName || tc.name} · {st.label}
-                      </Text>
+                      <SelectableOutputText
+                        text={`${tc.displayName || tc.name} · ${st.label}`}
+                        selectionColor={theme.colors.accent}
+                        onSelectionActiveChange={onSelectionActiveChange}
+                        style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+                      />
                       {shownArg ? (
-                        <Text
-                          selectable
+                        <SelectableOutputText
+                          text={shownArg}
+                          selectionColor={theme.colors.accent}
+                          onSelectionActiveChange={onSelectionActiveChange}
                           testID={detailOpen ? `vsc-tool-detail-${idx}-${tIdx}` : undefined}
                           style={{ color: theme.colors.foregroundMuted, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}
                           numberOfLines={detailOpen ? undefined : 2}
-                        >
-                          {shownArg}
-                        </Text>
+                        />
                       ) : null}
                       {tc.errorMessage ? (
-                        <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 17 }}>
-                          {tc.errorMessage}
-                        </Text>
+                        <SelectableOutputText
+                          text={tc.errorMessage}
+                          selectionColor={theme.colors.statusDanger}
+                          onSelectionActiveChange={onSelectionActiveChange}
+                          style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 17 }}
+                        />
                       ) : null}
                       {toolFileRefs.length > 0 || hasMoreDetail ? (
                         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
@@ -1566,7 +1669,12 @@ const TurnCard = memo(function TurnCard({
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>等待输入</Text>
-              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{req}</Text>
+              <SelectableOutputText
+                text={req}
+                selectionColor={theme.colors.accent}
+                onSelectionActiveChange={onSelectionActiveChange}
+                style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+              />
             </View>
           ))
         : null}
@@ -1584,7 +1692,12 @@ const TurnCard = memo(function TurnCard({
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}>执行出错</Text>
-          <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{errMsg}</Text>
+          <SelectableOutputText
+            text={errMsg}
+            selectionColor={theme.colors.statusDanger}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}
+          />
         </View>
       ))}
 
@@ -1638,6 +1751,7 @@ const TurnCard = memo(function TurnCard({
                 compact={true}
                 testID={`vsc-reasoning-md-${idx}`}
                 onOpenFileLink={onOpenFileLink}
+                onSelectionActiveChange={onSelectionActiveChange}
                 showFileChips={false}
               />
             </View>
@@ -1673,8 +1787,10 @@ const TurnCard = memo(function TurnCard({
                 mode={viewMode}
                 theme={theme}
                 compact={compact}
+                compactParagraphSpacing
                 testID={`vsc-turn-intermediate-md-${idx}`}
                 onOpenFileLink={onOpenFileLink}
+                onSelectionActiveChange={onSelectionActiveChange}
               />
             </View>
             <View
@@ -1775,6 +1891,7 @@ const TurnCard = memo(function TurnCard({
             compact={compact}
             testID={`vsc-turn-md-${idx}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onSelectionActiveChange}
           />
         ) : turn.state === "running" ? (
           <View
@@ -1791,9 +1908,12 @@ const TurnCard = memo(function TurnCard({
             testID="vsc-live-activity"
           >
             <Icon name="Clock" size={15} color={theme.colors.accent} />
-            <Text selectable style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}>
-              {liveActivity || "模型正在生成回复，请稍候…"}
-            </Text>
+            <SelectableOutputText
+              text={liveActivity || "模型正在生成回复，请稍候…"}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}
+            />
           </View>
         ) : failedTools.length > 0 && failedTools[failedTools.length - 1].errorMessage ? (
           <View
@@ -1806,17 +1926,26 @@ const TurnCard = memo(function TurnCard({
               gap: 4,
             }}
           >
-            <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700" }}>
-              本轮因工具异常终止（无回复内容）
-            </Text>
-            <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              {failedTools[failedTools.length - 1].errorMessage}
-            </Text>
+            <SelectableOutputText
+              text="本轮因工具异常终止（无回复内容）"
+              selectionColor={theme.colors.statusDanger}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700" }}
+            />
+            <SelectableOutputText
+              text={failedTools[failedTools.length - 1].errorMessage!}
+              selectionColor={theme.colors.statusDanger}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}
+            />
           </View>
         ) : (
-          <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            {turn.state === "cancelled" ? "(本轮已中断，未生成文本回复)" : "(本轮暂无文本回复)"}
-          </Text>
+          <SelectableOutputText
+            text={turn.state === "cancelled" ? "(本轮已中断，未生成文本回复)" : "(本轮暂无文本回复)"}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+          />
         )}
 
         {replyText && turn.state === "running" && liveActivity && !hasGlobalPendingInput ? (
@@ -1833,35 +1962,42 @@ const TurnCard = memo(function TurnCard({
             testID="vsc-live-activity"
           >
             <Icon name="Clock" size={13} color={theme.colors.accent} />
-            <Text selectable style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
-              {liveActivity}
-            </Text>
+            <SelectableOutputText
+              text={liveActivity}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }}
+              numberOfLines={1}
+            />
           </View>
         ) : null}
       </View>
 
-      {turnIdentityLine || usageLine || usageDuration ? (
+      {turnFooterLine || hasUsageDetails ? (
         <View
           testID={`vsc-turn-usage-${idx}`}
           style={{
             paddingTop: 6,
             borderTopWidth: 1,
             borderTopColor: theme.colors.border,
-            gap: 4,
+            gap: 0,
           }}
         >
-          {turnIdentityLine || usageDuration ? (
+          {turnFooterLine || hasUsageDetails ? (
             <View
               style={{
+                position: "relative",
+                minHeight: 20,
                 flexDirection: "row",
-                alignItems: "flex-start",
-                justifyContent: "space-between",
-                gap: 8,
+                alignItems: "center",
+                gap: 6,
               }}
             >
-              {turnIdentityLine ? (
-                <Text
-                  selectable
+              {turnFooterLine ? (
+                <SelectableOutputText
+                  text={turnFooterLine}
+                  selectionColor={theme.colors.accent}
+                  onSelectionActiveChange={onSelectionActiveChange}
                   testID={`vsc-turn-usage-identity-${idx}`}
                   style={{
                     flex: 1,
@@ -1871,52 +2007,80 @@ const TurnCard = memo(function TurnCard({
                     fontSize: 11,
                     lineHeight: 16,
                   }}
-                >
-                  {turnIdentityLine}
-                </Text>
+                  numberOfLines={1}
+                />
               ) : (
                 <View style={{ flex: 1 }} />
               )}
-              {usageDuration ? (
-                <Text
-                  selectable
-                  testID={`vsc-turn-usage-duration-${idx}`}
+              {hasUsageDetails ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="查看本轮 Token 与调用详情"
+                  accessibilityState={{ expanded: showUsageDetails }}
+                  accessibilityHint="桌面悬停查看；手机点按固定或收起"
+                  testID={`vsc-turn-usage-details-trigger-${idx}`}
+                  hitSlop={6}
+                  onHoverIn={() => setUsageDetailsHovered(true)}
+                  onHoverOut={() => setUsageDetailsHovered(false)}
+                  onFocus={() => setUsageDetailsHovered(true)}
+                  onBlur={() => setUsageDetailsHovered(false)}
+                  onPress={() => setUsageDetailsPinned((value) => !value)}
                   style={{
-                    color: theme.colors.foregroundMuted,
-                    fontFamily: MONO_FONT,
-                    fontSize: 11,
-                    lineHeight: 16,
+                    minWidth: 24,
+                    minHeight: 24,
+                    borderRadius: 12,
+                    alignItems: "center",
+                    justifyContent: "center",
                   }}
                 >
-                  {usageDuration}
-                </Text>
+                  <Icon
+                    name="Info"
+                    size={13}
+                    color={
+                      showUsageDetails
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                </Pressable>
+              ) : null}
+              {showUsageDetails && usageDetailLine ? (
+                <View
+                  testID={`vsc-turn-usage-details-${idx}`}
+                  style={{
+                    position: "absolute",
+                    right: 0,
+                    bottom: 28,
+                    zIndex: 20,
+                    width: compact ? 260 : 320,
+                    maxWidth: "90%",
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontFamily: MONO_FONT,
+                      fontSize: 11,
+                      lineHeight: 17,
+                    }}
+                  >
+                    {usageDetailLine}
+                  </Text>
+                </View>
               ) : null}
             </View>
-          ) : null}
-          {usageLine ? (
-            <Text
-              selectable
-              testID={`vsc-turn-usage-metrics-${idx}`}
-              style={{
-                color: theme.colors.foregroundMuted,
-                fontFamily: MONO_FONT,
-                fontSize: 11,
-                lineHeight: 16,
-                textAlign: "right",
-              }}
-            >
-              {usageLine}
-            </Text>
           ) : null}
         </View>
       ) : null}
     </View>
   );
 });
-
-// Monotonic mount epoch so every ChatDetail mount performs a fresh authoritative
-// draft GET without ever reading stale React Query cache from a prior mount.
-let chatDetailDraftMountEpoch = 0;
 
 type ChatDetailOverlayMap = {
   modelPicker: void;
@@ -1937,6 +2101,7 @@ const FLOATING_OVERLAY_KINDS = new Set<keyof ChatDetailOverlayMap>([
 
 const LOAD_OLDER_TIMEOUT_MS = 10_000;
 const DRAFT_RECONNECT_RETRY_COOLDOWN_MS = 30_000;
+const DRAFT_LOAD_RECONNECT_RETRY_COOLDOWN_MS = 5_000;
 
 interface ChatDetailScope {
   sessionUri: string;
@@ -2031,6 +2196,10 @@ export function ChatDetail({
   const nearBottomRef = useRef(initialSavedReadingPos?.mode !== "offset");
   const userDraggingRef = useRef(false);
   const momentumScrollingRef = useRef(false);
+  const pendingMomentumUntilMsRef = useRef(0);
+  const scrollGestureHandoffTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollGestureActiveRef = useRef(false);
   const pendingInitialScrollRef = useRef(true);
   const pendingScrollModeRef = useRef<"none" | "initial" | "follow">("none");
   const lastMeasuredHeightRef = useRef(0);
@@ -2059,6 +2228,15 @@ export function ChatDetail({
     state: DetailStreamState;
     arrivedWithoutInFlightRead: boolean;
   } | null>(null);
+  const flushDeferredAfterGestureRef = useRef<() => void>(() => {});
+  const lastAppliedSnapshotMetaRef = useRef<{
+    resource: string;
+    chatUri: string | null;
+    requestedMaxTurns: number | null;
+    snapshotSeq: number | null;
+    updatedAtMs: number | null;
+  } | null>(null);
+  const pendingResyncProbedIdsRef = useRef<Set<string>>(new Set());
   const currentSessionUriRef = useRef(sessionUri);
   const readingKey = makeReadingPositionKey(sessionUri, selectedChatUri);
   const readingKeyRef = useRef(readingKey);
@@ -2163,6 +2341,19 @@ export function ChatDetail({
   const nonceRef = useRef(0);
   const retryDraftAfterReconnectRef = useRef(false);
   const lastDraftReconnectRetryAtRef = useRef(0);
+  const retryDraftLoadAfterReconnectRef = useRef(false);
+  const lastDraftLoadReconnectRetryAtRef = useRef(0);
+  const draftLoadRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftLoadInFlightRef = useRef(false);
+  const loadedDiskDraftRef = useRef<ChatDraft | null>(null);
+  const draftLoadErrorRef = useRef<ClassifiedDraftLoadError | null>(null);
+  const fetchChatDraftRef = useRef(fetchChatDraft);
+  const followUpModelRef = useRef<string | null>(null);
+  const blockedModelsRef = useRef<string[] | undefined>(undefined);
+  const subscriptionStatusRef = useRef<string>("connecting");
+  const runChatDraftLoadRef = useRef<
+    (targetSessionUri: string, opts?: { allowAutoRetry?: boolean; manual?: boolean }) => void
+  >(() => {});
   const bumpNonce = useCallback((isLoadOlderRetry = false) => {
     const next = nonceRef.current + 1;
     nonceRef.current = next;
@@ -2174,8 +2365,10 @@ export function ChatDetail({
   const [viewMode, setViewMode] = useState<MarkdownDisplayMode>("preview");
   const [streamState, setStreamState] = useState<DetailStreamState>(INITIAL_DETAIL_STATE);
   const streamStateRef = useRef<DetailStreamState>(INITIAL_DETAIL_STATE);
+  const [settledEmptyTurnsKey, setSettledEmptyTurnsKey] = useState<string | null>(null);
   const [hasUnreadOutput, setHasUnreadOutput] = useState(false);
   const [isNearBottom, setIsNearBottom] = useState(() => initialSavedReadingPos?.mode !== "offset");
+  const [scrollGestureActive, setScrollGestureActive] = useState(false);
   const [collapsedBarWidth, setCollapsedBarWidth] = useState<number | null>(null);
 
   // Per-turn UI toggles & in-chat file preview / search
@@ -2203,7 +2396,7 @@ export function ChatDetail({
   const [followUpPrompt, setFollowUpPrompt] = useState(
     () => initialActivePreserved?.text ?? initialMemDraft?.prompt ?? "",
   );
-  const [followUpImageAttachments, setFollowUpImageAttachments] = useState<ImageAttachment[]>([]);
+  const [followUpImageAttachments, setFollowUpImageAttachments] = useState<MessageAttachment[]>([]);
   useEffect(() => {
     setFollowUpImageAttachments([]);
   }, [sessionUri]);
@@ -2250,10 +2443,28 @@ export function ChatDetail({
   const [draftSaveWarning, setDraftSaveWarning] = useState<ChatDraftSaveWarning | null>(() =>
     getMemoryDraftSaveWarning(sessionUri),
   );
+  const [draftLoadError, setDraftLoadError] = useState<ClassifiedDraftLoadError | null>(null);
+  const [draftLoadRetrying, setDraftLoadRetrying] = useState(false);
 
   // Derive session detail & chat topology BEFORE `useExclusiveOverlay` so every overlay's
   // availability guard is 100% isomorphic with its JSX mount condition (zero ghost backdrops).
   const detail = streamState.detail;
+  const detailTurnCount = detail?.turns.length ?? -1;
+  useEffect(() => {
+    if (detailTurnCount !== 0 || switchingChat) {
+      setSettledEmptyTurnsKey((previous) => (previous === null ? previous : null));
+      return;
+    }
+    const targetKey = readingKey;
+    const timer = setTimeout(() => {
+      setSettledEmptyTurnsKey(targetKey);
+    }, EMPTY_TURN_SNAPSHOT_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [detailTurnCount, readingKey, switchingChat]);
+  const awaitingInitialTurnSnapshot =
+    detailTurnCount === 0 &&
+    settledEmptyTurnsKey !== readingKey &&
+    !streamState.disconnectedReason;
   const recoverableInputDraftGroups = useMemo(() => {
     const activeRequestIds = new Set(
       (detail?.inputNeeded ?? [])
@@ -2528,19 +2739,79 @@ export function ChatDetail({
   );
   const [isFollowUpSelecting, setIsFollowUpSelecting] = useState(false);
   const [isInnerInputSelecting, setIsInnerInputSelecting] = useState(false);
+  const [isInnerOutputSelecting, setIsInnerOutputSelecting] = useState(false);
   const followUpSelectingRef = useRef(false);
   const innerInputSelectingRef = useRef(false);
+  const innerOutputSelectingCountRef = useRef(0);
   const textSelectingRef = useRef(false);
-  const handleFollowUpSelectionActiveChange = useCallback((active: boolean) => {
-    followUpSelectingRef.current = active;
-    textSelectingRef.current = active || innerInputSelectingRef.current;
-    setIsFollowUpSelecting(active);
+  const recomputeTextSelectingRef = useCallback((): boolean => {
+    const active =
+      followUpSelectingRef.current ||
+      innerInputSelectingRef.current ||
+      innerOutputSelectingCountRef.current > 0;
+    textSelectingRef.current = active;
+    return active;
   }, []);
-  const handleInnerInputSelectionActiveChange = useCallback((active: boolean) => {
-    innerInputSelectingRef.current = active;
-    textSelectingRef.current = followUpSelectingRef.current || active;
-    setIsInnerInputSelecting(active);
+  const handleFollowUpSelectionActiveChange = useCallback(
+    (active: boolean) => {
+      followUpSelectingRef.current = active;
+      const stillSelecting = recomputeTextSelectingRef();
+      setIsFollowUpSelecting(active);
+      if (!active && !stillSelecting) {
+        flushDeferredAfterGestureRef.current();
+      }
+    },
+    [recomputeTextSelectingRef],
+  );
+  const handleInnerInputSelectionActiveChange = useCallback(
+    (active: boolean) => {
+      innerInputSelectingRef.current = active;
+      const stillSelecting = recomputeTextSelectingRef();
+      setIsInnerInputSelecting(active);
+      if (!active && !stillSelecting) {
+        flushDeferredAfterGestureRef.current();
+      }
+    },
+    [recomputeTextSelectingRef],
+  );
+  const handleInnerOutputSelectionActiveChange = useCallback(
+    (active: boolean) => {
+      innerOutputSelectingCountRef.current = active
+        ? innerOutputSelectingCountRef.current + 1
+        : Math.max(0, innerOutputSelectingCountRef.current - 1);
+      setIsInnerOutputSelecting(innerOutputSelectingCountRef.current > 0);
+      const stillSelecting = recomputeTextSelectingRef();
+      if (!active && !stillSelecting) {
+        flushDeferredAfterGestureRef.current();
+      }
+    },
+    [recomputeTextSelectingRef],
+  );
+  const clearScrollGestureHandoffTimer = useCallback(() => {
+    if (scrollGestureHandoffTimerRef.current !== null) {
+      clearTimeout(scrollGestureHandoffTimerRef.current);
+      scrollGestureHandoffTimerRef.current = null;
+    }
   }, []);
+  const setScrollGestureActiveNow = useCallback((active: boolean) => {
+    scrollGestureActiveRef.current = active;
+    setScrollGestureActive((previous) => (previous === active ? previous : active));
+  }, []);
+  const isScrollInteractionActiveNow = useCallback(
+    () =>
+      scrollGestureActiveRef.current ||
+      userDraggingRef.current ||
+      momentumScrollingRef.current ||
+      Date.now() < pendingMomentumUntilMsRef.current,
+    [],
+  );
+  useEffect(
+    () => () => {
+      clearScrollGestureHandoffTimer();
+      scrollGestureActiveRef.current = false;
+    },
+    [clearScrollGestureHandoffTimer],
+  );
   const prevKeyboardVisibleRef = useRef(keyboardVisible);
   useEffect(() => {
     const wasVisible = prevKeyboardVisibleRef.current;
@@ -2999,27 +3270,20 @@ export function ChatDetail({
     setSessionReadRef.current = setSessionRead;
     fetchSessionDetailRpcRef.current = fetchSessionDetailRpc;
     switchingChatRef.current = switchingChat;
-    streamStateRef.current = streamState;
-    localReadOverrideStateRef.current = localReadOverrideState;
-    pendingQueueStateRef.current = pendingQueueState;
-    sendRequestIdsByTargetRef.current = sendRequestIdsByTarget;
-    uncertainSendsByTargetRef.current = uncertainSendsByTarget;
     compactRef.current = compact;
-    textSelectingRef.current =
-      isFollowUpSelecting ||
-      isInnerInputSelecting ||
-      followUpSelectingRef.current ||
-      innerInputSelectingRef.current;
     onInputInteractionActiveChangeRef.current = onInputInteractionActiveChange;
     saveChatDraftRef.current = saveChatDraft;
+    fetchChatDraftRef.current = fetchChatDraft;
     removePendingRpcRef.current = removePendingRpc;
     flushPendingChatDraftRef.current = flushPendingChatDraft;
     followUpPromptRef.current = followUpPrompt;
+    followUpModelRef.current = followUpModel;
     userTouchedThinkingRef.current = followUpThinkingExplicit;
     editingPendingRef.current = editingPending;
     activePreservedEditIdRef.current = activePreservedEditId;
     inputDraftsRef.current = inputDrafts;
     nonceRef.current = nonce;
+    draftLoadErrorRef.current = draftLoadError;
   });
 
   useEffect(() => {
@@ -3029,17 +3293,6 @@ export function ChatDetail({
       flushDebouncedReadingPositionSave();
     };
   }, [flushPendingChatDraft]);
-
-  // Medium-2 & Medium-4: Pure useState bound to target sessionUri + useEffect increment
-  // (zero render-phase module global writes, strictly 1 GET per mount or wide session switch).
-  const [draftQueryState, setDraftQueryState] = useState<{ sessionUri: string; epoch: number }>({
-    sessionUri: "",
-    epoch: 0,
-  });
-  useEffect(() => {
-    chatDetailDraftMountEpoch += 1;
-    setDraftQueryState({ sessionUri, epoch: chatDetailDraftMountEpoch });
-  }, [sessionUri]);
 
   // Reset per-session state cleanly ONLY when switching to a DIFFERENT sessionUri
   const prevSessionUriRef = useRef(sessionUri);
@@ -3072,6 +3325,19 @@ export function ChatDetail({
     requestGuard.invalidateChannel("loadOlder");
     requestGuard.invalidateChannel("uiState");
     requestGuard.invalidateChannel("uncertainSendProbe");
+    requestGuard.invalidateChannel("pendingQueueResync");
+    requestGuard.invalidateChannel("chatDraftLoad");
+    if (draftLoadRetryTimerRef.current) {
+      clearTimeout(draftLoadRetryTimerRef.current);
+      draftLoadRetryTimerRef.current = null;
+    }
+    draftLoadInFlightRef.current = false;
+    retryDraftLoadAfterReconnectRef.current = false;
+    lastDraftLoadReconnectRetryAtRef.current = 0;
+    loadedDiskDraftRef.current = null;
+    draftLoadErrorRef.current = null;
+    setDraftLoadError(null);
+    setDraftLoadRetrying(false);
 
     const mem = getMemoryChatDraft(sessionUri);
     const activePe = mem?.activePreservedEditId
@@ -3089,6 +3355,8 @@ export function ChatDetail({
     userTouchedThinkingRef.current = nextThinkingExplicit;
     latestPendingIdsRef.current = new Set();
     latestPendingMessagesRef.current = [];
+    lastAppliedSnapshotMetaRef.current = null;
+    pendingResyncProbedIdsRef.current.clear();
     userRemovingIdsRef.current.clear();
     preEditNormalDraftRef.current = null;
     setChatSelection({ sessionUri, chatUri: null });
@@ -3098,6 +3366,9 @@ export function ChatDetail({
     setPendingListExpanded(false);
     momentumScrollingRef.current = false;
     userDraggingRef.current = false;
+    pendingMomentumUntilMsRef.current = 0;
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
     agyProgressCacheRef.current = null;
     agyProgressDeferredDuringScrollRef.current = false;
@@ -3141,6 +3412,8 @@ export function ChatDetail({
     setModelSearchFocused(false);
     followUpSelectingRef.current = false;
     innerInputSelectingRef.current = false;
+    innerOutputSelectingCountRef.current = 0;
+    setIsInnerOutputSelecting(false);
     textSelectingRef.current = false;
     setIsFollowUpSelecting(false);
     setIsInnerInputSelecting(false);
@@ -3186,7 +3459,17 @@ export function ChatDetail({
     suppressAutoFollowRef.current = false;
     lastOutputSigRef.current = "";
     setHasUnreadOutput(false);
-  }, [sessionUri, flushPendingChatDraft, dismissAllOverlays, dispatchPendingQueue, requestGuard, cancelExpandedLayoutFallback, rotateSendRequestIdForTarget]);
+  }, [
+    sessionUri,
+    flushPendingChatDraft,
+    dismissAllOverlays,
+    dispatchPendingQueue,
+    requestGuard,
+    cancelExpandedLayoutFallback,
+    rotateSendRequestIdForTarget,
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
+  ]);
 
   // When switching between main chat and a stage chat inside the SAME session,
   // NEVER wipe streamState (avoids unmounting ScrollView & flashing loading screen!)
@@ -3218,6 +3501,7 @@ export function ChatDetail({
     requestGuard.invalidateChannel("loadOlder");
     requestGuard.invalidateChannel("uiState");
     requestGuard.invalidateChannel("uncertainSendProbe");
+    requestGuard.invalidateChannel("pendingQueueResync");
     setSendError(null);
     const nextChatTargetKey = `${sessionUri}\0${selectedChatUri ?? ""}`;
     if (!uncertainSendsByTargetRef.current[nextChatTargetKey]) {
@@ -3235,16 +3519,25 @@ export function ChatDetail({
     loadOlderRetryNonceRef.current = null;
     setLoadingOlderTurns(false);
     setLoadOlderFailed(false);
+    latestPendingIdsRef.current = new Set();
+    latestPendingMessagesRef.current = [];
+    lastAppliedSnapshotMetaRef.current = null;
+    pendingResyncProbedIdsRef.current.clear();
     dispatchPendingQueue({ type: "RESET" });
     userDraggingRef.current = false;
     momentumScrollingRef.current = false;
+    pendingMomentumUntilMsRef.current = 0;
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
     answerInputFocusedRef.current = false;
     modelSearchFocusedRef.current = false;
     setAnswerInputFocused(false);
     setModelSearchFocused(false);
     innerInputSelectingRef.current = false;
-    textSelectingRef.current = followUpSelectingRef.current;
+    innerOutputSelectingCountRef.current = 0;
+    setIsInnerOutputSelecting(false);
+    recomputeTextSelectingRef();
     setIsInnerInputSelecting(false);
     setScrollCollapsed(false);
     scrollCollapsedRef.current = false;
@@ -3267,7 +3560,18 @@ export function ChatDetail({
     suppressAutoFollowRef.current = false;
     lastOutputSigRef.current = "";
     setHasUnreadOutput(false);
-  }, [sessionUri, selectedChatUri, dismissAllOverlays, dispatchPendingQueue, requestGuard, cancelExpandedLayoutFallback, rotateSendRequestIdForTarget]);
+  }, [
+    sessionUri,
+    selectedChatUri,
+    dismissAllOverlays,
+    dispatchPendingQueue,
+    requestGuard,
+    cancelExpandedLayoutFallback,
+    rotateSendRequestIdForTarget,
+    recomputeTextSelectingRef,
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
+  ]);
 
   // Keep committedMaxTurnsRef in sync AFTER prevSessionUriRef / prevChatUriRef flush effects
   // so outgoing chat flushes always preserve the outgoing chat's own maxTurns (never the
@@ -3276,215 +3580,381 @@ export function ChatDetail({
     committedMaxTurnsRef.current = maxTurns;
   }, [maxTurns]);
 
-  // Hydrate per-chat draft ONLY from genuine authoritative server GET responses.
-  // Local writes never call queryClient.setQueryData, and a late server draft
-  // arriving during/after a local clear or after local typing started NEVER resurrects
-  // cleared drafts or silently overwrites unobserved remote text.
-  const draftQueryReady =
-    draftQueryState.sessionUri === sessionUri && draftQueryState.epoch > 0;
-  const chatDraftQuery = useQuery({
-    queryKey: ["vsc-chat-draft", sessionUri, draftQueryReady ? draftQueryState.epoch : 0],
-    queryFn: async () => {
-      const fetchStartClearSeq = getChatDraftClearSeq(sessionUri);
-      const fetchStartInputClearSeqs = getChatInputDraftClearSeqs(sessionUri);
-      const res = await fetchChatDraft({ sessionUri });
-      return {
-        ...res,
-        __fetchStartClearSeq: fetchStartClearSeq,
-        __fetchStartInputClearSeqs: fetchStartInputClearSeqs,
-      };
-    },
-    enabled: draftQueryReady,
-    staleTime: 0,
-    retry: false,
-  });
-
-  useEffect(() => {
-    const res = chatDraftQuery.data;
-    if (!res || chatDraftQuery.isError || chatDraftQuery.isFetching) return;
-    let disk = res.draft ?? null;
-    if (disk && disk.sessionUri !== sessionUri) return;
-
-    const serverRev: number | null =
-      res.currentRevision !== undefined
-        ? res.currentRevision
-        : typeof disk?.revision === "number"
-          ? disk.revision
-          : disk
-            ? null
-            : 0;
-    const serverTs: string | null =
-      res.currentUpdatedAt !== undefined
-        ? res.currentUpdatedAt
-        : (disk?.updatedAt ?? null);
-
-    // High-1 / High-2 (Batch A conservative monotonic guard): silently ignore stale GETs
-    // with `serverRev <= existingAck.revision`, and never blindly drop first GETs when ACK is null.
-    const existingAck = getServerAckDraftVersion(sessionUri);
-    if (
-      shouldDropStaleDraftGet({
-        hasPendingOrInFlightSave: hasPendingOrInFlightChatDraftSave(sessionUri),
-        fetchStartClearSeq: res.__fetchStartClearSeq ?? 0,
-        currentClearSeq: getChatDraftClearSeq(sessionUri),
-        existingAck,
-        serverRevision: serverRev,
-      })
-    ) {
-      return;
+  // Hydrate per-chat draft ONLY from genuine authoritative server GET responses via a
+  // deterministic, requestGuard-epoch-isolated loader (no uncoordinated background
+  // refetchOnWindowFocus / refetchOnReconnect failures). Classifies transport vs corrupt
+  // vs disk I/O errors accurately, performs bounded auto-retry for transient transport/lock
+  // blips, isolates cross-session & late-settling older failures, and auto-recovers on
+  // reconnect, foreground resume, or subsequent authoritative save.
+  const cancelDraftLoadRetryTimer = useCallback(() => {
+    if (draftLoadRetryTimerRef.current) {
+      clearTimeout(draftLoadRetryTimerRef.current);
+      draftLoadRetryTimerRef.current = null;
     }
+  }, []);
 
-    // High-2: Strip any individual `inputDrafts[reqId]` answered/cleared locally after this
-    // GET began, without dropping the session's follow-up prompt or other pending questions.
-    if (disk?.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
-      const startInputSeqs = res.__fetchStartInputClearSeqs ?? {};
-      const curInputSeqs = getChatInputDraftClearSeqs(sessionUri);
-      let stripped = false;
-      const filteredInputs: Record<string, Record<string, QuestionDraftState>> = {};
-      for (const [reqId, val] of Object.entries(disk.inputDrafts)) {
-        if ((curInputSeqs[reqId] ?? 0) > (startInputSeqs[reqId] ?? 0)) {
-          stripped = true;
-        } else {
-          filteredInputs[reqId] = val;
+  const applyAuthoritativeChatDraftGet = useCallback(
+    (
+      targetSessionUri: string,
+      res: Awaited<ReturnType<typeof fetchChatDraft>>,
+      fetchStartClearSeq: number,
+      fetchStartInputClearSeqs: Record<string, number>,
+    ) => {
+      let disk = res.draft ?? null;
+      if (disk && disk.sessionUri !== targetSessionUri) return;
+      loadedDiskDraftRef.current = disk;
+
+      const serverRev: number | null =
+        res.currentRevision !== undefined
+          ? res.currentRevision
+          : typeof disk?.revision === "number"
+            ? disk.revision
+            : disk
+              ? null
+              : 0;
+      const serverTs: string | null =
+        res.currentUpdatedAt !== undefined
+          ? res.currentUpdatedAt
+          : (disk?.updatedAt ?? null);
+
+      // High-2: Strip any individual `inputDrafts[reqId]` answered/cleared locally after this
+      // GET began, without dropping the session's follow-up prompt or other pending questions.
+      if (disk?.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
+        const curInputSeqs = getChatInputDraftClearSeqs(targetSessionUri);
+        let stripped = false;
+        const filteredInputs: Record<string, Record<string, QuestionDraftState>> = {};
+        for (const [reqId, val] of Object.entries(disk.inputDrafts)) {
+          if ((curInputSeqs[reqId] ?? 0) > (fetchStartInputClearSeqs[reqId] ?? 0)) {
+            stripped = true;
+          } else {
+            filteredInputs[reqId] = val;
+          }
+        }
+        if (stripped) {
+          disk = { ...disk, inputDrafts: filteredInputs };
         }
       }
-      if (stripped) {
-        disk = { ...disk, inputDrafts: filteredInputs };
-      }
-    }
 
-    // Case 1: Server slot is empty (gen 0) or tombstoned (gen N > 0, draft: null)
-    if (!disk || !isChatDraftNonEmpty(disk)) {
-      const currentDraftWarning = getMemoryDraftSaveWarning(sessionUri);
-      const memoryDraftStillUnsaved = isChatDraftNonEmpty(getMemoryChatDraft(sessionUri));
+      const existingAck = getServerAckDraftVersion(targetSessionUri);
+      const hasPendingSave = hasPendingOrInFlightChatDraftSave(targetSessionUri);
+      const currentClearSeq = getChatDraftClearSeq(targetSessionUri);
+      const mem = getMemoryChatDraft(targetSessionUri);
+      const isDiskEmpty = !disk || !isChatDraftNonEmpty(disk);
+      const isMemoryEmpty = !isChatDraftNonEmpty(mem);
+      const isEquivalent =
+        !isDiskEmpty && !isMemoryEmpty && disk !== null && mem !== null
+          ? areChatDraftContentsEquivalent(mem, disk)
+          : false;
+
+      // High-1 / High-2 (Batch A conservative monotonic guard): ignore stale GETs
+      // with `serverRev <= existingAck.revision` — EXCEPT when an authoritative GET
+      // at the exact acknowledged revision proves disk already matches memory (or both
+      // are empty) with no pending save, in which case clear any stale save-error warning.
       if (
-        currentDraftWarning?.kind === "error" &&
-        !memoryDraftStillUnsaved &&
-        !hasPendingOrInFlightChatDraftSave(sessionUri)
+        shouldDropStaleDraftGet({
+          hasPendingOrInFlightSave: hasPendingSave,
+          fetchStartClearSeq,
+          currentClearSeq,
+          existingAck,
+          serverRevision: serverRev,
+        })
       ) {
-        setMemoryDraftSaveWarning(sessionUri, null);
+        const currentDraftWarning = getMemoryDraftSaveWarning(targetSessionUri);
+        if (
+          shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+            warningKind: currentDraftWarning?.kind,
+            hasPendingOrInFlightSave: hasPendingSave,
+            fetchStartClearSeq,
+            currentClearSeq,
+            existingAck,
+            serverRevision: serverRev,
+            isDiskEmpty,
+            isMemoryEmpty,
+            isContentEquivalent: isEquivalent,
+          })
+        ) {
+          setMemoryDraftSaveWarning(targetSessionUri, null);
+        }
+        return;
       }
-      if (!userTouchedFollowUpRef.current || !existingAck || serverRev === 0) {
-        recordServerAckDraftVersion(sessionUri, {
-          revision: serverRev,
-          updatedAt: serverTs,
+
+      // Case 1: Server slot is empty (gen 0) or tombstoned (gen N > 0, draft: null)
+      if (isDiskEmpty || !disk) {
+        const currentDraftWarning = getMemoryDraftSaveWarning(targetSessionUri);
+        if (
+          shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+            warningKind: currentDraftWarning?.kind,
+            hasPendingOrInFlightSave: hasPendingSave,
+            fetchStartClearSeq,
+            currentClearSeq,
+            existingAck,
+            serverRevision: serverRev,
+            isDiskEmpty: true,
+            isMemoryEmpty,
+            isContentEquivalent: false,
+          })
+        ) {
+          setMemoryDraftSaveWarning(targetSessionUri, null);
+        }
+        if (!userTouchedFollowUpRef.current || !existingAck || serverRev === 0) {
+          recordServerAckDraftVersion(targetSessionUri, {
+            revision: serverRev,
+            updatedAt: serverTs,
+          });
+        }
+        return;
+      }
+
+      // Case 2: Authoritative server response contains a non-empty remote draft.
+      const localHasEdits = !isMemoryEmpty;
+      const divergentFromDisk =
+        localHasEdits && mem
+          ? !areChatDraftContentsEquivalent(mem, disk)
+          : userTouchedFollowUpRef.current;
+
+      if (divergentFromDisk) {
+        // NEVER advance serverAckVersion over unobserved remote text!
+        setMemoryDraftSaveWarning(targetSessionUri, {
+          kind: "conflict",
+          message:
+            "检测到另一端已有未发送的追问草稿，当前修改尚未写入磁盘（未发送内容暂存在内存中）。请选择「保留两份草稿」，或明确确认覆盖。",
+          serverDraft: disk,
+          serverRevision: serverRev,
+          serverUpdatedAt: serverTs,
         });
+        return;
       }
-      return;
-    }
 
-    // Case 2: Authoritative server response contains a non-empty remote draft.
-    const mem = getMemoryChatDraft(sessionUri);
-    const localHasEdits = isChatDraftNonEmpty(mem);
-    const divergentFromDisk =
-      localHasEdits && mem
-        ? !areChatDraftContentsEquivalent(mem, disk)
-        : userTouchedFollowUpRef.current;
-
-    if (divergentFromDisk) {
-      // NEVER advance serverAckVersion over unobserved remote text!
-      setMemoryDraftSaveWarning(sessionUri, {
-        kind: "conflict",
-        message:
-          "检测到另一端已有未发送的追问草稿，当前修改尚未写入磁盘（未发送内容暂存在内存中）。请选择「保留两份草稿」，或明确确认覆盖。",
-        serverDraft: disk,
-        serverRevision: serverRev,
-        serverUpdatedAt: serverTs,
+      // Clean hydration: no divergent local edits, safe to adopt server draft & ACK.
+      recordServerAckDraftVersion(targetSessionUri, {
+        revision: serverRev,
+        updatedAt: serverTs,
       });
-      return;
-    }
-
-    // Clean hydration: no divergent local edits, safe to adopt server draft & ACK.
-    recordServerAckDraftVersion(sessionUri, {
-      revision: serverRev,
-      updatedAt: serverTs,
-    });
-    setMemoryChatDraft(sessionUri, disk);
-    const currentDraftWarning = getMemoryDraftSaveWarning(sessionUri);
-    const adoptedDraft = getMemoryChatDraft(sessionUri);
-    if (
-      currentDraftWarning?.kind === "error" &&
-      adoptedDraft &&
-      areChatDraftContentsEquivalent(disk, adoptedDraft)
-    ) {
-      setMemoryDraftSaveWarning(sessionUri, null);
-    }
-
-    const diskPreserved =
-      disk.preservedEdits && disk.preservedEdits.length > 0
-        ? disk.preservedEdits.filter((p) => p.text.length > 0)
-        : [];
-    if (diskPreserved.length > 0) {
-      setPreservedEdits(diskPreserved);
-    }
-    if (disk.conflictSnapshots && disk.conflictSnapshots.length > 0) {
-      setConflictSnapshots(disk.conflictSnapshots);
-    }
-    setSourcePending(disk.sourcePending ?? null);
-
-    const matchedActivePe = disk.activePreservedEditId
-      ? diskPreserved.find((p) => p.id === disk.activePreservedEditId) ?? null
-      : null;
-    if (matchedActivePe && !followUpPrompt) {
-      setActivePreservedEditId(matchedActivePe.id);
-      setFollowUpPrompt(matchedActivePe.text);
-      const peModelBlocked = Boolean(
-        matchedActivePe.model &&
-          isPolicyBlockedModelId(matchedActivePe.model, composeOptionsQuery.data?.blockedModels),
-      );
-      if (matchedActivePe.model && !peModelBlocked) {
-        setFollowUpModel(matchedActivePe.model);
+      setMemoryChatDraft(targetSessionUri, disk);
+      const currentDraftWarning = getMemoryDraftSaveWarning(targetSessionUri);
+      const adoptedDraft = getMemoryChatDraft(targetSessionUri);
+      if (
+        shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+          warningKind: currentDraftWarning?.kind,
+          hasPendingOrInFlightSave: hasPendingSave,
+          fetchStartClearSeq,
+          currentClearSeq,
+          existingAck,
+          serverRevision: serverRev,
+          isDiskEmpty: false,
+          isMemoryEmpty: !isChatDraftNonEmpty(adoptedDraft),
+          isContentEquivalent: Boolean(adoptedDraft && areChatDraftContentsEquivalent(disk, adoptedDraft)),
+        })
+      ) {
+        setMemoryDraftSaveWarning(targetSessionUri, null);
       }
-      if (!peModelBlocked && isDraftThinkingExplicit(matchedActivePe)) {
-        setFollowUpThinking(matchedActivePe.thinking ?? null);
-        setFollowUpThinkingExplicit(true);
-        userTouchedThinkingRef.current = true;
+
+      const diskPreserved =
+        disk.preservedEdits && disk.preservedEdits.length > 0
+          ? disk.preservedEdits.filter((p) => p.text.length > 0)
+          : [];
+      if (diskPreserved.length > 0) {
+        setPreservedEdits(diskPreserved);
       }
-      setFollowUpResetRev((n) => n + 1);
-      setComposerOpen(true);
-      setDraftRestoredNotice(true);
-      setConvertedEditNotice({
-        kind: latestPendingIdsRef.current.has(matchedActivePe.id) ? "still_queued" : "consumed",
-        pendingId: matchedActivePe.id,
-        pendingKind: matchedActivePe.kind,
-        message:
-          matchedActivePe.reason ??
-          "已恢复之前编辑中的排队草稿（未覆盖原追问草稿，未自动发送）。",
-      });
-    } else {
-      if (disk.prompt.length > 0 && !followUpPrompt) {
-        setFollowUpPrompt(disk.prompt);
+      if (disk.conflictSnapshots && disk.conflictSnapshots.length > 0) {
+        setConflictSnapshots(disk.conflictSnapshots);
+      }
+      setSourcePending(disk.sourcePending ?? null);
+
+      const livePrompt = followUpPromptRef.current;
+      const liveModel = followUpModelRef.current;
+      const blocked = blockedModelsRef.current;
+      const matchedActivePe = disk.activePreservedEditId
+        ? diskPreserved.find((p) => p.id === disk.activePreservedEditId) ?? null
+        : null;
+      if (matchedActivePe && !livePrompt) {
+        setActivePreservedEditId(matchedActivePe.id);
+        followUpPromptRef.current = matchedActivePe.text;
+        setFollowUpPrompt(matchedActivePe.text);
+        const peModelBlocked = Boolean(
+          matchedActivePe.model && isPolicyBlockedModelId(matchedActivePe.model, blocked),
+        );
+        if (matchedActivePe.model && !peModelBlocked) {
+          setFollowUpModel(matchedActivePe.model);
+        }
+        if (!peModelBlocked && isDraftThinkingExplicit(matchedActivePe)) {
+          setFollowUpThinking(matchedActivePe.thinking ?? null);
+          setFollowUpThinkingExplicit(true);
+          userTouchedThinkingRef.current = true;
+        }
         setFollowUpResetRev((n) => n + 1);
         setComposerOpen(true);
         setDraftRestoredNotice(true);
-        if (disk.sourcePending) {
-          const stillQueued = latestPendingIdsRef.current.has(disk.sourcePending.id);
-          setConvertedEditNotice({
-            kind: stillQueued ? "still_queued" : "consumed",
-            pendingId: disk.sourcePending.id,
-            pendingKind: disk.sourcePending.kind,
-            message: stillQueued
-              ? "已恢复来自原排队项的编辑草稿：发送成功后将自动移除未改动的原排队项。"
-              : "已恢复来自原排队项的编辑草稿（原排队项已不在队列中，发送前请注意避免重复）。",
-          });
+        setConvertedEditNotice({
+          kind: latestPendingIdsRef.current.has(matchedActivePe.id) ? "still_queued" : "consumed",
+          pendingId: matchedActivePe.id,
+          pendingKind: matchedActivePe.kind,
+          message:
+            matchedActivePe.reason ??
+            "已恢复之前编辑中的排队草稿（未覆盖原追问草稿，未自动发送）。",
+        });
+      } else {
+        if (disk.prompt.length > 0 && !livePrompt) {
+          followUpPromptRef.current = disk.prompt;
+          setFollowUpPrompt(disk.prompt);
+          setFollowUpResetRev((n) => n + 1);
+          setComposerOpen(true);
+          setDraftRestoredNotice(true);
+          if (disk.sourcePending) {
+            const stillQueued = latestPendingIdsRef.current.has(disk.sourcePending.id);
+            setConvertedEditNotice({
+              kind: stillQueued ? "still_queued" : "consumed",
+              pendingId: disk.sourcePending.id,
+              pendingKind: disk.sourcePending.kind,
+              message: stillQueued
+                ? "已恢复来自原排队项的编辑草稿：发送成功后将自动移除未改动的原排队项。"
+                : "已恢复来自原排队项的编辑草稿（原排队项已不在队列中，发送前请注意避免重复）。",
+            });
+          }
+        }
+        const diskModelBlocked = Boolean(
+          disk.model && isPolicyBlockedModelId(disk.model, blocked),
+        );
+        if (disk.model && !liveModel && !diskModelBlocked) {
+          setFollowUpModel(disk.model);
+        }
+        if (!diskModelBlocked && !userTouchedThinkingRef.current && isDraftThinkingExplicit(disk)) {
+          setFollowUpThinking(disk.thinking ?? null);
+          setFollowUpThinkingExplicit(true);
+          userTouchedThinkingRef.current = true;
         }
       }
-      const diskModelBlocked = Boolean(
-        disk.model && isPolicyBlockedModelId(disk.model, composeOptionsQuery.data?.blockedModels),
-      );
-      if (disk.model && !followUpModel && !diskModelBlocked) {
-        setFollowUpModel(disk.model);
+      if (disk.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
+        setInputDrafts((prev) => (Object.keys(prev).length > 0 ? prev : disk.inputDrafts ?? {}));
       }
-      if (!diskModelBlocked && !userTouchedThinkingRef.current && isDraftThinkingExplicit(disk)) {
-        setFollowUpThinking(disk.thinking ?? null);
-        setFollowUpThinkingExplicit(true);
-        userTouchedThinkingRef.current = true;
+    },
+    [],
+  );
+
+  const runChatDraftLoad = useCallback(
+    (
+      targetSessionUri: string,
+      opts?: { allowAutoRetry?: boolean; manual?: boolean },
+    ) => {
+      cancelDraftLoadRetryTimer();
+      const allowAutoRetry = opts?.allowAutoRetry ?? true;
+      const isManual = Boolean(opts?.manual);
+      const token = requestGuard.begin("chatDraftLoad", { sessionUri: targetSessionUri });
+      draftLoadInFlightRef.current = true;
+      if (isManual) {
+        setDraftLoadRetrying(true);
       }
-    }
-    if (disk.inputDrafts && Object.keys(disk.inputDrafts).length > 0) {
-      setInputDrafts((prev) => (Object.keys(prev).length > 0 ? prev : disk.inputDrafts ?? {}));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatDraftQuery.data, chatDraftQuery.dataUpdatedAt, chatDraftQuery.isFetching, chatDraftQuery.isError, sessionUri]);
+
+      const executeAttempt = (attempt: number) => {
+        if (
+          !requestGuard.matchesScope(token, isSameSessionScope) ||
+          !requestGuard.isLatestInChannel(token)
+        ) {
+          return;
+        }
+        draftLoadInFlightRef.current = true;
+        const fetchStartClearSeq = getChatDraftClearSeq(targetSessionUri);
+        const fetchStartInputClearSeqs = getChatInputDraftClearSeqs(targetSessionUri);
+        void Promise.resolve(fetchChatDraftRef.current({ sessionUri: targetSessionUri })).then(
+          (res) => {
+            if (
+              !requestGuard.matchesScope(token, isSameSessionScope) ||
+              !requestGuard.isLatestInChannel(token)
+            ) {
+              return;
+            }
+            cancelDraftLoadRetryTimer();
+            draftLoadInFlightRef.current = false;
+            retryDraftLoadAfterReconnectRef.current = false;
+            draftLoadErrorRef.current = null;
+            setDraftLoadError(null);
+            setDraftLoadRetrying(false);
+            applyAuthoritativeChatDraftGet(
+              targetSessionUri,
+              res,
+              fetchStartClearSeq,
+              fetchStartInputClearSeqs,
+            );
+          },
+          (err) => {
+            if (
+              !requestGuard.matchesScope(token, isSameSessionScope) ||
+              !requestGuard.isLatestInChannel(token)
+            ) {
+              return;
+            }
+            const classified = classifyDraftLoadError(err);
+            if (
+              allowAutoRetry &&
+              classified.retryable &&
+              attempt < DRAFT_LOAD_AUTO_RETRY_DELAYS_MS.length
+            ) {
+              const delayMs = DRAFT_LOAD_AUTO_RETRY_DELAYS_MS[attempt];
+              draftLoadRetryTimerRef.current = setTimeout(() => {
+                draftLoadRetryTimerRef.current = null;
+                executeAttempt(attempt + 1);
+              }, delayMs);
+              return;
+            }
+            draftLoadInFlightRef.current = false;
+            draftLoadErrorRef.current = classified;
+            setDraftLoadError(classified);
+            setDraftLoadRetrying(false);
+            if (classified.retryAfterReconnect) {
+              retryDraftLoadAfterReconnectRef.current = true;
+            } else {
+              retryDraftLoadAfterReconnectRef.current = false;
+            }
+          },
+        );
+      };
+
+      executeAttempt(0);
+    },
+    [applyAuthoritativeChatDraftGet, cancelDraftLoadRetryTimer, requestGuard],
+  );
+
+  useLayoutEffect(() => {
+    runChatDraftLoadRef.current = runChatDraftLoad;
+  }, [runChatDraftLoad]);
+
+  // Trigger strictly 1 authoritative draft GET per mount or wide session switch.
+  useEffect(() => {
+    cancelDraftLoadRetryTimer();
+    draftLoadErrorRef.current = null;
+    setDraftLoadError(null);
+    setDraftLoadRetrying(false);
+    retryDraftLoadAfterReconnectRef.current = false;
+    lastDraftLoadReconnectRetryAtRef.current = 0;
+    runChatDraftLoad(sessionUri, { allowAutoRetry: true });
+    return () => {
+      cancelDraftLoadRetryTimer();
+      draftLoadInFlightRef.current = false;
+      requestGuard.invalidateChannel("chatDraftLoad");
+    };
+  }, [sessionUri, runChatDraftLoad, cancelDraftLoadRetryTimer, requestGuard]);
+
+  // Once a draft save settles authoritatively (either `saved: true` or a server-returned
+  // `conflict`/`stale` snapshot), storage is confirmed readable — clear any stale load error
+  // and fence any older in-flight GET from resurrecting it.
+  useEffect(() => {
+    return subscribeChatDraftSaveSettled(sessionUri, (outcome) => {
+      if (!requestGuard.isMounted()) return;
+      if (currentSessionUriRef.current !== sessionUri) return;
+      if (outcome.saved || outcome.reason === "conflict" || outcome.reason === "stale") {
+        cancelDraftLoadRetryTimer();
+        draftLoadInFlightRef.current = false;
+        retryDraftLoadAfterReconnectRef.current = false;
+        requestGuard.invalidateChannel("chatDraftLoad");
+        if (outcome.currentDraft && outcome.currentDraft.sessionUri === sessionUri) {
+          loadedDiskDraftRef.current = outcome.currentDraft;
+        }
+        draftLoadErrorRef.current = null;
+        setDraftLoadError(null);
+        setDraftLoadRetrying(false);
+      }
+    });
+  }, [sessionUri, cancelDraftLoadRetryTimer, requestGuard]);
 
   // Fetch eligible models when composer is open (cached across opens)
   const composeOptionsQuery = useQuery({
@@ -3496,6 +3966,9 @@ export function ChatDetail({
   });
 
   const blockedModels = composeOptionsQuery.data?.blockedModels ?? [];
+  useLayoutEffect(() => {
+    blockedModelsRef.current = composeOptionsQuery.data?.blockedModels;
+  }, [composeOptionsQuery.data?.blockedModels]);
   const eligibleModels = useMemo(() => {
     const raw = composeOptionsQuery.data?.models ?? [];
     return raw.filter((m) => !isPolicyBlockedModelId(m.id, blockedModels, m.name));
@@ -3530,15 +4003,80 @@ export function ChatDetail({
       const wasDisconnected = forcePruneOptimistic || Boolean(cur.disconnectedReason);
       const recoveredConnection = Boolean(cur.disconnectedReason) && !next.fallback && Boolean(next.detail);
 
+      // Guard against out-of-order / stale snapshots regressing live state (such as
+      // dropping a newly queued 2nd follow-up back to 1 item) on the same session/chat
+      // stream when not recovering from a disconnect or fallback transition.
+      if (
+        next.detail &&
+        !forcePruneOptimistic &&
+        !wasDisconnected &&
+        !cur.fallback &&
+        !next.fallback &&
+        cur.detail &&
+        cur.detail.resource === next.detail.resource &&
+        cur.detail.chatUri === next.detail.chatUri &&
+        cur.requestedMaxTurns === next.requestedMaxTurns
+      ) {
+        const prevMeta = lastAppliedSnapshotMetaRef.current;
+        if (
+          prevMeta &&
+          prevMeta.resource === next.detail.resource &&
+          prevMeta.chatUri === next.detail.chatUri &&
+          prevMeta.requestedMaxTurns === next.requestedMaxTurns
+        ) {
+          const incomingSeq =
+            typeof next.snapshotSeq === "number" && Number.isFinite(next.snapshotSeq)
+              ? next.snapshotSeq
+              : null;
+          if (incomingSeq !== null && prevMeta.snapshotSeq !== null) {
+            if (incomingSeq < prevMeta.snapshotSeq) {
+              return;
+            }
+          } else {
+            const incomingUpdatedMs = next.updatedAt ? Date.parse(next.updatedAt) : NaN;
+            const curPendingLen = cur.detail.pendingMessages?.length ?? 0;
+            const nextPendingLen = next.detail.pendingMessages?.length ?? 0;
+            const regressesPendingWithoutTurnOrStatusProgress =
+              curPendingLen > 0 &&
+              nextPendingLen < curPendingLen &&
+              next.detail.statusKey === cur.detail.statusKey &&
+              next.detail.totalTurns <= cur.detail.totalTurns;
+            if (
+              Number.isFinite(incomingUpdatedMs) &&
+              prevMeta.updatedAtMs !== null &&
+              incomingUpdatedMs < prevMeta.updatedAtMs &&
+              regressesPendingWithoutTurnOrStatusProgress
+            ) {
+              return;
+            }
+          }
+        }
+      }
+
       if (switchingChatRef.current) {
         switchingChatRef.current = false;
         setSwitchingChat(false);
       }
 
       if (next.detail) {
+        const incomingSeq =
+          typeof next.snapshotSeq === "number" && Number.isFinite(next.snapshotSeq)
+            ? next.snapshotSeq
+            : null;
+        const incomingUpdatedMs = next.updatedAt ? Date.parse(next.updatedAt) : NaN;
+        lastAppliedSnapshotMetaRef.current = {
+          resource: next.detail.resource,
+          chatUri: next.detail.chatUri,
+          requestedMaxTurns: next.requestedMaxTurns,
+          snapshotSeq: incomingSeq,
+          updatedAtMs: Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : null,
+        };
         const serverPending = next.detail.pendingMessages ?? [];
         latestPendingMessagesRef.current = serverPending;
         latestPendingIdsRef.current = new Set(serverPending.map((pm) => pm.id));
+        for (const pm of serverPending) {
+          pendingResyncProbedIdsRef.current.delete(`add:${pm.id}`);
+        }
 
         // Reconcile / prune optimistic pending add & remove entries ATOMICALLY with the
         // applied snapshot through the pure state machine (zero React commits when empty
@@ -3576,6 +4114,7 @@ export function ChatDetail({
           (recoveredConnection || retryDraftAfterReconnectRef.current) &&
           !next.fallback &&
           Boolean(next.detail) &&
+          !draftLoadInFlightRef.current &&
           nowMs - lastDraftReconnectRetryAtRef.current >= DRAFT_RECONNECT_RETRY_COOLDOWN_MS;
         if (shouldRetryDraftAfterReconnect) {
           retryDraftAfterReconnectRef.current = false;
@@ -3586,6 +4125,21 @@ export function ChatDetail({
             lastDraftReconnectRetryAtRef.current = nowMs;
             persistChatDraftNow(sessionUri, getMemoryChatDraft(sessionUri) ?? null);
           }
+        }
+
+        const curLoadErr = draftLoadErrorRef.current;
+        const shouldRetryDraftLoadAfterReconnect =
+          Boolean(curLoadErr?.retryAfterReconnect) &&
+          !next.fallback &&
+          Boolean(next.detail) &&
+          !draftLoadInFlightRef.current &&
+          (recoveredConnection ||
+            (retryDraftLoadAfterReconnectRef.current &&
+              nowMs - lastDraftLoadReconnectRetryAtRef.current >= DRAFT_LOAD_RECONNECT_RETRY_COOLDOWN_MS));
+        if (shouldRetryDraftLoadAfterReconnect) {
+          retryDraftLoadAfterReconnectRef.current = false;
+          lastDraftLoadReconnectRetryAtRef.current = nowMs;
+          runChatDraftLoadRef.current(sessionUri, { allowAutoRetry: false });
         }
       }
 
@@ -3647,6 +4201,7 @@ export function ChatDetail({
           retryAttempt: null,
           retryMaxAttempts: null,
           updatedAt: event.updatedAt,
+          snapshotSeq: event.snapshotSeq ?? null,
           receivedOnce: true,
           requestedMaxTurns: activeSubMaxTurnsRef.current,
         };
@@ -3654,7 +4209,7 @@ export function ChatDetail({
         // During active scroll/drag, momentum coast, or text-selection drag, defer snapshot
         // AND optimistic reconciliation atomically until gesture end to prevent mid-gesture
         // layout shifts or optimistic-item flicker.
-        if (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current) {
+        if (isScrollInteractionActiveNow() || textSelectingRef.current) {
           deferredSnapshotRef.current = { state: next, arrivedWithoutInFlightRead };
           return;
         }
@@ -3663,6 +4218,7 @@ export function ChatDetail({
         // Discard any stale pre-disconnect deferred snapshot so drag-end can never
         // overwrite the live disconnected status banner.
         deferredSnapshotRef.current = null;
+        lastAppliedSnapshotMetaRef.current = null;
         if (switchingChatRef.current) {
           switchingChatRef.current = false;
           setSwitchingChat(false);
@@ -3701,7 +4257,7 @@ export function ChatDetail({
         setStreamState(resolved);
       }
     },
-    [applyDetailSnapshot, dispatchPendingQueue, requestGuard],
+    [applyDetailSnapshot, dispatchPendingQueue, isScrollInteractionActiveNow, requestGuard],
   );
 
   const subInput = useMemo(
@@ -3720,6 +4276,9 @@ export function ChatDetail({
     activeSubMaxTurnsRef.current = subInput.maxTurns;
   }, [subInput]);
   const subscription = useSubscription(chatWatchSub, subInput, handleEvent);
+  useLayoutEffect(() => {
+    subscriptionStatusRef.current = subscription.status;
+  }, [subscription.status]);
 
   // Clear stale confirmed optimistic placeholders on explicit reconnect (`nonce` bump)
   // or subscription transport error/close, while preserving in-flight RPCs and allowing
@@ -3728,6 +4287,7 @@ export function ChatDetail({
   useEffect(() => {
     if (prevNonceRef.current === nonce) return;
     prevNonceRef.current = nonce;
+    lastAppliedSnapshotMetaRef.current = null;
     dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
     if (loadOlderRetryNonceRef.current === nonce) {
       loadOlderRetryNonceRef.current = null;
@@ -3742,6 +4302,7 @@ export function ChatDetail({
 
   useEffect(() => {
     if (subscription.status === "error" || subscription.status === "closed") {
+      lastAppliedSnapshotMetaRef.current = null;
       if (switchingChatRef.current) {
         switchingChatRef.current = false;
         setSwitchingChat(false);
@@ -3772,13 +4333,96 @@ export function ChatDetail({
       const tickNow = Date.now();
       setQueueClockMs(tickNow);
       const curDetail = streamStateRef.current.detail;
+      const serverItems = curDetail?.pendingMessages ?? [];
+      const serverIdSet = new Set(serverItems.map((pm) => pm.id));
+      const curQueue = pendingQueueStateRef.current;
+      const missingConfirmedKeys: string[] = [];
+      if (curDetail && curDetail.statusKey !== "idle") {
+        for (const add of curQueue.adding) {
+          if (
+            add.inFlight !== true &&
+            typeof add.confirmedAtMs === "number" &&
+            tickNow - add.confirmedAtMs >= OPTIMISTIC_POST_CONFIRM_GRACE_MS &&
+            add.serverPendingId &&
+            !serverIdSet.has(add.serverPendingId)
+          ) {
+            const key = `add:${add.serverPendingId}`;
+            if (!pendingResyncProbedIdsRef.current.has(key)) {
+              missingConfirmedKeys.push(key);
+            }
+          }
+        }
+        for (const rem of curQueue.removing) {
+          if (
+            rem.inFlight !== true &&
+            typeof rem.confirmedAtMs === "number" &&
+            tickNow - rem.confirmedAtMs >= OPTIMISTIC_POST_CONFIRM_GRACE_MS &&
+            serverIdSet.has(rem.id)
+          ) {
+            const key = `rm:${rem.id}`;
+            if (!pendingResyncProbedIdsRef.current.has(key)) {
+              missingConfirmedKeys.push(key);
+            }
+          }
+        }
+      }
       dispatchPendingQueue({
         type: "TICK",
-        serverItems: curDetail?.pendingMessages ?? [],
+        serverItems,
         statusKey: curDetail?.statusKey ?? null,
         totalTurns: curDetail?.totalTurns ?? null,
         nowMs: tickNow,
       });
+      if (missingConfirmedKeys.length > 0 && curDetail) {
+        for (const key of missingConfirmedKeys) {
+          pendingResyncProbedIdsRef.current.add(key);
+        }
+        const probeToken = requestGuard.begin("pendingQueueResync");
+        const probeSessionUri = curDetail.resource;
+        const probeChatUri = curDetail.chatUri;
+        void fetchSessionDetailRpcRef
+          .current({
+            sessionUri: probeSessionUri,
+            chatUri: probeChatUri,
+            turns: Math.min(20, maxTurnsRef.current),
+          })
+          .then((res) => {
+            if (!requestGuard.isLatest(probeToken) || !res?.detail) return;
+            const liveCur = streamStateRef.current;
+            if (
+              !liveCur.detail ||
+              liveCur.detail.resource !== res.detail.resource ||
+              (probeChatUri && res.detail.chatUri && res.detail.chatUri !== probeChatUri)
+            ) {
+              return;
+            }
+            const probeState: DetailStreamState = {
+              ...liveCur,
+              detail: res.detail,
+              fallback: Boolean(res.fallback),
+              versionWarning: res.versionWarning ?? null,
+              updatedAt: liveCur.updatedAt ?? new Date().toISOString(),
+              snapshotSeq:
+                typeof liveCur.snapshotSeq === "number" ? liveCur.snapshotSeq : null,
+              receivedOnce: true,
+            };
+            if (isScrollInteractionActiveNow() || textSelectingRef.current) {
+              deferredSnapshotRef.current = {
+                state: probeState,
+                arrivedWithoutInFlightRead: !inFlightReadToggleSeqRef.current[res.detail.resource],
+              };
+              return;
+            }
+            applyDetailSnapshot(
+              probeState,
+              false,
+              !inFlightReadToggleSeqRef.current[res.detail.resource],
+            );
+          })
+          .catch(() => {
+            // Best-effort read-only reconciliation fallback
+          });
+      }
       if (computeNextPendingQueueWakeupMs(pendingQueueStateRef.current, tickNow) !== null) {
         setQueueTimerTick((n) => n + 1);
       }
@@ -3786,7 +4430,14 @@ export function ChatDetail({
     return () => {
       clearTimeout(timer);
     };
-  }, [pendingQueueState, queueTimerTick, dispatchPendingQueue, requestGuard]);
+  }, [
+    pendingQueueState,
+    queueTimerTick,
+    dispatchPendingQueue,
+    requestGuard,
+    applyDetailSnapshot,
+    isScrollInteractionActiveNow,
+  ]);
 
   // Safety timeout for `loadingOlderTurns` so weak/stalled streams unlock retry clearly.
   useEffect(() => {
@@ -3809,7 +4460,8 @@ export function ChatDetail({
       streamState.fallback ||
       subscription.status === "error" ||
       subscription.status === "closed" ||
-      draftSaveWarning?.retryAfterReconnect,
+      draftSaveWarning?.retryAfterReconnect ||
+      draftLoadError?.retryAfterReconnect,
   );
   useLayoutEffect(() => {
     needsResumeRetryRef.current = needsResumeRetry;
@@ -3828,11 +4480,29 @@ export function ChatDetail({
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed && needsResumeRetryRef.current) {
-        const warning = getMemoryDraftSaveWarning(currentSessionUriRef.current);
+        const activeSessionUri = currentSessionUriRef.current;
+        const warning = getMemoryDraftSaveWarning(activeSessionUri);
         if (warning?.kind === "error" && warning.retryAfterReconnect) {
           retryDraftAfterReconnectRef.current = true;
         }
-        bumpNonce();
+        const curStream = streamStateRef.current;
+        const streamUnhealthy = Boolean(
+          curStream.disconnectedReason ||
+            curStream.fallback ||
+            subscriptionStatusRef.current === "error" ||
+            subscriptionStatusRef.current === "closed",
+        );
+        if (draftLoadErrorRef.current?.retryAfterReconnect) {
+          if (streamUnhealthy) {
+            retryDraftLoadAfterReconnectRef.current = true;
+          } else if (!draftLoadInFlightRef.current) {
+            lastDraftLoadReconnectRetryAtRef.current = Date.now();
+            runChatDraftLoadRef.current(activeSessionUri, { allowAutoRetry: false });
+          }
+        }
+        if (streamUnhealthy || warning?.retryAfterReconnect) {
+          bumpNonce();
+        }
       }
     });
     return () => {
@@ -3847,11 +4517,14 @@ export function ChatDetail({
       setAnswerInputFocused(false);
       if (innerInputSelectingRef.current) {
         innerInputSelectingRef.current = false;
-        textSelectingRef.current = followUpSelectingRef.current;
+        const stillSelecting = recomputeTextSelectingRef();
         setIsInnerInputSelecting(false);
+        if (!stillSelecting) {
+          flushDeferredAfterGestureRef.current();
+        }
       }
     }
-  }, [hasInputNeeded]);
+  }, [hasInputNeeded, recomputeTextSelectingRef]);
 
   const handleAnswerInputFocus = useCallback(() => {
     // Mark answer input focused BEFORE dismissing overlays so transferring focus
@@ -3876,13 +4549,6 @@ export function ChatDetail({
     if (!editingPending || !detail?.pendingMessages) return false;
     return detail.pendingMessages.some((pm) => pm.id === editingPending.id);
   }, [editingPending, detail?.pendingMessages]);
-
-  useLayoutEffect(() => {
-    if (detail?.pendingMessages) {
-      latestPendingMessagesRef.current = detail.pendingMessages;
-      latestPendingIdsRef.current = new Set(detail.pendingMessages.map((pm) => pm.id));
-    }
-  }, [detail?.pendingMessages]);
 
   const resolvedFollowUp = useMemo(() => {
     const data = composeOptionsQuery.data;
@@ -4212,7 +4878,7 @@ export function ChatDetail({
     ) => {
       const trimmed = unsentPrompt.trim();
       const diskDraft =
-        chatDraftQuery.data?.draft?.sessionUri === sessionUri ? chatDraftQuery.data.draft : null;
+        loadedDiskDraftRef.current?.sessionUri === sessionUri ? loadedDiskDraftRef.current : null;
       const latest = getMemoryChatDraft(sessionUri) ?? diskDraft;
       const preEdit = preEditNormalDraftRef.current;
       preEditNormalDraftRef.current = null;
@@ -4390,7 +5056,6 @@ export function ChatDetail({
     },
     [
       sessionUri,
-      chatDraftQuery.data,
       editingPending,
       preservedEdits,
       selectedModelObj,
@@ -4556,7 +5221,7 @@ export function ChatDetail({
   // `useExclusiveOverlay`'s `isEntryValid` guard (no delayed band-aid effect needed).
 
   const flushDeferredAfterGesture = useCallback(() => {
-    if (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current) {
+    if (isScrollInteractionActiveNow() || textSelectingRef.current) {
       return;
     }
     const deferred = deferredSnapshotRef.current;
@@ -4568,13 +5233,22 @@ export function ChatDetail({
       agyProgressDeferredDuringScrollRef.current = false;
       void agyProgressRefetchRef.current?.();
     }
-  }, [applyDetailSnapshot]);
+  }, [applyDetailSnapshot, isScrollInteractionActiveNow]);
+
+  useLayoutEffect(() => {
+    flushDeferredAfterGestureRef.current = flushDeferredAfterGesture;
+  }, [flushDeferredAfterGesture]);
 
   // Flush snapshots and deferred Gemini progress ticks once text selection completes.
   useEffect(() => {
-    if (isFollowUpSelecting || isInnerInputSelecting) return;
+    if (isFollowUpSelecting || isInnerInputSelecting || isInnerOutputSelecting) return;
     flushDeferredAfterGesture();
-  }, [isFollowUpSelecting, isInnerInputSelecting, flushDeferredAfterGesture]);
+  }, [
+    isFollowUpSelecting,
+    isInnerInputSelecting,
+    isInnerOutputSelecting,
+    flushDeferredAfterGesture,
+  ]);
 
   const handleRestoreRemovedPending = useCallback(
     (rec: RemovedPendingRecord) => {
@@ -4961,7 +5635,15 @@ export function ChatDetail({
               setFollowUpThinking(latestForTarget?.thinking ?? null);
               setFollowUpThinkingExplicit(nextNormalExplicit);
               setFollowUpResetRev((n) => n + 1);
+              inputFocusedRef.current = false;
+              setInputFocused(false);
+              if (followUpSelectingRef.current) {
+                followUpSelectingRef.current = false;
+                setIsFollowUpSelecting(false);
+              }
+              recomputeTextSelectingRef();
               setComposerOpen(false);
+              flushDeferredAfterGestureRef.current();
             }
           } else {
             notifyChatDraftExternalClear(params.targetSessionUri, {
@@ -5028,7 +5710,15 @@ export function ChatDetail({
             activePreservedEditIdRef.current = null;
             userTouchedFollowUpRef.current = false;
             userTouchedThinkingRef.current = false;
+            inputFocusedRef.current = false;
+            setInputFocused(false);
+            if (followUpSelectingRef.current) {
+              followUpSelectingRef.current = false;
+              setIsFollowUpSelecting(false);
+            }
+            recomputeTextSelectingRef();
             setComposerOpen(false);
+            flushDeferredAfterGestureRef.current();
             setFollowUpPrompt("");
             setFollowUpImageAttachments([]);
             setFollowUpModel(null);
@@ -5066,7 +5756,7 @@ export function ChatDetail({
 
       return clearedActiveComposerDraft;
     },
-    [persistChatDraftNow],
+    [persistChatDraftNow, recomputeTextSelectingRef],
   );
 
   const reconcileReplacedOriginAfterAcceptedSend = useCallback(
@@ -5239,7 +5929,7 @@ export function ChatDetail({
       sentPreservedEditEpoch: number;
       model?: string;
       thinking?: string | null;
-      attachments?: ImageAttachment[];
+      attachments?: MessageAttachment[];
       mode: "send" | "steer" | "queue";
       baseRequestId: string;
       requestId: string;
@@ -5350,6 +6040,7 @@ export function ChatDetail({
         pendingScrollModeRef.current = "follow";
         setHasUnreadOutput(false);
 
+        flushDeferredAfterGestureRef.current();
         if (variables.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -5541,6 +6232,7 @@ export function ChatDetail({
         pendingScrollModeRef.current = "follow";
         setHasUnreadOutput(false);
 
+        flushDeferredAfterGestureRef.current();
         if (target.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -5871,6 +6563,7 @@ export function ChatDetail({
       }
 
       if (isCurrentScope) {
+        flushDeferredAfterGestureRef.current();
         dispatchPendingQueue({
           type: "REMOVE_SUCCEEDED",
           id: res.id,
@@ -6059,8 +6752,7 @@ export function ChatDetail({
   const scheduleRafScrollToEnd = useCallback(() => {
     if (
       textSelectingRef.current ||
-      userDraggingRef.current ||
-      momentumScrollingRef.current ||
+      isScrollInteractionActiveNow() ||
       !nearBottomRef.current
     ) {
       return;
@@ -6112,8 +6804,7 @@ export function ChatDetail({
       }
       if (
         textSelectingRef.current ||
-        userDraggingRef.current ||
-        momentumScrollingRef.current ||
+        isScrollInteractionActiveNow() ||
         !nearBottomRef.current
       ) {
         return;
@@ -6153,7 +6844,7 @@ export function ChatDetail({
       }
       scrollRef.current?.scrollToEnd({ animated: false });
     });
-  }, [requestGuard]);
+  }, [requestGuard, isScrollInteractionActiveNow]);
 
   useEffect(() => {
     return () => {
@@ -6163,6 +6854,7 @@ export function ChatDetail({
 
   const [scrollCollapsed, setScrollCollapsed] = useState(false);
   const [headerManualExpand, setHeaderManualExpand] = useState(false);
+  const [snapHeaderMotion, setSnapHeaderMotion] = useState(false);
   const headerCollapsed = !headerManualExpand && (scrollCollapsed || isKeyboardActive);
   const lastScrollYRef = useRef(0);
   const scrollAnchorYRef = useRef(0);
@@ -6172,7 +6864,6 @@ export function ChatDetail({
   const scrollCollapsedRef = useRef(false);
   const headerAnchorStateRef = useRef<HeaderScrollAnchorState | null>(null);
   const cancelledAnchorTransitionIdRef = useRef<number | null>(null);
-  const pendingMomentumUntilMsRef = useRef<number>(0);
   const getActiveHeaderTransitionIdRef = useRef<() => number>(() => 0);
 
   const handleHeaderAnimatedHeightStep = useCallback(
@@ -6180,11 +6871,7 @@ export function ChatDetail({
       const nowMs = Date.now();
       // NEVER issue programmatic scrollTo corrections during active touch drag,
       // momentum coasting, or the brief drag-release velocity handoff window.
-      if (
-        userDraggingRef.current ||
-        momentumScrollingRef.current ||
-        nowMs < pendingMomentumUntilMsRef.current
-      ) {
+      if (isScrollInteractionActiveNow()) {
         cancelledAnchorTransitionIdRef.current = transitionId;
         headerAnchorStateRef.current = null;
         return;
@@ -6241,15 +6928,25 @@ export function ChatDetail({
       scrollAnchorYRef.current = Math.max(minAnchoredY, scrollAnchorYRef.current + step.actualDeltaY);
       scrollRef.current?.scrollTo?.({ y: step.targetY, animated: false });
     },
-    [],
+    [isScrollInteractionActiveNow],
   );
 
   const headerMotion = useHeaderCollapseMotion({
     collapsed: headerCollapsed,
     compact,
-    disabled: isFollowUpSelecting || isInnerInputSelecting,
+    disabled:
+      isFollowUpSelecting ||
+      isInnerInputSelecting ||
+      isInnerOutputSelecting ||
+      scrollGestureActive ||
+      snapHeaderMotion,
     onAnimatedHeightStep: handleHeaderAnimatedHeightStep,
   });
+  useEffect(() => {
+    if (snapHeaderMotion) {
+      setSnapHeaderMotion(false);
+    }
+  }, [snapHeaderMotion, scrollCollapsed]);
   const headerDeltaPxRef = useRef(headerMotion.headerDeltaPx);
   useLayoutEffect(() => {
     scrollCollapsedRef.current = scrollCollapsed;
@@ -6360,7 +7057,9 @@ export function ChatDetail({
       canScrollToEnd: typeof scrollRef.current?.scrollToEnd === "function",
       textSelecting: textSelectingRef.current,
       userDragging: userDraggingRef.current,
-      momentumScrolling: momentumScrollingRef.current,
+      momentumScrolling:
+        momentumScrollingRef.current ||
+        Date.now() < pendingMomentumUntilMsRef.current,
       nearBottomThresholdPx: NEAR_BOTTOM_THRESHOLD_PX,
       shortContentMarginPx: HEADER_SHORT_CONTENT_MARGIN_PX,
       headerCollapseMinYPx: 36,
@@ -6371,6 +7070,7 @@ export function ChatDetail({
       setIsNearBottom((prev) => (prev === res.nearBottom ? prev : res.nearBottom!));
     }
     if (res.headerCollapsed !== null && res.headerCollapsed !== scrollCollapsedRef.current) {
+      setSnapHeaderMotion(true);
       scrollCollapsedRef.current = res.headerCollapsed;
       setScrollCollapsed(res.headerCollapsed);
       if (res.headerCollapsed) {
@@ -6559,13 +7259,22 @@ export function ChatDetail({
 
   // Resume deferred restoration if text selection paused it
   useEffect(() => {
-    if (!isFollowUpSelecting && !isInnerInputSelecting) {
+    if (
+      !isFollowUpSelecting &&
+      !isInnerInputSelecting &&
+      !isInnerOutputSelecting
+    ) {
       const phase = scrollRestoreRef.current.phase;
       if (phase === "restoring_bottom" || phase === "restoring_offset") {
         runScrollRestoreStep();
       }
     }
-  }, [isFollowUpSelecting, isInnerInputSelecting, runScrollRestoreStep]);
+  }, [
+    isFollowUpSelecting,
+    isInnerInputSelecting,
+    isInnerOutputSelecting,
+    runScrollRestoreStep,
+  ]);
 
   // Decide initial reading position restoration (first visit -> bottom; reopen -> saved offset)
   // vs non-jittering streaming follow vs unread badge
@@ -6731,7 +7440,11 @@ export function ChatDetail({
       }
       if (scrollRestoreRef.current.phase === "restoring_offset") {
         setHasUnreadOutput(true);
-      } else if (nearBottomRef.current && !userDraggingRef.current && !textSelectingRef.current) {
+      } else if (
+        nearBottomRef.current &&
+        !isScrollInteractionActiveNow() &&
+        !textSelectingRef.current
+      ) {
         if (
           lastMeasuredHeightRef.current > 0 &&
           lastMeasuredHeightRef.current > lastScrolledHeightRef.current
@@ -6754,6 +7467,7 @@ export function ChatDetail({
     armExpandedLayoutFallback,
     scheduleRafScrollToEnd,
     runScrollRestoreStep,
+    isScrollInteractionActiveNow,
   ]);
 
   // Collapse header by default whenever the keyboard opens or composer focuses,
@@ -6800,6 +7514,8 @@ export function ChatDetail({
     cancelExpandedLayoutFallback();
     userDraggingRef.current = false;
     momentumScrollingRef.current = false;
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(false);
     pendingScrollModeRef.current = "none";
     pendingBottomAckRef.current = null;
     programmaticScrollRef.current = null;
@@ -6847,6 +7563,8 @@ export function ChatDetail({
     cancelQueuedRafScroll,
     cancelExpandedLayoutFallback,
     dismissFloatingOverlays,
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
     flushDeferredAfterGesture,
     recordCurrentReadingPosition,
   ]);
@@ -6865,6 +7583,8 @@ export function ChatDetail({
     cancelExpandedLayoutFallback();
     userDraggingRef.current = false;
     momentumScrollingRef.current = false;
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(false);
     pendingScrollModeRef.current = "none";
     pendingBottomAckRef.current = null;
     headerAnchorStateRef.current = null;
@@ -6927,6 +7647,8 @@ export function ChatDetail({
   }, [
     cancelQueuedRafScroll,
     cancelExpandedLayoutFallback,
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
     dismissAllTransientOverlays,
     isKeyboardActive,
     handleDismissKeyboard,
@@ -6970,8 +7692,7 @@ export function ChatDetail({
         if (
           curSt.settledAfterUnmeasuredExpansion &&
           !curSt.userInteracted &&
-          !userDraggingRef.current &&
-          !momentumScrollingRef.current &&
+          !isScrollInteractionActiveNow() &&
           !switchingChatRef.current &&
           streamStateRef.current.detail &&
           curSt.targetOffsetY !== null &&
@@ -7010,7 +7731,7 @@ export function ChatDetail({
       const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
       const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
       const st = scrollRestoreRef.current;
-      const isUserDriven = userDraggingRef.current || momentumScrollingRef.current;
+      const isUserDriven = isScrollInteractionActiveNow();
       const nowMs = Date.now();
 
       // Guard 1b: Consume FIFO native echoes of our own programmatic restore scrollTo calls
@@ -7339,6 +8060,7 @@ export function ChatDetail({
       if (decision.changed) {
         // Do NOT call global LayoutAnimation.configureNext during active scroll drag:
         // animating the ScrollView frame mid-scroll produces visible jumping on iOS.
+        setSnapHeaderMotion(true);
         scrollCollapsedRef.current = decision.nextCollapsed;
         setScrollCollapsed(decision.nextCollapsed);
         if (decision.nextCollapsed) {
@@ -7355,6 +8077,7 @@ export function ChatDetail({
       armExpandedLayoutFallback,
       cancelExpandedLayoutFallback,
       cancelQueuedRafScroll,
+      isScrollInteractionActiveNow,
       runScrollRestoreStep,
       scheduleRafScrollToEnd,
       recordCurrentReadingPosition,
@@ -7363,6 +8086,8 @@ export function ChatDetail({
 
   const handleScrollBeginDrag = useCallback(() => {
     const nowMs = Date.now();
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(true);
     const rawProg = programmaticScrollRef.current;
     const activeProg = rawProg && nowMs <= rawProg.expiresAtMs ? rawProg : null;
     programmaticScrollRef.current = null;
@@ -7417,6 +8142,8 @@ export function ChatDetail({
     }
     dismissAllTransientOverlays();
   }, [
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
     cancelExpandedLayoutFallback,
     cancelQueuedRafScroll,
     dismissAllTransientOverlays,
@@ -7428,20 +8155,38 @@ export function ChatDetail({
       userDraggingRef.current = false;
       const velY = e?.nativeEvent?.velocity?.y;
       if (typeof velY === "number" && Number.isFinite(velY) && Math.abs(velY) > 0.05) {
-        pendingMomentumUntilMsRef.current = Date.now() + 120;
+        clearScrollGestureHandoffTimer();
+        pendingMomentumUntilMsRef.current = Date.now() + MOMENTUM_HANDOFF_GRACE_MS;
+        scrollGestureHandoffTimerRef.current = setTimeout(() => {
+          scrollGestureHandoffTimerRef.current = null;
+          if (userDraggingRef.current || momentumScrollingRef.current) return;
+          pendingMomentumUntilMsRef.current = 0;
+          setScrollGestureActiveNow(false);
+          flushDeferredAfterGesture();
+        }, MOMENTUM_HANDOFF_GRACE_MS + 20);
         headerAnchorStateRef.current = null;
         const activeHeaderTid = getActiveHeaderTransitionIdRef.current();
         if (activeHeaderTid > 0) {
           cancelledAnchorTransitionIdRef.current = activeHeaderTid;
         }
+        return;
       }
+      pendingMomentumUntilMsRef.current = 0;
+      clearScrollGestureHandoffTimer();
+      setScrollGestureActiveNow(false);
       flushDeferredAfterGesture();
     },
-    [flushDeferredAfterGesture],
+    [
+      clearScrollGestureHandoffTimer,
+      flushDeferredAfterGesture,
+      setScrollGestureActiveNow,
+    ],
   );
 
   const handleMomentumScrollBegin = useCallback(() => {
     const nowMs = Date.now();
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(true);
     const rawProg = programmaticScrollRef.current;
     const activeProg = rawProg && nowMs <= rawProg.expiresAtMs ? rawProg : null;
     programmaticScrollRef.current = null;
@@ -7491,13 +8236,25 @@ export function ChatDetail({
     }
     cancelQueuedRafScroll();
     pendingScrollModeRef.current = "none";
-  }, [cancelExpandedLayoutFallback, cancelQueuedRafScroll, recordCurrentReadingPosition]);
+  }, [
+    cancelExpandedLayoutFallback,
+    cancelQueuedRafScroll,
+    clearScrollGestureHandoffTimer,
+    recordCurrentReadingPosition,
+    setScrollGestureActiveNow,
+  ]);
 
   const handleMomentumScrollEnd = useCallback(() => {
+    clearScrollGestureHandoffTimer();
     momentumScrollingRef.current = false;
     pendingMomentumUntilMsRef.current = 0;
+    setScrollGestureActiveNow(false);
     flushDeferredAfterGesture();
-  }, [flushDeferredAfterGesture]);
+  }, [
+    clearScrollGestureHandoffTimer,
+    flushDeferredAfterGesture,
+    setScrollGestureActiveNow,
+  ]);
 
   const ensureShortContentExpanded = useCallback(() => {
     const effectiveExpandedLayoutH = scrollCollapsedRef.current
@@ -7509,6 +8266,7 @@ export function ChatDetail({
       lastMeasuredHeightRef.current <= effectiveExpandedLayoutH + HEADER_SHORT_CONTENT_MARGIN_PX &&
       scrollCollapsedRef.current
     ) {
+      setSnapHeaderMotion(true);
       scrollCollapsedRef.current = false;
       setScrollCollapsed(false);
     }
@@ -7526,8 +8284,7 @@ export function ChatDetail({
           nearBottomRef.current &&
           prevLayoutH > 0 &&
           h < prevLayoutH - 1 &&
-          !userDraggingRef.current &&
-          !momentumScrollingRef.current &&
+          !isScrollInteractionActiveNow() &&
           !textSelectingRef.current &&
           lastMeasuredHeightRef.current > h + HEADER_SHORT_CONTENT_MARGIN_PX;
         lastLayoutHeightRef.current = h;
@@ -7555,7 +8312,12 @@ export function ChatDetail({
         }
       }
     },
-    [ensureShortContentExpanded, runScrollRestoreStep, scheduleRafScrollToEnd],
+    [
+      ensureShortContentExpanded,
+      isScrollInteractionActiveNow,
+      runScrollRestoreStep,
+      scheduleRafScrollToEnd,
+    ],
   );
 
   const handleContentSizeChange = useCallback(
@@ -7690,8 +8452,7 @@ export function ChatDetail({
         }
         if (
           nearBottomRef.current &&
-          !userDraggingRef.current &&
-          !momentumScrollingRef.current &&
+          !isScrollInteractionActiveNow() &&
           !textSelectingRef.current &&
           (height > prevHeight || height > lastScrolledHeightRef.current)
         ) {
@@ -7702,6 +8463,7 @@ export function ChatDetail({
     [
       armExpandedLayoutFallback,
       cancelExpandedLayoutFallback,
+      isScrollInteractionActiveNow,
       scheduleRafScrollToEnd,
       ensureShortContentExpanded,
       runScrollRestoreStep,
@@ -7722,6 +8484,8 @@ export function ChatDetail({
     cancelExpandedLayoutFallback();
     userDraggingRef.current = false;
     momentumScrollingRef.current = false;
+    clearScrollGestureHandoffTimer();
+    setScrollGestureActiveNow(false);
     suppressAutoFollowRef.current = false;
     pendingBottomAckRef.current = null;
     headerAnchorStateRef.current = null;
@@ -7774,6 +8538,8 @@ export function ChatDetail({
   }, [
     cancelQueuedRafScroll,
     cancelExpandedLayoutFallback,
+    clearScrollGestureHandoffTimer,
+    setScrollGestureActiveNow,
     flushDeferredAfterGesture,
     recordCurrentReadingPosition,
   ]);
@@ -8316,7 +9082,7 @@ export function ChatDetail({
     const rawPrompt = followUpPrompt;
     const trimmed =
       rawPrompt.trim() ||
-      (followUpImageAttachments.length > 0 ? "请分析我附带的图片。" : "");
+      defaultAttachmentPrompt(followUpImageAttachments);
     if (!trimmed) return;
     if (editingPending && mode !== "queue") {
       handleSavePendingEditAsDraft();
@@ -8391,8 +9157,19 @@ export function ChatDetail({
     let optimisticId: string | null = null;
     let optimisticAddEntry: OptimisticPendingAdd | null = null;
     if (mode === "queue" || mode === "steer") {
+      const subIds = deriveSubmissionIds(effectiveReqId);
       optimisticId = `opt:${effectiveReqId}`;
       const knownIds = new Set(latestPendingIdsRef.current);
+      let priorOptimisticCount = 0;
+      for (const priorAdd of pendingQueueStateRef.current.adding) {
+        if (priorAdd.id === optimisticId) continue;
+        const priorKnownId = priorAdd.serverPendingId || priorAdd.expectedServerPendingId || null;
+        if (priorKnownId) {
+          knownIds.add(priorKnownId);
+        } else if (priorAdd.kind === "queued") {
+          priorOptimisticCount += 1;
+        }
+      }
       const turnCountAtSend = streamStateRef.current.detail?.totalTurns ?? 0;
       optimisticAddEntry = {
         clientRequestId: effectiveReqId,
@@ -8402,6 +9179,8 @@ export function ChatDetail({
         model: chosenModel ?? null,
         thinking: chosenThinking ?? null,
         knownIdsBeforeSend: knownIds,
+        expectedServerPendingId: subIds.pendingId,
+        priorOptimisticCount,
         inFlight: true,
         createdAtMs: nowMs,
         confirmedAtMs: null,
@@ -9259,6 +10038,8 @@ export function ChatDetail({
         alignItems: "center" as const,
         justifyContent: "space-between" as const,
         gap: 8,
+        minWidth: 0,
+        overflow: "hidden" as const,
       },
       modelChip: {
         minHeight: MIN_TOUCH_TARGET,
@@ -9272,6 +10053,9 @@ export function ChatDetail({
         alignItems: "center" as const,
         gap: 6,
         flexShrink: 1,
+        flexGrow: 0,
+        minWidth: 0,
+        overflow: "hidden" as const,
       },
       followupOverlaySheetAnchor: {
         position: "absolute" as const,
@@ -9428,7 +10212,8 @@ export function ChatDetail({
       agyRunAlive &&
       appStateActive &&
       !isFollowUpSelecting &&
-      !isInnerInputSelecting,
+      !isInnerInputSelecting &&
+      !isInnerOutputSelecting,
   );
   const agyProgressQuery = useQuery({
     queryKey: ["vsc-agy-progress", agyRunId],
@@ -9442,7 +10227,7 @@ export function ChatDetail({
         !agyManualRefreshRef.current &&
         cached &&
         cached.runId === runId &&
-        (userDraggingRef.current || momentumScrollingRef.current || textSelectingRef.current)
+        (isScrollInteractionActiveNow() || textSelectingRef.current)
       ) {
         agyProgressDeferredDuringScrollRef.current = true;
         return cached.response;
@@ -10815,9 +11600,13 @@ export function ChatDetail({
                 </Pressable>
               ) : null}
               <View style={styles.titleWrap}>
-                <Text style={styles.title} numberOfLines={2} ellipsizeMode="tail">
-                  {title}
-                </Text>
+                <SelectableOutputText
+                  text={title}
+                  selectionColor={theme.colors.accent}
+                  onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                  style={styles.title}
+                  numberOfLines={2}
+                />
               </View>
               <View style={[styles.toolActions, { flexShrink: 0 }]} testID="vsc-detail-toolbar-actions">
                 {showInlineStagesToggle ? (
@@ -11078,28 +11867,50 @@ export function ChatDetail({
                     </View>
                   ) : null}
                   {detail?.model ? (
-                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
-                      {detail.model}
-                    </Text>
+                    <SelectableOutputText
+                      text={detail.model}
+                      selectionColor={theme.colors.accent}
+                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                      style={compact ? styles.metaTextInline : styles.metaText}
+                      numberOfLines={1}
+                    />
                   ) : null}
                   {detail ? (
-                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
-                      {detail.workspaceless ? "无工作区" : (detail.folderName || detail.folder)}
-                    </Text>
+                    <SelectableOutputText
+                      text={detail.workspaceless ? "无工作区" : (detail.folderName || detail.folder)}
+                      selectionColor={theme.colors.accent}
+                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                      style={compact ? styles.metaTextInline : styles.metaText}
+                      numberOfLines={1}
+                    />
                   ) : null}
                   {detail?.modifiedAt ? (
-                    <Text style={compact ? styles.metaTextInline : styles.metaText} numberOfLines={1}>
-                      {formatRelativeTimeZh(detail.modifiedAt)}
-                    </Text>
+                    <SelectableOutputText
+                      text={formatRelativeTimeZh(detail.modifiedAt)}
+                      selectionColor={theme.colors.accent}
+                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                      style={compact ? styles.metaTextInline : styles.metaText}
+                      numberOfLines={1}
+                    />
                   ) : null}
                   <View style={styles.idChip}>
-                    <Text selectable style={styles.idChipText} numberOfLines={1}>
-                      #{shortId}
-                    </Text>
+                    <SelectableOutputText
+                      text={`#${shortId}`}
+                      selectionColor={theme.colors.accent}
+                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                      style={styles.idChipText}
+                      numberOfLines={1}
+                    />
                   </View>
                   {sessionUsageLine ? (
                     <View style={styles.idChip} testID="vsc-session-usage">
-                      <Text style={styles.idChipText} numberOfLines={1}>{sessionUsageLine}</Text>
+                      <SelectableOutputText
+                        text={sessionUsageLine}
+                        selectionColor={theme.colors.accent}
+                        onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                        style={styles.idChipText}
+                        numberOfLines={1}
+                      />
                     </View>
                   ) : null}
                 </>
@@ -11108,6 +11919,7 @@ export function ChatDetail({
                 <ScrollView
                   horizontal
                   keyboardShouldPersistTaps="handled"
+                  scrollEnabled={!isInnerInputSelecting}
                   showsHorizontalScrollIndicator={false}
                   style={styles.metaRowScroll}
                   contentContainerStyle={styles.metaRow}
@@ -11689,7 +12501,12 @@ export function ChatDetail({
           open={isStagesDrawerVisible}
           estimatedHeight={180}
           maxAnimatedHeight={stagesDrawerMaxHeight + 80}
-          disabled={isFollowUpSelecting || isInnerInputSelecting}
+          disabled={
+            isFollowUpSelecting ||
+            isInnerInputSelecting ||
+            isInnerOutputSelecting ||
+            scrollGestureActive
+          }
           testID="vsc-stages-drawer-motion"
         >
           <View style={styles.stageDrawer} testID="vsc-stages-drawer">
@@ -11841,6 +12658,9 @@ export function ChatDetail({
                 </Pressable>
               </View>
             ) : null}
+            <OutputTextLayoutBoundary
+              frozen={scrollGestureActive || isInnerOutputSelecting}
+            >
             <ScrollView
               ref={scrollRef}
               testID="vsc-detail-scroll"
@@ -11995,6 +12815,7 @@ export function ChatDetail({
                       onTogglePrompt={togglePrompt}
                       onCopyReply={handleCopy}
                       onQuoteReply={!isViewingStageChat && !streamState.fallback ? handleQuoteReply : undefined}
+                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                       onOpenFileLink={handleOpenFileLink}
                       onOpenStageChat={handleOpenStageChat}
                     />
@@ -12018,6 +12839,12 @@ export function ChatDetail({
                     </Pressable>
                   </View>
                 )
+              ) : awaitingInitialTurnSnapshot ? (
+                <View style={styles.centerState} testID="vsc-detail-loading-turns">
+                  <Icon name="RefreshCw" size={24} color={theme.colors.foregroundMuted} />
+                  <Text style={styles.centerTitle}>正在加载已保存的对话轮次…</Text>
+                  <Text style={styles.centerBody}>已连上对话，正在补齐首个历史快照。</Text>
+                </View>
               ) : (
                 <View style={styles.centerState}>
                   <Text style={styles.centerTitle}>暂无已加载的对话轮次</Text>
@@ -12032,6 +12859,7 @@ export function ChatDetail({
                   progress={agyProgress}
                   isFetching={agyProgressQuery.isFetching}
                   onRefresh={handleAgyRefresh}
+                  onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                 />
               ) : null}
 
@@ -12177,6 +13005,7 @@ export function ChatDetail({
                   onDismissFloatingOverlays={dismissFloatingOverlays}
                   onInputDraftChange={handleInputDraftChange}
                   onInputSelectionActiveChange={handleInnerInputSelectionActiveChange}
+                  onOutputSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                   onInputFocus={handleAnswerInputFocus}
                   onInputBlur={handleAnswerInputBlur}
                   onOpenFileLink={handleOpenFileLink}
@@ -12184,6 +13013,7 @@ export function ChatDetail({
                 />
               ) : null}
             </ScrollView>
+            </OutputTextLayoutBoundary>
 
             {detail && detail.inputNeeded.length > 0 && !isNearBottom ? (
               <Pressable
@@ -12389,7 +13219,12 @@ export function ChatDetail({
                   estimatedHeight={pendingListHeight}
                   maxAnimatedHeight={pendingListMaxHeight + 16}
                   slideOffsetPx={4}
-                  disabled={isFollowUpSelecting || isInnerInputSelecting}
+                  disabled={
+                    isFollowUpSelecting ||
+                    isInnerInputSelecting ||
+                    isInnerOutputSelecting ||
+                    scrollGestureActive
+                  }
                   testID="vsc-pending-list-motion"
                 >
                   <ScrollView
@@ -12869,9 +13704,12 @@ export function ChatDetail({
                               </Pressable>
                             </View>
                           </View>
-                          <Text selectable style={styles.alertText}>
-                            {readable}
-                          </Text>
+                          <SelectableOutputText
+                            text={readable}
+                            selectionColor={theme.colors.accent}
+                            onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                            style={styles.alertText}
+                          />
                         </View>
                       );
                     })}
@@ -13164,13 +14002,10 @@ export function ChatDetail({
               </Pressable>
             ) : !composerOpen ? (
               <View style={{ gap: 8 }}>
-                {chatDraftQuery.isError ? (
+                {draftLoadError ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
-                      本地草稿存储读取失败（已有文件未被覆盖）：
-                      {chatDraftQuery.error instanceof Error
-                        ? chatDraftQuery.error.message
-                        : String(chatDraftQuery.error || "未知错误")}
+                      {formatDraftLoadErrorMessage(draftLoadError, "chat")}
                     </Text>
                     <View style={styles.confirmRow}>
                       <Pressable
@@ -13179,10 +14014,12 @@ export function ChatDetail({
                         style={styles.btn}
                         onPress={() => {
                           dismissFloatingOverlays();
-                          void chatDraftQuery.refetch();
+                          runChatDraftLoad(sessionUri, { allowAutoRetry: false, manual: true });
                         }}
                       >
-                        <Text style={styles.btnText}>重试读取草稿</Text>
+                        <Text style={styles.btnText}>
+                          {draftLoadRetrying ? "正在重试读取…" : "重试读取草稿"}
+                        </Text>
                       </Pressable>
                     </View>
                   </View>
@@ -13459,7 +14296,9 @@ export function ChatDetail({
                     testID="vsc-followup-model-toggle"
                     style={[
                       styles.modelChip,
-                      isKeyboardActive ? { paddingHorizontal: 8, maxWidth: "42%" } : null,
+                      isKeyboardActive
+                        ? { paddingHorizontal: 8, maxWidth: "48%" }
+                        : { maxWidth: "100%" },
                     ]}
                     onPress={() => {
                       if (isModelPickerVisible) {
@@ -13480,18 +14319,27 @@ export function ChatDetail({
                       overlay.open("modelPicker");
                     }}
                   >
-                    <Icon name="Sparkles" size={14} color={theme.colors.accent} />
-                    <Text style={styles.btnText} numberOfLines={1}>
+                    <View style={{ flexShrink: 0 }}>
+                      <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+                    </View>
+                    <Text
+                      testID="vsc-followup-model-label"
+                      style={[styles.btnText, { flexShrink: 1, minWidth: 0 }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
                       {selectedModelObj?.name || effectiveFollowUpModelId || "默认模型"}
                       {followUpThinking && selectedModelObj?.thinkingLevels.includes(followUpThinking)
                         ? ` · ${followUpThinking}`
                         : ""}
                     </Text>
-                    <Icon
-                      name={isModelPickerVisible ? "ChevronUp" : "ChevronDown"}
-                      size={14}
-                      color={theme.colors.foregroundMuted}
-                    />
+                    <View style={{ flexShrink: 0 }}>
+                      <Icon
+                        name={isModelPickerVisible ? "ChevronUp" : "ChevronDown"}
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </View>
                   </Pressable>
 
                   {isKeyboardActive ? (
@@ -13650,13 +14498,10 @@ export function ChatDetail({
                   )}
                 </View>
 
-                {chatDraftQuery.isError ? (
+                {draftLoadError ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
-                      本地草稿存储读取失败（已有文件未被覆盖）：
-                      {chatDraftQuery.error instanceof Error
-                        ? chatDraftQuery.error.message
-                        : String(chatDraftQuery.error || "未知错误")}
+                      {formatDraftLoadErrorMessage(draftLoadError, "chat")}
                     </Text>
                     <View style={styles.confirmRow}>
                       <Pressable
@@ -13665,10 +14510,12 @@ export function ChatDetail({
                         style={styles.btn}
                         onPress={() => {
                           dismissFloatingOverlays();
-                          void chatDraftQuery.refetch();
+                          runChatDraftLoad(sessionUri, { allowAutoRetry: false, manual: true });
                         }}
                       >
-                        <Text style={styles.btnText}>重试读取草稿</Text>
+                        <Text style={styles.btnText}>
+                          {draftLoadRetrying ? "正在重试读取…" : "重试读取草稿"}
+                        </Text>
                       </Pressable>
                     </View>
                   </View>
@@ -13848,7 +14695,7 @@ export function ChatDetail({
                   />
                 </View>
                 {!editingPending && !activePreservedEditId ? (
-                  <ImageAttachmentPicker
+                  <AttachmentPicker
                     workspaceFolder={
                       streamState.detail && !streamState.detail.workspaceless
                         ? streamState.detail.folder
@@ -14275,7 +15122,12 @@ export function ChatDetail({
             estimatedHeight={Math.min(followupModelMetrics.maxSheetHeight, 220)}
             maxAnimatedHeight={followupModelMetrics.maxAnimatedHeight}
             slideOffsetPx={8}
-            disabled={isFollowUpSelecting || isInnerInputSelecting}
+            disabled={
+              isFollowUpSelecting ||
+              isInnerInputSelecting ||
+              isInnerOutputSelecting ||
+              scrollGestureActive
+            }
             testID="vsc-followup-model-motion"
           >
             <View

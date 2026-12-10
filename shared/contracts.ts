@@ -229,8 +229,10 @@ export const TurnSchema = z.object({
   id: z.string(),
   turnNumber: z.number().int().positive(),
   startedAt: z.string().nullable(),
+  completedAt: z.string().nullable().optional(),
   userText: z.string(),
   model: z.string().nullable(),
+  requestedModel: z.string().nullable().optional(),
   thinking: z.string().nullable().optional(),
   thinkingSource: TurnThinkingSourceSchema.optional(),
   usage: TurnUsageSchema.nullable().optional(),
@@ -400,48 +402,75 @@ export const FolderOptionSchema = z.object({
 });
 export type FolderOption = z.infer<typeof FolderOptionSchema>;
 
-export const ImageAttachmentSchema = z.object({
+export const IMAGE_ATTACHMENT_MIMES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+] as const;
+export const MAX_IMAGE_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_FILE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_MESSAGE_ATTACHMENTS = 6;
+export const MAX_IMAGE_ATTACHMENTS = 4;
+
+export const AttachmentSourceSchema = z.enum(["inbox", "workspace"]);
+export type AttachmentSource = z.infer<typeof AttachmentSourceSchema>;
+
+/**
+ * A reference to a file on the PC. The phone never carries file bytes: the server
+ * re-validates the reference at send time, then reads (and, for large photos, compresses) it.
+ */
+export const MessageAttachmentSchema = z.object({
   id: z.string().min(1).max(160),
+  kind: z.enum(["image", "file"]),
+  source: AttachmentSourceSchema,
+  workspaceFolder: z.string().min(1).max(2048).nullable().optional(),
   displayName: z.string().min(1).max(256),
   path: z.string().min(1).max(2048),
-  mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]),
-  sizeBytes: z.number().int().nonnegative().max(2 * 1024 * 1024),
-  dataBase64: z.string().min(1).max(3_000_000),
+  mimeType: z.string().min(1).max(128),
+  sizeBytes: z.number().int().nonnegative().max(MAX_FILE_ATTACHMENT_BYTES),
+  thumbnailDataUrl: z.string().max(200_000).nullable().optional(),
 });
-export type ImageAttachment = z.infer<typeof ImageAttachmentSchema>;
+export type MessageAttachment = z.infer<typeof MessageAttachmentSchema>;
 
-export const WorkspaceImageEntrySchema = z.object({
+export const AttachmentEntrySchema = z.object({
+  source: AttachmentSourceSchema,
+  kind: z.enum(["image", "file"]),
   path: z.string().min(1).max(2048),
   relativePath: z.string().min(1).max(2048),
   displayName: z.string().min(1).max(256),
-  mimeType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]),
-  sizeBytes: z.number().int().nonnegative().max(2 * 1024 * 1024),
+  mimeType: z.string().min(1).max(128),
+  sizeBytes: z.number().int().nonnegative(),
   modifiedAt: z.string().nullable(),
 });
-export type WorkspaceImageEntry = z.infer<typeof WorkspaceImageEntrySchema>;
+export type AttachmentEntry = z.infer<typeof AttachmentEntrySchema>;
 
-export const listWorkspaceImagesRpc = defineRpc({
-  name: "vsc.images.list",
+export const listAttachmentsRpc = defineRpc({
+  name: "vsc.attachments.list",
   input: z.object({
-    workspaceFolder: z.string().min(1).max(2048),
+    source: AttachmentSourceSchema,
+    workspaceFolder: z.string().min(1).max(2048).nullable().optional(),
     query: z.string().max(160).optional(),
-    limit: z.number().int().min(1).max(48).optional(),
+    limit: z.number().int().min(1).max(60).optional(),
   }),
   output: z.object({
-    workspaceFolder: z.string(),
-    entries: z.array(WorkspaceImageEntrySchema),
+    source: AttachmentSourceSchema,
+    root: z.string().nullable(),
+    entries: z.array(AttachmentEntrySchema),
     truncated: z.boolean(),
   }),
 });
 
-export const readWorkspaceImageRpc = defineRpc({
-  name: "vsc.images.read",
+export const selectAttachmentRpc = defineRpc({
+  name: "vsc.attachments.select",
   input: z.object({
-    workspaceFolder: z.string().min(1).max(2048),
+    source: AttachmentSourceSchema,
+    workspaceFolder: z.string().min(1).max(2048).nullable().optional(),
     path: z.string().min(1).max(2048),
   }),
   output: z.object({
-    attachment: ImageAttachmentSchema,
+    attachment: MessageAttachmentSchema,
   }),
 });
 
@@ -725,7 +754,7 @@ export const createChatRpc = defineRpc({
     title: z.string().optional(),
     model: z.string().min(1),
     thinking: z.string().nullable().optional(),
-    attachments: z.array(ImageAttachmentSchema).max(4).optional(),
+    attachments: z.array(MessageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
     allowWorktree: z.boolean().optional(),
     provider: z.string().optional(),
   }),
@@ -752,7 +781,7 @@ export const sendFollowUpRpc = defineRpc({
     prompt: z.string().min(1),
     model: z.string().optional(),
     thinking: z.string().nullable().optional(),
-    attachments: z.array(ImageAttachmentSchema).max(4).optional(),
+    attachments: z.array(MessageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
     mode: z.enum(["send", "steer", "queue"]).optional(),
     clientTurnId: z.string().min(1).max(80).optional(),
     clientPendingId: z.string().min(1).max(80).optional(),
@@ -1276,6 +1305,7 @@ export const UsageDetailFactSchema = z.object({
   label: z.string(),
   value: z.string(),
   tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
+  prominence: z.enum(["primary", "secondary"]).optional(),
 });
 export type UsageDetailFact = z.infer<typeof UsageDetailFactSchema>;
 
@@ -1440,6 +1470,7 @@ export const ChatWatchEventSchema = z.discriminatedUnion("type", [
     fallback: z.boolean(),
     versionWarning: z.string().nullable(),
     updatedAt: z.string(),
+    snapshotSeq: z.number().int().nonnegative().optional(),
   }),
   z.object({
     type: z.literal("disconnected"),

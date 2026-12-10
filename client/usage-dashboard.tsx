@@ -87,6 +87,8 @@ export function UsageBreakdownBlock({
   theme: PluginTheme;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const showRowSublabel =
+    breakdown.id === "budget" || breakdown.id.startsWith("avg-copilot-");
   const collapsedRows = breakdown.collapsedRows ?? BREAKDOWN_COLLAPSED_ROWS;
   const canCollapse = breakdown.rows.length > collapsedRows;
   const rows = expanded || !canCollapse ? breakdown.rows : breakdown.rows.slice(0, collapsedRows);
@@ -117,20 +119,40 @@ export function UsageBreakdownBlock({
             : theme.colors.foregroundMuted;
         return (
           <View key={row.id} style={{ gap: 4 }} testID={`${testId}-row-${row.id}`}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: showRowSublabel && row.sublabel ? "center" : "baseline",
+                gap: 8,
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: row.highlight ? theme.colors.accent : theme.colors.foreground,
+                    fontSize: 13,
+                    fontWeight: row.highlight ? "700" : "500",
+                  }}
+                >
+                  {row.label}
+                </Text>
+                {showRowSublabel && row.sublabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {row.sublabel}
+                  </Text>
+                ) : null}
+              </View>
               <Text
-                numberOfLines={1}
                 style={{
-                  flex: 1,
-                  color: row.highlight ? theme.colors.accent : theme.colors.foreground,
-                  fontSize: 13,
-                  fontWeight: row.highlight ? "700" : "500",
-                }}
-              >
-                {row.label}
-              </Text>
-              <Text
-                style={{
+                  flexShrink: 0,
                   color: row.highlight ? theme.colors.accent : theme.colors.foreground,
                   fontSize: 13,
                   fontWeight: "600",
@@ -218,7 +240,7 @@ export function formatQuotaWindowMetricsText(win: UsageQuotaWindow): string {
 export function formatWindowAmount(value: number, unit: string | null | undefined): string {
   if (!Number.isFinite(value)) return "—";
   if (unit === "USD") {
-    const digits = Math.abs(value) >= 1000 ? 0 : 2;
+    const digits = Number.isInteger(value) || Math.abs(value) >= 1000 ? 0 : 2;
     return `$${value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
   }
   if (unit === "%") return `${formatUsageMetricNumber(Math.round(value * 10) / 10)}%`;
@@ -241,6 +263,10 @@ export function collectUsageNotes(sources: ReadonlyArray<UsageSourceCard>): stri
   for (const card of sources) {
     for (const raw of card.limitations) {
       add(raw);
+    }
+    for (const fact of card.facts) {
+      if (fact.prominence !== "secondary") continue;
+      add(`${fact.label}：${fact.value}`, card.title);
     }
     for (const win of card.windows) {
       add(win.note, win.label);
@@ -276,6 +302,60 @@ function formatDataCutoff(iso: string | null | undefined): string {
   return formatTimestamp(iso);
 }
 
+export function resolveUsageDataLagDays(
+  iso: string | null | undefined,
+  nowMs: number = Date.now(),
+  timeZone?: string,
+): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso?.trim() ?? "");
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const observedDate = new Date(Date.UTC(year, month, day));
+  if (
+    observedDate.getUTCFullYear() !== year ||
+    observedDate.getUTCMonth() !== month ||
+    observedDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const observedDay = observedDate.getTime();
+  const now = new Date(nowMs);
+  if (!Number.isFinite(now.getTime())) return null;
+  let currentYear = now.getFullYear();
+  let currentMonth = now.getMonth();
+  let currentDate = now.getDate();
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(now);
+      const byType = new Map(parts.map((part) => [part.type, part.value]));
+      const tzYear = Number(byType.get("year"));
+      const tzMonth = Number(byType.get("month"));
+      const tzDay = Number(byType.get("day"));
+      if (
+        Number.isFinite(tzYear) &&
+        Number.isFinite(tzMonth) &&
+        Number.isFinite(tzDay)
+      ) {
+        currentYear = tzYear;
+        currentMonth = tzMonth - 1;
+        currentDate = tzDay;
+      }
+    } catch {
+      // Fall back to the host calendar if a platform lacks this IANA zone.
+    }
+  }
+  const currentDay = Date.UTC(currentYear, currentMonth, currentDate);
+  const lagDays = Math.floor((currentDay - observedDay) / 86_400_000);
+  return lagDays > 0 ? lagDays : null;
+}
+
 function factToneColor(tone: UsageQuotaWindow["tone"], theme: PluginTheme): string {
   switch (tone) {
     case "danger":
@@ -291,9 +371,9 @@ function factToneColor(tone: UsageQuotaWindow["tone"], theme: PluginTheme): stri
 
 const DEFAULT_MAX_AUTO_CONTINUE_PASSES = 8;
 const DEFAULT_AUTO_CONTINUE_INTERVAL_MS = 750;
-const REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS = 1_000;
-// Covers the server's 30s hard refresh plus its 60s external-busy grace window.
-const REFRESHING_SOURCE_AUTO_CONTINUE_WINDOW_MS = 90_000;
+const REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS = 2_000;
+// Covers the server's helper lifetime plus its external-lock grace window.
+const REFRESHING_SOURCE_AUTO_CONTINUE_WINDOW_MS = 180_000;
 const REFRESHING_SOURCE_MAX_AUTO_CONTINUE_PASSES =
   REFRESHING_SOURCE_AUTO_CONTINUE_WINDOW_MS / REFRESHING_SOURCE_AUTO_CONTINUE_INTERVAL_MS;
 const DASHBOARD_QUERY_KEY = ["vsc-usage-dashboard", "current-month"] as const;
@@ -360,6 +440,7 @@ export function UsageDashboardView({
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [manualRefreshCycleActive, setManualRefreshCycleActive] = useState(false);
   const [continuing, setContinuing] = useState(false);
+  const [autoContinueExhausted, setAutoContinueExhausted] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [refreshFeedback, setRefreshFeedback] = useState<UsageRefreshFeedback | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
@@ -420,6 +501,8 @@ export function UsageDashboardView({
         );
         setManualRefreshCycleActive(true);
         setManualRefreshing(true);
+        setAutoContinueExhausted(false);
+        setRefreshError(null);
         setRefreshFeedback({
           kind: "running",
           message: "正在刷新实时额度；完成前继续显示现有数据",
@@ -503,20 +586,27 @@ export function UsageDashboardView({
     const continuePolicy = resolveUsageAutoContinuePolicy(snapshot);
     if (!continuePolicy) {
       passCountRef.current = 0;
+      if (autoContinueExhausted) {
+        setAutoContinueExhausted(false);
+      }
       return;
     }
     if (
-      manualRefreshCycleRef.current &&
       passCountRef.current >= continuePolicy.maxPasses &&
       !manualRefreshing &&
       !continuing
     ) {
-      manualRefreshCycleRef.current = false;
-      setManualRefreshCycleActive(false);
-      setRefreshFeedback({
-        kind: "stale",
-        message: "后台刷新仍未完成；当前保留上一份数据，稍后可重试",
-      });
+      if (!autoContinueExhausted) {
+        setAutoContinueExhausted(true);
+        if (manualRefreshCycleRef.current) {
+          manualRefreshCycleRef.current = false;
+          setManualRefreshCycleActive(false);
+        }
+        setRefreshFeedback({
+          kind: "stale",
+          message: "自动同步仍未完成；当前保留上一份数据，可点击右侧重试",
+        });
+      }
       return;
     }
     if (
@@ -534,7 +624,15 @@ export function UsageDashboardView({
       void load(false);
     }, continuePolicy.intervalMs);
     return () => clearTimeout(timer);
-  }, [snapshot, dashboardQuery.isFetching, manualRefreshing, continuing, refreshError, load]);
+  }, [
+    snapshot,
+    dashboardQuery.isFetching,
+    manualRefreshing,
+    continuing,
+    autoContinueExhausted,
+    refreshError,
+    load,
+  ]);
 
   const effectiveCompact = compact || (containerWidth !== null && containerWidth < 540);
   const twoColumnCards = !effectiveCompact && containerWidth !== null && containerWidth >= 740 && sources.length > 1;
@@ -691,13 +789,37 @@ export function UsageDashboardView({
     [theme, effectiveCompact, pad, bottomPad, twoColumnCards],
   );
 
-  const refreshBusy = manualRefreshing || manualRefreshCycleActive;
+  const autoContinuePending =
+    snapshot?.sourcesCompleteness === "partial" &&
+    !autoContinueExhausted &&
+    refreshError === null;
+  const refreshBusy =
+    (dashboardQuery.isPending && !snapshot) ||
+    manualRefreshing ||
+    manualRefreshCycleActive ||
+    autoContinuePending;
+  const refreshNeedsRetry =
+    !refreshBusy &&
+    Boolean(
+      activeRefreshError ||
+        snapshot?.sourcesCompleteness === "stale" ||
+        snapshot?.sourcesCompleteness === "error" ||
+        autoContinueExhausted,
+    );
+  const refreshButtonLabel = refreshBusy ? "同步中…" : refreshNeedsRetry ? "重试" : "刷新";
   const headerSubtitle = snapshot
     ? `${formatUsageMonthLabel(snapshot.updatedAt)} · ${
-        refreshFeedback?.message ??
-        `刷新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}${
-          snapshot.sourcesCompleteness === "partial" ? " · 同步中…" : ""
-        }`
+        activeRefreshError
+          ? "刷新失败，仍显示上一份数据"
+          : refreshFeedback?.message ??
+            (snapshot.sourcesCompleteness === "partial"
+              ? autoContinueExhausted
+                ? "自动同步未完成，可点击右侧重试"
+                : "自动同步中…"
+              : snapshot.sourcesCompleteness === "stale" ||
+                  snapshot.sourcesCompleteness === "error"
+                ? "数据未更新，可点击右侧重试"
+                : `刷新于 ${formatClock(snapshot.updatedAt) || formatTimestamp(snapshot.updatedAt)}`)
       }`
     : `${formatUsageMonthLabel(null)} · 读取中…`;
 
@@ -755,7 +877,22 @@ export function UsageDashboardView({
   };
 
   const renderCard = (card: UsageSourceCard) => {
-    const statusTone = resolveSourceStatusColor(card.status, theme);
+    const primaryFacts = card.facts.filter((fact) => fact.prominence !== "secondary");
+    const observedDateTimeZone =
+      card.category === "enterprise_portal" &&
+      (card.id.endsWith(":copilot-budget") ||
+        card.id.endsWith(":team") ||
+        card.id.endsWith(":antigravity"))
+        ? "America/Los_Angeles"
+        : undefined;
+    const upstreamLagDays =
+      card.status === "available"
+        ? resolveUsageDataLagDays(card.observedAt, Date.now(), observedDateTimeZone)
+        : null;
+    const statusTone =
+      upstreamLagDays !== null
+        ? theme.colors.statusWarning
+        : resolveSourceStatusColor(card.status, theme);
     const sampled = formatDataCutoff(card.observedAt);
     return (
       <View key={card.id} style={styles.card} testID={`vsc-usage-source-${card.id}`}>
@@ -765,19 +902,21 @@ export function UsageDashboardView({
             <Text style={styles.cardTitle}>{card.title}</Text>
             {card.subtitle ? <Text style={styles.muted}>{card.subtitle}</Text> : null}
           </View>
-          {card.status !== "available" ? (
+          {card.status !== "available" || upstreamLagDays !== null ? (
             <View style={[styles.statusPill, { borderColor: statusTone }]} testID={`vsc-usage-source-status-${card.id}`}>
               <View style={[styles.statusDot, { backgroundColor: statusTone }]} />
-              <Text style={[styles.statusText, { color: statusTone }]}>{card.statusLabel}</Text>
+              <Text style={[styles.statusText, { color: statusTone }]}>
+                {upstreamLagDays !== null ? `上游晚 ${upstreamLagDays} 天` : card.statusLabel}
+              </Text>
             </View>
           ) : null}
         </View>
 
         {card.windows.map((win) => renderWindow(card, win))}
 
-        {card.facts.length > 0 ? (
+        {primaryFacts.length > 0 ? (
           <View style={styles.factsList} testID={`vsc-usage-facts-${card.id}`}>
-            {card.facts.map((fact, i) => (
+            {primaryFacts.map((fact, i) => (
               <View key={fact.id} style={i > 0 ? [styles.factRow, styles.factDivider] : styles.factRow}>
                 <Text style={styles.factLabel}>{fact.label}</Text>
                 <Text style={[styles.factValue, { color: factToneColor(fact.tone, theme) }]}>{fact.value}</Text>
@@ -799,7 +938,8 @@ export function UsageDashboardView({
 
         <Text style={styles.footnote} testID={`vsc-usage-source-provenance-${card.id}`}>
           {card.sourceLabel}
-          {sampled ? ` · 数据截至 ${sampled}` : ""}
+          {sampled ? ` · 业务数据截至 ${sampled}` : ""}
+          {upstreamLagDays !== null ? ` · 本地已刷新，门户数据滞后 ${upstreamLagDays} 天` : ""}
         </Text>
       </View>
     );
@@ -823,13 +963,18 @@ export function UsageDashboardView({
           <Text style={styles.title} numberOfLines={1}>
             {t("app.usageTitle")}
           </Text>
-          <Text style={styles.muted} testID="vsc-usage-freshness" numberOfLines={1}>
+          <Text
+            style={styles.muted}
+            testID="vsc-usage-freshness"
+            numberOfLines={1}
+            accessibilityLiveRegion="polite"
+          >
             {headerSubtitle}
           </Text>
         </View>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="刷新用量与额度"
+          accessibilityLabel={refreshNeedsRetry ? "重试刷新用量与额度" : "刷新用量与额度"}
           accessibilityState={{ disabled: refreshBusy, busy: refreshBusy }}
           testID="vsc-usage-refresh"
           disabled={refreshBusy}
@@ -837,7 +982,7 @@ export function UsageDashboardView({
           onPress={handleManualRefresh}
         >
           <Icon name="RefreshCw" size={18} color={refreshBusy ? theme.colors.accent : theme.colors.foreground} />
-          <Text style={styles.btnText}>{refreshBusy ? "刷新中…" : "刷新"}</Text>
+          <Text style={styles.btnText}>{refreshButtonLabel}</Text>
         </Pressable>
       </View>
 
@@ -900,66 +1045,6 @@ export function UsageDashboardView({
                     }}
                   >
                     <Text style={styles.btnText}>知道了</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            {snapshot.sourcesCompleteness === "partial" ? (
-              <View
-                style={[styles.banner, { borderColor: theme.colors.border }]}
-                testID="vsc-usage-sources-progress"
-                accessibilityLiveRegion="polite"
-              >
-                <Text style={styles.bannerText}>
-                  {snapshot.pendingSourcesMessage || "正在等待 Paseo 返回实时额度，完成后自动补齐…"}
-                </Text>
-                <View style={styles.bannerActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="继续同步实时额度"
-                    testID="vsc-usage-continue-sources"
-                    disabled={continuing || refreshBusy}
-                    style={[
-                      styles.outlineBtn,
-                      continuing || refreshBusy ? { opacity: 0.7 } : null,
-                    ]}
-                    onPress={() => {
-                      passCountRef.current = 0;
-                      void load(false);
-                    }}
-                  >
-                    <Text style={styles.btnText}>
-                      {continuing || manualRefreshCycleActive ? "自动同步中…" : "继续同步"}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : snapshot.sourcesCompleteness === "stale" || snapshot.sourcesCompleteness === "error" ? (
-              <View
-                style={[
-                  styles.banner,
-                  {
-                    borderColor:
-                      snapshot.sourcesCompleteness === "stale" ? theme.colors.statusWarning : theme.colors.statusDanger,
-                  },
-                ]}
-                testID="vsc-usage-sources-stale-banner"
-                accessibilityRole="alert"
-              >
-                <Text style={styles.bannerText}>
-                  {snapshot.pendingSourcesMessage || "未能从 Paseo 取得最新实时额度，请刷新重试。"}
-                </Text>
-                <View style={styles.bannerActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="重新拉取最新额度"
-                    testID="vsc-usage-sources-retry"
-                    disabled={refreshBusy}
-                    style={styles.outlineBtn}
-                    onPress={handleManualRefresh}
-                  >
-                    <Text style={styles.btnText}>{refreshBusy ? "刷新中…" : "重新拉取"}</Text>
                   </Pressable>
                 </View>
               </View>

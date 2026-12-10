@@ -20,10 +20,12 @@ import {
   type HeaderScrollAnchorState,
 } from "../client/mobile-motion";
 import {
+  classifyDraftLoadError,
   clearAllMemoryChatDrafts,
   clearComposeDraftStore,
   createChatDraftSnapshot,
   enqueueSerializedChatDraftSave,
+  formatDraftLoadErrorMessage,
   getChatDraftClearSeq,
   getChatDraftStoreStatsForTests,
   getComposeDraftEditEpoch,
@@ -42,7 +44,9 @@ import {
   recordComposeServerAckVersion,
   recordServerAckDraftVersion,
   setMemoryChatDraft,
+  setMemoryComposeSaveWarning,
   setMemoryDraftSaveWarning,
+  shouldClearStaleDraftSaveWarningOnAuthoritativeGet,
   shouldDropStaleDraftGet,
 } from "../client/chat-draft-store";
 import { AgyTaskPanel } from "../client/agy-task-panel";
@@ -104,7 +108,7 @@ import {
 } from "../client/ime-text-input";
 import { InputRequestPanel } from "../client/input-request-panel";
 import { FilePreviewModal } from "../client/file-preview-modal";
-import { ImageAttachmentPicker } from "../client/image-attachment-picker";
+import { AttachmentPicker } from "../client/attachment-picker";
 import {
   resetMeasuredKeyboardOffsetCacheForTests,
   resolveSoftKeyboardActive,
@@ -112,9 +116,15 @@ import {
 import { bridgeMessages } from "../client/i18n";
 import { parseBlockedModelsInput, VscodeBridgeSettingsScreen } from "../client/settings-screen";
 import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+} from "../client/selectable-output-text";
+import {
   collectUsageNotes,
+  formatWindowAmount,
   formatQuotaWindowMetricsText,
   formatUsageMetricNumber,
+  resolveUsageDataLagDays,
   resolveUsageAutoContinuePolicy,
   UsageBreakdownBlock,
   UsageDashboardPanel,
@@ -142,7 +152,7 @@ import {
 } from "../client/workspace-shell";
 import { ActionType, DEFAULT_MODEL_ID, ROOT_CHANNEL, SessionStatus } from "#bridge/protocol";
 import { buildPluginPushData } from "#bridge/runtime";
-import { hashPendingMessageText, MAX_SESSION_URI_CHARS, sanitizeSessionUriParam, shortIdFromUri } from "../shared/formatters";
+import { deriveSubmissionIds, hashPendingMessageText, MAX_SESSION_URI_CHARS, sanitizeSessionUriParam, shortIdFromUri } from "../shared/formatters";
 import { buildPaseoNativeNotificationInput, cancelTurnWatchdog, clearHealthMonitorState } from "../server/health-monitor";
 import {
   clearComposerPreferenceMemoryForTests,
@@ -293,7 +303,12 @@ function flattenStyle(style: unknown): Record<string, unknown> {
 
 function assertAllTextThemed(root: ReactTestInstance, theme: PluginTheme) {
   const allowed = new Set(Object.values(theme.colors));
-  const texts = root.findAllByType("Text" as never);
+  const texts = [
+    ...root.findAllByType("Text" as never),
+    ...root.findAllByType("TextInput" as never).filter(
+      (node) => node.props.readOnly === true || node.props.editable === false,
+    ),
+  ];
   assert.ok(texts.length > 0, "expected rendered Text nodes");
   for (const node of texts) {
     const st = flattenStyle(node.props.style);
@@ -318,6 +333,7 @@ function assertAllTextInputsImeSafe(root: ReactTestInstance) {
   const inputs = root.findAllByType("TextInput" as never);
   assert.ok(inputs.length > 0, "expected at least one TextInput to audit");
   for (const input of inputs) {
+    if (input.props.readOnly === true || input.props.editable === false) continue;
     assert.equal(
       input.props.value,
       undefined,
@@ -453,6 +469,120 @@ function renderWithQuery(element: React.ReactElement) {
   });
   return { renderer, qc };
 }
+
+test("ChatDetail exposes requested-vs-actual model mismatches instead of silently displaying the executed model", async () => {
+  const sessionUri = "ahp-session:/model-mismatch";
+  const requested = ["customendpoint", "test-vendor/model-pro"].join("/");
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultThinking: null,
+          blockedModels: [],
+          models: [
+            {
+              id: "mai-code-2",
+              name: "MAI Code 2",
+              policyState: "enabled",
+              isDefault: true,
+              thinkingLevels: [],
+              defaultThinking: null,
+            },
+            {
+              id: requested,
+              name: "Synthetic Model Pro",
+              policyState: null,
+              isDefault: false,
+              thinkingLevels: [],
+              defaultThinking: null,
+            },
+          ],
+          folders: [],
+        };
+      }
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            chatUri: SAMPLE_DETAIL.chatUri,
+            defaultChat: SAMPLE_DETAIL.chatUri,
+            status: SessionStatus.Idle,
+            statusKey: "idle",
+            statusLabel: "idle",
+            model: "mai-code-2",
+            thinking: null,
+            thinkingSource: "host_unexposed",
+            inputNeeded: [],
+            turns: [
+              {
+                ...SAMPLE_DETAIL.turns[0],
+                state: "complete",
+                model: "mai-code-2",
+                requestedModel: requested,
+                thinking: null,
+                thinkingSource: "host_unexposed",
+                usage: {
+                  model: "mai-code-2",
+                  inputTokens: 100,
+                  outputTokens: 20,
+                  cacheReadTokens: 60,
+                  credits: 1,
+                  sessionCredits: 1,
+                  cost: 1,
+                  durationMs: 1000,
+                },
+                toolCalls: [],
+                assistantParts: ["完成"],
+                finalAssistantText: "完成",
+              },
+            ],
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-10T08:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    });
+    const warning = view.renderer.root.findByProps({
+      testID: "vsc-turn-model-mismatch-0",
+    });
+    const text = collectNodeText(warning);
+    assert.match(text, /模型未按选择执行/);
+    assert.match(text, /model-pro/);
+    assert.match(text, /mai-code-2/);
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
 
 function expandPendingQueueIfCollapsed(root: ReactTestInstance): void {
   if (root.findAllByProps({ testID: "vsc-pending-list-scroll" }).length > 0) return;
@@ -601,6 +731,130 @@ test("ChatDetail automatically replays one unsaved draft when the live stream re
   clearAllMemoryChatDrafts();
 });
 
+test("ChatDetail keeps an initial zero-turn snapshot in a bounded loading state instead of flashing a false empty chat", async () => {
+  const sessionUri = "ahp-session:/zero-turn-snapshot-race";
+  let emitWatch: ((event: ChatWatchEvent) => void) | null = null;
+  const emptyDetail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: "ahp-chat:/zero-turn-main",
+    chatUri: "ahp-chat:/zero-turn-main",
+    turns: [],
+    totalTurns: 0,
+    turnOffset: 0,
+    inputNeeded: [],
+    pendingMessages: [],
+  };
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return {
+          draft: null,
+          currentRevision: 0,
+          currentUpdatedAt: null,
+        };
+      }
+      if (method === "vsc.ui-state.get") {
+        return {
+          ok: true,
+          state: { version: 1 },
+          readingPosition: null,
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        emitWatch = onEvent as (event: ChatWatchEvent) => void;
+        onEvent({
+          type: "snapshot",
+          detail: emptyDetail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-10T04:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const { renderer } = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  assert.ok(renderer.root.findByProps({ testID: "vsc-detail-loading-turns" }));
+  assert.doesNotMatch(collectNodeText(renderer.root), /暂无已加载的对话轮次/);
+
+  act(() => {
+    emitWatch?.({
+      type: "snapshot",
+      detail: {
+        ...emptyDetail,
+        turns: [
+          {
+            ...SAMPLE_DETAIL.turns[0],
+            id: "real-turn-after-zero-snapshot",
+            finalAssistantText: "真实历史快照已到达。",
+            assistantParts: ["真实历史快照已到达。"],
+          },
+        ],
+        totalTurns: 1,
+      },
+      fallback: false,
+      versionWarning: null,
+      updatedAt: "2026-12-10T04:00:01Z",
+    });
+  });
+  assert.match(collectNodeText(renderer.root), /真实历史快照已到达。/);
+  assert.equal(
+    renderer.root.findAllByProps({ testID: "vsc-detail-loading-turns" }).length,
+    0,
+  );
+
+  act(() => {
+    emitWatch?.({
+      type: "snapshot",
+      detail: emptyDetail,
+      fallback: false,
+      versionWarning: null,
+      updatedAt: "2026-12-10T04:00:02Z",
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+  });
+  act(() => {
+    emitWatch?.({
+      type: "snapshot",
+      detail: {
+        ...emptyDetail,
+        modifiedAt: "2026-12-10T04:00:03Z",
+      },
+      fallback: false,
+      versionWarning: null,
+      updatedAt: "2026-12-10T04:00:03Z",
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 550));
+  });
+  assert.match(
+    collectNodeText(renderer.root),
+    /暂无已加载的对话轮次/,
+    "a genuinely empty chat is shown only after the bounded first-snapshot grace",
+  );
+
+  act(() => {
+    renderer.unmount();
+  });
+});
+
 test("compact UI renders themed list, switches to detail, toggles Markdown Preview vs Raw, expands tools, and guards stop/follow-up", async () => {
   let stopCalled = 0;
   let listUnsubCount = 0;
@@ -678,9 +932,30 @@ test("compact UI renders themed list, switches to detail, toggles Markdown Previ
   const preview = renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" });
   assert.match(collectNodeText(preview), /摘要/);
   const selectableSummary = preview
-    .findAllByType(Text)
-    .find((n) => collectNodeText(n).includes("摘要"));
-  assert.equal(selectableSummary?.props.selectable, true);
+    .findAllByType("TextInput" as never)
+    .find((n) => String(n.props.value).includes("摘要"));
+  assert.equal(selectableSummary?.props.readOnly, true);
+  assert.equal(selectableSummary?.props.editable, false);
+  act(() => {
+    selectableSummary?.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 0, end: 2 } },
+    });
+  });
+  assert.equal(
+    renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+    true,
+    "range selection in read-only model output must never lock the enclosing ScrollView",
+  );
+  act(() => {
+    selectableSummary?.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 2, end: 2 } },
+    });
+  });
+  assert.equal(
+    renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+    true,
+    "chat scrolling remains available after output selection collapses",
+  );
   const hostMd = renderer.root.findByType("HostMarkdown" as never);
   assert.match(hostMd.props.markdown, /\| 测试 \| 通过 \|/);
   assert.match(hostMd.props.markdown, /\[图片: tracker\]\(https:\/\/evil\.example\/p\.png\)/);
@@ -723,9 +998,9 @@ test("compact UI renders themed list, switches to detail, toggles Markdown Previ
   assert.ok(renderer.root.findByProps({ testID: "vsc-mode-raw-badge" }));
   assert.equal(renderer.root.findAllByType("HostMarkdown" as never).length, 0);
   const rawBox = renderer.root.findByProps({ testID: "vsc-turn-md-0-raw" });
-  const rawTextNode = rawBox.findByType("Text" as never);
-  assert.equal(rawTextNode.props.selectable, true);
-  assert.match(rawTextNode.props.children, /!\[tracker\]/);
+  const rawTextNode = rawBox.findByType("TextInput" as never);
+  assert.equal(rawTextNode.props.readOnly, true);
+  assert.match(String(rawTextNode.props.value), /!\[tracker\]/);
 
   // Tools are collapsed by default; expand on tap
   assert.equal(renderer.root.findAllByProps({ testID: "vsc-tools-list-0" }).length, 0);
@@ -800,6 +1075,7 @@ test("TurnCard visually separates intermediate assistant output from the final r
         id: "turn-split",
         turnNumber: 1,
         startedAt: "2026-12-06T04:20:00Z",
+        completedAt: "2026-12-06T04:20:03.200Z",
         userText: "检查并修复",
         model: "mai-code-2",
         thinking: "max",
@@ -904,6 +1180,76 @@ test("TurnCard visually separates intermediate assistant output from the final r
     /##? 最终结果|Pin 不再置顶/,
     "process card must not repeat the final result",
   );
+  const intermediateNativeText = intermediate
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("我先定位列表排序的数据来源"));
+  assert.ok(intermediateNativeText);
+  await act(async () => {
+    intermediateNativeText.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: 40 } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+  });
+  const stableIntermediateHeight = Number(
+    flattenStyle(
+      view.renderer.root
+        .findByProps({ testID: "vsc-turn-intermediate-0" })
+        .findAllByType("TextInput" as never)
+        .find((node) =>
+          String(node.props.value).includes("我先定位列表排序的数据来源"),
+        )!.props.style,
+    ).height,
+  );
+  const detailScroll = view.renderer.root.findByProps({
+    testID: "vsc-detail-scroll",
+  });
+  act(() => {
+    detailScroll.props.onScrollBeginDrag();
+    intermediateNativeText.props.onContentSizeChange?.({
+      nativeEvent: { contentSize: { width: 288, height: 800 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+  assert.equal(
+    Number(
+      flattenStyle(
+        view.renderer.root
+          .findByProps({ testID: "vsc-turn-intermediate-0" })
+          .findAllByType("TextInput" as never)
+          .find((node) =>
+            String(node.props.value).includes("我先定位列表排序的数据来源"),
+          )!.props.style,
+      ).height,
+    ),
+    stableIntermediateHeight,
+    "middle-output height must stay fixed for the full parent drag",
+  );
+  act(() => {
+    detailScroll.props.onScrollEndDrag();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+  const settledIntermediateHeight = Number(
+    flattenStyle(
+      view.renderer.root
+        .findByProps({ testID: "vsc-turn-intermediate-0" })
+        .findAllByType("TextInput" as never)
+        .find((node) =>
+          String(node.props.value).includes("我先定位列表排序的数据来源"),
+        )!.props.style,
+    ).height,
+  );
+  assert.ok(
+    settledIntermediateHeight < 800,
+    "a stale native contentSize frame must not turn the intermediate card into blank space",
+  );
+  assert.ok(
+    settledIntermediateHeight <= stableIntermediateHeight + 42,
+    `a stale native frame may correct at most two display lines, never a multi-line phantom tail (stable=${stableIntermediateHeight}, settled=${settledIntermediateHeight})`,
+  );
   const divider = view.renderer.root.findByProps({
     testID: "vsc-turn-result-divider-0",
   });
@@ -921,29 +1267,59 @@ test("TurnCard visually separates intermediate assistant output from the final r
     view.renderer.root.findAllByProps({ testID: "vsc-turn-intermediate-1" }).length,
     0,
   );
-  assert.equal(
+  assert.match(
     collectNodeText(
       view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" }),
     ),
-    "模型 mai-code-2 · 档位 max（指定）",
+    /^mai-code-2 \(max\) · 1\.5 credits · \d{2}:\d{2}$/,
   );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-metrics-0" }).length,
+    0,
+    "compact footer keeps usage metrics inside the on-demand details popover",
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-duration-0" }).length,
+    0,
+  );
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-details-0" }).length,
+    0,
+  );
+  act(() => {
+    view.renderer.root
+      .findByProps({ testID: "vsc-turn-usage-details-trigger-0" })
+      .props.onHoverIn?.();
+  });
   assert.match(
     collectNodeText(
-      view.renderer.root.findByProps({ testID: "vsc-turn-usage-metrics-0" }),
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" }),
     ),
     /1\.5 credits.*入 2\.00k \/ 出 400.*缓存80%.*调用×3/,
   );
+  act(() => {
+    view.renderer.root
+      .findByProps({ testID: "vsc-turn-usage-details-trigger-0" })
+      .props.onHoverOut?.();
+  });
   assert.equal(
-    collectNodeText(
-      view.renderer.root.findByProps({ testID: "vsc-turn-usage-duration-0" }),
-    ),
-    "3.2s",
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-details-0" }).length,
+    0,
+  );
+  act(() => {
+    view.renderer.root
+      .findByProps({ testID: "vsc-turn-usage-details-trigger-0" })
+      .props.onPress?.();
+  });
+  assert.ok(
+    view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" }),
+    "touch users can pin token details with a tap",
   );
   assert.equal(
     collectNodeText(
       view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-1" }),
     ),
-    "模型 mai-code-2 · 档位未公开",
+    "mai-code-2",
   );
   assert.equal(
     view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-metrics-1" }).length,
@@ -1335,6 +1711,40 @@ test("full-screen New Chat composer prevents accidental loss, persists draft, su
   });
   assert.ok(renderer.root.findByProps({ testID: "vsc-new-confirm-step" }));
   assert.equal(createdPayloads.length, 0);
+  const confirmPrompt = renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => node.props.readOnly === true && node.props.value === "只回复 OK");
+  assert.ok(confirmPrompt);
+  const confirmPromptHeight = Number(flattenStyle(confirmPrompt.props.style).height);
+  const newChatScroll = renderer.root.findByProps({
+    testID: "vsc-new-chat-scroll",
+  });
+  act(() => {
+    newChatScroll.props.onScrollBeginDrag();
+    confirmPrompt.props.onContentSizeChange?.({
+      nativeEvent: { contentSize: { width: 320, height: 400 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+  assert.equal(
+    Number(
+      flattenStyle(
+        renderer.root
+          .findAllByType("TextInput" as never)
+          .find(
+            (node) =>
+              node.props.readOnly === true && node.props.value === "只回复 OK",
+          )!.props.style,
+      ).height,
+    ),
+    confirmPromptHeight,
+    "New Chat confirmation output must not remeasure while its page is being dragged",
+  );
+  act(() => {
+    newChatScroll.props.onScrollEndDrag();
+  });
   act(() => {
     renderer.root.findByProps({ testID: "vsc-new-close" }).props.onPress();
   });
@@ -1559,9 +1969,10 @@ test("ChatDetail keyboard avoidance, live scroll auto-follow / no-jump-on-old-re
   assert.equal(flattenStyle(kav.props.style).flex, 1);
 
   // 3. Verify real turn numbers (第 9 轮, 第 10 轮) rather than restarting at 第 1 轮
-  const allTexts = renderer.root
-    .findAllByType("Text" as never)
-    .map((n) => (Array.isArray(n.props.children) ? n.props.children.join("") : String(n.props.children ?? "")));
+  const allTexts = [
+    ...renderer.root.findAllByType("Text" as never).map(collectNodeText),
+    ...renderer.root.findAllByType("TextInput" as never).map((n) => String(n.props.value ?? "")),
+  ];
   assert.ok(allTexts.includes("第 9 轮"), "should display real turn number 9");
   assert.ok(allTexts.includes("第 10 轮"), "should display real turn number 10");
   assert.ok(!allTexts.includes("第 1 轮"), "must not restart turn numbering at 1 for sliding window");
@@ -5770,7 +6181,29 @@ test("Mobile round-2 Issue 2 regression: multiline inputs keep stable IME-safe g
     findNativeInput(chatView.renderer.root, "vsc-followup-input").props.onBlur?.({});
   });
 
-  // 2. InputRequestPanel multiline text selection locks outer vsc-detail-scroll
+  // 2. Selecting read-only question copy MUST NOT lock the chat; editable answer
+  //    selection still pauses the outer ScrollView until blur/reset.
+  const questionCopy = chatView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => node.props.value === "请输入详细补充" && node.props.readOnly === true);
+  assert.ok(questionCopy);
+  act(() => {
+    questionCopy.props.onSelectionChange?.({ nativeEvent: { selection: { start: 0, end: 4 } } });
+  });
+  assert.equal(
+    chatView.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+    true,
+    "read-only ask_user question selection must leave the whole chat scrollable",
+  );
+  act(() => {
+    questionCopy.props.onPressIn?.({});
+  });
+  assert.equal(
+    chatView.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+    true,
+    "a repeat tap clears read-only question selection without trapping scroll",
+  );
+
   const qTextInput = findNativeInput(chatView.renderer.root, "vsc-q-text-q-free");
   act(() => {
     qTextInput.props.onSelectionChange?.({ nativeEvent: { selection: { start: 0, end: 6 } } });
@@ -6999,13 +7432,13 @@ test("Accept2 New Issue #1 regression: ImeSafeTextInput resets selectionActiveRe
   });
   const mdPreview = view.renderer.root.findByProps({ testID: "vsc-turn-md-0-preview" });
   const refreshedReplyText = mdPreview
-    .findAllByType(Text)
-    .find((node) => collectNodeText(node).includes("选字重置后实时恢复的新回复"));
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("选字重置后实时恢复的新回复"));
   assert.ok(refreshedReplyText, "streaming updates must resume immediately after resetRevision");
   assert.equal(
-    refreshedReplyText.props.selectable,
+    refreshedReplyText.props.readOnly,
     true,
-    "ordinary assistant output must remain directly selectable even in compact text",
+    "ordinary assistant output must use a read-only range-selectable iOS TextInput",
   );
 
   act(() => {
@@ -8415,7 +8848,7 @@ test("Background waiting neutral badge & mobile read-only Delegated Task Panel (
   assert.equal(agyProgressCalls, 1, "detail open must fetch vsc.agy.progress on demand");
   assert.equal(detailView.renderer.root.findAllByProps({ testID: "vsc-health-alert" }).length, 0, "delegated_running must NOT show yellow stall alert");
   const card = detailView.renderer.root.findByProps({ testID: "vsc-agy-run-card" });
-  const cardTexts = card.findAllByType("Text" as never).map((t) => String(t.props.children)).join(" ");
+  const cardTexts = collectNodeText(card);
   assert.match(cardTexts, /后台委派任务/);
   assert.match(cardTexts, /运行中/);
   assert.match(cardTexts, /agy-emu-runner-task-a1b2c3/);
@@ -8464,7 +8897,7 @@ test("Background waiting neutral badge & mobile read-only Delegated Task Panel (
   assert.ok(agyProgressCalls >= 2, "refresh button must refetch vsc.agy.progress");
   assert.ok(detailView.renderer.root.findByProps({ testID: "vsc-agy-summary-status" }));
   const warnBox = detailView.renderer.root.findByProps({ testID: "vsc-agy-warnings" });
-  const warnText = warnBox.findAllByType("Text" as never).map((t) => String(t.props.children)).join(" ");
+  const warnText = collectNodeText(warnBox);
   assert.match(warnText, /SUBAGENT_ACTIONS_UNLISTED/);
 
   // Also test background_waiting neutral rendering on ChatDetail
@@ -8564,18 +8997,16 @@ test("Acceptance Medium 1 UI regression: AgyTaskPanel displays real failure stat
     );
   });
 
-  const pillText = renderer.root
-    .findByProps({ testID: "vsc-agy-status-pill" })
-    .findAllByType("Text" as never)
-    .map((n) => String(n.props.children))
-    .join("");
+  const pillText = collectNodeText(renderer.root.findByProps({ testID: "vsc-agy-status-pill" }));
   assert.match(pillText, /失败（network_error）/);
   const errNode = renderer.root.findByProps({ testID: "vsc-agy-error" });
-  const errText = errNode.findAllByType("Text" as never).map((n) => String(n.props.children)).join("");
+  const errText = collectNodeText(errNode);
   assert.match(errText, /proxyconnect tcp: connection refused/);
 
   const progressList = renderer.root.findByProps({ testID: "vsc-agy-progress-list" });
-  const listTexts = progressList.findAllByType("Text" as never).map((n) => String(n.props.children));
+  const listTexts = progressList
+    .findAllByProps({ readOnly: true })
+    .map((node) => String(node.props.value));
   assert.ok(listTexts.includes("告警"), "kind=warning must display label 告警");
   assert.ok(listTexts.includes("错误"), "kind=step_error must display label 错误");
   assert.ok(listTexts.includes("子代理"), "kind=subagent_start must display label 子代理");
@@ -8584,11 +9015,11 @@ test("Acceptance Medium 1 UI regression: AgyTaskPanel displays real failure stat
   assert.ok(listTexts.includes("超时"), "kind=timeout must display label 超时");
 
   // Verify warning & step_error & timeout kind colors are warning/danger (not generic accent)
-  const warnLabelNode = progressList.findAllByType("Text" as never).find((n) => n.props.children === "告警");
+  const warnLabelNode = progressList.findAllByProps({ readOnly: true }).find((n) => n.props.value === "告警");
   assert.equal(flattenStyle(warnLabelNode?.props.style).color, DARK_THEME.colors.statusWarning);
-  const errLabelNode = progressList.findAllByType("Text" as never).find((n) => n.props.children === "错误");
+  const errLabelNode = progressList.findAllByProps({ readOnly: true }).find((n) => n.props.value === "错误");
   assert.equal(flattenStyle(errLabelNode?.props.style).color, DARK_THEME.colors.statusDanger);
-  const timeoutLabelNode = progressList.findAllByType("Text" as never).find((n) => n.props.children === "超时");
+  const timeoutLabelNode = progressList.findAllByProps({ readOnly: true }).find((n) => n.props.value === "超时");
   assert.equal(flattenStyle(timeoutLabelNode?.props.style).color, DARK_THEME.colors.statusDanger);
   assertAllTextThemed(renderer.root, DARK_THEME);
 
@@ -8990,9 +9421,285 @@ test("Mobile UI Fix #1: repeated identical snapshots & idle polling cause zero T
   assert.ok(renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }), "active scroll-down drag collapses header");
   assert.equal(layoutAnimCalls, animsBeforeScroll, "scroll-driven header toggle must NOT invoke global LayoutAnimation");
 
+  // React Native emits onScrollEndDrag before onMomentumScrollBegin. Snapshot
+  // reconciliation and auto-follow must keep treating that handoff as an
+  // owned user gesture instead of applying layout changes between callbacks.
+  act(() => {
+    scrollView.props.onScrollBeginDrag();
+    pushDetailEvent?.({
+      type: "snapshot",
+      detail: makeSnapshotDetail({ title: "惯性交接完成后才应用" }),
+      fallback: false,
+      versionWarning: null,
+      updatedAt: "2026-11-29T01:06:05Z",
+    });
+    scrollView.props.onScrollEndDrag({
+      nativeEvent: { velocity: { y: 0.8 } },
+    });
+  });
+  assert.doesNotMatch(
+    collectNodeText(renderer.root),
+    /惯性交接完成后才应用/,
+    "the drag-to-momentum handoff must not commit deferred layout updates",
+  );
+  act(() => {
+    scrollView.props.onMomentumScrollBegin();
+    scrollView.props.onMomentumScrollEnd();
+  });
+  assert.match(
+    collectNodeText(renderer.root),
+    /惯性交接完成后才应用/,
+    "the latest deferred snapshot must flush once native momentum ends",
+  );
+
   act(() => {
     renderer.unmount();
   });
+});
+
+test("SelectableOutputText yields idle responder control and prevents native measurement feedback from growing output boxes", async () => {
+  const originalOs = Platform.OS;
+  const originalRaf = (globalThis as Record<string, unknown>).requestAnimationFrame;
+  const originalCancelRaf = (globalThis as Record<string, unknown>).cancelAnimationFrame;
+  const rafQueue = new Map<number, () => void>();
+  const selectionTransitions: boolean[] = [];
+  let nextRafId = 1;
+  let renderer: TestRenderer.ReactTestRenderer | null = null;
+
+  (Platform as { OS: string }).OS = "ios";
+  (globalThis as Record<string, unknown>).requestAnimationFrame = (callback: () => void) => {
+    const id = nextRafId++;
+    rafQueue.set(id, callback);
+    return id;
+  };
+  (globalThis as Record<string, unknown>).cancelAnimationFrame = (id: number) => {
+    rafQueue.delete(id);
+  };
+
+  try {
+    const renderOutput = (
+      text: string,
+      frozen = false,
+      numberOfLines?: number,
+    ) => (
+      <OutputTextLayoutBoundary frozen={frozen}>
+        <SelectableOutputText
+          text={text}
+          testID="vsc-selection-stability"
+          style={{ fontSize: 14, lineHeight: 20 }}
+          numberOfLines={numberOfLines}
+          onSelectionActiveChange={(active) => selectionTransitions.push(active)}
+        />
+      </OutputTextLayoutBoundary>
+    );
+    act(() => {
+      renderer = TestRenderer.create(
+        renderOutput("a stable selectable output block"),
+      );
+    });
+    const initial = renderer!.root
+      .findAllByType("TextInput" as never)
+      .find((node) => node.props.testID === "vsc-selection-stability")!;
+    assert.equal(
+      initial.props.onResponderTerminationRequest(),
+      true,
+      "idle read-only text must allow the parent ScrollView to take over a pan",
+    );
+
+    act(() => {
+      initial.props.onSelectionChange({
+        nativeEvent: { selection: { start: 2, end: 8 } },
+      });
+    });
+    assert.deepEqual(selectionTransitions, [true]);
+    assert.equal(
+      initial.props.onResponderTerminationRequest(),
+      false,
+      "an active range selection must retain responder control for drag handles",
+    );
+
+    act(() => {
+      initial.props.onSelectionChange({
+        nativeEvent: { selection: { start: 2, end: 2 } },
+      });
+    });
+    assert.deepEqual(selectionTransitions, [true, false]);
+    assert.equal(initial.props.onResponderTerminationRequest(), true);
+
+    act(() => {
+      initial.props.onLayout({
+        nativeEvent: { layout: { width: 288, height: 20 } },
+      });
+      initial.props.onContentSizeChange({
+        nativeEvent: { contentSize: { width: 288, height: 80 } },
+      });
+      initial.props.onContentSizeChange({
+        nativeEvent: { contentSize: { width: 288, height: 120 } },
+      });
+    });
+    assert.equal(rafQueue.size, 1, "rapid native measurement events must share one frame");
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!.props
+          .style,
+      ).height,
+      20,
+      "component height must not churn once per native measurement callback",
+    );
+
+    await act(async () => {
+      const callbacks = [...rafQueue.values()];
+      rafQueue.clear();
+      for (const callback of callbacks) callback();
+      await new Promise((resolve) => setTimeout(resolve, 70));
+    });
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!.props
+          .style,
+      ).height,
+      60,
+      "one settled correction is bounded instead of feeding the explicit frame height back into itself",
+    );
+
+    act(() => {
+      renderer!.update(renderOutput("a stable selectable output block", true));
+    });
+    const frozen = renderer!.root
+      .findAllByType("TextInput" as never)
+      .find((node) => node.props.testID === "vsc-selection-stability")!;
+    act(() => {
+      frozen.props.onContentSizeChange({
+        nativeEvent: { contentSize: { width: 288, height: 400 } },
+      });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 70));
+    });
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!.props
+          .style,
+      ).height,
+      60,
+      "scroll-owned layouts must ignore native height feedback until the gesture ends",
+    );
+
+    act(() => {
+      renderer!.update(renderOutput("a stable selectable output block", false));
+    });
+    await act(async () => {
+      const callbacks = [...rafQueue.values()];
+      rafQueue.clear();
+      for (const callback of callbacks) callback();
+      await new Promise((resolve) => setTimeout(resolve, 70));
+    });
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!.props
+          .style,
+      ).height,
+      60,
+      "a second native reading for the same text must not grow an already settled box",
+    );
+
+    act(() => {
+      renderer!.update(
+        renderOutput("a stable selectable output block\ncontinued streaming line"),
+      );
+    });
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!.props
+          .style,
+      ).height,
+      80,
+      "append-only stream updates preserve the prior correction and add only the new line delta",
+    );
+
+    act(() => {
+      renderer!.update(
+        renderOutput(
+          "single-line metadata that must never expand from native content size",
+          false,
+          1,
+        ),
+      );
+    });
+    const clampedNative = renderer!.root
+      .findAllByType("TextInput" as never)
+      .find((node) => node.props.testID === "vsc-selection-stability")!;
+    assert.equal(
+      flattenStyle(clampedNative.props.style).height,
+      20,
+      "numberOfLines inputs must use their clamped height as authoritative",
+    );
+    act(() => {
+      clampedNative.props.onContentSizeChange?.({
+        nativeEvent: { contentSize: { width: 288, height: 400 } },
+      });
+    });
+    await act(async () => {
+      const callbacks = [...rafQueue.values()];
+      rafQueue.clear();
+      for (const callback of callbacks) callback();
+      await new Promise((resolve) => setTimeout(resolve, 70));
+    });
+    assert.equal(
+      flattenStyle(
+        renderer!.root
+          .findAllByType("TextInput" as never)
+          .find((node) => node.props.testID === "vsc-selection-stability")!
+          .props.style,
+      ).height,
+      20,
+      "native full-content height must not override a one-line label",
+    );
+
+    act(() => {
+      renderer!.update(
+        <OutputTextLayoutBoundary frozen={false}>
+          <SelectableOutputText
+            text="带文件链接的正文"
+            testID="vsc-selection-interactive"
+          >
+            <Text onPress={() => {}}>带文件链接的正文</Text>
+          </SelectableOutputText>
+        </OutputTextLayoutBoundary>,
+      );
+    });
+    assert.ok(
+      renderer!.root
+        .findAllByProps({ testID: "vsc-selection-interactive" })
+        .some((node) => node.props.selectable === true),
+      "iOS paragraphs with tappable children must still expose native text selection",
+    );
+  } finally {
+    if (renderer) {
+      act(() => renderer!.unmount());
+    }
+    (Platform as { OS: string }).OS = originalOs;
+    if (originalRaf === undefined) {
+      delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+    } else {
+      (globalThis as Record<string, unknown>).requestAnimationFrame = originalRaf;
+    }
+    if (originalCancelRaf === undefined) {
+      delete (globalThis as Record<string, unknown>).cancelAnimationFrame;
+    } else {
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = originalCancelRaf;
+    }
+  }
 });
 
 test("Mobile UI Fix #2: multiline input auto-grow height calculation, maxHeight clamping, shrink on delete, overflow clipping, internal scrollEnabled=true, and keyboard viewport stability", async () => {
@@ -9818,7 +10525,7 @@ test("Rework H1 regression: agyProgressQuery 15s polling survives two-frame touc
     assert.equal(agyProgressCalls, 2, "releasing finger must flush deferred agy progress fetch immediately");
     assert.equal(count15sIntervals(), 1, "15s polling interval MUST remain alive after finger release");
     assert.match(
-      String(renderer.root.findByProps({ testID: "vsc-agy-stats" }).props.children),
+      collectNodeText(renderer.root.findByProps({ testID: "vsc-agy-stats" })),
       /3 步/,
       "AgyTaskPanel must display refreshed step count after release",
     );
@@ -9830,7 +10537,7 @@ test("Rework H1 regression: agyProgressQuery 15s polling survives two-frame touc
     });
     assert.equal(agyProgressCalls, 3, "subsequent 15s interval tick must continue polling after scroll");
     assert.match(
-      String(renderer.root.findByProps({ testID: "vsc-agy-stats" }).props.children),
+      collectNodeText(renderer.root.findByProps({ testID: "vsc-agy-stats" })),
       /4 步/,
     );
 
@@ -12687,8 +13394,11 @@ test("Rework L1, L2, L3, L4: 360px narrow collapsed header & TurnCard flexShrink
   assert.equal(expandHint.findAllByType("Text" as never).length, 0, "360px crowded collapsed bar must hide '回顶' text and show compact ▴ icon only");
 
   // TurnCard tool summary text has flexShrink: 1, stage button has maxWidth: "100%" & flexShrink: 1
-  const toolsToggle = renderer.root.findByProps({ testID: "vsc-tools-toggle-0" });
-  const toolsTitleText = toolsToggle.findByType("Text" as never);
+  const toolsTitleText = renderer.root
+    .findByProps({ testID: "vsc-turn-0" })
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).startsWith("工具调用"));
+  assert.ok(toolsTitleText);
   assert.equal(flattenStyle(toolsTitleText.props.style).flexShrink, 1);
 
   const stageBtn = renderer.root.findByProps({ testID: `vsc-turn-stage-btn-${shortIdFromUri(stageUri)}` });
@@ -14476,6 +15186,13 @@ function collectNodeText(node: ReactTestInstance): string {
     if (n === null || n === undefined) return;
     if (typeof n === "string" || typeof n === "number") {
       parts.push(String(n));
+      return;
+    }
+    if (
+      (n.props?.readOnly === true || n.props?.editable === false) &&
+      typeof n.props?.value === "string"
+    ) {
+      parts.push(n.props.value);
       return;
     }
     if (Array.isArray(n.children)) {
@@ -19022,9 +19739,9 @@ test("Header decluttering & overflow menu Preview/Source: narrow widths (320/360
     assert.ok(
       view.renderer.root
         .findByProps({ testID: "vsc-turn-md-0-preview" })
-        .findAllByType(Text)
-        .some((node) => node.props.selectable === true),
-      "Preview must expose native selectable assistant text",
+        .findAllByType("TextInput" as never)
+        .some((node) => node.props.readOnly === true && node.props.editable === false),
+      "Preview must expose read-only range-selectable assistant text on iOS",
     );
 
     act(() => {
@@ -23731,14 +24448,9 @@ test("False-stall UI presentation: ChatList & AgyTaskPanel surface active child 
     );
   });
   const stageChip = panelRenderer.root.findByProps({ testID: "vsc-agy-stage-chip" });
-  const stageChipText = stageChip.findAllByType("Text" as never).map((n) => n.props.children).flat().join("");
+  const stageChipText = collectNodeText(stageChip);
   assert.equal(stageChipText, "阶段: fix1");
-  const pillText = panelRenderer.root
-    .findByProps({ testID: "vsc-agy-status-pill" })
-    .findAllByType("Text" as never)
-    .map((n) => n.props.children)
-    .flat()
-    .join("");
+  const pillText = collectNodeText(panelRenderer.root.findByProps({ testID: "vsc-agy-status-pill" }));
   assert.equal(pillText, "状态未知");
 
   assert.ok(panelRenderer.root.findByProps({ testID: "vsc-agy-progress-list" }));
@@ -23757,7 +24469,7 @@ test("False-stall UI presentation: ChatList & AgyTaskPanel surface active child 
   assert.equal(getActiveAnimCount(), 0, "unmounting AgyTaskPanel mid-animation must clean up animations");
 });
 
-test("Smooth mobile motion: measured intermediate header & panel frames, mid-flight reversal, short-content non-oscillation, top-only header return, reduced motion, and unmount cleanup", async () => {
+test("Smooth mobile motion: gesture-safe header snap, measured explicit-return/panel frames, short-content non-oscillation, top-only header return, reduced motion, and unmount cleanup", async () => {
   const advanceAnims = (globalThis as Record<string, unknown>).__VSC_ADVANCE_ANIMATIONS__ as (ms: number) => void;
   const getActiveAnimCount = (globalThis as Record<string, unknown>).__VSC_GET_ACTIVE_ANIMATION_COUNT__ as () => number;
   const setReduceMotion = (globalThis as Record<string, unknown>).__VSC_SET_REDUCE_MOTION__ as (v: boolean) => void;
@@ -23976,32 +24688,41 @@ test("Smooth mobile motion: measured intermediate header & panel frames, mid-fli
     root.findAll((n) => typeof n.type === "string" && n.props.testID === tid).length;
 
   const shellAt0 = readHostViewStyle(view.renderer.root, "vsc-header-motion-shell");
-  assert.equal(shellAt0.height, 118, "frame t=0ms must start from measured expanded height (118px), not snap to 56px");
+  assert.equal(
+    shellAt0.height,
+    undefined,
+    "scroll-driven collapse releases explicit height immediately instead of animating after the drag",
+  );
+  assert.equal(
+    getActiveAnimCount(),
+    0,
+    "scroll-driven collapse must not leave a residual header animation running",
+  );
   assert.equal(countHostTestID(view.renderer.root, "vsc-detail-back"), 1, "must never duplicate vsc-detail-back during transition");
   assert.equal(countHostTestID(view.renderer.root, "vsc-detail-stop"), 1, "must never duplicate vsc-detail-stop during transition");
+
+  // An explicit 回顶 tap can still animate because there is no active touch drag to
+  // fight; the expansion starts from the measured collapsed height.
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-header-expand-btn" }).props.onPress();
+  });
+  const shellReturn0 = readHostViewStyle(view.renderer.root, "vsc-header-motion-shell");
+  assert.equal(
+    Number(shellReturn0.height),
+    56,
+    "explicit return-to-top starts from the measured collapsed height",
+  );
 
   act(() => {
     advanceAnims(60);
   });
-  const shellAt60 = readHostViewStyle(view.renderer.root, "vsc-header-motion-shell");
-  const h60 = Number(shellAt60.height);
-  assert.ok(h60 > 58 && h60 < 110, `expected smooth intermediate height at 60ms between 58..110, got ${h60}`);
-
-  // Interrupt mid-flight at 60ms via 回顶 button -> must reverse smoothly from h60 without jumping!
-  act(() => {
-    view.renderer.root.findByProps({ testID: "vsc-header-expand-btn" }).props.onPress();
-  });
-  const shellReversal0 = readHostViewStyle(view.renderer.root, "vsc-header-motion-shell");
-  assert.ok(
-    Math.abs(Number(shellReversal0.height) - h60) < 0.5,
-    `mid-flight reversal must start at current height ${h60}, got ${shellReversal0.height}`,
+  const hReturnMid = Number(
+    readHostViewStyle(view.renderer.root, "vsc-header-motion-shell").height,
   );
-
-  act(() => {
-    advanceAnims(45);
-  });
-  const hRevMid = Number(readHostViewStyle(view.renderer.root, "vsc-header-motion-shell").height);
-  assert.ok(hRevMid > h60 && hRevMid < 118, `expected upward interpolated height between ${h60}..118, got ${hRevMid}`);
+  assert.ok(
+    hReturnMid > 56 && hReturnMid < 118,
+    `expected explicit return interpolation between 56..118, got ${hReturnMid}`,
+  );
 
   act(() => {
     advanceAnims(200);
@@ -25037,14 +25758,19 @@ test("Acceptance Fix-Round-1 client regressions: Probe 5 offsetY=0 sub-viewport 
     assert.equal(flattenStyle(shellNode.props.style).backgroundColor, DARK_THEME.colors.surface0, "header motion shell owns continuous surface0 background");
     assert.ok(anchorView.renderer.root.findByProps({ testID: "vsc-header-bottom-border" }), "bottom border hairline stays pinned to motion shell bottom");
 
-    // Advance header collapse across frames -> ScrollView contentOffset.y compensates from 200 down to 138 (keeping screenY = headerH + contentY - scrollY constant!)
+    // A scroll-driven header transition must snap at the gesture boundary. Animating the
+    // surrounding frame after the finger lifts makes UIKit keep moving content even when
+    // the user has released or reversed the drag.
     for (let step = 0; step < 6; step += 1) {
       act(() => {
         advanceAnims(35);
       });
     }
-    assert.ok(anchorScrollTos.length >= 2, "header collapse frames must anchor ScrollView contentOffset.y");
-    assert.equal(anchorScrollTos[anchorScrollTos.length - 1], 138, `expected final anchored offsetY=138 (200 - 62), got ${anchorScrollTos[anchorScrollTos.length - 1]}`);
+    assert.equal(
+      anchorScrollTos.length,
+      0,
+      "scroll-driven header collapse must not issue residual programmatic scroll anchors",
+    );
     act(() => {
       anchorView.renderer.unmount();
     });
@@ -25513,6 +26239,20 @@ test("Acceptance Fix-Round-2 client regressions: Back-to-Top preservation, drag/
     await act(async () => {
       await new Promise((r) => setTimeout(r, 25));
     });
+    const modelChip = kb.view.renderer.root.findByProps({
+      testID: "vsc-followup-model-toggle",
+    });
+    const modelChipStyle = flattenStyle(modelChip.props.style);
+    const modelLabel = kb.view.renderer.root.findByProps({
+      testID: "vsc-followup-model-label",
+    });
+    const modelLabelStyle = flattenStyle(modelLabel.props.style);
+    assert.equal(modelChipStyle.overflow, "hidden");
+    assert.equal(modelChipStyle.minWidth, 0);
+    assert.equal(modelChipStyle.flexGrow, 0);
+    assert.equal(modelLabelStyle.flexShrink, 1);
+    assert.equal(modelLabel.props.numberOfLines, 1);
+    assert.equal(modelLabel.props.ellipsizeMode, "tail");
     act(() => {
       kb.view.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress();
       advanceAnims(180);
@@ -25593,7 +26333,7 @@ test("ConvIdUiReconciliation: AgyTaskPanel distinguishes initializing vs ready v
   });
   const initChip = agyPanel.root.findByProps({ testID: "vsc-agy-conv-chip" });
   assert.match(
-    initChip.findAllByType("Text" as never).map((n) => String(n.props.children)).join(""),
+    collectNodeText(initChip),
     /初始化/,
     "initializing run must show initializing conversation state instead of missing error",
   );
@@ -25616,10 +26356,7 @@ test("ConvIdUiReconciliation: AgyTaskPanel distinguishes initializing vs ready v
     );
   });
   const readyChip = agyPanel.root.findByProps({ testID: "vsc-agy-conv-chip" });
-  assert.match(
-    readyChip.findAllByType("Text" as never).map((n) => String(n.props.children)).join(""),
-    /00000077/,
-  );
+  assert.match(collectNodeText(readyChip), /00000077/);
 
   // Definitive conversation_not_found failure -> surfaces clear failure state without displaying fake conversationId
   act(() => {
@@ -25643,7 +26380,7 @@ test("ConvIdUiReconciliation: AgyTaskPanel distinguishes initializing vs ready v
   });
   assert.ok(agyPanel.root.findByProps({ testID: "vsc-agy-error" }));
   assert.match(
-    agyPanel.root.findByProps({ testID: "vsc-agy-conv-chip" }).findAllByType("Text" as never).map((n) => String(n.props.children)).join(""),
+    collectNodeText(agyPanel.root.findByProps({ testID: "vsc-agy-conv-chip" })),
     /未找到/,
   );
   act(() => agyPanel.unmount());
@@ -27453,10 +28190,10 @@ test("Failed-chat acknowledgement UX (ChatList & ChatDetail): dismisses red emph
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-health-acknowledged-note" }));
     const preservedHistoryText = shell.renderer.root
       .findByProps({ testID: "vsc-turn-md-0-preview" })
-      .findAllByType(Text)
-      .find((node) => collectNodeText(node).includes("保留的完整历史消息内容"));
+      .findAllByType("TextInput" as never)
+      .find((node) => String(node.props.value).includes("保留的完整历史消息内容"));
     assert.ok(preservedHistoryText, "acknowledging failure must preserve full turn history");
-    assert.equal(preservedHistoryText.props.selectable, true);
+    assert.equal(preservedHistoryText.props.readOnly, true);
 
     // 3. Unmount & remount (simulating navigation/restart) -> A stays calm & non-red; B stays red; C stays active!
     act(() => {
@@ -30083,8 +30820,8 @@ test("AuditUX-20261201: Bottom safe-area clearance, SE picker budget, follow-up 
 
       const metaRow = cdView.renderer.root.findByProps({ testID: "vsc-header-meta-row" });
       const modelMetaText = metaRow
-        .findAllByType(Text)
-        .find((n) => collectNodeText(n).includes("provider/model-02"));
+        .findAllByType("TextInput" as never)
+        .find((n) => String(n.props.value).includes("provider/model-02"));
       assert.ok(modelMetaText, "model metadata text renders inside horizontal metaRow");
       assert.equal(
         flattenStyle(modelMetaText.props.style).flexShrink,
@@ -30158,6 +30895,7 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   const openedUrls: string[] = [];
   const rnLinkingUrls: string[] = [];
   const openedRefs: ParsedFileLinkRef[] = [];
+  const nativeSelectionRequests: Array<{ testID?: string; start: number; end: number }> = [];
 
   const resolveMinHeight = (style: unknown): number => {
     const flat = Array.isArray(style)
@@ -30177,6 +30915,9 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     },
     onRnLinkingOpenUrl: (u) => {
       rnLinkingUrls.push(u);
+    },
+    onSetSelection: (request) => {
+      nativeSelectionRequests.push(request);
     },
     onToast: () => {},
   });
@@ -30205,15 +30946,13 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     }),
   );
 
-  // 1. Inline file link & quick-tap chips invoke onOpenFileLink, no leaked `**`, and slash commands stay non-links
+  // 1. iOS keeps direct taps on interactive rich text, while the dedicated chips
+  //    remain available as a larger target and as a fallback for host-rendered tables.
   const fullRenderedMdText = collectNodeText(mdView.renderer.root);
   assert.ok(!fullRenderedMdText.includes("**"), "bold wrappers around file/external links must not leak literal **");
-  const inlineFileLinks = mdView.renderer.root.findAll(
-    (n) => n.type === Text && typeof n.props?.testID === "string" && n.props.testID.startsWith("vsc-p2-md-filelink-"),
-  );
-  assert.equal(inlineFileLinks.length, 1, "only docs/guide.md should be an inline file link (not /plan or /name args)");
+  const firstFileChip = mdView.renderer.root.findByProps({ testID: "vsc-p2-md-file-chip-0" });
   act(() => {
-    inlineFileLinks[0].props.onPress();
+    firstFileChip.props.onPress();
   });
   assert.equal(openedRefs[0].path, "docs/guide.md");
   assert.equal(openedRefs[0].lineStart, 10);
@@ -30231,21 +30970,39 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   });
   assert.equal(openedRefs[1].path, "C:\\Work\\Cloud Sync - Corp\\notes.md");
   assert.equal(openedRefs[1].lineStart, 5);
-  const copyTableBtn = mdView.renderer.root.findAll(
-    (n) => n.props?.accessibilityLabel === "复制表格 Markdown 内容",
+  const inlineBoldFileLink = mdView.renderer.root.findAll(
+    (n) =>
+      n.type === Text &&
+      typeof n.props?.testID === "string" &&
+      n.props.testID.startsWith("vsc-p2-md-filelink-") &&
+      collectNodeText(n).includes("docs/guide.md"),
   )[0];
-  assert.ok(resolveMinHeight(copyTableBtn.props.style) >= 44, "Copy Table touch target must be >= 44px");
-  await act(async () => {
-    copyTableBtn.props.onPress();
-    await new Promise((r) => setTimeout(r, 10));
-  });
+  assert.ok(inlineBoldFileLink, "bold file links must stay directly tappable on iOS");
   assert.equal(
-    copied[copied.length - 1],
-    [
-      "| 文件 | 备注 |",
-      "| --- | --- |",
-      "| [notes.md](file:///C:/Work/Cloud Sync - Corp/notes.md#L5) | 表格内链接 |",
-    ].join("\n"),
+    mdView.renderer.root.findByProps({ testID: "vsc-p2-md-rich-text-0-0" }).props.selectable,
+    undefined,
+    "interactive iOS rich text must not let whole-paragraph selection steal the first tap",
+  );
+  act(() => {
+    inlineBoldFileLink.props.onPress();
+  });
+  assert.equal(openedRefs[2].path, "docs/guide.md");
+  assert.equal(openedRefs[2].lineStart, 10);
+  assert.equal(
+    mdView.renderer.root.findAll(
+      (n) =>
+        n.props?.accessibilityLabel === "复制表格 Markdown 内容" ||
+        n.props?.accessibilityLabel === "复制此段 Markdown 内容",
+    ).length,
+    0,
+    "host Markdown keeps native long-press selection without redundant Copy buttons",
+  );
+  assert.equal(
+    mdView.renderer.root.findAll(
+      (node) => node.props?.accessibilityLabel === "精确选择 Markdown 文本",
+    ).length,
+    0,
+    "host Markdown must rely on native selection instead of a redundant mode button",
   );
 
   // 2. Per-block Copy Code copies verbatim fenced code and honors >= 44px touch target
@@ -30254,6 +31011,43 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   )[0];
   assert.ok(copyCodeBtn, "fenced code block must expose Copy Code button");
   assert.ok(resolveMinHeight(copyCodeBtn.props.style) >= 44, "Copy Code button touch target must be >= 44px");
+  const selectableCode = mdView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => node.props?.value === "export const answer = 42;");
+  assert.ok(selectableCode);
+  const codeHorizontalScroll = mdView.renderer.root
+    .findAllByType("ScrollView" as never)
+    .find(
+      (node) =>
+        node.props?.horizontal === true &&
+        node.findAllByType("TextInput" as never).some((input) => input === selectableCode),
+    );
+  assert.ok(codeHorizontalScroll);
+  assert.notEqual(codeHorizontalScroll.props.scrollEnabled, false);
+  act(() => {
+    selectableCode.props.onSelectionChange({
+      nativeEvent: { selection: { start: 0, end: 6 } },
+    });
+  });
+  assert.notEqual(
+    mdView.renderer.root
+      .findAllByType("ScrollView" as never)
+      .find(
+        (node) =>
+          node.props?.horizontal === true &&
+          node.findAllByType("TextInput" as never).some(
+            (input) =>
+              input.props?.value === "export const answer = 42;",
+          ),
+      )?.props.scrollEnabled,
+    false,
+    "range selection must not disable the code block's enclosing scroll view",
+  );
+  act(() => {
+    selectableCode.props.onSelectionChange({
+      nativeEvent: { selection: { start: 0, end: 0 } },
+    });
+  });
   await act(async () => {
     copyCodeBtn.props.onPress();
     await new Promise((r) => setTimeout(r, 10));
@@ -30281,11 +31075,40 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     htmlCodeView.renderer.unmount();
   });
 
-  // 3. External https link calls Paseo official openExternalUrl (NOT React Native Linking.openURL)
-  const extLinks = mdView.renderer.root.findAll(
-    (n) => n.type === Text && typeof n.props?.testID === "string" && n.props.testID.startsWith("vsc-p2-md-ext-"),
+  const rawHtmlRefs: ParsedFileLinkRef[] = [];
+  const rawHtmlView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown:
+        '<!doctype html><main><h1>生成文档</h1><p><a href="reports/phone-report.html">打开 HTML 报告</a> 与 <a href="docs/guide.md">普通文档</a></p></main>',
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-raw-html",
+      onOpenFileLink: (ref) => rawHtmlRefs.push(ref),
+    }),
   );
-  assert.equal(extLinks.length, 1);
+  const rawHtmlLinks = rawHtmlView.renderer.root.findAll(
+    (n) =>
+      n.type === Text &&
+      typeof n.props?.testID === "string" &&
+      n.props.testID.startsWith("vsc-raw-html-filelink-"),
+  );
+  assert.equal(rawHtmlLinks.length, 2, "safe raw-HTML preview must preserve local file taps");
+  act(() => {
+    rawHtmlLinks[0].props.onPress();
+    rawHtmlLinks[1].props.onPress();
+  });
+  assert.deepEqual(
+    rawHtmlRefs.map((ref) => ref.path),
+    ["reports/phone-report.html", "docs/guide.md"],
+  );
+  act(() => {
+    rawHtmlView.renderer.unmount();
+  });
+
+  // 3. External https link calls Paseo official openExternalUrl (NOT React Native Linking.openURL)
+  const extLinks = mdView.renderer.root.findAllByProps({ testID: "vsc-p2-md-external-chip-0" });
+  assert.ok(extLinks.length >= 1);
   act(() => {
     extLinks[0].props.onPress();
   });
@@ -30295,7 +31118,9 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     mdView.renderer.unmount();
   });
 
-  // 3a. Ordinary small-font list/paragraph output is native selectable Text, not host-renderer text.
+  // 3a. Ordinary iOS list/paragraph output uses a read-only UITextView-compatible
+  //     selection input rather than RN Text's whole-paragraph-only copy menu.
+  const selectionStates: boolean[] = [];
   const selectableView = renderWithQuery(
     React.createElement(MarkdownView, {
       markdown: "## 质量结论\n\n- 这条模型输出使用了较小字号，但最后一句也必须能选取复制。",
@@ -30304,6 +31129,7 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
       compact: true,
       testID: "vsc-selectable-output",
       onOpenFileLink: () => {},
+      onSelectionActiveChange: (active) => selectionStates.push(active),
     }),
   );
   assert.equal(
@@ -30312,12 +31138,188 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     "simple assistant Markdown must not depend on host selection",
   );
   const selectableLastSentence = selectableView.renderer.root
-    .findAllByType(Text)
-    .find((node) => collectNodeText(node).includes("最后一句也必须能选取复制"));
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("最后一句也必须能选取复制"));
   assert.ok(selectableLastSentence);
-  assert.equal(selectableLastSentence.props.selectable, true);
+  assert.equal(selectableLastSentence.props.readOnly, true);
+  assert.equal(selectableLastSentence.props.editable, false);
+  assert.equal(
+    selectableLastSentence.props.onResponderTerminationRequest?.({}),
+    true,
+    "idle iOS output must yield responder control to the enclosing pan gesture",
+  );
+  act(() => {
+    selectableLastSentence.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 3, end: 12 } },
+    });
+  });
+  assert.deepEqual(selectionStates, [true]);
+  assert.equal(
+    selectableLastSentence.props.onResponderTerminationRequest?.({}),
+    false,
+    "active iOS selection must retain responder control for its handles",
+  );
+  act(() => {
+    selectableLastSentence.props.onPressIn?.({});
+  });
+  assert.deepEqual(
+    selectionStates,
+    [true],
+    "touching an active iOS selection must not collapse handles before the native gesture completes",
+  );
+  assert.deepEqual(
+    nativeSelectionRequests,
+    [],
+    "plugin-side press-in handling must not force a second selection cursor",
+  );
   act(() => {
     selectableView.renderer.unmount();
+  });
+
+  const continuousView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown:
+        "## 结论\n\n第一段可以从这里开始。\n\n- 中间列表也属于同一段正文。\n> 引用段也不能重新切断。\n\n第三段仍然连续。",
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-continuous-selection",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const continuousInputs = continuousView.renderer.root.findAllByType("TextInput" as never);
+  assert.equal(
+    continuousInputs.length,
+    1,
+    "adjacent ordinary paragraphs must share one UITextView selection domain",
+  );
+  assert.equal(
+    continuousInputs[0]?.props.value,
+    "结论\n\n第一段可以从这里开始。\n\n• 中间列表也属于同一段正文。\n> 引用段也不能重新切断。\n\n第三段仍然连续。",
+  );
+  act(() => {
+    continuousView.renderer.unmount();
+  });
+
+  const compactProcessView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: "第一段进度。\n\n第二段进度。\n\n第三段进度。",
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      compactParagraphSpacing: true,
+      testID: "vsc-compact-process-selection",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const compactProcessInputs = compactProcessView.renderer.root.findAllByType("TextInput" as never);
+  assert.equal(compactProcessInputs.length, 1);
+  assert.equal(
+    compactProcessInputs[0]?.props.value,
+    "第一段进度。\n第二段进度。\n第三段进度。",
+    "intermediate process output must not render one blank row between every paragraph",
+  );
+  act(() => {
+    compactProcessView.renderer.unmount();
+  });
+
+  const ap2ProcessText = Array.from(
+    { length: 20 },
+    (_, index) =>
+      index === 10
+        ? "不做任何 state change。\n\n精确 flash window 没有任何 host/chassis state transition 日志，但 helper 明确记录“power-on issued”。"
+        : `只读进度 ${index + 1}：确认状态边界。`,
+  ).join("\n\n");
+  const ap2ProcessView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: ap2ProcessText,
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      compactParagraphSpacing: true,
+      testID: "vsc-ap2-process-selection",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const ap2ProcessInputs = ap2ProcessView.renderer.root.findAllByType("TextInput" as never);
+  assert.ok(
+    ap2ProcessInputs.length > 1,
+    "very long process output must be split into bounded native selection domains",
+  );
+  assert.ok(
+    ap2ProcessInputs.every((node) => String(node.props.value).length <= 1800),
+    "each iOS selection domain must stay below the native reliability bound",
+  );
+  const flashWindowInput = ap2ProcessInputs.find((node) =>
+    String(node.props.value).includes("精确 flash window 没有任何"),
+  );
+  assert.ok(flashWindowInput, "the AP2 flash-window paragraph must remain directly selectable");
+  assert.ok(
+    !String(flashWindowInput?.props.value).includes("\n\n"),
+    "compact process output must not preserve paragraph-wide blank rows",
+  );
+  act(() => {
+    ap2ProcessView.renderer.unmount();
+  });
+
+  const longReadonlyView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown:
+        "请在手机重新进入对话后测试：长问题必须在首帧就完整展开，下面的选项不能随后突然向下漂移，HTML 报告和普通文件链接也应稳定可点。"
+          .repeat(3),
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-long-readonly",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const longReadonlyInput = longReadonlyView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).startsWith("请在手机重新进入对话"));
+  assert.ok(longReadonlyInput);
+  const initialReadonlyStyle = flattenStyle(longReadonlyInput.props.style);
+  const readonlyLineHeight = Number(initialReadonlyStyle.lineHeight);
+  const initialReadonlyHeight = Number(initialReadonlyStyle.height);
+  assert.ok(
+    initialReadonlyHeight >= readonlyLineHeight * 4,
+    "wrapped read-only output must reserve multiple lines before native content measurement",
+  );
+  act(() => {
+    longReadonlyInput.props.onContentSizeChange?.({
+      nativeEvent: { contentSize: { width: 320, height: 1 } },
+    });
+  });
+  assert.equal(
+    Number(flattenStyle(longReadonlyInput.props.style).height),
+    initialReadonlyHeight,
+    "late/native measurement must never collapse pre-reserved wrapped height",
+  );
+
+  const shortWrappedView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: "你".repeat(50),
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      testID: "vsc-short-wrapped",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const shortWrappedInput = shortWrappedView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => node.props.value === "你".repeat(50));
+  assert.ok(shortWrappedInput);
+  const shortWrappedStyle = flattenStyle(shortWrappedInput.props.style);
+  assert.ok(
+    Number(shortWrappedStyle.height) <= Number(shortWrappedStyle.lineHeight) * 3,
+    "wrapped output must reserve only real text lines, not an extra visible blank line",
+  );
+  act(() => {
+    shortWrappedView.renderer.unmount();
+  });
+  act(() => {
+    longReadonlyView.renderer.unmount();
   });
 
   // 3b. MarkdownView without onOpenFileLink keeps lossless formatting & links around fenced code blocks
@@ -30349,16 +31351,13 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   assert.match(String(hostMdNodes[0].props.markdown), /## 标题/);
   assert.match(String(hostMdNodes[0].props.markdown), /\*\*粗体\*\*/);
   assert.match(String(hostMdNodes[0].props.markdown), /\[Paseo\]\(https:\/\/paseo\.sh\)/);
-  const noLinkTableCopy = noLinkView.renderer.root.findAll(
-    (n) => n.props?.accessibilityLabel === "复制表格 Markdown 内容",
-  )[0];
-  await act(async () => {
-    noLinkTableCopy.props.onPress();
-    await new Promise((r) => setTimeout(r, 10));
-  });
   assert.equal(
-    copied[copied.length - 1],
-    ["| 项目 | 状态 |", "| --- | --- |", "| 复制 | 可用 |"].join("\n"),
+    noLinkView.renderer.root.findAll(
+      (n) =>
+        n.props?.accessibilityLabel === "复制表格 Markdown 内容" ||
+        n.props?.accessibilityLabel === "复制此段 Markdown 内容",
+    ).length,
+    0,
   );
   act(() => {
     noLinkView.renderer.unmount();
@@ -30518,6 +31517,36 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     await new Promise((r) => setTimeout(r, 30));
   });
 
+  const previewPathSelection = modalView.renderer.root.findByProps({
+    testID: "vsc-file-preview-path",
+  });
+  assert.equal(
+    modalView.renderer.root.findAllByType("Modal" as never).length,
+    0,
+    "file preview must not live in the host Modal bottom sheet, whose pan gesture steals vertical drags",
+  );
+  assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-overlay" }));
+  assert.ok(
+    resolveMinHeight(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-close" }).props.style) >= 44,
+  );
+  assert.equal(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-scroll" }).props.nestedScrollEnabled,
+    true,
+  );
+  act(() => {
+    previewPathSelection.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 0, end: 4 } },
+    });
+  });
+  assert.notEqual(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-scroll" }).props.scrollEnabled,
+    false,
+    "selecting a previewed path must not disable the file preview ScrollView",
+  );
+  act(() => {
+    previewPathSelection.props.onPressIn?.({});
+  });
+
   // Markdown always opens in Preview mode, including #L line links; Source remains one tap away.
   assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-markdown" }));
   const modeToggleBtn = modalView.renderer.root.findByProps({ testID: "vsc-file-preview-mode-toggle" });
@@ -30530,6 +31559,99 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-preview-source" }));
   assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-11" }));
   assert.ok(modalView.renderer.root.findByProps({ testID: "vsc-file-line-hl-12" }));
+  assert.equal(
+    modalView.renderer.root.findAllByProps({ testID: "vsc-file-source-text" }, { deep: false }).length,
+    1,
+    "source view must render the whole window as one selectable block, not one native text view per line",
+  );
+  assert.equal(
+    modalView.renderer.root.findAllByProps({ testID: "vsc-file-source-text" }, { deep: false })[0].props.noWrap,
+    true,
+  );
+  const sourceNativeText = modalView.renderer.root.find(
+    (node) =>
+      node.props?.testID === "vsc-file-source-text" &&
+      node.props?.readOnly === true &&
+      typeof node.props?.onSelectionChange === "function",
+  );
+  const sourceInitialHeight = Number(
+    flattenStyle(sourceNativeText.props.style).height,
+  );
+  const previewVerticalScroll = modalView.renderer.root.findByProps({
+    testID: "vsc-file-preview-scroll",
+  });
+  act(() => {
+    previewVerticalScroll.props.onScrollBeginDrag();
+    sourceNativeText.props.onContentSizeChange?.({
+      nativeEvent: { contentSize: { width: 342, height: 800 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+  assert.equal(
+    Number(
+      flattenStyle(
+        modalView.renderer.root.find(
+          (node) =>
+            node.props?.testID === "vsc-file-source-text" &&
+            node.props?.readOnly === true,
+        ).props.style,
+      ).height,
+    ),
+    sourceInitialHeight,
+    "file-preview output height must not change underneath an active vertical drag",
+  );
+  act(() => {
+    previewVerticalScroll.props.onScrollEndDrag();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+  assert.ok(
+    Number(
+      flattenStyle(
+        modalView.renderer.root.find(
+          (node) =>
+            node.props?.testID === "vsc-file-source-text" &&
+            node.props?.readOnly === true,
+        ).props.style,
+      ).height,
+    ) < 800,
+    "one stale preview contentSize cannot inflate the source block with blank space",
+  );
+  act(() => {
+    sourceNativeText.props.onSelectionChange({
+      nativeEvent: { selection: { start: 0, end: 8 } },
+    });
+  });
+  assert.notEqual(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-scroll" }).props
+      .scrollEnabled,
+    false,
+    "native source range selection must keep the vertical preview scroll available",
+  );
+  assert.notEqual(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-source-hscroll" }).props
+      .scrollEnabled,
+    false,
+    "native source range selection must keep the horizontal source scroll available",
+  );
+  act(() => {
+    sourceNativeText.props.onSelectionChange({
+      nativeEvent: { selection: { start: 0, end: 0 } },
+    });
+  });
+  assert.notEqual(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-scroll" }).props
+      .scrollEnabled,
+    false,
+  );
+  assert.notEqual(
+    modalView.renderer.root.findByProps({ testID: "vsc-file-source-hscroll" }).props
+      .scrollEnabled,
+    false,
+  );
   act(() => {
     modeToggleBtn.props.onPress();
   });
@@ -30572,6 +31694,11 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   });
   assert.deepEqual(insertedSnippets, ["`docs/guide.md#L11-L12`"]);
   assert.ok(closedCount >= 1);
+  const closedBeforeButton = closedCount;
+  act(() => {
+    modalView.renderer.root.findByProps({ testID: "vsc-file-preview-close" }).props.onPress();
+  });
+  assert.equal(closedCount, closedBeforeButton + 1, "title-bar close button must close the preview");
 
   // Restore harness for directory drill-down and back navigation
   setHarness({
@@ -30714,6 +31841,32 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
       if (method === "vsc.file.preview") {
         const inp = input as Record<string, unknown>;
         previewRequests.push(inp);
+        if (inp.rawPath === "reports/phone-report.html") {
+          return {
+            ok: true,
+            kind: "html",
+            resolvedPath: "C:\\repo\\reports\\phone-report.html",
+            displayPath: "reports/phone-report.html",
+            relativePath: "reports/phone-report.html",
+            fileName: "phone-report.html",
+            extension: "html",
+            mimeType: "text/html",
+            sizeBytes: 128,
+            modifiedAt: null,
+            encoding: "utf-8",
+            totalLines: 1,
+            startLine: 1,
+            endLine: 1,
+            highlightStartLine: null,
+            highlightEndLine: null,
+            truncated: false,
+            content: "<!doctype html><main><h1>手机报告</h1></main>",
+            imageDataUrl: null,
+            scope: "workspace",
+            error: null,
+            errorCode: null,
+          };
+        }
         return {
           ok: true,
           kind: "text",
@@ -30785,8 +31938,11 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
                     detail: "npm test -- --test-name-pattern=filePreview (full command line)",
                   },
                 ],
-                assistantParts: ["已检查 [file-preview.ts](server/file-preview.ts#L5-L15)，安全边界正常。"],
-                finalAssistantText: "已检查 [file-preview.ts](server/file-preview.ts#L5-L15)，安全边界正常。",
+                assistantParts: [
+                  "已检查 [file-preview.ts](server/file-preview.ts#L5-L15)，安全边界正常。HTML 结果见 [手机报告](reports/phone-report.html)。",
+                ],
+                finalAssistantText:
+                  "已检查 [file-preview.ts](server/file-preview.ts#L5-L15)，安全边界正常。HTML 结果见 [手机报告](reports/phone-report.html)。",
               },
               {
                 ...SAMPLE_DETAIL.turns[0],
@@ -30830,7 +31986,7 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   assert.equal(copied[copied.length - 1], "请审查 file-preview 的权限检查");
 
   // 2. Tool group header shows summary; expanding tools reveals >= 44px file preview chip & full detail toggle
-  const toolsToggleText = collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }));
+  const toolsToggleText = collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-turn-0" }));
   assert.match(toolsToggleText, /读取 1 · 命令 1/);
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }).props.onPress();
@@ -30859,6 +32015,8 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   assert.equal(previewRequests.length, 1);
   assert.equal(previewRequests[0].rawPath, "server/file-preview.ts");
   assert.equal(previewRequests[0].lineStart, 5);
+  assert.equal(previewRequests[0].maxLines, 120);
+  assert.equal(previewRequests[0].maxBytes, 32 * 1024);
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-file-preview-header" }));
 
   // BackHandler closes FilePreviewModal FIRST without popping detail!
@@ -30868,7 +32026,44 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-file-preview-header" }).length, 0);
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-chat-detail" }));
 
-  // Reopen via inline reply file chip and insert ref into composer
+  // On iPhone, direct taps on both HTML and ordinary file links in assistant text
+  // must remain interactive even when surrounding text is selectable.
+  const inlineReplyLinks = shell.renderer.root.findAll(
+    (n) =>
+      n.type === Text &&
+      typeof n.props?.testID === "string" &&
+      n.props.testID.startsWith("vsc-turn-md-0-filelink-"),
+  );
+  assert.equal(inlineReplyLinks.length, 2, "iOS assistant links must retain direct press handlers");
+  const tsInlineLink = inlineReplyLinks.find((n) => collectNodeText(n).includes("file-preview.ts"));
+  const htmlInlineLink = inlineReplyLinks.find((n) => collectNodeText(n).includes("手机报告"));
+  assert.ok(tsInlineLink);
+  assert.ok(htmlInlineLink);
+
+  await act(async () => {
+    tsInlineLink!.props.onPress();
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  assert.equal(previewRequests.at(-1)?.rawPath, "server/file-preview.ts#L5-L15");
+  act(() => {
+    assert.equal(emitBack(), true);
+  });
+
+  await act(async () => {
+    htmlInlineLink!.props.onPress();
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  assert.equal(previewRequests.at(-1)?.rawPath, "reports/phone-report.html");
+  assert.ok(shell.renderer.root.findByProps({ testID: "vsc-file-preview-html" }));
+  assert.match(
+    collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-html-document" })),
+    /手机报告/,
+  );
+  act(() => {
+    assert.equal(emitBack(), true);
+  });
+
+  // The quick-tap chip remains available as a fallback and inserts the ordinary file reference.
   await act(async () => {
     shell.renderer.root.findByProps({ testID: "vsc-turn-md-0-file-chip-0" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
@@ -30964,6 +32159,18 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
               message: "确认修改？",
               description: "对照 `client/markdown-view.tsx`",
             },
+            {
+              id: "q2",
+              kind: "single-select",
+              message: "选择处理方式",
+              options: [
+                {
+                  id: "range-copy",
+                  label: "保留局部范围选择",
+                  description: "长按后拖动起止句柄，只复制需要的文字",
+                },
+              ],
+            },
           ],
         },
         {
@@ -30978,6 +32185,14 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
           confirmationMessage: "即将修改 [chat-detail.tsx](client/chat-detail.tsx)",
           invocationMessage: "来自 `client/input-request-panel.tsx`",
           disclaimer: "说明见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)",
+          toolOptions: [
+            {
+              id: "allow-local",
+              label: "允许本次修改",
+              description: "仅允许这次范围选择修复",
+              kind: "approve",
+            },
+          ],
         },
       ],
     }),
@@ -31000,6 +32215,31 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   tapFirstChip("vsc-tool-confirm-msg-md-call-1");
   tapFirstChip("vsc-tool-confirm-inv-md-call-1");
   tapFirstChip("vsc-tool-disclaimer-md-call-1");
+
+  const requestSelectableValues = inputPanelView.renderer.root
+    .findAllByType("TextInput" as never)
+    .filter((node) => node.props.readOnly === true || node.props.editable === false)
+    .map((node) => String(node.props.value));
+  assert.ok(
+    requestSelectableValues.includes("file:///C:/repo/docs/plan.md"),
+    "plan URI must use the iOS range-selection surface",
+  );
+  assert.ok(
+    requestSelectableValues.includes("保留局部范围选择"),
+    "single-select option labels inside Pressable must remain range-selectable",
+  );
+  assert.ok(
+    requestSelectableValues.includes("长按后拖动起止句柄，只复制需要的文字"),
+    "single-select option descriptions must remain range-selectable",
+  );
+  assert.ok(
+    requestSelectableValues.includes("允许本次修改"),
+    "custom tool option labels inside Pressable must remain range-selectable",
+  );
+  assert.ok(
+    requestSelectableValues.includes("仅允许这次范围选择修复"),
+    "custom tool option descriptions inside Pressable must remain range-selectable",
+  );
 
   assert.deepEqual(
     openedInputRefs.map((r) => r.path),
@@ -31310,10 +32550,14 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
     shell.renderer.root.findByProps({ testID: "vsc-chat-search-close" }).props.onPress();
   });
 
-  // 3. Finding #3: User prompt remains selectable, verbatim-copyable, exposes inline tappable links & >=44px chips,
+  // 3. Finding #3: User prompt uses an iOS range-selectable read-only input, remains verbatim-copyable,
+  // and exposes >=44px chips instead of nested press handlers inside selectable text,
   // blocks unsafe/invalid links, exposes chips for collapsed long prompts, and adds 0 chips to plain prompts
-  const promptTextNode = shell.renderer.root.findByProps({ testID: "vsc-prompt-text-0" });
-  assert.equal(promptTextNode.props.selectable, true, "user prompt text must remain selectable");
+  const promptTextNode = shell.renderer.root
+    .findAllByProps({ testID: "vsc-prompt-text-0" })
+    .find((node) => node.props.readOnly === true);
+  assert.ok(promptTextNode);
+  assert.equal(promptTextNode.props.readOnly, true, "user prompt text must support iOS range selection");
 
   await act(async () => {
     shell.renderer.root.findByProps({ testID: "vsc-copy-prompt-0" }).props.onPress();
@@ -31327,7 +32571,7 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
       typeof n.props?.testID === "string" &&
       n.props.testID.startsWith("vsc-prompt-filelink-0-"),
   );
-  assert.equal(inlinePromptLinks.length, 6, "all 6 valid path formats in user prompt must render as inline links");
+  assert.equal(inlinePromptLinks.length, 0, "iOS selectable text must not contain nested press handlers");
   const promptChips = shell.renderer.root.findAll(
     (n) =>
       n.type === Pressable &&
@@ -31341,9 +32585,9 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
   const allChipLabels = promptChips.map((c) => collectNodeText(c)).join(" ");
   assert.ok(!allChipLabels.includes("javascript") && !allChipLabels.includes("plan") && !allChipLabels.includes("Documents") && !allChipLabels.includes("img.png"));
 
-  // Tapping an inline link in the user prompt opens FilePreviewModal with exact path & line range
+  // Tapping the first dedicated chip opens FilePreviewModal with exact path & line range
   await act(async () => {
-    inlinePromptLinks[0].props.onPress();
+    promptChips[0].props.onPress();
     await new Promise((r) => setTimeout(r, 20));
   });
   assert.equal(previewRequests[1].rawPath, "server/file-preview.ts#L10-L25");
@@ -31390,8 +32634,15 @@ test("Findings #1 & #3 regression: ChatDetail live vsc.chat.watch updates long t
       typeof n.props?.testID === "string" &&
       n.props.testID.startsWith("vsc-prompt-filelink-3-"),
   );
-  assert.equal(prompt4Links.length, 1);
-  assert.equal(collectNodeText(prompt4Links[0]), "src/app.ts");
+  assert.equal(prompt4Links.length, 0, "iOS prompt range selection must not nest tap handlers");
+  const prompt4Chips = shell.renderer.root.findAll(
+    (node) =>
+      node.type === Pressable &&
+      typeof node.props?.testID === "string" &&
+      node.props.testID.startsWith("vsc-prompt-file-chip-3-"),
+  );
+  assert.equal(prompt4Chips.length, 1);
+  assert.match(collectNodeText(prompt4Chips[0]), /app\.ts/);
 
   act(() => {
     shell.renderer.unmount();
@@ -32848,36 +34099,50 @@ test("ChatList swipe intent is horizontal, threshold-gated, and maps read/pin ge
   assert.equal(resolveChatRowSwipe(-56, 0), "toggle-pin");
 });
 
-test("Workspace image picker reads one real attachment and explains the Paseo gallery limit", async () => {
-  const imageChanges: Array<Array<{ path: string; id: string }>> = [];
+test("Attachment picker defaults to phone uploads, switches to workspace files, and adds references", async () => {
+  const changes: Array<Array<{ id: string; source: string; kind: string }>> = [];
+  const listCalls: Array<{ source: string; workspaceFolder?: string | null }> = [];
   setHarness({
     rpc: async (method, input) => {
-      if (method === "vsc.images.list") {
-        assert.equal((input as { workspaceFolder: string }).workspaceFolder, "C:\\repo");
+      if (method === "vsc.attachments.list") {
+        const request = input as { source: string; workspaceFolder?: string | null };
+        listCalls.push({ source: request.source, workspaceFolder: request.workspaceFolder });
+        if (request.source === "inbox") {
+          return { source: "inbox", root: "C:\\paseo\\uploads", entries: [], truncated: false };
+        }
         return {
-          workspaceFolder: "C:\\repo",
+          source: "workspace",
+          root: "C:\\repo",
           entries: [
             {
-              path: "C:\\repo\\assets\\shot.png",
-              relativePath: "assets\\shot.png",
-              displayName: "shot.png",
-              mimeType: "image/png",
-              sizeBytes: 575_000,
+              source: "workspace",
+              kind: "file",
+              path: "C:\\repo\\docs\\spec.pdf",
+              relativePath: "docs\\spec.pdf",
+              displayName: "spec.pdf",
+              mimeType: "application/pdf",
+              sizeBytes: 820_000,
               modifiedAt: "2026-12-04T00:00:00Z",
             },
           ],
           truncated: false,
         };
       }
-      if (method === "vsc.images.read") {
+      if (method === "vsc.attachments.select") {
+        const request = input as { source: string; workspaceFolder?: string | null; path: string };
+        assert.equal(request.source, "workspace");
+        assert.equal(request.workspaceFolder, "C:\\repo");
         return {
           attachment: {
-            id: "img-shot",
-            path: "C:\\repo\\assets\\shot.png",
-            displayName: "shot.png",
-            mimeType: "image/png",
-            sizeBytes: 575_000,
-            dataBase64: "iVBORw0KGgo=",
+            id: "att-spec",
+            kind: "file",
+            source: "workspace",
+            workspaceFolder: "C:\\repo",
+            path: request.path,
+            displayName: "spec.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 820_000,
+            thumbnailDataUrl: null,
           },
         };
       }
@@ -32886,43 +34151,41 @@ test("Workspace image picker reads one real attachment and explains the Paseo ga
   });
 
   const picker = renderWithQuery(
-    React.createElement(ImageAttachmentPicker, {
+    React.createElement(AttachmentPicker, {
       workspaceFolder: "C:\\repo",
       attachments: [],
-      onChange: (items) => imageChanges.push(items.map(({ id, path }) => ({ id, path }))),
+      onChange: (items) => changes.push(items.map(({ id, source, kind }) => ({ id, source, kind }))),
       theme: DARK_THEME,
       compact: true,
     }),
   );
-  assert.doesNotMatch(
-    collectNodeText(picker.renderer.root),
-    /单张.*2 MB.*最多 4 张/,
-    "attachment constraints must not consume a permanent row under the button",
-  );
   act(() => {
-    picker.renderer.root.findByProps({ testID: "vsc-image-attachment-open" }).props.onPress();
+    picker.renderer.root.findByProps({ testID: "vsc-attachment-open" }).props.onPress();
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
-  assert.match(collectNodeText(picker.renderer.root), /单张.*2 MB.*最多 4 张/);
-  assert.match(collectNodeText(picker.renderer.root), /手机相册\/相机选择器/);
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  });
-  const imageEntries = picker.renderer.root.findAll(
-    (node) =>
-      typeof node.props?.testID === "string" &&
-      node.props.testID.startsWith("vsc-image-entry-"),
+  assert.deepEqual(listCalls[0], { source: "inbox", workspaceFolder: null });
+  assert.equal(
+    picker.renderer.root.findAllByProps({ testID: "vsc-attachment-inbox-empty" }, { deep: false }).length,
+    1,
+    "an empty inbox must explain how to upload from the phone",
   );
-  assert.ok(imageEntries.length >= 1);
+  assert.match(collectNodeText(picker.renderer.root), /任意 Paseo 智能体对话/);
+
+  act(() => {
+    picker.renderer.root.findByProps({ testID: "vsc-attachment-tab-workspace" }).props.onPress();
+  });
   await act(async () => {
-    imageEntries[0].props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  assert.deepEqual(listCalls.at(-1), { source: "workspace", workspaceFolder: "C:\\repo" });
+  const entry = picker.renderer.root.findByProps({ testID: "vsc-attachment-entry-docs\\spec.pdf" });
+  await act(async () => {
+    entry.props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-  assert.deepEqual(imageChanges, [
-    [{ id: "img-shot", path: "C:\\repo\\assets\\shot.png" }],
-  ]);
+  assert.deepEqual(changes, [[{ id: "att-spec", source: "workspace", kind: "file" }]]);
   act(() => {
     picker.renderer.unmount();
   });
@@ -33303,6 +34566,31 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
   cleanupClient();
 
   assert.equal(formatUsageMetricNumber(1250000), "1.25M");
+  assert.equal(formatWindowAmount(50, "USD"), "$50");
+  assert.equal(formatWindowAmount(0.04, "USD"), "$0.04");
+  const localNoon = new Date(2026, 11, 9, 12).getTime();
+  assert.equal(resolveUsageDataLagDays("2026-12-08", localNoon), 1);
+  assert.equal(resolveUsageDataLagDays("2026-12-09", localNoon), null);
+  assert.equal(resolveUsageDataLagDays("2026-12-09T08:00:00Z", localNoon), null);
+  assert.equal(resolveUsageDataLagDays("2026-02-30", localNoon), null);
+  const shanghaiAfterMidnight = Date.parse("2026-12-10T00:20:00+08:00");
+  assert.equal(
+    resolveUsageDataLagDays(
+      "2026-12-09",
+      shanghaiAfterMidnight,
+      "America/Los_Angeles",
+    ),
+    null,
+    "Copilot/Copa PT business dates must not be called stale by Shanghai local midnight",
+  );
+  assert.equal(
+    resolveUsageDataLagDays(
+      "2026-12-08",
+      shanghaiAfterMidnight,
+      "America/Los_Angeles",
+    ),
+    1,
+  );
   assert.equal(
     formatQuotaWindowMetricsText({
       id: "w1",
@@ -33321,6 +34609,10 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
 
   // 2. Render UsageDashboardView & VscodeChatsShell across mobile dark + desktop light
   const usageCalls: Array<Record<string, unknown>> = [];
+  const yesterday = new Date();
+  yesterday.setHours(12, 0, 0, 0);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayDate = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, "0")}-${String(yesterday.getDate()).padStart(2, "0")}`;
   const makeSnapshot = (period: string, _hasTokens: boolean): UsageDashboardSnapshot => ({
     period: (period as UsageDashboardSnapshot["period"]) || "30d",
     updatedAt: "2026-12-01T12:10:00Z",
@@ -33356,6 +34648,37 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
         facts: [{ id: "chat", label: "基础对话", value: "不限量", tone: "ok" }],
       },
       {
+        id: "portal-team",
+        title: "团队",
+        subtitle: "个人 · +1 团队 · +2 组织",
+        category: "enterprise_portal",
+        provider: null,
+        status: "available",
+        statusLabel: "已就绪",
+        statusMessage: null,
+        observedAt: yesterdayDate,
+        sourceLabel: "portal-tokens.example.test（预算） · portal-copa.example.test（实际花费/人）",
+        limitations: ["上游门户按业务日出数。"],
+        windows: [],
+        facts: [
+          { id: "team", label: "团队预算", value: "24%", tone: "ok" },
+          {
+            id: "copa-cutoff",
+            label: "Copa 数据截至",
+            value: "2026-12-09",
+            tone: "ok",
+            prominence: "secondary",
+          },
+          {
+            id: "tokens-cutoff",
+            label: "Tokens 数据截至",
+            value: "2026-12-08",
+            tone: "warning",
+            prominence: "secondary",
+          },
+        ],
+      },
+      {
         id: "portal-tokens",
         title: "企业配额门户 A",
         subtitle: null,
@@ -33370,6 +34693,79 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
         limitations: ["未读取浏览器 Cookie，仅在提供有效 API 令牌时请求。"],
         windows: [],
         facts: [{ id: "http", label: "HTTP 状态", value: "401", tone: "warning" }],
+      },
+      {
+        id: "portal-antigravity",
+        title: "Gemini",
+        subtitle: "Antigravity · $50/周个人额度 · Gemini 企业席位",
+        category: "enterprise_portal",
+        provider: "intel",
+        status: "available",
+        statusLabel: "已就绪",
+        statusMessage: null,
+        observedAt: "2026-12-01T12:10:00Z",
+        sourceLabel: "portal-tokens.example.test（配额/用量）",
+        limitations: ["最近 7 天滚动窗口。"],
+        windows: [
+          {
+            id: "weekly-0",
+            label: "Antigravity 最近 7 天用量",
+            used: 0.04,
+            limit: 50,
+            remaining: 49.96,
+            percentUsed: 0.1,
+            percentRemaining: 99.9,
+            unit: "USD",
+            periodLabel: "12-03 至 12-09 PT · 6 个完整日 + 今日",
+            resetsAt: null,
+            tone: "ok",
+            note: "Google 个人周期重置日未公开。",
+          },
+        ],
+        facts: [
+          {
+            id: "display-window",
+            label: "当前显示窗口（太平洋时间）",
+            value: "12-03 至 12-09 PT · 6 个完整日 + 今日",
+            tone: "ok",
+            prominence: "secondary",
+          },
+          {
+            id: "estimated-reset",
+            label: "预计重置（个人周期）",
+            value: "约 12/14–12/15 PT · 约 5–6 天后",
+            tone: "warning",
+            prominence: "primary",
+          },
+          {
+            id: "estimated-cycle",
+            label: "推算个人周期",
+            value: "12/07–12/13 或 12/08–12/14 PT · 已用约 $0–$0.04 · 估算剩余 $49.96–$50",
+            tone: "ok",
+            prominence: "primary",
+          },
+          {
+            id: "reset-rule",
+            label: "Google 个人周额度重置",
+            value: "按你首次使用起算；门户未提供精确日期",
+            tone: "warning",
+            prominence: "secondary",
+          },
+          {
+            id: "data-delay",
+            label: "用量更新延迟",
+            value: "约每小时更新，新请求最长约 2 小时",
+            tone: "ok",
+            prominence: "secondary",
+          },
+          {
+            id: "daily-pace",
+            label: "周额度日均基准",
+            value: "$7.14 / 天",
+            tone: "ok",
+            prominence: "primary",
+          },
+        ],
       },
       {
         id: "portal-copa",
@@ -33458,13 +34854,63 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
       await new Promise((r) => setTimeout(r, 60));
     });
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-copilot:default" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-team" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-antigravity" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-tokens" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-portal-copa" }));
     assert.ok(usageCalls.length > 0 && usageCalls.every((c) => c.includeLocalTelemetry === false && c.period === undefined));
     assert.match(collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-freshness" })), /\d{4} 年 \d{1,2} 月 · 刷新于 \d{2}:\d{2}/);
     // Healthy cards carry no status pill; attention cards keep theirs.
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-copilot:default" }).length, 0);
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-team" })),
+      /上游晚 1 天/,
+    );
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-provenance-portal-team" })),
+      /portal-tokens\.example\.test.*业务数据截至.*本地已刷新.*滞后 1 天/,
+    );
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-tokens" }));
+    assert.match(
+      collectNodeText(
+        shell.renderer.root.findByProps({
+          testID: "vsc-usage-window-portal-antigravity-weekly-0",
+        }),
+      ),
+      /\$0\.04.*\/ \$50/,
+    );
+    assert.match(
+      collectNodeText(
+        shell.renderer.root.findByProps({
+          testID: "vsc-usage-window-portal-antigravity-weekly-0",
+        }),
+      ),
+      /0\.1%.*剩余 \$49\.96.*12-03 至 12-09 PT.*6 个完整日/s,
+    );
+    assert.match(
+      collectNodeText(
+        shell.renderer.root.findByProps({
+          testID: "vsc-usage-facts-portal-antigravity",
+        }),
+      ),
+      /预计重置（个人周期）.*12\/14–12\/15.*推算个人周期.*12\/07–12\/13.*12\/08–12\/14.*\$7\.14/s,
+    );
+    assert.doesNotMatch(
+      collectNodeText(
+        shell.renderer.root.findByProps({
+          testID: "vsc-usage-facts-portal-team",
+        }),
+      ),
+      /数据截至/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(
+        shell.renderer.root.findByProps({
+          testID: "vsc-usage-facts-portal-antigravity",
+        }),
+      ),
+      /当前显示窗口|门户未提供精确日期|最长约 2 小时/,
+    );
 
     // Notes live once, collapsed, at the bottom.
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-notes-list" }).length, 0);
@@ -33473,6 +34919,10 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     });
     const notesText = collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-notes-list" }));
     assert.ok(notesText.includes("受交互式 SSO 保护。"));
+    assert.ok(notesText.includes("Gemini：Google 个人周额度重置"));
+    assert.ok(notesText.includes("约每小时更新"));
+    assert.ok(notesText.includes("团队：Copa 数据截至"));
+    assert.ok(notesText.includes("团队：Tokens 数据截至"));
     assert.ok(notesText.includes("usage-sources.json"));
 
     await act(async () => {
@@ -34275,14 +35725,19 @@ test("Usage refresh keeps an explicit in-progress state until late sources settl
     const busyButton = panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
     assert.equal(forceRefreshCalls, 1);
     assert.equal(busyButton.props.disabled, true);
-    assert.match(collectNodeText(busyButton), /刷新中/);
+    assert.match(collectNodeText(busyButton), /同步中/);
+    assert.equal(
+      panel.renderer.root.findAllByProps({ testID: "vsc-usage-sources-progress" }).length,
+      0,
+      "automatic sync must stay in the header instead of rendering a separate progress row",
+    );
     assert.match(
       collectNodeText(panel.renderer.root.findByProps({ testID: "vsc-usage-freshness" })),
       /仍在|刷新/,
     );
 
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await new Promise((resolve) => setTimeout(resolve, 2200));
     });
     assert.ok(continuationCalls >= 1);
     const completedButton = panel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
@@ -34337,7 +35792,7 @@ test("Usage refresh extends continuation only for an actually refreshing source"
     }),
     {
       maxPasses: 90,
-      intervalMs: 1000,
+      intervalMs: 2000,
     },
   );
   assert.equal(
@@ -34656,11 +36111,22 @@ test("Fix-Round-1 UI Regressions: ChatDetail clears settled localReadOverrideSta
     await act(async () => {
       await new Promise((r) => setTimeout(r, 35));
     });
-    const srcProgress = extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-sources-progress" });
-    assert.match(collectNodeText(srcProgress), /GitHub Copilot/);
+    assert.equal(
+      extProgPanel.renderer.root.findAllByProps({ testID: "vsc-usage-sources-progress" }).length,
+      0,
+    );
+    assert.equal(
+      extProgPanel.renderer.root.findAllByProps({ testID: "vsc-usage-continue-sources" }).length,
+      0,
+    );
     assert.ok(extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-source-paseo-host-pending" }));
-    const contSrcBtn = extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-continue-sources" });
-    assert.ok((flattenStyle(contSrcBtn.props.style).minHeight as number) >= 44);
+    const syncButton = extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
+    assert.equal(syncButton.props.disabled, true);
+    assert.match(collectNodeText(syncButton), /同步中/);
+    assert.match(
+      collectNodeText(extProgPanel.renderer.root.findByProps({ testID: "vsc-usage-freshness" })),
+      /自动同步中/,
+    );
     assertAllTextThemed(extProgPanel.renderer.root, DARK_THEME);
 
     // Automatic progressive continuation resolves `paseo-copilot` even though localTelemetry was already complete!
@@ -34795,11 +36261,15 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
       await new Promise((r) => setTimeout(r, 40));
     });
 
-    const staleBanner = stalePanel.renderer.root.findByProps({
-      testID: "vsc-usage-sources-stale-banner",
-    });
-    assert.equal(staleBanner.props.accessibilityRole, "alert");
-    assert.match(collectNodeText(staleBanner), /缓存快照|刷新/);
+    assert.equal(
+      stalePanel.renderer.root.findAllByProps({ testID: "vsc-usage-sources-stale-banner" }).length,
+      0,
+      "stale state must be handled by the header control rather than a separate banner",
+    );
+    assert.match(
+      collectNodeText(stalePanel.renderer.root.findByProps({ testID: "vsc-usage-freshness" })),
+      /数据未更新|重试/,
+    );
 
     const statusPill = stalePanel.renderer.root.findByProps({
       testID: "vsc-usage-source-status-paseo-copilot",
@@ -34819,17 +36289,18 @@ test("Fix-Round-2 UI Regressions: UsageDashboardView stale source warning/recove
     );
 
     assertAllTextThemed(stalePanel.renderer.root, LIGHT_THEME);
-    const retryBtn = stalePanel.renderer.root.findByProps({ testID: "vsc-usage-sources-retry" });
+    const retryBtn = stalePanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" });
+    assert.match(collectNodeText(retryBtn), /重试/);
     assert.ok((flattenStyle(retryBtn.props.style).minHeight as number) >= 44);
 
-    // Tap retry -> recovers to `available` / `正常可用` and clears stale banner!
+    // Tap retry -> recovers to `available` / `正常可用` and clears the stale header state.
     await act(async () => {
       retryBtn.props.onPress();
       await new Promise((r) => setTimeout(r, 40));
     });
     assert.equal(
-      stalePanel.renderer.root.findAllByProps({ testID: "vsc-usage-sources-stale-banner" }).length,
-      0,
+      collectNodeText(stalePanel.renderer.root.findByProps({ testID: "vsc-usage-refresh" })).trim(),
+      "刷新",
     );
     assert.equal(
       stalePanel.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-paseo-copilot" }).length,
@@ -35127,5 +36598,1414 @@ test("UsageBreakdownBlock honors a source-specific collapsed row count", async (
   );
   await act(async () => toggle.props.onPress());
   assert.equal(rowCount(), 6);
+  await act(async () => {
+    renderer.update(
+      <UsageBreakdownBlock
+        breakdown={{
+          id: "budget",
+          title: "AI 总预算账本（Tokens · 多工具）",
+          rows: [{
+            id: "me",
+            label: "我",
+            sublabel: "$473 / $1,514",
+            value: 473.49,
+            valueLabel: "31%",
+          }],
+        }}
+        cardId="portal:team"
+        theme={DARK_THEME}
+      />,
+    );
+  });
+  assert.match(
+    collectNodeText(renderer.root),
+    /\$473 \/ \$1,514/,
+    "budget ledger source detail is visible in the Team body",
+  );
   await act(async () => renderer.unmount());
+});
+
+test("Second follow-up queue regression: FIFO unkeyed pruning preserves 2nd add and same-text distinct IDs", () => {
+  const t0 = 1_700_000_100_000;
+  // Two confirmed unkeyed optimistic adds created before `[p1]` lands on the watch stream
+  const opt1 = {
+    clientRequestId: "send-seq-1:queue",
+    id: "opt:send-seq-1:queue",
+    kind: "queued" as const,
+    text: "请继续",
+    knownIdsBeforeSend: new Set<string>(),
+    inFlight: false,
+    createdAtMs: t0,
+    confirmedAtMs: t0 + 100,
+    turnCountAtSend: 1,
+  };
+  const opt2 = {
+    clientRequestId: "send-seq-2:queue",
+    id: "opt:send-seq-2:queue",
+    kind: "queued" as const,
+    text: "请继续",
+    knownIdsBeforeSend: new Set<string>(),
+    inFlight: false,
+    createdAtMs: t0 + 200,
+    confirmedAtMs: t0 + 300,
+    turnCountAtSend: 1,
+  };
+
+  // Arriving `[p1]` must consume ONLY 1 unkeyed add (FIFO), leaving `opt2` visible so count is 2!
+  const remainingAfterFirst = pruneOptimisticPendingAdding([opt1, opt2], {
+    serverItems: [{ id: "p1", kind: "queued", text: "请继续" }],
+    statusKey: "running",
+    totalTurns: 1,
+    nowMs: t0 + 400,
+  });
+  assert.equal(
+    remainingAfterFirst.length,
+    1,
+    "single newly-arrived server item must consume at most one unkeyed optimistic add",
+  );
+  assert.equal(remainingAfterFirst[0]?.id, opt2.id);
+
+  const reconciledAfterFirst = reconcilePendingQueue(
+    [{ id: "p1", kind: "queued", text: "请继续" }],
+    [opt1, opt2],
+    [],
+    { statusKey: "running", totalTurns: 1, nowMs: t0 + 400 },
+  );
+  assert.equal(
+    reconciledAfterFirst.effectiveCount,
+    2,
+    "UI must immediately count both p1 and the still-pending 2nd follow-up (never drop to 1)",
+  );
+  assert.equal(reconciledAfterFirst.displayItems.length, 2);
+
+  // When both same-text items arrive with distinct server IDs, both remain distinct with 0 optimistic rows
+  const reconciledBoth = reconcilePendingQueue(
+    [
+      { id: "p1", kind: "queued", text: "请继续" },
+      { id: "p2", kind: "queued", text: "请继续" },
+    ],
+    [opt1, opt2],
+    [],
+    { statusKey: "running", totalTurns: 1, nowMs: t0 + 500 },
+  );
+  assert.equal(reconciledBoth.effectiveCount, 2);
+  assert.equal(reconciledBoth.authoritativeCount, 2);
+  assert.equal(reconciledBoth.optimisticAddingCount, 0);
+  assert.deepEqual(
+    reconciledBoth.displayItems.map((item) => item.id),
+    ["p1", "p2"],
+  );
+
+  // Keyed expectedServerPendingId prevents duplicate count=3 when watch snapshot beats in-flight RPC
+  const inFlight2 = {
+    clientRequestId: "send-seq-3:queue",
+    id: "opt:send-seq-3:queue",
+    kind: "queued" as const,
+    text: "请继续",
+    knownIdsBeforeSend: new Set<string>(["p1"]),
+    expectedServerPendingId: "p2",
+    priorOptimisticCount: 0,
+    inFlight: true,
+    createdAtMs: t0 + 500,
+    confirmedAtMs: null,
+    turnCountAtSend: 1,
+  };
+  const watchBeforeRpc = reconcilePendingQueue(
+    [
+      { id: "p1", kind: "queued", text: "请继续" },
+      { id: "p2", kind: "queued", text: "请继续" },
+    ],
+    [inFlight2],
+    [],
+    { statusKey: "running", totalTurns: 1, nowMs: t0 + 550 },
+  );
+  assert.equal(watchBeforeRpc.effectiveCount, 2, "watch arriving before in-flight RPC must not double-count as 3");
+  assert.equal(watchBeforeRpc.optimisticAddingCount, 0);
+
+  // priorOptimisticCount guards a 2nd confirmed add against premature pruning when turn 1 finishes consuming item #1
+  const secondBehindOptimisticFirst = {
+    clientRequestId: "send-seq-4:queue",
+    id: "opt:send-seq-4:queue",
+    kind: "queued" as const,
+    text: "第二条",
+    knownIdsBeforeSend: new Set<string>(),
+    priorOptimisticCount: 1,
+    serverPendingId: "p2",
+    inFlight: false,
+    createdAtMs: t0 + 600,
+    confirmedAtMs: t0 + 650,
+    turnCountAtSend: 1,
+  };
+  const keptAfterFirstTurnAdvance = pruneOptimisticPendingAdding([secondBehindOptimisticFirst], {
+    serverItems: [],
+    statusKey: "running",
+    totalTurns: 2,
+    nowMs: t0 + 700,
+  });
+  assert.equal(
+    keptAfterFirstTurnAdvance.length,
+    1,
+    "turn advance consuming earlier queued item must not prematurely prune 2nd queued add",
+  );
+});
+
+test("Second follow-up queue regression: mounted ChatDetail immediately shows 2 items across output selection deferral, watch-before-RPC race, out-of-order stale snapshot, compact focus close, desktop surface, and chat switching", async () => {
+  clearAllMemoryChatDrafts();
+  clearRemovedPendingRecoveryForTests();
+  resetShellNavigationStateForTests();
+
+  const origOs = Platform.OS;
+  (Platform as { OS: string }).OS = "ios";
+  try {
+    const sessionUri = "ahp-session:/second-followup-reg";
+    const mainChatUri = "ahp-chat:/second-followup-main";
+    const peerChatUri = "ahp-chat:/second-followup-peer";
+    let pushEvent: ((ev: ChatWatchEvent) => void) | null = null;
+    const sendCalls: Array<{
+      input: Record<string, unknown>;
+      resolve: (v: Record<string, unknown>) => void;
+      reject: (e: Error) => void;
+    }> = [];
+    let detailRpcPending: Array<{ id: string; kind: "queued" | "steering"; text: string }> = [];
+
+    const makeDetail = (
+      pending: Array<{ id: string; kind: "queued" | "steering"; text: string }>,
+      opts?: { chatUri?: string; totalTurns?: number; assistantText?: string },
+    ): SessionDetail => ({
+      ...SAMPLE_DETAIL,
+      resource: sessionUri,
+      defaultChat: mainChatUri,
+      chatUri: opts?.chatUri ?? mainChatUri,
+      statusKey: "running",
+      status: 16,
+      totalTurns: opts?.totalTurns ?? 1,
+      inputNeeded: [],
+      pendingMessages: pending,
+      chats: [
+        {
+          resource: mainChatUri,
+          title: "Main",
+          status: 16,
+          statusKey: "running",
+          statusLabel: "running",
+          modifiedAt: "2026-12-09T10:00:00Z",
+          isDefault: true,
+        },
+        {
+          resource: peerChatUri,
+          title: "Peer",
+          status: 16,
+          statusKey: "running",
+          statusLabel: "running",
+          modifiedAt: "2026-12-09T10:00:00Z",
+          isDefault: false,
+        },
+      ],
+      turns: [
+        {
+          ...SAMPLE_DETAIL.turns[0],
+          id: "turn-active-1",
+          turnNumber: 1,
+          state: "running",
+          finalAssistantText: opts?.assistantText ?? "正在分析当前任务…",
+          assistantParts: [opts?.assistantText ?? "正在分析当前任务…"],
+        },
+      ],
+    });
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") {
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.chat-draft.save") {
+          return { saved: true, reason: "ok", currentRevision: 1 };
+        }
+        if (method === "vsc.ui-state.get") {
+          return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+        }
+        if (method === "vsc.ui-state.save") {
+          return { saved: true };
+        }
+        if (method === "vsc.session.read") {
+          return { ok: true, isRead: true };
+        }
+        if (method === "vsc.compose.options") {
+          return {
+            connected: true,
+            defaultModel: "claude-opus-4.5",
+            defaultThinking: null,
+            models: [{ id: "claude-opus-4.5", name: "Claude Opus 4.6", isDefault: true, thinkingLevels: [] }],
+            folders: [],
+          };
+        }
+        if (method === "vsc.session.detail") {
+          const inp = (input ?? {}) as { chatUri?: string | null };
+          return {
+            detail: makeDetail(detailRpcPending, { chatUri: inp.chatUri ?? mainChatUri }),
+            fallback: false,
+            versionWarning: null,
+          };
+        }
+        if (method === "vsc.chat.send") {
+          return new Promise((resolve, reject) => {
+            sendCalls.push({ input: (input ?? {}) as Record<string, unknown>, resolve, reject });
+          });
+        }
+        throw new Error(`unexpected rpc: ${method}`);
+      },
+      subscribe: (method, input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          const inp = (input ?? {}) as { chatUri?: string | null };
+          pushEvent = onEvent as (ev: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: makeDetail([], { chatUri: inp.chatUri ?? mainChatUri }),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T10:00:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const { renderer } = renderWithQuery(
+      React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }),
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // 1. Save/queue first follow-up ("请继续") from a focused compact composer
+    act(() => {
+      renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    const input1 = findNativeInput(renderer.root, "vsc-followup-input");
+    act(() => {
+      input1.props.onFocus?.();
+      input1.props.onChangeText("请继续");
+    });
+    await act(async () => {
+      renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.equal(sendCalls.length, 1);
+    const req1 = String(sendCalls[0].input.requestId);
+    const pendingId1 = String(sendCalls[0].input.clientPendingId || deriveSubmissionIds(req1).pendingId);
+
+    // Simulate iOS output selection starting while snapshot `[p1]` arrives, then ending
+    const selectableOutputs = renderer.root.findAll(
+      (n) => typeof n.props?.onSelectionChange === "function" && n.props?.readOnly === true && n.props?.editable === false,
+    );
+    assert.ok(selectableOutputs.length > 0, "iOS ChatDetail should render SelectableOutputText inputs");
+    act(() => {
+      selectableOutputs[0].props.onSelectionChange({ nativeEvent: { selection: { start: 0, end: 4 } } });
+    });
+    assert.equal(
+      renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+      true,
+      "ChatDetail must keep outer panning available during native output selection",
+    );
+
+    detailRpcPending = [{ id: pendingId1, kind: "queued", text: "请继续" }];
+    await act(async () => {
+      sendCalls[0].resolve({
+        resource: sessionUri,
+        chatUri: mainChatUri,
+        turnId: "",
+        pendingId: pendingId1,
+        mode: "queued",
+        title: "测试",
+        model: "claude-opus-4.5",
+        thinking: null,
+        deduplicated: false,
+      });
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail(detailRpcPending),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:01.000Z",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // End output text selection -> deferred snapshot `[p1]` MUST flush immediately!
+    act(() => {
+      selectableOutputs[0].props.onSelectionChange({ nativeEvent: { selection: { start: 0, end: 0 } } });
+    });
+    assert.equal(
+      renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+      true,
+      "ChatDetail must release the outer scroll as soon as output selection collapses",
+    );
+    // Composer closed on send, so compact mode must NOT stay stuck in keyboard-collapsed summary
+    assert.equal(
+      renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 1 条",
+    );
+    assert.equal(
+      renderer.root.findAllByProps({ testID: "vsc-pending-syncing-badge" }).length,
+      0,
+      "releasing output text selection must flush deferred [p1] snapshot immediately",
+    );
+
+    // 2. Save/queue second follow-up with the EXACT SAME TEXT ("请继续") -> distinct ID!
+    act(() => {
+      renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    const input2 = findNativeInput(renderer.root, "vsc-followup-input");
+    act(() => {
+      input2.props.onFocus?.();
+      input2.props.onChangeText("请继续");
+    });
+    await act(async () => {
+      renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.equal(sendCalls.length, 2);
+    const req2 = String(sendCalls[1].input.requestId);
+    const pendingId2 = String(sendCalls[1].input.clientPendingId || deriveSubmissionIds(req2).pendingId);
+    assert.notEqual(pendingId1, pendingId2, "second follow-up must carry a distinct deterministic pendingId");
+
+    // Watch snapshot `[p1, p2]` arrives BEFORE send #2 RPC resolves -> must show 2 (NEVER 3 duplicate!)
+    detailRpcPending = [
+      { id: pendingId1, kind: "queued", text: "请继续" },
+      { id: pendingId2, kind: "queued", text: "请继续" },
+    ];
+    await act(async () => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail(detailRpcPending),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:02.000Z",
+      });
+    });
+    // Now resolve send #2 RPC late
+    await act(async () => {
+      sendCalls[1].resolve({
+        resource: sessionUri,
+        chatUri: mainChatUri,
+        turnId: "",
+        pendingId: pendingId2,
+        mode: "queued",
+        title: "测试",
+        model: "claude-opus-4.5",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    assert.equal(
+      renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 2 条",
+      "immediately after second save, count badge must show 2 items (never 1 or duplicate 3)",
+    );
+    assert.equal(renderer.root.findAllByProps({ testID: "vsc-pending-syncing-badge" }).length, 0);
+
+    // Expand pending list -> BOTH items visible with distinct IDs
+    act(() => {
+      renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress();
+    });
+    assert.ok(renderer.root.findByProps({ testID: `vsc-pending-item-${pendingId1}` }));
+    assert.ok(renderer.root.findByProps({ testID: `vsc-pending-item-${pendingId2}` }));
+
+    // 3. Out-of-order stale snapshot `[p1]` arrives AFTER `[p1, p2]` -> MUST NOT regress count to 1!
+    await act(async () => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail([{ id: pendingId1, kind: "queued", text: "请继续" }]),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:01.000Z",
+      });
+    });
+    assert.equal(
+      renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 2 条",
+      "out-of-order older snapshot must not regress pending count from 2 back to 1",
+    );
+    assert.ok(renderer.root.findByProps({ testID: `vsc-pending-item-${pendingId1}` }));
+    assert.ok(renderer.root.findByProps({ testID: `vsc-pending-item-${pendingId2}` }));
+
+    // 4. Queue a 3rd follow-up (stays in-flight), switch to peer chat, then resolve the stale RPC ->
+    //    must reset pending state cleanly and never contaminate peer chat!
+    act(() => {
+      renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    act(() => {
+      findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("stale chat 1 msg");
+    });
+    await act(async () => {
+      renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.equal(sendCalls.length, 3);
+    const staleReq3 = String(sendCalls[2].input.requestId);
+    const stalePendingId3 = String(sendCalls[2].input.clientPendingId || deriveSubmissionIds(staleReq3).pendingId);
+
+    const peerBar = renderer.root.findByProps({ testID: "vsc-peer-chats-bar" });
+    const peerTabs = peerBar.findAllByType(Pressable);
+    assert.ok(peerTabs.length >= 2, "expected Main and Peer tabs in vsc-peer-chats-bar");
+    act(() => {
+      peerTabs[1].props.onPress();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // Resolve stale RPC from Main chat while viewing Peer chat
+    await act(async () => {
+      sendCalls[2].resolve({
+        resource: sessionUri,
+        chatUri: mainChatUri,
+        turnId: "",
+        pendingId: stalePendingId3,
+        mode: "queued",
+        title: "测试",
+        model: "claude-opus-4.5",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      renderer.root.findAllByProps({ testID: "vsc-pending-messages" }).length,
+      0,
+      "switching to peer chat must clear previous chat's pending queue and ignore stale RPC completions",
+    );
+
+    act(() => {
+      renderer.unmount();
+    });
+
+    // 5. Desktop (`compact: false`) surface: queue 1st + 2nd follow-up immediately shows `排队 2 条` & both rows
+    clearAllMemoryChatDrafts();
+    const desktopView = renderWithQuery(
+      React.createElement(ChatDetail, { theme: DARK_THEME, compact: false, sessionUri }),
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    act(() => {
+      desktopView.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    act(() => {
+      findNativeInput(desktopView.renderer.root, "vsc-followup-input").props.onChangeText("桌面端第1条");
+    });
+    await act(async () => {
+      desktopView.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const dCall1 = sendCalls[sendCalls.length - 1];
+    const dPid1 = String(dCall1.input.clientPendingId || deriveSubmissionIds(String(dCall1.input.requestId)).pendingId);
+    await act(async () => {
+      dCall1.resolve({
+        resource: sessionUri,
+        chatUri: mainChatUri,
+        turnId: "",
+        pendingId: dPid1,
+        mode: "queued",
+        title: "测试",
+        model: "claude-opus-4.5",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    // Before watch snapshot for #1 even lands, immediately queue #2 on desktop!
+    act(() => {
+      desktopView.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    act(() => {
+      findNativeInput(desktopView.renderer.root, "vsc-followup-input").props.onChangeText("桌面端第2条");
+    });
+    await act(async () => {
+      desktopView.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const dCall2 = sendCalls[sendCalls.length - 1];
+    const dPid2 = String(dCall2.input.clientPendingId || deriveSubmissionIds(String(dCall2.input.requestId)).pendingId);
+    assert.equal(
+      desktopView.renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 2 条",
+      "desktop surface must immediately show 2 items when queueing #2 before #1 watch snapshot arrives",
+    );
+    // Snapshot with only `[dPid1]` arrives -> count MUST stay 2 (never drop to 1!)
+    await act(async () => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail([{ id: dPid1, kind: "queued", text: "桌面端第1条" }]),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:05.000Z",
+        snapshotSeq: 2,
+      });
+      dCall2.resolve({
+        resource: sessionUri,
+        chatUri: mainChatUri,
+        turnId: "",
+        pendingId: dPid2,
+        mode: "queued",
+        title: "测试",
+        model: "claude-opus-4.5",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      desktopView.renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 2 条",
+      "desktop surface must stay at 2 items when [p1] snapshot arrives ahead of [p1, p2]",
+    );
+    // Out-of-order lower snapshotSeq after `[dPid1, dPid2]` MUST be ignored!
+    await act(async () => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail([
+          { id: dPid1, kind: "queued", text: "桌面端第1条" },
+          { id: dPid2, kind: "queued", text: "桌面端第2条" },
+        ]),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:06.000Z",
+        snapshotSeq: 3,
+      });
+      pushEvent?.({
+        type: "snapshot",
+        detail: makeDetail([{ id: dPid1, kind: "queued", text: "桌面端第1条" }]),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T10:00:07.000Z",
+        snapshotSeq: 2,
+      });
+    });
+    assert.equal(
+      desktopView.renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join(""),
+      "排队 2 条",
+      "lower snapshotSeq stale snapshot must never overwrite newer [p1, p2] state",
+    );
+    act(() => {
+      desktopView.renderer.unmount();
+    });
+  } finally {
+    (Platform as { OS: string }).OS = origOs;
+  }
+});
+
+test("Draft read lifecycle regression: transient recovery without remount, transport vs corrupt labeling, late GET failure isolation, session switch isolation, post-save/authoritative clear, and compose parity", async () => {
+  clearAllMemoryChatDrafts();
+  clearMemoryComposeDraft();
+
+  const makeSimpleDetail = (uri: string, title = "Draft Read Test"): SessionDetail => ({
+    resource: uri,
+    chatUri: `ahp-chat:/${uri.split("/").pop()}`,
+    defaultChat: `ahp-chat:/${uri.split("/").pop()}`,
+    title,
+    provider: "copilotcli",
+    status: 33,
+    statusKey: "idle",
+    statusLabel: "idle",
+    folder: "C:\\work\\demo",
+    folderName: "demo",
+    workspaceless: false,
+    model: "claude-opus-4.5",
+    modifiedAt: "2026-12-09T11:00:00Z",
+    createdAt: "2026-12-09T10:50:00Z",
+    chats: [
+      {
+        resource: `ahp-chat:/${uri.split("/").pop()}`,
+        title: "Main",
+        status: 33,
+        statusKey: "idle",
+        statusLabel: "idle",
+        modifiedAt: "2026-12-09T11:00:00Z",
+        isDefault: true,
+        originKind: "user",
+        interactivity: "interactive",
+      },
+    ],
+    inputNeeded: [],
+    pendingMessages: [],
+    activeClients: [],
+    turns: [],
+    totalTurns: 0,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+    health: null,
+  });
+
+  // 1. Transient single failure on mount recovers automatically without remount or manual retry
+  {
+    const sessionUri = "ahp-session:/draft-transient-once";
+    let attempts = 0;
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("Liveness check timed out (15000ms)");
+          }
+          return {
+            draft: {
+              sessionUri,
+              prompt: "瞬时重试后自动恢复的草稿",
+              model: null,
+              thinking: null,
+              revision: 3,
+              updatedAt: "2026-12-09T11:01:00.000Z",
+            },
+            currentRevision: 3,
+            currentUpdatedAt: "2026-12-09T11:01:00.000Z",
+          };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:01:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 260));
+    });
+    assert.equal(attempts, 2, "transient transport failure should auto-retry and succeed without remount");
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0, "transient recovered read must not leave error banner");
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "瞬时重试后自动恢复的草稿");
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 2. Persistent relay/plugin-reload error is NOT mislabeled as local disk failure, preserves memory draft,
+  //    and clears automatically when live stream reconnects with confirmed no-draft
+  {
+    const sessionUri = "ahp-session:/draft-relay-reconnect";
+    let failTransport = true;
+    let emitWatch: ((ev: ChatWatchEvent) => void) | null = null;
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          if (failTransport) {
+            throw new Error("Plugin vscode-chat-bridge is not running");
+          }
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          emitWatch = onEvent as (ev: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:02:00.000Z",
+          });
+          onEvent({
+            type: "disconnected",
+            reason: "Plugin reloading",
+            reconnecting: true,
+            attempt: 1,
+            maxAttempts: 5,
+            updatedAt: "2026-12-09T11:02:01.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    setMemoryChatDraft(sessionUri, {
+      sessionUri,
+      prompt: "断网前已在内存里的草稿",
+      model: null,
+      thinking: null,
+      updatedAt: "2026-12-09T11:02:00.000Z",
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    const errBanner = view.renderer.root.findByProps({ testID: "vsc-draft-load-error" });
+    const bannerText = errBanner
+      .findAllByType(Text)
+      .map((node) => (Array.isArray(node.props.children) ? node.props.children.join("") : String(node.props.children ?? "")))
+      .join(" ");
+    assert.ok(!bannerText.includes("本地草稿存储读取失败"), `transport/reload error must not falsely claim local disk failure, got: ${bannerText}`);
+    assert.match(bannerText, /连接暂时中断|暂未能读取服务端草稿/);
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "断网前已在内存里的草稿", "in-memory draft must be preserved across read failures");
+
+    // Reconnect succeeds -> confirmed no-draft clears the stale load error automatically
+    failTransport = false;
+    await act(async () => {
+      emitWatch?.({
+        type: "snapshot",
+        detail: makeSimpleDetail(sessionUri),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-09T11:02:05.000Z",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0, "reconnect authoritative no-draft must clear stale transport load error");
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "断网前已在内存里的草稿");
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 3. Older failed GET settling late after a newer GET succeeds MUST NOT resurrect an error banner
+  {
+    const sessionUri = "ahp-session:/draft-late-failure";
+    let callIdx = 0;
+    let rejectFirst: ((err: Error) => void) | null = null;
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          callIdx += 1;
+          if (callIdx === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirst = reject;
+            });
+          }
+          return {
+            draft: {
+              sessionUri,
+              prompt: "第二次成功读取的草稿",
+              model: null,
+              thinking: null,
+              revision: 5,
+              updatedAt: "2026-12-09T11:03:00.000Z",
+            },
+            currentRevision: 5,
+            currentUpdatedAt: "2026-12-09T11:03:00.000Z",
+          };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:03:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(callIdx, 1);
+
+    // Switch away to B and back to A? Even simpler: test BOTH same-session late failure AND cross-session isolation!
+    // First switch A -> B while A's GET #1 is still pending, B succeeds, then A's GET #1 rejects with corrupt error -> B stays clean!
+    const sessionB = "ahp-session:/draft-switch-target-b";
+    await act(async () => {
+      view.renderer.update(
+        React.createElement(
+          QueryClientProvider,
+          { client: view.qc },
+          React.createElement(ChatDetail, { theme: DARK_THEME, compact: false, sessionUri: sessionB }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    await act(async () => {
+      rejectFirst?.(new Error("chat-drafts.json is corrupted (invalid JSON)"));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length,
+      0,
+      "session switch A -> B must completely isolate late GET failure from session A",
+    );
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 4. Same-session: slow failing GET #1 settles late AFTER manual retry GET #2 succeeds,
+  //    AND authoritative GET at same ACK revision clears stale save-error warning!
+  {
+    const sessionUri = "ahp-session:/draft-same-session-race";
+    let getCount = 0;
+    let rejectSlowGet: ((err: Error) => void) | null = null;
+    const diskDraft = {
+      sessionUri,
+      prompt: "磁盘权威草稿",
+      model: null,
+      thinking: null,
+      revision: 2,
+      updatedAt: "2026-12-09T11:04:00.000Z",
+    };
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          getCount += 1;
+          if (getCount === 1) {
+            throw new Error("chat-drafts.json is corrupted (invalid JSON)");
+          }
+          if (getCount === 2) {
+            return new Promise((_resolve, reject) => {
+              rejectSlowGet = reject;
+            });
+          }
+          return {
+            draft: diskDraft,
+            currentRevision: 2,
+            currentUpdatedAt: diskDraft.updatedAt,
+          };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:04:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    setMemoryChatDraft(sessionUri, diskDraft);
+    recordServerAckDraftVersion(sessionUri, { revision: 2, updatedAt: diskDraft.updatedAt });
+    setMemoryDraftSaveWarning(sessionUri, {
+      kind: "error",
+      message: "草稿保存到磁盘失败（旧错误）",
+      retryAfterReconnect: false,
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-draft-load-error" }), "corrupt storage error must surface immediately");
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-draft-save-warning" }), "pre-existing save warning still visible before authoritative GET");
+
+    // Tap retry -> starts slow GET #2 (which will fail late), then tap retry again -> GET #3 succeeds!
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-draft-load-retry" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.equal(getCount, 2);
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-draft-load-retry" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getCount, 3);
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0, "successful authoritative GET #3 must clear load error");
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-save-warning" }).length, 0, "authoritative GET proving same content on disk at same revision must clear stale save warning");
+
+    // Now older GET #2 rejects late -> MUST NOT resurrect vsc-draft-load-error!
+    await act(async () => {
+      rejectSlowGet?.(new Error("chat-drafts.json is corrupted (invalid JSON)"));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length,
+      0,
+      "older failed GET settling late after newer GET succeeded must not resurrect load error banner",
+    );
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 5. Successful save clears stale draft-load error, and NewChatComposer shares transient recovery + stale save-warning clear
+  {
+    const sessionUri = "ahp-session:/draft-save-clears-load-err";
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") {
+          throw new Error("chat-drafts.json is corrupted (invalid JSON)");
+        }
+        if (method === "vsc.chat-draft.save") {
+          const payload = input as { draft: { prompt?: string } | null };
+          return {
+            saved: true,
+            reason: "ok",
+            currentRevision: 1,
+            currentUpdatedAt: "2026-12-09T11:05:00.000Z",
+            currentDraft: payload.draft,
+          };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:05:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-draft-load-error" }));
+
+    // User opens composer, types text, debounced save succeeds -> proves storage is readable/writable -> load error clears!
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("修复后新保存的草稿");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 420));
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length,
+      0,
+      "authoritative successful save must clear stale draft-load error banner",
+    );
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 6. NewChatComposer parity: transient single failure auto-recovers without remount and clears stale save warning
+  {
+    let composeAttempts = 0;
+    const diskCompose = {
+      title: "新建标题",
+      prompt: "已落盘的新建草稿",
+      cwd: "C:\\work\\demo",
+      workspaceless: false,
+      model: "claude-opus-4.5",
+      thinking: null,
+      revision: 1,
+      updatedAt: "2026-12-09T11:06:00.000Z",
+    };
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.draft.get") {
+          composeAttempts += 1;
+          if (composeAttempts === 1) {
+            throw new Error("Transport closed (code 1006)");
+          }
+          return {
+            draft: diskCompose,
+            currentRevision: 1,
+            currentUpdatedAt: diskCompose.updatedAt,
+          };
+        }
+        if (method === "vsc.compose.options") {
+          return {
+            connected: true,
+            hostError: null,
+            defaultModel: "claude-opus-4.5",
+            defaultThinking: null,
+            models: [{ id: "claude-opus-4.5", name: "Claude", policyState: "enabled", thinkingLevels: [], isDefault: true }],
+            folders: [{ path: "C:\\work\\demo", name: "demo", lastUsedAt: "2026-12-09T11:00:00Z" }],
+          };
+        }
+        return {};
+      },
+      subscribe: () => () => {},
+    });
+    setMemoryComposeSaveWarning({
+      kind: "error",
+      message: "新建草稿保存到磁盘失败（旧错误）",
+      retryAfterReconnect: false,
+    });
+    const comp = renderWithQuery(
+      React.createElement(NewChatComposer, {
+        open: true,
+        onOpenChange: () => {},
+        theme: DARK_THEME,
+        compact: true,
+        onCreated: () => {},
+      }),
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 260));
+    });
+    assert.equal(composeAttempts, 2, "NewChatComposer transient transport GET error must auto-retry without remount");
+    assert.equal(comp.renderer.root.findAllByProps({ testID: "vsc-new-draft-load-error" }).length, 0);
+    assert.equal(comp.renderer.root.findAllByProps({ testID: "vsc-new-draft-save-warning" }).length, 0, "authoritative compose GET must clear stale save-error warning");
+    assert.equal(findNativeInput(comp.renderer.root, "vsc-new-prompt-input").props.defaultValue, "已落盘的新建草稿");
+    act(() => comp.renderer.unmount());
+    clearMemoryComposeDraft();
+  }
+
+  // 7. Foreground resume (`AppState` background -> active):
+  //    (a) already-loaded chat must NOT fire an uncoordinated failing GET or show false storage failure;
+  //    (b) chat currently in retryable transport error retries on foreground resume and clears cleanly.
+  {
+    const sessionUri = "ahp-session:/draft-appstate-resume";
+    let failGets = false;
+    let getCount = 0;
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          getCount += 1;
+          if (failGets) throw new Error("Liveness check timed out (15000ms)");
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: makeSimpleDetail(sessionUri),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:07:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getCount, 1);
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0);
+
+    const emitAppState = (globalThis as Record<string, unknown>).__VSC_EMIT_APPSTATE__ as (s: string) => void;
+    // Phone goes to background then wakes while relay is briefly dead -> must NOT show false storage error!
+    failGets = true;
+    await act(async () => {
+      emitAppState("background");
+      await new Promise((r) => setTimeout(r, 15));
+      emitAppState("active");
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getCount, 1, "healthy chat resuming from background must not run an uncoordinated failing draft refetch");
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0);
+    act(() => view.renderer.unmount());
+
+    // Now mount while relay fails, let retries exhaust -> banner shows transport error -> resume from background recovers!
+    getCount = 0;
+    failGets = true;
+    const view2 = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    assert.ok(view2.renderer.root.findByProps({ testID: "vsc-draft-load-error" }));
+    const countBeforeResume = getCount;
+    failGets = false;
+    await act(async () => {
+      emitAppState("background");
+      await new Promise((r) => setTimeout(r, 15));
+      emitAppState("active");
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.ok(getCount > countBeforeResume, "foreground resume must retry a failed retryable draft load");
+    assert.equal(view2.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0);
+    act(() => view2.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 8. Peer / stage chat switch inside the same session preserves in-flight session draft hydration
+  {
+    const sessionUri = "ahp-session:/draft-stage-switch";
+    const mainChatUri = "ahp-chat:/draft-stage-main";
+    const peerChatUri = "ahp-chat:/draft-stage-peer";
+    let resolveDraft: ((v: unknown) => void) | null = null;
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          return new Promise((resolve) => {
+            resolveDraft = resolve;
+          });
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+        }
+        if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+        return {};
+      },
+      subscribe: (method, input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          const inp = input as { chatUri?: string | null };
+          const activeChat = inp.chatUri || mainChatUri;
+          onEvent({
+            type: "snapshot",
+            detail: {
+              ...makeSimpleDetail(sessionUri),
+              chatUri: activeChat,
+              defaultChat: mainChatUri,
+              chats: [
+                { resource: mainChatUri, title: "Main", status: 33, statusKey: "idle", statusLabel: "idle", modifiedAt: "2026-12-09T11:00:00Z", isDefault: true, originKind: "user", interactivity: "interactive" },
+                { resource: peerChatUri, title: "Peer", status: 33, statusKey: "idle", statusLabel: "idle", modifiedAt: "2026-12-09T11:00:00Z", isDefault: false, originKind: "user", interactivity: "interactive" },
+              ],
+            },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-09T11:08:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    // Switch to peer chat BEFORE session draft GET resolves
+    const peerBar = view.renderer.root.findByProps({ testID: "vsc-peer-chats-bar" });
+    const tabs = peerBar.findAllByType(Pressable);
+    act(() => {
+      tabs[1].props.onPress();
+    });
+    await act(async () => {
+      resolveDraft?.({
+        draft: {
+          sessionUri,
+          prompt: "切换子对话不丢失的草稿",
+          model: null,
+          thinking: null,
+          revision: 1,
+          updatedAt: "2026-12-09T11:08:01.000Z",
+        },
+        currentRevision: 1,
+        currentUpdatedAt: "2026-12-09T11:08:01.000Z",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "切换子对话不丢失的草稿");
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0);
+    act(() => view.renderer.unmount());
+    clearAllMemoryChatDrafts();
+  }
+
+  // 9. Real corrupted chat-drafts.json stays visible & untouched without data loss, then recovers cleanly once repaired
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-comp-corrupt-recover-"));
+    const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+    process.env.VSC_BRIDGE_STATE_DIR = tmp;
+    clearServerDedupeState();
+    const sessionUri = "ahp-session:/draft-corrupt-real-file";
+    const corruptRaw = "{ truncated-draft-file";
+    try {
+      fs.writeFileSync(path.join(tmp, "chat-drafts.json"), corruptRaw, "utf8");
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") {
+            return await handleGetChatDraft(input as { sessionUri: string });
+          }
+          if (method === "vsc.chat-draft.save") {
+            return await handleSaveChatDraft(input as never);
+          }
+          if (method === "vsc.compose.options") {
+            return { connected: true, hostError: null, defaultModel: "claude-opus-4.5", defaultThinking: null, models: [], folders: [] };
+          }
+          if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} } };
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            onEvent({
+              type: "snapshot",
+              detail: makeSimpleDetail(sessionUri),
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-09T11:09:00.000Z",
+            });
+          }
+          return () => {};
+        },
+      });
+      setMemoryChatDraft(sessionUri, {
+        sessionUri,
+        prompt: "内存中保留的最新用户输入",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-12-09T11:09:00.000Z",
+      });
+      const view = renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const errBanner = view.renderer.root.findByProps({ testID: "vsc-draft-load-error" });
+      const errText = errBanner
+        .findAllByType(Text)
+        .map((node) => (Array.isArray(node.props.children) ? node.props.children.join("") : String(node.props.children ?? "")))
+        .join(" ");
+      assert.match(errText, /已损坏|corrupted/);
+      assert.equal(fs.readFileSync(path.join(tmp, "chat-drafts.json"), "utf8"), corruptRaw, "corrupt file must remain untouched on disk");
+      assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "内存中保留的最新用户输入");
+
+      // Repair file on disk with a different authoritative draft -> tap retry -> load error clears and conflict recovery preserves BOTH!
+      fs.writeFileSync(
+        path.join(tmp, "chat-drafts.json"),
+        JSON.stringify({
+          [sessionUri]: {
+            sessionUri,
+            prompt: "修复后恢复的磁盘草稿",
+            model: null,
+            thinking: null,
+            revision: 3,
+            updatedAt: "2026-12-09T11:09:30.000Z",
+          },
+        }),
+        "utf8",
+      );
+      await act(async () => {
+        view.renderer.root.findByProps({ testID: "vsc-draft-load-retry" }).props.onPress();
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-draft-load-error" }).length, 0, "repairing file + retry must clear corrupt load error");
+      assert.ok(view.renderer.root.findByProps({ testID: "vsc-draft-save-warning" }), "divergent repaired disk draft must enter safe Keep Both conflict state");
+      assert.equal(getMemoryChatDraft(sessionUri)?.prompt, "内存中保留的最新用户输入");
+      act(() => view.renderer.unmount());
+    } finally {
+      clearAllMemoryChatDrafts();
+      clearServerDedupeState();
+      if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+      else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Draft read error classification & stale save-warning clearing pure matrix", () => {
+  for (const msg of [
+    "Liveness check timed out (15000ms)",
+    "Ping timed out (5000ms)",
+    "Transport closed (code 1006)",
+    "No response to plugin.rpc.invoke after 30000ms",
+    "Timeout waiting for message (30000ms)",
+    "WebSocket closed while draining",
+    "Plugin vscode-chat-bridge is not running",
+    "Plugin stopping",
+    "Unknown RPC method: vsc.chat-draft.get",
+  ]) {
+    const c = classifyDraftLoadError(new Error(msg));
+    assert.equal(c.kind, "transport", `expected transport for: ${msg}`);
+    assert.equal(c.retryable, true);
+    assert.equal(c.retryAfterReconnect, true);
+    assert.ok(!formatDraftLoadErrorMessage(c, "chat").includes("本地草稿存储读取失败"));
+    assert.ok(!formatDraftLoadErrorMessage(c, "compose").includes("本地新建草稿读取失败"));
+  }
+
+  const corrupt = classifyDraftLoadError(new Error("chat-drafts.json is corrupted (invalid JSON). Refusing to overwrite existing draft data."));
+  assert.equal(corrupt.kind, "corrupt_storage");
+  assert.equal(corrupt.retryable, false);
+  assert.match(formatDraftLoadErrorMessage(corrupt, "chat"), /已损坏/);
+
+  const permErr = classifyDraftLoadError(new Error("Failed to read chat-drafts.json (EACCES). Existing file was not modified."));
+  assert.equal(permErr.kind, "disk_io");
+  assert.equal(permErr.retryable, false);
+  assert.match(formatDraftLoadErrorMessage(permErr, "chat"), /本地草稿存储读取失败/);
+
+  const busyErr = classifyDraftLoadError(new Error("Failed to read chat-drafts.json (EBUSY). Existing file was not modified."));
+  assert.equal(busyErr.kind, "disk_io");
+  assert.equal(busyErr.retryable, true);
+  assert.equal(busyErr.retryAfterReconnect, true);
+
+  const unknownErr = classifyDraftLoadError(new Error("unexpected rpc: vsc.chat-draft.get"));
+  assert.equal(unknownErr.kind, "unknown");
+  assert.equal(unknownErr.retryable, false);
+
+  // Stale save-warning clear predicate
+  assert.equal(
+    shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+      warningKind: "error",
+      hasPendingOrInFlightSave: false,
+      fetchStartClearSeq: 1,
+      currentClearSeq: 1,
+      existingAck: { revision: 2, updatedAt: null },
+      serverRevision: 2,
+      isDiskEmpty: false,
+      isMemoryEmpty: false,
+      isContentEquivalent: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+      warningKind: "error",
+      hasPendingOrInFlightSave: false,
+      fetchStartClearSeq: 1,
+      currentClearSeq: 1,
+      existingAck: { revision: 3, updatedAt: null },
+      serverRevision: 2,
+      isDiskEmpty: false,
+      isMemoryEmpty: false,
+      isContentEquivalent: true,
+    }),
+    false,
+    "older server revision < existingAck must never clear warning",
+  );
+  assert.equal(
+    shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+      warningKind: "error",
+      hasPendingOrInFlightSave: false,
+      fetchStartClearSeq: 1,
+      currentClearSeq: 1,
+      existingAck: { revision: 2, updatedAt: null },
+      serverRevision: 2,
+      isDiskEmpty: false,
+      isMemoryEmpty: false,
+      isContentEquivalent: false,
+    }),
+    false,
+    "differing unsaved memory draft must keep save warning",
+  );
+  assert.equal(
+    shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+      warningKind: "conflict",
+      hasPendingOrInFlightSave: false,
+      fetchStartClearSeq: 1,
+      currentClearSeq: 1,
+      existingAck: { revision: 2, updatedAt: null },
+      serverRevision: 2,
+      isDiskEmpty: false,
+      isMemoryEmpty: false,
+      isContentEquivalent: true,
+    }),
+    false,
+    "conflict warnings must not be silently cleared by stale-error predicate",
+  );
 });

@@ -377,6 +377,8 @@ export function VscodeChatsShell({
     queryFn: () => fetchDraft({}).catch(() => ({ draft: null })),
     retry: false,
     staleTime: 10_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
 
   // Hydrate initial compose draft presence at most once on cold mount when memory is empty.
@@ -392,9 +394,19 @@ export function VscodeChatsShell({
     initialDraftHydratedRef.current = true;
     const diskDraft = initialDraftQuery.data?.draft ?? null;
     if (diskDraft) {
+      const dataWithMeta = initialDraftQuery.data as {
+        currentRevision?: number | null;
+        currentUpdatedAt?: string | null;
+      };
       recordComposeServerAckVersion({
-        revision: diskDraft.revision ?? null,
-        updatedAt: diskDraft.updatedAt ?? null,
+        revision:
+          dataWithMeta.currentRevision !== undefined
+            ? dataWithMeta.currentRevision
+            : (diskDraft.revision ?? null),
+        updatedAt:
+          dataWithMeta.currentUpdatedAt !== undefined
+            ? dataWithMeta.currentUpdatedAt
+            : (diskDraft.updatedAt ?? null),
       });
     }
     if (!hasMemoryComposeDraft() && isComposeDraftNonEmpty(diskDraft)) {

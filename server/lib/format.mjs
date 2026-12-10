@@ -691,12 +691,28 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
   const usage = extractTurnUsage(turn.usage);
   const thinkingInfo = extractTurnThinkingInfo(turn);
   const agyRunIds = agyRunIdOrder.slice(-8);
+  const requestedModel =
+    typeof turn?.message?.model?.id === 'string' && turn.message.model.id.trim()
+      ? turn.message.model.id.trim()
+      : null;
+  const startedAt = turn.startedAt || null;
+  const duration =
+    typeof turn.duration === 'number' && Number.isFinite(turn.duration) && turn.duration >= 0
+      ? turn.duration
+      : null;
+  const startedMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+  const completedAt =
+    !active && duration !== null && Number.isFinite(startedMs)
+      ? new Date(startedMs + duration).toISOString()
+      : null;
 
   return {
     id: turn.id,
-    startedAt: turn.startedAt || null,
+    startedAt,
+    completedAt,
     userText: String(turn.message?.text || '').replace(/\r\n/g, '\n'),
     model: usage?.model || turn.usage?.model || turn.message?.model?.id || null,
+    requestedModel,
     thinking: thinkingInfo.thinking,
     thinkingSource: thinkingInfo.thinkingSource,
     usage,

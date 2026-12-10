@@ -62,6 +62,8 @@ export interface InteractiveMarkdownResult {
   fileRefs: ParsedFileLinkRef[];
   hasCodeBlocks: boolean;
   hasInteractiveInlineLinks: boolean;
+  /** Rich lines in paragraphs without a file link; used to budget native selectable text surfaces. */
+  plainRichLineCount: number;
 }
 
 export type PromptTextSegment =
@@ -2057,10 +2059,20 @@ export function extractFileLinksFromMarkdown(markdown: string): ParsedFileLinkRe
  */
 export function splitMarkdownIntoInteractiveBlocks(
   markdown: string,
-  options?: { extractCodeBlocksOnly?: boolean },
+  options?: {
+    extractCodeBlocksOnly?: boolean;
+    /** Route paragraphs without file links to host Markdown instead of per-line rich text. */
+    richOnlyForFileLinks?: boolean;
+  },
 ): InteractiveMarkdownResult {
   if (!markdown) {
-    return { blocks: [], fileRefs: [], hasCodeBlocks: false, hasInteractiveInlineLinks: false };
+    return {
+      blocks: [],
+      fileRefs: [],
+      hasCodeBlocks: false,
+      hasInteractiveInlineLinks: false,
+      plainRichLineCount: 0,
+    };
   }
   if (markdown.length > MAX_PARSE_CHARS) {
     return {
@@ -2068,10 +2080,11 @@ export function splitMarkdownIntoInteractiveBlocks(
       fileRefs: [],
       hasCodeBlocks: false,
       hasInteractiveInlineLinks: false,
+      plainRichLineCount: 0,
     };
   }
 
-  const normalized = markdown.replaceAll("\r\n", "\n");
+  const normalized = markdown.replaceAll("\r\n", "\n").replace(/\n{3,}/g, "\n\n");
   const lines = normalized.split("\n");
   const refDefs = collectRefDefinitions(lines);
 
@@ -2136,6 +2149,7 @@ export function splitMarkdownIntoInteractiveBlocks(
   const seenKeys = new Set<string>();
   let hasCodeBlocks = false;
   let hasInteractiveInlineLinks = false;
+  let plainRichLineCount = 0;
   let pendingMarkdownChunks: string[] = [];
 
   const flushPendingMarkdown = () => {
@@ -2220,12 +2234,47 @@ export function splitMarkdownIntoInteractiveBlocks(
         parsedLines.push(rich);
       }
 
-      if (!requiresHostMarkdownRendering(nonRefDefLines)) {
+      if (
+        !requiresHostMarkdownRendering(nonRefDefLines) &&
+        (groupHasFileLink || !options?.richOnlyForFileLinks)
+      ) {
         flushPendingMarkdown();
         if (groupHasFileLink) {
           hasInteractiveInlineLinks = true;
+        } else {
+          plainRichLineCount += parsedLines.length;
         }
-        blocks.push({ kind: "rich", lines: parsedLines });
+        const previous = blocks[blocks.length - 1];
+        const allPlainSelectableLines = (lines: RichMarkdownLine[]) =>
+          lines.length > 0 &&
+          lines.some((line) => line.kind !== "blank") &&
+          lines.every(
+            (line) =>
+              line.kind === "blank" ||
+              line.kind === "heading" ||
+              line.kind === "quote" ||
+              line.kind === "list-item" ||
+              line.kind === "paragraph",
+          );
+        if (
+          previous?.kind === "rich" &&
+          allPlainSelectableLines(previous.lines) &&
+          allPlainSelectableLines(parsedLines) &&
+          previous.lines.every((line) =>
+            line.segments.every(
+              (segment) => segment.kind !== "file-link" && segment.kind !== "external-link",
+            ),
+          ) &&
+          parsedLines.every((line) =>
+            line.segments.every(
+              (segment) => segment.kind !== "file-link" && segment.kind !== "external-link",
+            ),
+          )
+        ) {
+          previous.lines.push({ kind: "blank", segments: [] }, ...parsedLines);
+        } else {
+          blocks.push({ kind: "rich", lines: parsedLines });
+        }
       } else {
         pushMarkdownChunk(group.join("\n"));
       }
@@ -2239,6 +2288,7 @@ export function splitMarkdownIntoInteractiveBlocks(
     fileRefs,
     hasCodeBlocks,
     hasInteractiveInlineLinks,
+    plainRichLineCount,
   };
 }
 

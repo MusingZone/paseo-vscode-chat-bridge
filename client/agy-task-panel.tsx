@@ -17,6 +17,11 @@ import {
 } from "../shared/formatters";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 import { AnimatedCollapsiblePanel } from "./mobile-motion";
+import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+  useOutputTextScrollFreeze,
+} from "./selectable-output-text";
 
 export interface AgyTaskPanelProps {
   theme: PluginTheme;
@@ -24,6 +29,7 @@ export interface AgyTaskPanelProps {
   progress: AgyRunProgress | null;
   isFetching: boolean;
   onRefresh: () => void;
+  onSelectionActiveChange?: (active: boolean) => void;
 }
 
 function formatElapsedClock(seconds: number | null | undefined, ts: string | null | undefined): string {
@@ -140,8 +146,14 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
   progress,
   isFetching,
   onRefresh,
+  onSelectionActiveChange,
 }: AgyTaskPanelProps) {
   const [entriesExpanded, setEntriesExpanded] = useState(true);
+  const outputScrollFreeze = useOutputTextScrollFreeze();
+  const resetOutputScrollFreeze = outputScrollFreeze.reset;
+  useEffect(() => {
+    if (!entriesExpanded) resetOutputScrollFreeze();
+  }, [entriesExpanded, resetOutputScrollFreeze]);
 
   const runId = progress?.runId || agyRun.runId;
   useEffect(() => {
@@ -389,14 +401,22 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
       <View style={styles.headerRow}>
         <View style={styles.headerLeft}>
           <Icon name={statusMeta.icon} size={16} color={statusMeta.color} />
-          <Text selectable style={styles.title}>后台委派任务</Text>
+          <SelectableOutputText
+            text="后台委派任务"
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={styles.title}
+          />
           <View
             testID="vsc-agy-status-pill"
             style={[styles.statusPill, { borderColor: statusMeta.color }]}
           >
-            <Text selectable style={[styles.statusPillText, { color: statusMeta.color }]}>
-              {statusMeta.label}
-            </Text>
+            <SelectableOutputText
+              text={statusMeta.label}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={[styles.statusPillText, { color: statusMeta.color }]}
+            />
           </View>
         </View>
         <View style={styles.headerActions}>
@@ -427,73 +447,114 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
 
       <View style={styles.metaRow} testID="vsc-agy-meta">
         <View style={styles.runIdChip}>
-          <Text selectable style={styles.runIdText}>
-            {runId}
-          </Text>
+          <SelectableOutputText
+            text={runId}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={styles.runIdText}
+          />
         </View>
         {convChipLabel ? (
           <View style={styles.weakTag} testID="vsc-agy-conv-chip">
-            <Text
-              selectable
+            <SelectableOutputText
+              text={convChipLabel}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
               style={
                 conversationState === "not_found"
                   ? styles.errText
                   : styles.weakTagText
               }
-            >
-              {convChipLabel}
-            </Text>
+            />
           </View>
         ) : null}
         {activeStage ? (
           <View style={styles.weakTag} testID="vsc-agy-stage-chip">
-            <Text selectable style={styles.weakTagText}>阶段: {activeStage}</Text>
+            <SelectableOutputText
+              text={`阶段: ${activeStage}`}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.weakTagText}
+            />
           </View>
         ) : null}
         {agyRun.matchConfidence === "weak" ? (
           <View style={styles.weakTag} testID="vsc-agy-weak-match">
-            <Text selectable style={styles.weakTagText}>按目录关联</Text>
+            <SelectableOutputText
+              text="按目录关联"
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.weakTagText}
+            />
           </View>
         ) : null}
       </View>
 
       {statParts.length > 0 ? (
-        <Text selectable style={styles.metaText} testID="vsc-agy-stats">
-          {statParts.join(" · ")}
-        </Text>
+        <SelectableOutputText
+          text={statParts.join(" · ")}
+          selectionColor={theme.colors.accent}
+          onSelectionActiveChange={onSelectionActiveChange}
+          style={styles.metaText}
+          testID="vsc-agy-stats"
+        />
       ) : null}
 
       {alive ? (
-        <Text selectable style={styles.activeLine} numberOfLines={1} testID="vsc-agy-active">
-          当前：{activeActivity || "后台运行中…"}
-        </Text>
+        <SelectableOutputText
+          text={`当前：${activeActivity || "后台运行中…"}`}
+          selectionColor={theme.colors.accent}
+          onSelectionActiveChange={onSelectionActiveChange}
+          style={styles.activeLine}
+          numberOfLines={1}
+          testID="vsc-agy-active"
+        />
       ) : null}
 
       {showSummaryBox ? (
         <View style={styles.summaryBox} testID="vsc-agy-summary-status">
           {!alive ? (
-            <Text selectable style={styles.summaryText}>
-              结果状态：{status}
-              {finishedReason ? `（${finishedReason}）` : ""}
-            </Text>
+            <SelectableOutputText
+              text={`结果状态：${status}${finishedReason ? `（${finishedReason}）` : ""}`}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.summaryText}
+            />
           ) : null}
           {stallReason ? (
-            <Text selectable accessibilityRole="alert" style={styles.warnText} testID="vsc-agy-stall-reason">
-              诊断：{stallReason}
-            </Text>
+            <SelectableOutputText
+              text={`诊断：${stallReason}`}
+              selectionColor={theme.colors.statusWarning}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.warnText}
+              testID="vsc-agy-stall-reason"
+            />
           ) : null}
           {errorMessage ? (
-            <Text selectable accessibilityRole="alert" style={styles.errText} testID="vsc-agy-error">
-              错误：{errorMessage}
-            </Text>
+            <SelectableOutputText
+              text={`错误：${errorMessage}`}
+              selectionColor={theme.colors.statusDanger}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.errText}
+              testID="vsc-agy-error"
+            />
           ) : null}
           {warnings.length > 0 ? (
             <View testID="vsc-agy-warnings" style={{ gap: 2 }}>
-              <Text selectable style={styles.warnText}>告警（{warnings.length}）：</Text>
+              <SelectableOutputText
+                text={`告警（${warnings.length}）：`}
+                selectionColor={theme.colors.statusWarning}
+                onSelectionActiveChange={onSelectionActiveChange}
+                style={styles.warnText}
+              />
               {warnings.map((w, idx) => (
-                <Text key={`${idx}-${sliceCodePoints(w, 24)}`} selectable style={styles.warnText}>
-                  · {w}
-                </Text>
+                <SelectableOutputText
+                  key={`${idx}-${sliceCodePoints(w, 24)}`}
+                  text={`· ${w}`}
+                  selectionColor={theme.colors.statusWarning}
+                  onSelectionActiveChange={onSelectionActiveChange}
+                  style={styles.warnText}
+                />
               ))}
             </View>
           ) : null}
@@ -507,6 +568,7 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
         testID="vsc-agy-progress-motion"
       >
         {entries.length > 0 ? (
+          <OutputTextLayoutBoundary frozen={outputScrollFreeze.active}>
           <ScrollView
             nestedScrollEnabled
             keyboardShouldPersistTaps="handled"
@@ -514,6 +576,10 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
             style={styles.entriesBox}
             contentContainerStyle={styles.entriesContent}
             testID="vsc-agy-progress-list"
+            onScrollBeginDrag={outputScrollFreeze.onScrollBeginDrag}
+            onScrollEndDrag={outputScrollFreeze.onScrollEndDrag}
+            onMomentumScrollBegin={outputScrollFreeze.onMomentumScrollBegin}
+            onMomentumScrollEnd={outputScrollFreeze.onMomentumScrollEnd}
           >
             {entries.map((ent, idx) => {
               const kindStyle =
@@ -527,21 +593,39 @@ export const AgyTaskPanel = memo(function AgyTaskPanel({
                     : styles.entryKind;
               return (
                 <View key={`${ent.seq ?? idx}-${ent.ts ?? idx}`} style={styles.entryRow}>
-                  <Text selectable style={styles.entryClock}>
-                    {formatElapsedClock(ent.elapsedSeconds, ent.ts)}
-                  </Text>
-                  <Text selectable style={kindStyle}>{progressKindLabel(ent.kind)}</Text>
-                  <Text selectable style={styles.entrySummary} numberOfLines={2}>
-                    {ent.summary}
-                  </Text>
+                  <SelectableOutputText
+                    text={formatElapsedClock(ent.elapsedSeconds, ent.ts)}
+                    selectionColor={theme.colors.accent}
+                    onSelectionActiveChange={onSelectionActiveChange}
+                    style={styles.entryClock}
+                  />
+                  <SelectableOutputText
+                    text={progressKindLabel(ent.kind)}
+                    selectionColor={theme.colors.accent}
+                    onSelectionActiveChange={onSelectionActiveChange}
+                    style={kindStyle}
+                  />
+                  <SelectableOutputText
+                    text={ent.summary}
+                    selectionColor={theme.colors.accent}
+                    onSelectionActiveChange={onSelectionActiveChange}
+                    style={styles.entrySummary}
+                    numberOfLines={2}
+                  />
                 </View>
               );
             })}
           </ScrollView>
+          </OutputTextLayoutBoundary>
         ) : agyRun.lastLine ? (
-          <Text selectable style={styles.metaText} numberOfLines={2} testID="vsc-agy-last-line">
-            最新进度：{agyRun.lastLine}
-          </Text>
+          <SelectableOutputText
+            text={`最新进度：${agyRun.lastLine}`}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={styles.metaText}
+            numberOfLines={2}
+            testID="vsc-agy-last-line"
+          />
         ) : null}
       </AnimatedCollapsiblePanel>
     </View>

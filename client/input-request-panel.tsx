@@ -22,6 +22,11 @@ import {
 } from "../shared/formatters";
 import { ImeSafeTextInput } from "./ime-text-input";
 import { MarkdownView } from "./markdown-view";
+import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+  useOutputTextScrollFreeze,
+} from "./selectable-output-text";
 import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
@@ -45,6 +50,7 @@ export interface InputRequestPanelProps {
     targetSessionUri?: string,
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
+  onOutputSelectionActiveChange?: (active: boolean) => void;
   onInputFocus?: () => void;
   onInputBlur?: () => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
@@ -120,6 +126,7 @@ interface ChatInputCardProps {
     targetSessionUri?: string,
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
+  onOutputSelectionActiveChange?: (active: boolean) => void;
   onInputFocus?: () => void;
   onInputBlur?: () => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
@@ -139,6 +146,7 @@ const ChatInputCard = memo(function ChatInputCard({
   onDismissFloatingOverlays,
   onDraftChange,
   onInputSelectionActiveChange,
+  onOutputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
   onOpenFileLink,
@@ -194,6 +202,7 @@ const ChatInputCard = memo(function ChatInputCard({
   const onInputFocusRef = useRef(onInputFocus);
   const onInputBlurRef = useRef(onInputBlur);
   const onInputSelectionActiveChangeRef = useRef(onInputSelectionActiveChange);
+  const onOutputSelectionActiveChangeRef = useRef(onOutputSelectionActiveChange);
   const onDismissFloatingOverlaysRef = useRef(onDismissFloatingOverlays);
   const setConfirmingCancelRef = useRef(setConfirmingCancel);
   const onDraftChangeRef = useRef(onDraftChange);
@@ -204,6 +213,7 @@ const ChatInputCard = memo(function ChatInputCard({
     onInputFocusRef.current = onInputFocus;
     onInputBlurRef.current = onInputBlur;
     onInputSelectionActiveChangeRef.current = onInputSelectionActiveChange;
+    onOutputSelectionActiveChangeRef.current = onOutputSelectionActiveChange;
     onDismissFloatingOverlaysRef.current = onDismissFloatingOverlays;
     setConfirmingCancelRef.current = setConfirmingCancel;
     onDraftChangeRef.current = onDraftChange;
@@ -213,6 +223,7 @@ const ChatInputCard = memo(function ChatInputCard({
     onInputFocus,
     onInputBlur,
     onInputSelectionActiveChange,
+    onOutputSelectionActiveChange,
     onDismissFloatingOverlays,
     setConfirmingCancel,
     onDraftChange,
@@ -231,6 +242,7 @@ const ChatInputCard = memo(function ChatInputCard({
         onInputBlurRef.current?.();
       }
       onInputSelectionActiveChangeRef.current?.(false);
+      onOutputSelectionActiveChangeRef.current?.(false);
       setConfirmingCancelRef.current(false);
     };
   }, []);
@@ -836,9 +848,12 @@ const ChatInputCard = memo(function ChatInputCard({
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <Icon name="HelpCircle" size={18} color={theme.colors.statusWarning} />
-          <Text selectable style={styles.title}>
-            {item.title || item.planReview?.title || (hasQuestions ? "待回答问题" : "待确认请求")}
-          </Text>
+          <SelectableOutputText
+            text={item.title || item.planReview?.title || (hasQuestions ? "待回答问题" : "待确认请求")}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.title}
+          />
         </View>
         {hasQuestions && cardInputFocused ? (
           <Pressable
@@ -878,6 +893,7 @@ const ChatInputCard = memo(function ChatInputCard({
             compact={compact}
             testID={`vsc-input-msg-md-${item.requestId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
           />
         </View>
       ) : null}
@@ -891,6 +907,7 @@ const ChatInputCard = memo(function ChatInputCard({
             compact={compact}
             testID={`vsc-input-desc-md-${item.requestId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
           />
         </View>
       ) : null}
@@ -898,7 +915,12 @@ const ChatInputCard = memo(function ChatInputCard({
       {item.planReview ? (
         <View style={styles.descBox} testID={`vsc-input-plan-${item.requestId || item.id}`}>
           <View style={styles.planHeader}>
-            <Text selectable style={styles.qTitle}>{item.planReview.title || "待审阅方案"}</Text>
+            <SelectableOutputText
+              text={item.planReview.title || "待审阅方案"}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
+              style={styles.qTitle}
+            />
             {item.planReview.planUri ? (() => {
               const planFileRef = onOpenFileLink
                 ? parseFileLinkTarget(item.planReview.planUri, { explicitLink: true })
@@ -916,24 +938,27 @@ const ChatInputCard = memo(function ChatInputCard({
                     }}
                     onPress={() => onOpenFileLink(planFileRef)}
                   >
-                    <Text
-                      selectable
+                    <SelectableOutputText
+                      text={item.planReview.planUri}
+                      selectionColor={theme.colors.accent}
+                      onSelectionActiveChange={onOutputSelectionActiveChange}
                       style={[
                         styles.planUriText,
                         { color: theme.colors.accent, textDecorationLine: "underline" },
                       ]}
                       numberOfLines={1}
-                      ellipsizeMode="middle"
-                    >
-                      {item.planReview.planUri}
-                    </Text>
+                    />
                   </Pressable>
                 );
               }
               return (
-                <Text selectable style={styles.planUriText} numberOfLines={1} ellipsizeMode="middle">
-                  {item.planReview.planUri}
-                </Text>
+                <SelectableOutputText
+                  text={item.planReview.planUri}
+                  selectionColor={theme.colors.accent}
+                  onSelectionActiveChange={onOutputSelectionActiveChange}
+                  style={styles.planUriText}
+                  numberOfLines={1}
+                />
               );
             })() : null}
           </View>
@@ -944,29 +969,46 @@ const ChatInputCard = memo(function ChatInputCard({
             compact={compact}
             testID={`vsc-input-plan-md-${item.requestId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
           />
         </View>
       ) : null}
 
       {item.shellAuth ? (
         <View style={styles.descBox} testID={`vsc-input-shell-auth-${item.requestId || item.id}`}>
-          <Text selectable style={styles.qTitle}>
-            终端认证请求{item.shellAuth.program ? `（${item.shellAuth.program}）` : ""}
-          </Text>
-          {item.shellAuth.prompt ? <Text selectable style={styles.mutedText}>{item.shellAuth.prompt}</Text> : null}
+          <SelectableOutputText
+            text={`终端认证请求${item.shellAuth.program ? `（${item.shellAuth.program}）` : ""}`}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.qTitle}
+          />
+          {item.shellAuth.prompt ? (
+            <SelectableOutputText
+              text={item.shellAuth.prompt}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
+              style={styles.mutedText}
+            />
+          ) : null}
           {item.shellAuth.command ? (
-            <Text selectable style={styles.urlText}>
-              {item.shellAuth.command}
-            </Text>
+            <SelectableOutputText
+              text={item.shellAuth.command}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
+              style={styles.urlText}
+            />
           ) : null}
         </View>
       ) : null}
 
       {item.url ? (
         <View style={styles.urlBox} testID={`vsc-input-url-${item.requestId || item.id}`}>
-          <Text selectable style={styles.urlText}>
-            {item.url}
-          </Text>
+          <SelectableOutputText
+            text={item.url}
+            selectionColor={theme.colors.accent}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.urlText}
+          />
         </View>
       ) : null}
 
@@ -982,12 +1024,14 @@ const ChatInputCard = memo(function ChatInputCard({
 
         return (
           <View key={q.id} style={styles.questionBlock} testID={`vsc-input-question-${q.id}`}>
-            <Text selectable style={styles.qTitle}>
-              {questions.length > 1 ? `${qIdx + 1}. ` : ""}
-              {q.title && q.title !== q.message ? `${q.title}：` : ""}
-              {q.message}
-              {q.required === false && questions.length > 1 ? "（可选）" : ""}
-            </Text>
+            <SelectableOutputText
+              text={`${questions.length > 1 ? `${qIdx + 1}. ` : ""}${
+                q.title && q.title !== q.message ? `${q.title}：` : ""
+              }${q.message}${q.required === false && questions.length > 1 ? "（可选）" : ""}`}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
+              style={styles.qTitle}
+            />
 
             {q.description ? (
               <View style={styles.qDescWrap} testID={`vsc-q-desc-${q.id}`}>
@@ -998,6 +1042,7 @@ const ChatInputCard = memo(function ChatInputCard({
                   compact={compact}
                   testID={`vsc-q-desc-md-${q.id}`}
                   onOpenFileLink={onOpenFileLink}
+                  onSelectionActiveChange={onOutputSelectionActiveChange}
                 />
               </View>
             ) : null}
@@ -1028,8 +1073,20 @@ const ChatInputCard = memo(function ChatInputCard({
                         {selected ? <Icon name="Check" size={13} color={theme.colors.accentForeground} /> : null}
                       </View>
                       <View style={styles.optionBody}>
-                        <Text selectable style={styles.optionLabel}>{opt.label}</Text>
-                        {opt.description ? <Text selectable style={styles.optionDesc}>{opt.description}</Text> : null}
+                        <SelectableOutputText
+                          text={opt.label}
+                          selectionColor={theme.colors.accent}
+                          onSelectionActiveChange={onOutputSelectionActiveChange}
+                          style={styles.optionLabel}
+                        />
+                        {opt.description ? (
+                          <SelectableOutputText
+                            text={opt.description}
+                            selectionColor={theme.colors.accent}
+                            onSelectionActiveChange={onOutputSelectionActiveChange}
+                            style={styles.optionDesc}
+                          />
+                        ) : null}
                       </View>
                     </Pressable>
                   );
@@ -1090,8 +1147,20 @@ const ChatInputCard = memo(function ChatInputCard({
                         {selected ? <Icon name="Check" size={13} color={theme.colors.accentForeground} /> : null}
                       </View>
                       <View style={styles.optionBody}>
-                        <Text selectable style={styles.optionLabel}>{opt.label}</Text>
-                        {opt.description ? <Text selectable style={styles.optionDesc}>{opt.description}</Text> : null}
+                        <SelectableOutputText
+                          text={opt.label}
+                          selectionColor={theme.colors.accent}
+                          onSelectionActiveChange={onOutputSelectionActiveChange}
+                          style={styles.optionLabel}
+                        />
+                        {opt.description ? (
+                          <SelectableOutputText
+                            text={opt.description}
+                            selectionColor={theme.colors.accent}
+                            onSelectionActiveChange={onOutputSelectionActiveChange}
+                            style={styles.optionDesc}
+                          />
+                        ) : null}
                       </View>
                     </Pressable>
                   );
@@ -1170,7 +1239,12 @@ const ChatInputCard = memo(function ChatInputCard({
 
       {errorMsg ? (
         <View style={styles.errorBox} testID="vsc-input-error" accessibilityRole="alert">
-          <Text selectable style={styles.errorText}>{errorMsg}</Text>
+          <SelectableOutputText
+            text={errorMsg}
+            selectionColor={theme.colors.statusDanger}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.errorText}
+          />
         </View>
       ) : null}
 
@@ -1282,6 +1356,7 @@ interface ToolConfirmCardProps {
   sessionUri: string;
   fallbackChatUri: string | null;
   item: InputNeededItem;
+  onSelectionActiveChange?: (active: boolean) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
@@ -1292,6 +1367,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
   sessionUri,
   fallbackChatUri,
   item,
+  onSelectionActiveChange,
   onOpenFileLink,
   onResolved,
 }: ToolConfirmCardProps) {
@@ -1301,6 +1377,11 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingActionKey, setPendingActionKey] = useState<string | null>(null);
   const [submittedDecisionKey, setSubmittedDecisionKey] = useState<string | null>(null);
+  const outputScrollFreeze = useOutputTextScrollFreeze();
+  const resetOutputScrollFreeze = outputScrollFreeze.reset;
+  useEffect(() => {
+    if (!expandedInput) resetOutputScrollFreeze();
+  }, [expandedInput, resetOutputScrollFreeze]);
 
   const toolKey = `${sessionUri}:${item.id}:${item.toolCallId || ""}`;
   const requestGuard = useLatestRequestGuard(toolKey);
@@ -1626,14 +1707,23 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
         </View>
         {item.toolName ? (
           <View style={styles.toolTag}>
-            <Text selectable style={styles.toolTagText} numberOfLines={1}>
-              {item.toolName}
-            </Text>
+            <SelectableOutputText
+              text={item.toolName}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.toolTagText}
+              numberOfLines={1}
+            />
           </View>
         ) : null}
       </View>
 
-      <Text selectable style={styles.desc}>{heading}</Text>
+      <SelectableOutputText
+        text={heading}
+        selectionColor={theme.colors.accent}
+        onSelectionActiveChange={onSelectionActiveChange}
+        style={styles.desc}
+      />
 
       {item.confirmationMessage && item.confirmationMessage !== heading ? (
         <View style={styles.mdBox} testID={`vsc-tool-confirm-msg-${item.toolCallId || item.id}`}>
@@ -1644,6 +1734,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
             compact={compact}
             testID={`vsc-tool-confirm-msg-md-${item.toolCallId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onSelectionActiveChange}
           />
         </View>
       ) : null}
@@ -1660,13 +1751,19 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
             compact={compact}
             testID={`vsc-tool-confirm-inv-md-${item.toolCallId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onSelectionActiveChange}
           />
         </View>
       ) : null}
 
       {item.riskAssessment ? (
         <View style={styles.warnNote} testID={`vsc-tool-confirm-risk-${item.toolCallId || item.id}`}>
-          <Text selectable style={styles.warnText}>{item.riskAssessment}</Text>
+          <SelectableOutputText
+            text={item.riskAssessment}
+            selectionColor={theme.colors.statusWarning}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={styles.warnText}
+          />
         </View>
       ) : null}
 
@@ -1679,6 +1776,7 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
             compact={compact}
             testID={`vsc-tool-disclaimer-md-${item.toolCallId || item.id}`}
             onOpenFileLink={onOpenFileLink}
+            onSelectionActiveChange={onSelectionActiveChange}
           />
         </View>
       ) : null}
@@ -1686,20 +1784,32 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
       {rawInput ? (
         <View style={styles.codeBox}>
           {expandedInput ? (
+            <OutputTextLayoutBoundary frozen={outputScrollFreeze.active}>
             <ScrollView
               nestedScrollEnabled
               keyboardShouldPersistTaps="handled"
               style={{ maxHeight: 260 }}
               testID={`vsc-tool-input-scroll-${item.toolCallId || item.id}`}
+              onScrollBeginDrag={outputScrollFreeze.onScrollBeginDrag}
+              onScrollEndDrag={outputScrollFreeze.onScrollEndDrag}
+              onMomentumScrollBegin={outputScrollFreeze.onMomentumScrollBegin}
+              onMomentumScrollEnd={outputScrollFreeze.onMomentumScrollEnd}
             >
-              <Text selectable style={styles.codeText}>
-                {shownInput}
-              </Text>
+              <SelectableOutputText
+                text={shownInput}
+                selectionColor={theme.colors.accent}
+                onSelectionActiveChange={onSelectionActiveChange}
+                style={styles.codeText}
+              />
             </ScrollView>
+            </OutputTextLayoutBoundary>
           ) : (
-            <Text selectable style={styles.codeText}>
-              {shownInput}
-            </Text>
+            <SelectableOutputText
+              text={shownInput}
+              selectionColor={theme.colors.accent}
+              onSelectionActiveChange={onSelectionActiveChange}
+              style={styles.codeText}
+            />
           )}
           {inputIsLong ? (
             <Pressable
@@ -1716,7 +1826,12 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
 
       {errorMsg ? (
         <View style={styles.errorBox} accessibilityRole="alert">
-          <Text selectable style={styles.errorText}>{errorMsg}</Text>
+          <SelectableOutputText
+            text={errorMsg}
+            selectionColor={theme.colors.statusDanger}
+            onSelectionActiveChange={onSelectionActiveChange}
+            style={styles.errorText}
+          />
         </View>
       ) : null}
 
@@ -1742,8 +1857,16 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
                   onPress={() => triggerConfirm(optActionKey, !deny, opt.id)}
                 >
                   <View style={{ alignItems: "center" }}>
-                    <Text
-                      selectable
+                    <SelectableOutputText
+                      text={
+                        pendingActionKey === optActionKey
+                          ? "提交中…"
+                          : optSubmitted
+                            ? "已提交"
+                            : opt.label
+                      }
+                      selectionColor={isPrimary ? theme.colors.accentForeground : theme.colors.accent}
+                      onSelectionActiveChange={onSelectionActiveChange}
                       style={
                         deny
                           ? styles.denyText
@@ -1751,24 +1874,18 @@ const ToolConfirmCard = memo(function ToolConfirmCard({
                             ? styles.approveText
                             : styles.optionBtnText
                       }
-                    >
-                      {pendingActionKey === optActionKey
-                        ? "提交中…"
-                        : optSubmitted
-                          ? "已提交"
-                          : opt.label}
-                    </Text>
+                    />
                     {opt.description ? (
-                      <Text
-                        selectable
+                      <SelectableOutputText
+                        text={opt.description}
+                        selectionColor={isPrimary ? theme.colors.accentForeground : theme.colors.accent}
+                        onSelectionActiveChange={onSelectionActiveChange}
                         testID={`vsc-tool-opt-desc-${item.toolCallId || item.id}-${opt.id}`}
                         style={[
                           styles.optionDescText,
                           isPrimary ? { color: theme.colors.accentForeground, opacity: 0.9 } : null,
                         ]}
-                      >
-                        {opt.description}
-                      </Text>
+                      />
                     ) : null}
                   </View>
                 </Pressable>
@@ -1859,6 +1976,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
   onDismissFloatingOverlays,
   onInputDraftChange,
   onInputSelectionActiveChange,
+  onOutputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
   onOpenFileLink,
@@ -1905,12 +2023,21 @@ export const InputRequestPanel = memo(function InputRequestPanel({
       <View style={styles.pcOnlyCard} testID="vsc-detail-input-needed">
         <View style={styles.pcOnlyHeader}>
           <Icon name="AlertTriangle" size={18} color={theme.colors.statusWarning} />
-          <Text selectable style={styles.pcOnlyTitle}>当前处于只读降级模式，暂无法在手机提交回答/确认</Text>
+          <SelectableOutputText
+            text="当前处于只读降级模式，暂无法在手机提交回答/确认"
+            selectionColor={theme.colors.statusWarning}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.pcOnlyTitle}
+          />
         </View>
         {items.map((item, idx) => (
-          <Text selectable key={`${sessionUri}:${item.id}-${idx}`} style={styles.pcOnlyText}>
-            • {item.label}
-          </Text>
+          <SelectableOutputText
+            key={`${sessionUri}:${item.id}-${idx}`}
+            text={`• ${item.label}`}
+            selectionColor={theme.colors.statusWarning}
+            onSelectionActiveChange={onOutputSelectionActiveChange}
+            style={styles.pcOnlyText}
+          />
         ))}
       </View>
     );
@@ -1938,6 +2065,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               onDismissFloatingOverlays={onDismissFloatingOverlays}
               onDraftChange={onInputDraftChange}
               onInputSelectionActiveChange={onInputSelectionActiveChange}
+              onOutputSelectionActiveChange={onOutputSelectionActiveChange}
               onInputFocus={onInputFocus}
               onInputBlur={onInputBlur}
               onOpenFileLink={onOpenFileLink}
@@ -1954,6 +2082,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               sessionUri={sessionUri}
               fallbackChatUri={chatUri}
               item={item}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
               onOpenFileLink={onOpenFileLink}
               onResolved={onResolved}
             />
@@ -1963,9 +2092,19 @@ export const InputRequestPanel = memo(function InputRequestPanel({
           <View key={`${sessionUri}:${item.id}`} style={styles.pcOnlyCard}>
             <View style={styles.pcOnlyHeader}>
               <Icon name="AlertTriangle" size={18} color={theme.colors.statusWarning} />
-              <Text selectable style={styles.pcOnlyTitle}>需要电脑端 VS Code 处理</Text>
+              <SelectableOutputText
+                text="需要电脑端 VS Code 处理"
+                selectionColor={theme.colors.statusWarning}
+                onSelectionActiveChange={onOutputSelectionActiveChange}
+                style={styles.pcOnlyTitle}
+              />
             </View>
-            <Text selectable style={styles.pcOnlyText}>{item.label}</Text>
+            <SelectableOutputText
+              text={item.label}
+              selectionColor={theme.colors.statusWarning}
+              onSelectionActiveChange={onOutputSelectionActiveChange}
+              style={styles.pcOnlyText}
+            />
           </View>
         );
       })}

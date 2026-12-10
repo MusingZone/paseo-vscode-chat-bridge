@@ -275,6 +275,16 @@ export function readAllChatDrafts(): Record<string, ChatDraftRecord>;
 export function readChatDraftEntry(sessionUri: string): StoredChatDraftEntry | null;
 export function readChatDraft(sessionUri: string): ChatDraftRecord | null;
 export function writeChatDraft(sessionUri: string, draft: ChatDraftRecord | null, clearMeta?: DraftClearMeta | null): void;
+export function setDraftStorageFsForTests(
+  overrides: Partial<{
+    readFileSync: (filePath: string, encoding: BufferEncoding) => string;
+    writeFileSync: (filePath: string, data: string, encoding: BufferEncoding) => void;
+    renameSync: (oldPath: string, newPath: string) => void;
+    rmSync: (filePath: string, options?: { force?: boolean }) => void;
+    mkdirSync: (dirPath: string, options?: { recursive?: boolean }) => void;
+    statSync: (filePath: string) => { mtimeMs: number; size: number };
+  }> | null,
+): () => void;
 export function getCodeVersion(): Promise<{ version: string; commit: string; arch: string } | null>;
 export function locatePaseoCli(): string | null;
 export function runSilent(

@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.6.1';
+export const CLIENT_VERSION = '0.7.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'mai-code-2';

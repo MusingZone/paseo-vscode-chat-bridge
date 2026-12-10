@@ -604,7 +604,15 @@ export async function handleFilePreview(
   const explicitAbsoluteOpen =
     input.allowExternalAbsolute === true &&
     (parsed.isAbsolute || parsed.isHomeRelative || parsed.isFileUrl);
-  const ctx: SessionPreviewContext = explicitAbsoluteOpen
+  const explicitWorkspaceOpen =
+    input.allowExternalAbsolute === true &&
+    !parsed.isAbsolute &&
+    !parsed.isHomeRelative &&
+    !parsed.isFileUrl &&
+    Boolean(input.workspaceHint && input.workspaceHint !== "(workspaceless)");
+  // A user tap already authorizes a direct target; the session folder is enough
+  // to resolve a relative path. Never scan 200 transcript turns for that.
+  const ctx: SessionPreviewContext = explicitAbsoluteOpen || explicitWorkspaceOpen
     ? {
         workspaceRoots:
           input.workspaceHint && input.workspaceHint !== "(workspaceless)"

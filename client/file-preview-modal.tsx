@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
-import { Icon, Loading, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import {
@@ -17,6 +17,11 @@ import {
 import { formatFileSizeShort } from "../shared/formatters";
 import { htmlToSafeMarkdown } from "../shared/html-preview";
 import { MarkdownView } from "./markdown-view";
+import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+  useOutputTextScrollFreeze,
+} from "./selectable-output-text";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 type PreviewNavigation = PluginScreenProps["navigation"];
@@ -35,7 +40,8 @@ export interface FilePreviewModalProps {
   onInsertToComposer?: (snippet: string) => void;
 }
 
-const DEFAULT_WINDOW_LINES = 300;
+const DEFAULT_WINDOW_LINES = 120;
+const DEFAULT_WINDOW_BYTES = 32 * 1024;
 
 interface PreviewNavFrame {
   rawPath: string;
@@ -71,6 +77,8 @@ export function FilePreviewModal({
   const [rpcError, setRpcError] = useState<string | null>(null);
   const [data, setData] = useState<FilePreviewResult | null>(null);
   const requestSeqRef = useRef(0);
+  const outputScrollFreeze = useOutputTextScrollFreeze();
+  const resetOutputScrollFreeze = outputScrollFreeze.reset;
 
   const activeFrame: PreviewNavFrame | null =
     navStack.length > 0
@@ -88,6 +96,7 @@ export function FilePreviewModal({
   useEffect(() => {
     if (!open || !target) {
       requestSeqRef.current += 1;
+      resetOutputScrollFreeze();
       setNavStack([]);
       setWindowStartLine(null);
       setData(null);
@@ -111,7 +120,15 @@ export function FilePreviewModal({
     // Reading documents always starts in rendered Preview mode. Source remains one tap
     // away for line-level inspection/highlighting.
     setViewMode("preview");
-  }, [open, target?.raw, target?.path, target?.lineStart, target?.lineEnd, target?.displayLabel]);
+  }, [
+    open,
+    target?.raw,
+    target?.path,
+    target?.lineStart,
+    target?.lineEnd,
+    target?.displayLabel,
+    resetOutputScrollFreeze,
+  ]);
 
   const loadPreview = useCallback(
     (frame: PreviewNavFrame, explicitStartLine: number | null) => {
@@ -128,6 +145,7 @@ export function FilePreviewModal({
         lineEnd: frame.lineEnd,
         windowStartLine: explicitStartLine,
         maxLines: DEFAULT_WINDOW_LINES,
+        maxBytes: DEFAULT_WINDOW_BYTES,
         workspaceHint: workspaceFolder,
         allowExternalAbsolute: true,
       })
@@ -239,6 +257,13 @@ export function FilePreviewModal({
     }));
   }, [data?.content, data?.startLine]);
 
+  const sourceText = useMemo(() => sourceLines.map((row) => row.text).join("\n"), [sourceLines]);
+  const sourceGutterText = useMemo(
+    () => sourceLines.map((row) => String(row.lineNo)).join("\n"),
+    [sourceLines],
+  );
+  const sourceLineHeight = compact ? 18 : 20;
+
   const renderedMarkdown = useMemo(() => {
     if (!data?.content) return "";
     if (data.kind === "markdown") return data.content;
@@ -248,8 +273,43 @@ export function FilePreviewModal({
 
   const styles = useMemo(
     () => ({
+      overlay: {
+        position: "absolute" as const,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        zIndex: 1000,
+        elevation: 1000,
+        backgroundColor: theme.colors.surface0,
+      },
+      titleBar: {
+        minHeight: MIN_TOUCH_TARGET + 8,
+        paddingLeft: compact ? 12 : 16,
+        paddingRight: compact ? 4 : 8,
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
+      titleText: {
+        flex: 1,
+        minWidth: 0,
+        color: theme.colors.foreground,
+        fontSize: 15,
+        fontWeight: "600" as const,
+      },
+      closeBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
       body: {
         flex: 1,
+        minHeight: 0,
         backgroundColor: theme.colors.surface0,
       },
       metaBox: {
@@ -326,14 +386,12 @@ export function FilePreviewModal({
       sourceLineRow: {
         flexDirection: "row" as const,
         alignItems: "flex-start" as const,
-        paddingVertical: 1,
         paddingHorizontal: 4,
       },
       sourceLineHighlighted: {
         backgroundColor: theme.colors.surface2,
         borderLeftWidth: 3,
         borderLeftColor: theme.colors.accent,
-        paddingLeft: 6,
       },
       lineNum: {
         width: 44,
@@ -399,16 +457,30 @@ export function FilePreviewModal({
     data?.ok && data.endLine && data.totalLines && data.endLine < data.totalLines,
   );
 
+  if (!open) return null;
+
+  // A full-screen layer instead of the host Modal: on phones that Modal is a gorhom bottom sheet
+  // (65%/90% snaps, pan-down-to-close) whose pan gesture steals vertical drags from the content
+  // scroll and collapses the sheet; plugins cannot configure its snaps or gestures.
   return (
-    <Modal
-      open={open}
-      title={lineBadge ? `${title} (${lineBadge})` : title}
-      icon={<Icon name={data?.kind === "directory" ? "Folder" : "FileText"} size={18} color={theme.colors.accent} />}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-    >
-      <Modal.Content scrollable={false} style={styles.body}>
+    <View style={styles.overlay} accessibilityViewIsModal testID="vsc-file-preview-overlay">
+      <View style={styles.titleBar} testID="vsc-file-preview-titlebar">
+        <Icon name={data?.kind === "directory" ? "Folder" : "FileText"} size={18} color={theme.colors.accent} />
+        <Text style={styles.titleText} numberOfLines={1} accessibilityRole="header">
+          {lineBadge ? `${title} (${lineBadge})` : title}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭预览"
+          testID="vsc-file-preview-close"
+          hitSlop={8}
+          style={styles.closeBtn}
+          onPress={onClose}
+        >
+          <Icon name="X" size={20} color={theme.colors.foreground} />
+        </Pressable>
+      </View>
+      <View style={styles.body}>
         {!readerMode ? (
         <View style={styles.metaBox} testID="vsc-file-preview-header">
           <View style={styles.pathRow}>
@@ -424,9 +496,13 @@ export function FilePreviewModal({
                 <Text style={styles.actionBtnText}>上级</Text>
               </Pressable>
             ) : null}
-            <Text selectable style={styles.pathText} numberOfLines={2} testID="vsc-file-preview-path">
-              {data?.displayPath || activeFrame?.rawPath || ""}
-            </Text>
+            <SelectableOutputText
+              text={data?.displayPath || activeFrame?.rawPath || ""}
+              selectionColor={theme.colors.accent}
+              style={styles.pathText}
+              numberOfLines={2}
+              testID="vsc-file-preview-path"
+            />
           </View>
 
           <View style={styles.badgeRow}>
@@ -546,7 +622,17 @@ export function FilePreviewModal({
         </View>
         ) : null}
 
+        <OutputTextLayoutBoundary frozen={outputScrollFreeze.active}>
         <ScrollView
+          style={{ flex: 1 }}
+          directionalLockEnabled
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScrollBeginDrag={outputScrollFreeze.onScrollBeginDrag}
+          onScrollEndDrag={outputScrollFreeze.onScrollEndDrag}
+          onMomentumScrollBegin={outputScrollFreeze.onMomentumScrollBegin}
+          onMomentumScrollEnd={outputScrollFreeze.onMomentumScrollEnd}
           contentContainerStyle={
             readerMode
               ? { flexGrow: 1, padding: compact ? 14 : 28, paddingTop: compact ? 64 : 72 }
@@ -712,6 +798,7 @@ export function FilePreviewModal({
                 theme={theme}
                 compact={readerMode ? false : compact}
                 onOpenFileLink={handleOpenInlineFileLink}
+                documentMode
                 testID={data.kind === "html" ? "vsc-html-document" : "vsc-markdown-document"}
               />
               {canLoadPrev || canLoadNext ? (
@@ -764,29 +851,61 @@ export function FilePreviewModal({
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface1,
                   paddingVertical: 6,
+                  overflow: "hidden",
                 }}
               >
                 {sourceLines.length === 0 ? (
                   <Text style={[styles.stateBody, { padding: 10 }]}>(空文件)</Text>
                 ) : (
-                  sourceLines.map((row) => {
-                    const isHl =
-                      data.highlightStartLine !== null &&
-                      row.lineNo >= data.highlightStartLine &&
-                      row.lineNo <= (data.highlightEndLine ?? data.highlightStartLine);
-                    return (
-                      <View
-                        key={row.lineNo}
-                        testID={isHl ? `vsc-file-line-hl-${row.lineNo}` : undefined}
-                        style={[styles.sourceLineRow, isHl ? styles.sourceLineHighlighted : null]}
+                  <>
+                    {sourceLines.map((row, idx) => {
+                      const isHl =
+                        data.highlightStartLine !== null &&
+                        row.lineNo >= data.highlightStartLine &&
+                        row.lineNo <= (data.highlightEndLine ?? data.highlightStartLine);
+                      if (!isHl) return null;
+                      return (
+                        <View
+                          key={row.lineNo}
+                          pointerEvents="none"
+                          testID={`vsc-file-line-hl-${row.lineNo}`}
+                          style={[
+                            styles.sourceLineHighlighted,
+                            {
+                              position: "absolute",
+                              left: 0,
+                              right: 0,
+                              top: 6 + idx * sourceLineHeight,
+                              height: sourceLineHeight,
+                            },
+                          ]}
+                        />
+                      );
+                    })}
+                    {/* One gutter + one selectable block: per-line native text views stall mount and fight the scroll gesture. */}
+                    <View style={styles.sourceLineRow} testID="vsc-file-source-block">
+                      <Text style={styles.lineNum} selectable={false}>
+                        {sourceGutterText}
+                      </Text>
+                      <ScrollView
+                        horizontal
+                        nestedScrollEnabled
+                        directionalLockEnabled
+                        bounces={false}
+                        showsHorizontalScrollIndicator
+                        style={{ flex: 1 }}
+                        testID="vsc-file-source-hscroll"
                       >
-                        <Text style={styles.lineNum}>{row.lineNo}</Text>
-                        <Text selectable style={styles.lineText}>
-                          {row.text}
-                        </Text>
-                      </View>
-                    );
-                  })
+                        <SelectableOutputText
+                          text={sourceText}
+                          noWrap
+                          selectionColor={theme.colors.accent}
+                          style={[styles.lineText, { flex: 0, paddingRight: 12 }]}
+                          testID="vsc-file-source-text"
+                        />
+                      </ScrollView>
+                    </View>
+                  </>
                 )}
               </View>
 
@@ -806,7 +925,8 @@ export function FilePreviewModal({
             </View>
           )}
         </ScrollView>
-      </Modal.Content>
-    </Modal>
+        </OutputTextLayoutBoundary>
+      </View>
+    </View>
   );
 }

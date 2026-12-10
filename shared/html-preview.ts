@@ -1,4 +1,4 @@
-const MAX_HTML_PREVIEW_CHARS = 262_144;
+const MAX_HTML_PREVIEW_CHARS = 32_768;
 
 const BLOCK_TAGS = new Set([
   "address",
@@ -517,6 +517,6 @@ export function htmlToSafeMarkdown(input: string): string {
   while (links.length > 0) closeLink(out, links.pop());
   const markdown = normalizeConvertedMarkdown(out.join("")) || "（页面没有可安全渲染的文本内容）";
   return truncatedAtCap
-    ? `${markdown}\n\n> HTML 内容超过 256K 字符，预览已截断；请切换源码查看当前文件分页窗口。`
+    ? `${markdown}\n\n> HTML 内容超过 32K 字符，预览已截断；请切换源码查看当前文件分页窗口。`
     : markdown;
 }

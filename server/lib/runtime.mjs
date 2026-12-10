@@ -53,10 +53,84 @@ function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+const TRANSIENT_FS_LOCK_CODES = new Set([
+  'EBUSY',
+  'EPERM',
+  'EACCES',
+  'EAGAIN',
+  'EMFILE',
+  'ENFILE',
+  'ESHARE',
+]);
+
+const DEFAULT_DRAFT_STORAGE_FS_OPS = {
+  readFileSync: (...args) => fs.readFileSync(...args),
+  writeFileSync: (...args) => fs.writeFileSync(...args),
+  renameSync: (...args) => fs.renameSync(...args),
+  rmSync: (...args) => fs.rmSync(...args),
+  mkdirSync: (...args) => fs.mkdirSync(...args),
+  statSync: (...args) => fs.statSync(...args),
+};
+
+let draftStorageFsOps = { ...DEFAULT_DRAFT_STORAGE_FS_OPS };
+
+/**
+ * Test-only hook to inject deterministic filesystem faults (e.g. transient EBUSY locks)
+ * without touching real user state directories. Always restore in `finally`.
+ */
+export function setDraftStorageFsForTests(overrides) {
+  const prev = draftStorageFsOps;
+  draftStorageFsOps = overrides ? { ...DEFAULT_DRAFT_STORAGE_FS_OPS, ...overrides } : { ...DEFAULT_DRAFT_STORAGE_FS_OPS };
+  return () => {
+    draftStorageFsOps = prev;
+  };
+}
+
+const SLEEP_SYNC_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSyncMs(delayMs) {
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+  if (SLEEP_SYNC_BUF && typeof Atomics?.wait === 'function') {
+    try {
+      Atomics.wait(SLEEP_SYNC_BUF, 0, 0, Math.round(delayMs));
+      return;
+    } catch {
+      // Fallback if Atomics.wait is disallowed on the current thread
+    }
+  }
+  const end = Date.now() + delayMs;
+  while (Date.now() < end) {
+    // bounded fallback wait
+  }
+}
+
+function isTransientFsLockError(err) {
+  return Boolean(err && typeof err === 'object' && typeof err.code === 'string' && TRANSIENT_FS_LOCK_CODES.has(err.code));
+}
+
+function withTransientFsRetry(op, { maxAttempts = 4, baseDelayMs = 12 } = {}) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return op();
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= maxAttempts || !isTransientFsLockError(err)) {
+        throw err;
+      }
+      sleepSyncMs(baseDelayMs * Math.pow(2, attempt - 1));
+    }
+  }
+}
+
+function stripUtf8Bom(raw) {
+  return typeof raw === 'string' && raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+}
+
 function readJsonObjectStrict(filePath, label) {
   let raw;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    raw = withTransientFsRetry(() => draftStorageFsOps.readFileSync(filePath, 'utf8'));
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       return { exists: false, data: null };
@@ -68,7 +142,7 @@ function readJsonObjectStrict(filePath, label) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(stripUtf8Bom(raw));
   } catch {
     throw new BridgeError(
       `${label} is corrupted (invalid JSON). Refusing to overwrite existing draft data.`,
@@ -85,14 +159,14 @@ function readJsonObjectStrict(filePath, label) {
 }
 
 function writeJsonAtomic(filePath, data, errorCode = 'DRAFT_STORAGE_ERROR', label = 'draft storage') {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  draftStorageFsOps.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, filePath);
+    draftStorageFsOps.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    withTransientFsRetry(() => draftStorageFsOps.renameSync(tmp, filePath));
   } catch (err) {
     try {
-      fs.rmSync(tmp, { force: true });
+      draftStorageFsOps.rmSync(tmp, { force: true });
     } catch {
       // ignore temp cleanup failure
     }
@@ -732,7 +806,7 @@ export function readUiStateWithStatus() {
   const p = getUiStatePath();
   let st;
   try {
-    st = fs.statSync(p);
+    st = withTransientFsRetry(() => draftStorageFsOps.statSync(p));
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       uiStateFileCache = null;
@@ -759,7 +833,7 @@ export function readUiStateWithStatus() {
   }
   let raw;
   try {
-    raw = fs.readFileSync(p, 'utf8');
+    raw = withTransientFsRetry(() => draftStorageFsOps.readFileSync(p, 'utf8'));
   } catch (err) {
     uiStateFileCache = null;
     if (err && err.code === 'ENOENT') {
@@ -772,7 +846,7 @@ export function readUiStateWithStatus() {
     };
   }
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(stripUtf8Bom(raw));
     if (!isPlainObject(parsed)) {
       const empty = normalizeUiStateRecord(null);
       uiStateFileCache = { path: p, mtimeMs: st.mtimeMs, size: st.size, ok: false, state: empty, error: 'ui-state.json has invalid structure.' };

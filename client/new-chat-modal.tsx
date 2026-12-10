@@ -21,7 +21,7 @@ import {
   getComposeOptionsRpc,
   saveComposeDraftRpc,
   type ComposeDraft,
-  type ImageAttachment,
+  type MessageAttachment,
   type ModelOption,
   type PreservedComposeDraft,
 } from "../shared/contracts";
@@ -32,10 +32,13 @@ import {
   areComposeDraftContentsEquivalent,
   bumpComposeDraftEditEpoch,
   cancelDebouncedComposeDraftSave,
+  classifyDraftLoadError,
   clearComposeDraftStore,
   createComposeDraftSnapshot,
+  DRAFT_LOAD_AUTO_RETRY_DELAYS_MS,
   enqueueSerializedComposeDraftSave,
   flushDebouncedComposeDraftSave,
+  formatDraftLoadErrorMessage,
   getComposeDraftClearSeq,
   getComposeDraftEditEpoch,
   getComposeServerAckVersion,
@@ -51,9 +54,12 @@ import {
   recordComposeServerAckVersion,
   scheduleDebouncedComposeDraftSave,
   setMemoryComposeSaveWarning,
+  shouldClearStaleDraftSaveWarningOnAuthoritativeGet,
   shouldDropStaleDraftGet,
   subscribeComposeDraftExternalClear,
+  subscribeComposeDraftSaveSettled,
   subscribeMemoryComposeSaveWarning,
+  type ClassifiedDraftLoadError,
   type ComposeDraftSaveWarning,
 } from "./chat-draft-store";
 import {
@@ -69,7 +75,12 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput } from "./ime-text-input";
-import { ImageAttachmentPicker } from "./image-attachment-picker";
+import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
+import {
+  OutputTextLayoutBoundary,
+  SelectableOutputText,
+  useOutputTextScrollFreeze,
+} from "./selectable-output-text";
 import {
   resolveBottomSafeAreaPadding,
   resolveSoftKeyboardActive,
@@ -167,6 +178,11 @@ export function NewChatComposer({
 }: NewChatModalProps) {
   const toast = useToast();
   const scrollViewRef = useRef<ScrollView>(null);
+  const outputScrollFreeze = useOutputTextScrollFreeze();
+  const resetOutputScrollFreeze = outputScrollFreeze.reset;
+  useEffect(() => {
+    if (!open) resetOutputScrollFreeze();
+  }, [open, resetOutputScrollFreeze]);
   const scrollYRef = useRef(0);
   const { width: rawWindowWidth, height: rawWindowHeight } = useWindowDimensions();
   const safeWindowWidth =
@@ -190,7 +206,7 @@ export function NewChatComposer({
   const [allowWorktree, setAllowWorktree] = useState(false);
   const [title, setTitle] = useState(() => memoryComposeDraft?.title ?? "");
   const [prompt, setPrompt] = useState(() => memoryComposeDraft?.prompt ?? "");
-  const [imageAttachments, setImageAttachments] = useState<ImageAttachment[]>([]);
+  const [imageAttachments, setImageAttachments] = useState<MessageAttachment[]>([]);
   const [modelId, setModelId] = useState(() => memoryComposeDraft?.model ?? "");
   const [modelQuery, setModelQuery] = useState("");
   const [thinking, setThinking] = useState<string | null>(() => memoryComposeDraft?.thinking ?? null);
@@ -206,6 +222,8 @@ export function NewChatComposer({
   const [draftSaveWarning, setDraftSaveWarning] = useState<ComposeDraftSaveWarning | null>(() =>
     getMemoryComposeSaveWarning(),
   );
+  const [draftLoadError, setDraftLoadError] = useState<ClassifiedDraftLoadError | null>(null);
+  const [draftLoadRetrying, setDraftLoadRetrying] = useState(false);
   const [isInputSelecting, setIsInputSelecting] = useState(false);
 
   // Separate revision counters for programmatic updates only (never bumped while typing)
@@ -250,14 +268,23 @@ export function NewChatComposer({
   const userTouchedDraftRef = useRef(false);
   const userTouchedThinkingRef = useRef(false);
   const blockedHydratedDraftModelRef = useRef<string | null>(null);
-  const lastHandledDraftFetchRef = useRef(0);
   const prevOpenRef = useRef(open);
+  const openRef = useRef(open);
+  const fetchDraftRef = useRef(fetchDraft);
+  const draftLoadRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftLoadInFlightRef = useRef(false);
+  const draftLoadErrorRef = useRef<ClassifiedDraftLoadError | null>(null);
+  const runComposeDraftLoadRef = useRef<(opts?: { allowAutoRetry?: boolean; manual?: boolean }) => void>(() => {});
+  const optionsDataRef = useRef<{ blockedModels?: string[]; models?: ModelOption[] }>({});
   const prevKeyboardVisibleRef = useRef(keyboardVisible);
   const keyboardVisibleRef = useRef(keyboardVisible);
   const modelSearchFocusedRef = useRef(false);
   const modelPickerKeyboardDismissedRef = useRef(false);
 
   useLayoutEffect(() => {
+    openRef.current = open;
+    fetchDraftRef.current = fetchDraft;
+    draftLoadErrorRef.current = draftLoadError;
     keyboardVisibleRef.current = keyboardVisible;
     onDraftPresenceChangeRef.current = onDraftPresenceChange;
     liveActiveFieldsRef.current = {
@@ -270,6 +297,9 @@ export function NewChatComposer({
     };
     preservedDraftsRef.current = preservedDrafts;
   }, [
+    open,
+    fetchDraft,
+    draftLoadError,
     keyboardVisible,
     onDraftPresenceChange,
     title,
@@ -326,17 +356,12 @@ export function NewChatComposer({
     staleTime: 10_000,
   });
 
-  const draftQuery = useQuery({
-    queryKey: ["vsc-compose-draft", draftOpenEpoch],
-    queryFn: async () => {
-      const fetchStartClearSeq = getComposeDraftClearSeq();
-      const res = await fetchDraft({});
-      return { ...res, __fetchStartClearSeq: fetchStartClearSeq };
-    },
-    enabled: open && draftOpenEpoch > 0,
-    staleTime: 0,
-    retry: false,
-  });
+  useLayoutEffect(() => {
+    optionsDataRef.current = {
+      blockedModels: optionsQuery.data?.blockedModels,
+      models: optionsQuery.data?.models,
+    };
+  }, [optionsQuery.data?.blockedModels, optionsQuery.data?.models]);
 
   const blockedModels = optionsQuery.data?.blockedModels ?? [];
   const eligibleModels = useMemo(() => {
@@ -529,13 +554,14 @@ export function NewChatComposer({
     const stamp = optionsQuery.dataUpdatedAt;
     if (!connected || !open || stamp <= lastSuccessfulOptionsStampRef.current) return;
     lastSuccessfulOptionsStampRef.current = stamp;
-    if (
-      !hasPendingOrInFlightComposeDraftSave()
-    ) {
+    if (!hasPendingOrInFlightComposeDraftSave() && !draftLoadInFlightRef.current) {
       const warning = getMemoryComposeSaveWarning();
       if (warning?.kind === "error" && warning.retryAfterReconnect) {
         persistDraftNow(memoryComposeDraft);
       }
+    }
+    if (draftLoadErrorRef.current?.retryAfterReconnect && !draftLoadInFlightRef.current) {
+      runComposeDraftLoadRef.current({ allowAutoRetry: false });
     }
   }, [open, optionsQuery.data?.connected, optionsQuery.dataUpdatedAt, optionsQuery.isError, persistDraftNow]);
 
@@ -551,12 +577,18 @@ export function NewChatComposer({
 
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
+    let prev = AppState.currentState ?? "active";
     const sub = AppState.addEventListener("change", (next) => {
       if (!requestGuard.isMounted()) return;
+      const resumed = (prev === "background" || prev === "inactive") && next === "active";
+      prev = next;
       if (next === "background" || next === "inactive") {
         flushPendingComposeDraft();
-      } else if (next === "active") {
+      } else if (resumed && openRef.current) {
         void optionsQuery.refetch();
+        if (draftLoadErrorRef.current?.retryAfterReconnect && !draftLoadInFlightRef.current) {
+          runComposeDraftLoadRef.current({ allowAutoRetry: false });
+        }
       }
     });
     return () => {
@@ -587,7 +619,14 @@ export function NewChatComposer({
       userTouchedDraftRef.current = false;
       userTouchedThinkingRef.current = false;
       blockedHydratedDraftModelRef.current = null;
-      lastHandledDraftFetchRef.current = 0;
+      if (draftLoadRetryTimerRef.current) {
+        clearTimeout(draftLoadRetryTimerRef.current);
+        draftLoadRetryTimerRef.current = null;
+      }
+      draftLoadInFlightRef.current = false;
+      draftLoadErrorRef.current = null;
+      setDraftLoadError(null);
+      setDraftLoadRetrying(false);
       if (!memoryComposeDraft) {
         liveActiveFieldsRef.current = {
           title: "",
@@ -612,7 +651,9 @@ export function NewChatComposer({
       setFocusedFieldId(null);
       setModelFallbackNotice(null);
       blockedHydratedDraftModelRef.current = null;
-      lastHandledDraftFetchRef.current = 0;
+      draftLoadErrorRef.current = null;
+      setDraftLoadError(null);
+      setDraftLoadRetrying(false);
       if (memoryComposeDraft) {
         liveActiveFieldsRef.current = {
           title: memoryComposeDraft.title,
@@ -663,140 +704,278 @@ export function NewChatComposer({
     }
   }, [open, flushPendingComposeDraft, dismissAllOverlays]);
 
-  // Hydrate daemon-persisted draft ONLY from genuine authoritative server GET responses.
-  // Surface load errors visibly without overwriting disk, and never allow a late GET
-  // arriving during/after a clear or after local typing started to resurrect or overwrite.
-  useEffect(() => {
-    if (!open) return;
-    if (draftQuery.isError) {
-      setDraftHydrated(true);
-      return;
+  // Hydrate daemon-persisted draft ONLY from genuine authoritative server GET responses via
+  // a requestGuard-epoch-isolated controlled loader (zero uncoordinated background refetches).
+  const cancelComposeDraftRetryTimer = useCallback(() => {
+    if (draftLoadRetryTimerRef.current) {
+      clearTimeout(draftLoadRetryTimerRef.current);
+      draftLoadRetryTimerRef.current = null;
     }
-    if (draftQuery.isLoading || draftQuery.isFetching || !draftQuery.data) return;
-    const fetchStamp = draftQuery.dataUpdatedAt || 1;
-    if (lastHandledDraftFetchRef.current === fetchStamp) {
-      if (!draftHydrated) setDraftHydrated(true);
-      return;
-    }
-    lastHandledDraftFetchRef.current = fetchStamp;
+  }, []);
 
-    const diskDraft = draftQuery.data.draft ?? null;
-    const serverRev: number | null =
-      draftQuery.data.currentRevision !== undefined
-        ? draftQuery.data.currentRevision
-        : typeof diskDraft?.revision === "number"
-          ? diskDraft.revision
-          : diskDraft
-            ? null
-            : 0;
-    const serverTs: string | null =
-      draftQuery.data.currentUpdatedAt !== undefined
-        ? draftQuery.data.currentUpdatedAt
-        : (diskDraft?.updatedAt ?? null);
+  const applyAuthoritativeComposeDraftGet = useCallback(
+    (res: Awaited<ReturnType<typeof fetchDraft>>, fetchStartClearSeq: number) => {
+      const diskDraft = res.draft ?? null;
+      const serverRev: number | null =
+        res.currentRevision !== undefined
+          ? res.currentRevision
+          : typeof diskDraft?.revision === "number"
+            ? diskDraft.revision
+            : diskDraft
+              ? null
+              : 0;
+      const serverTs: string | null =
+        res.currentUpdatedAt !== undefined
+          ? res.currentUpdatedAt
+          : (diskDraft?.updatedAt ?? null);
 
-    // High-3 (B3): Unconditionally drop stale GET responses initiated before an in-flight
-    // save or completed local clear (unless the server holds a strictly newer revision).
-    const existingAck = getComposeServerAckVersion();
-    if (
-      shouldDropStaleDraftGet({
-        hasPendingOrInFlightSave: hasPendingOrInFlightComposeDraftSave(),
-        fetchStartClearSeq: draftQuery.data.__fetchStartClearSeq ?? 0,
-        currentClearSeq: getComposeDraftClearSeq(),
-        existingAck,
-        serverRevision: serverRev,
-      })
-    ) {
-      setDraftHydrated(true);
-      return;
-    }
+      const existingAck = getComposeServerAckVersion();
+      const hasPendingSave = hasPendingOrInFlightComposeDraftSave();
+      const currentClearSeq = getComposeDraftClearSeq();
+      const isDiskEmpty = !diskDraft || !isComposeDraftNonEmpty(diskDraft);
+      const isMemoryEmpty = !isComposeDraftNonEmpty(memoryComposeDraft);
+      const isEquivalent =
+        !isDiskEmpty && !isMemoryEmpty && diskDraft !== null && memoryComposeDraft !== null
+          ? areComposeDraftContentsEquivalent(memoryComposeDraft, diskDraft)
+          : false;
 
-    if (!diskDraft || !isComposeDraftNonEmpty(diskDraft)) {
-      if (!userTouchedDraftRef.current || !existingAck || serverRev === 0) {
-        recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
+      if (
+        shouldDropStaleDraftGet({
+          hasPendingOrInFlightSave: hasPendingSave,
+          fetchStartClearSeq,
+          currentClearSeq,
+          existingAck,
+          serverRevision: serverRev,
+        })
+      ) {
+        const currentWarn = getMemoryComposeSaveWarning();
+        if (
+          shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+            warningKind: currentWarn?.kind,
+            hasPendingOrInFlightSave: hasPendingSave,
+            fetchStartClearSeq,
+            currentClearSeq,
+            existingAck,
+            serverRevision: serverRev,
+            isDiskEmpty,
+            isMemoryEmpty,
+            isContentEquivalent: isEquivalent,
+          })
+        ) {
+          setMemoryComposeSaveWarning(null);
+        }
+        setDraftHydrated(true);
+        return;
       }
+
+      if (isDiskEmpty || !diskDraft) {
+        const currentWarn = getMemoryComposeSaveWarning();
+        if (
+          shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+            warningKind: currentWarn?.kind,
+            hasPendingOrInFlightSave: hasPendingSave,
+            fetchStartClearSeq,
+            currentClearSeq,
+            existingAck,
+            serverRevision: serverRev,
+            isDiskEmpty: true,
+            isMemoryEmpty,
+            isContentEquivalent: false,
+          })
+        ) {
+          setMemoryComposeSaveWarning(null);
+        }
+        if (!userTouchedDraftRef.current || !existingAck || serverRev === 0) {
+          recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
+        }
+        setDraftHydrated(true);
+        return;
+      }
+
+      const localHasEdits = !isMemoryEmpty;
+      const divergentFromDisk =
+        localHasEdits && memoryComposeDraft
+          ? !areComposeDraftContentsEquivalent(memoryComposeDraft, diskDraft)
+          : userTouchedDraftRef.current;
+
+      if (divergentFromDisk) {
+        // NEVER advance server ACK over unobserved remote text!
+        setMemoryComposeSaveWarning({
+          kind: "conflict",
+          message:
+            "检测到另一端已有未发送的新建草稿，当前修改尚未写入磁盘（内容仍保留在内存中）。请选择「保留两份内容」或明确确认覆盖。",
+          serverDraft: diskDraft,
+          serverRevision: serverRev,
+          serverUpdatedAt: serverTs,
+        });
+        setDraftHydrated(true);
+        return;
+      }
+
+      // Programmatic hydration MUST NOT bump user-input edit epoch.
+      recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
+      memoryComposeDraft = diskDraft;
+      const currentWarn = getMemoryComposeSaveWarning();
+      if (
+        shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+          warningKind: currentWarn?.kind,
+          hasPendingOrInFlightSave: hasPendingSave,
+          fetchStartClearSeq,
+          currentClearSeq,
+          existingAck,
+          serverRevision: serverRev,
+          isDiskEmpty: false,
+          isMemoryEmpty: !isComposeDraftNonEmpty(memoryComposeDraft),
+          isContentEquivalent: Boolean(
+            memoryComposeDraft && areComposeDraftContentsEquivalent(diskDraft, memoryComposeDraft),
+          ),
+        })
+      ) {
+        setMemoryComposeSaveWarning(null);
+      }
+      const blocked = optionsDataRef.current.blockedModels ?? [];
+      const rawModels = optionsDataRef.current.models ?? [];
+      const diskModelName = diskDraft.model
+        ? (rawModels.find((m) => m.id.toLowerCase() === diskDraft.model.trim().toLowerCase())?.name ?? "")
+        : "";
+      const isDiskModelBlocked = Boolean(
+        diskDraft.model && isPolicyBlockedModelId(diskDraft.model, blocked, diskModelName),
+      );
+      blockedHydratedDraftModelRef.current = isDiskModelBlocked ? diskDraft.model : null;
+      const nextModel = isDiskModelBlocked
+        ? ""
+        : diskDraft.model
+          ? diskDraft.model
+          : liveActiveFieldsRef.current.model;
+      const nextThinking = isDiskModelBlocked
+        ? null
+        : diskDraft.model
+          ? diskDraft.thinking
+          : liveActiveFieldsRef.current.thinking;
+      liveActiveFieldsRef.current = {
+        title: diskDraft.title,
+        prompt: diskDraft.prompt,
+        cwd: diskDraft.cwd,
+        workspaceless: diskDraft.workspaceless,
+        model: nextModel,
+        thinking: nextThinking,
+      };
+      preservedDraftsRef.current = diskDraft.preservedDrafts ?? [];
+      setTitle(diskDraft.title);
+      setPrompt(diskDraft.prompt);
+      setCwd(diskDraft.cwd);
+      setWorkspaceless(diskDraft.workspaceless);
+      setPreservedDrafts(diskDraft.preservedDrafts ?? []);
+      if (isDiskModelBlocked) {
+        setModelId("");
+        setThinking(null);
+      } else if (diskDraft.model) {
+        setModelId(diskDraft.model);
+        setThinking(diskDraft.thinking);
+      }
+      setTitleRev((n) => n + 1);
+      setPromptRev((n) => n + 1);
+      setCwdRev((n) => n + 1);
+      setRestoredBanner(isComposeDraftActiveNonEmpty(diskDraft));
+      onDraftPresenceChangeRef.current?.(isComposeDraftNonEmpty(diskDraft));
       setDraftHydrated(true);
+    },
+    [],
+  );
+
+  const runComposeDraftLoad = useCallback(
+    (opts?: { allowAutoRetry?: boolean; manual?: boolean }) => {
+      cancelComposeDraftRetryTimer();
+      const allowAutoRetry = opts?.allowAutoRetry ?? true;
+      const isManual = Boolean(opts?.manual);
+      const token = requestGuard.begin("composeDraftLoad");
+      draftLoadInFlightRef.current = true;
+      if (isManual) {
+        setDraftLoadRetrying(true);
+      }
+
+      const executeAttempt = (attempt: number) => {
+        if (!requestGuard.isLatest(token) || !openRef.current) {
+          return;
+        }
+        draftLoadInFlightRef.current = true;
+        const fetchStartClearSeq = getComposeDraftClearSeq();
+        void Promise.resolve(fetchDraftRef.current({})).then(
+          (res) => {
+            if (!requestGuard.isLatest(token) || !openRef.current) {
+              return;
+            }
+            cancelComposeDraftRetryTimer();
+            draftLoadInFlightRef.current = false;
+            draftLoadErrorRef.current = null;
+            setDraftLoadError(null);
+            setDraftLoadRetrying(false);
+            applyAuthoritativeComposeDraftGet(res, fetchStartClearSeq);
+          },
+          (err) => {
+            if (!requestGuard.isLatest(token) || !openRef.current) {
+              return;
+            }
+            const classified = classifyDraftLoadError(err);
+            if (
+              allowAutoRetry &&
+              classified.retryable &&
+              attempt < DRAFT_LOAD_AUTO_RETRY_DELAYS_MS.length
+            ) {
+              const delayMs = DRAFT_LOAD_AUTO_RETRY_DELAYS_MS[attempt];
+              draftLoadRetryTimerRef.current = setTimeout(() => {
+                draftLoadRetryTimerRef.current = null;
+                executeAttempt(attempt + 1);
+              }, delayMs);
+              return;
+            }
+            draftLoadInFlightRef.current = false;
+            draftLoadErrorRef.current = classified;
+            setDraftLoadError(classified);
+            setDraftLoadRetrying(false);
+            setDraftHydrated(true);
+          },
+        );
+      };
+
+      executeAttempt(0);
+    },
+    [applyAuthoritativeComposeDraftGet, cancelComposeDraftRetryTimer, requestGuard],
+  );
+
+  useLayoutEffect(() => {
+    runComposeDraftLoadRef.current = runComposeDraftLoad;
+  }, [runComposeDraftLoad]);
+
+  useEffect(() => {
+    if (!open || draftOpenEpoch <= 0) {
+      cancelComposeDraftRetryTimer();
+      draftLoadInFlightRef.current = false;
+      requestGuard.invalidateChannel("composeDraftLoad");
       return;
     }
-
-    const localHasEdits = isComposeDraftNonEmpty(memoryComposeDraft);
-    const divergentFromDisk =
-      localHasEdits && memoryComposeDraft
-        ? !areComposeDraftContentsEquivalent(memoryComposeDraft, diskDraft)
-        : userTouchedDraftRef.current;
-
-    if (divergentFromDisk) {
-      // NEVER advance server ACK over unobserved remote text!
-      setMemoryComposeSaveWarning({
-        kind: "conflict",
-        message:
-          "检测到另一端已有未发送的新建草稿，当前修改尚未写入磁盘（内容仍保留在内存中）。请选择「保留两份内容」或明确确认覆盖。",
-        serverDraft: diskDraft,
-        serverRevision: serverRev,
-        serverUpdatedAt: serverTs,
-      });
-      setDraftHydrated(true);
-      return;
-    }
-
-    // Programmatic hydration MUST NOT bump user-input edit epoch.
-    recordComposeServerAckVersion({ revision: serverRev, updatedAt: serverTs });
-    memoryComposeDraft = diskDraft;
-    const blocked = optionsQuery.data?.blockedModels ?? [];
-    const rawModels = optionsQuery.data?.models ?? [];
-    const diskModelName = diskDraft.model
-      ? (rawModels.find((m) => m.id.toLowerCase() === diskDraft.model.trim().toLowerCase())?.name ?? "")
-      : "";
-    const isDiskModelBlocked = Boolean(
-      diskDraft.model && isPolicyBlockedModelId(diskDraft.model, blocked, diskModelName),
-    );
-    blockedHydratedDraftModelRef.current = isDiskModelBlocked ? diskDraft.model : null;
-    const nextModel = isDiskModelBlocked
-      ? ""
-      : diskDraft.model
-        ? diskDraft.model
-        : liveActiveFieldsRef.current.model;
-    const nextThinking = isDiskModelBlocked
-      ? null
-      : diskDraft.model
-        ? diskDraft.thinking
-        : liveActiveFieldsRef.current.thinking;
-    liveActiveFieldsRef.current = {
-      title: diskDraft.title,
-      prompt: diskDraft.prompt,
-      cwd: diskDraft.cwd,
-      workspaceless: diskDraft.workspaceless,
-      model: nextModel,
-      thinking: nextThinking,
+    runComposeDraftLoad({ allowAutoRetry: true });
+    return () => {
+      cancelComposeDraftRetryTimer();
+      draftLoadInFlightRef.current = false;
+      requestGuard.invalidateChannel("composeDraftLoad");
     };
-    preservedDraftsRef.current = diskDraft.preservedDrafts ?? [];
-    setTitle(diskDraft.title);
-    setPrompt(diskDraft.prompt);
-    setCwd(diskDraft.cwd);
-    setWorkspaceless(diskDraft.workspaceless);
-    setPreservedDrafts(diskDraft.preservedDrafts ?? []);
-    if (isDiskModelBlocked) {
-      setModelId("");
-      setThinking(null);
-    } else if (diskDraft.model) {
-      setModelId(diskDraft.model);
-      setThinking(diskDraft.thinking);
-    }
-    setTitleRev((n) => n + 1);
-    setPromptRev((n) => n + 1);
-    setCwdRev((n) => n + 1);
-    setRestoredBanner(isComposeDraftActiveNonEmpty(diskDraft));
-    onDraftPresenceChange?.(isComposeDraftNonEmpty(diskDraft));
-    setDraftHydrated(true);
-  }, [
-    open,
-    draftHydrated,
-    draftQuery.data,
-    draftQuery.dataUpdatedAt,
-    draftQuery.isLoading,
-    draftQuery.isFetching,
-    draftQuery.isError,
-    onDraftPresenceChange,
-  ]);
+  }, [open, draftOpenEpoch, runComposeDraftLoad, cancelComposeDraftRetryTimer, requestGuard]);
+
+  useEffect(() => {
+    return subscribeComposeDraftSaveSettled((outcome) => {
+      if (!requestGuard.isMounted() || !openRef.current) return;
+      if (outcome.saved || outcome.reason === "conflict" || outcome.reason === "stale") {
+        cancelComposeDraftRetryTimer();
+        draftLoadInFlightRef.current = false;
+        requestGuard.invalidateChannel("composeDraftLoad");
+        draftLoadErrorRef.current = null;
+        setDraftLoadError(null);
+        setDraftLoadRetrying(false);
+        setDraftHydrated(true);
+      }
+    });
+  }, [cancelComposeDraftRetryTimer, requestGuard]);
 
   // Pre-select defaults once options and draft hydration settle, without clobbering restored draft values
   // or bumping user-input edit epoch.
@@ -1104,7 +1283,7 @@ export function NewChatComposer({
       model: string;
       thinking: string | null;
       allowWorktree: boolean;
-      attachments: ImageAttachment[];
+      attachments: MessageAttachment[];
     }) =>
       createChat({
         requestId: payload.reqId,
@@ -1274,7 +1453,7 @@ export function NewChatComposer({
       reqId: requestId,
       cwd: workspaceless ? null : cwd.trim(),
       workspaceless,
-      prompt: prompt.trim() || "请分析我附带的图片。",
+      prompt: prompt.trim() || defaultAttachmentPrompt(imageAttachments),
       title: title.trim() || undefined,
       model: chosenModel,
       thinking: chosenThinking,
@@ -1986,23 +2165,20 @@ export function NewChatComposer({
         </View>
       ) : null}
 
-      {draftQuery.isError || draftSaveWarning ? (
+      {draftLoadError || draftSaveWarning ? (
         <OverlayDismissRegion
           active={hasVisibleBackdrop}
           onDismiss={dismissTransientOverlays}
           regionTestID="vsc-new-banners-dismiss-area"
         >
-          {draftQuery.isError ? (
+          {draftLoadError ? (
             <View
               style={[styles.errorBox, { marginHorizontal: compact ? 12 : 18, marginTop: 10, gap: 8 }]}
               testID="vsc-new-draft-load-error"
               accessibilityRole="alert"
             >
               <Text style={styles.errorText}>
-                本地新建草稿读取失败（已有文件未被覆盖）：
-                {draftQuery.error instanceof Error
-                  ? draftQuery.error.message
-                  : String(draftQuery.error || "未知错误")}
+                {formatDraftLoadErrorMessage(draftLoadError, "compose")}
               </Text>
               <View style={styles.discardActions}>
                 <Pressable
@@ -2011,10 +2187,12 @@ export function NewChatComposer({
                   style={styles.smallSecondaryBtn}
                   onPress={() => {
                     dismissTransientOverlays();
-                    void draftQuery.refetch();
+                    runComposeDraftLoad({ allowAutoRetry: false, manual: true });
                   }}
                 >
-                  <Text style={styles.secondaryBtnText}>重试读取草稿</Text>
+                  <Text style={styles.secondaryBtnText}>
+                    {draftLoadRetrying ? "正在重试读取…" : "重试读取草稿"}
+                  </Text>
                 </Pressable>
               </View>
             </View>
@@ -2137,6 +2315,7 @@ export function NewChatComposer({
       ) : null}
 
       <View style={styles.bodyContainer} onLayout={handleBodyLayout} testID="vsc-new-body-wrap">
+      <OutputTextLayoutBoundary frozen={outputScrollFreeze.active}>
       <ScrollView
         ref={scrollViewRef}
         testID="vsc-new-chat-scroll"
@@ -2152,7 +2331,13 @@ export function NewChatComposer({
           }
         }}
         scrollEventThrottle={16}
-        onScrollBeginDrag={dismissTransientOverlays}
+        onScrollBeginDrag={() => {
+          dismissTransientOverlays();
+          outputScrollFreeze.onScrollBeginDrag();
+        }}
+        onScrollEndDrag={outputScrollFreeze.onScrollEndDrag}
+        onMomentumScrollBegin={outputScrollFreeze.onMomentumScrollBegin}
+        onMomentumScrollEnd={outputScrollFreeze.onMomentumScrollEnd}
       >
         <View
           style={[styles.content, { flexGrow: 1, position: "relative" }]}
@@ -2278,9 +2463,11 @@ export function NewChatComposer({
               </View>
               <View style={styles.summaryRow}>
                 <Text style={styles.hint}>首条提示词</Text>
-                <Text selectable style={styles.summaryVal}>
-                  {prompt.trim()}
-                </Text>
+                <SelectableOutputText
+                  text={prompt.trim()}
+                  selectionColor={theme.colors.accent}
+                  style={styles.summaryVal}
+                />
               </View>
             </View>
 
@@ -2517,7 +2704,7 @@ export function NewChatComposer({
                   scheduleDraftSave(buildCurrentDraft({ title: text }));
                 }}
               />
-              <ImageAttachmentPicker
+              <AttachmentPicker
                 workspaceFolder={workspaceless ? null : cwd.trim() || null}
                 attachments={imageAttachments}
                 onChange={(next) => {
@@ -2721,6 +2908,7 @@ export function NewChatComposer({
         )}
         </View>
       </ScrollView>
+      </OutputTextLayoutBoundary>
 
       {hasVisibleBackdrop ? (
         <DismissBackdrop

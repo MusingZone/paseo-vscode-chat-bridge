@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -36,6 +36,7 @@ import {
   readUiStateWithStatus,
   sanitizeSessionUriParam as runtimeSanitizeSessionUriParam,
   sendPhonePush,
+  setDraftStorageFsForTests,
   setPhonePushTransport,
   updateUiState,
   writeConfig,
@@ -92,6 +93,7 @@ import {
   mapSessionSummary,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
+  resolveSentTurnRequestedModel,
   runOneShotWatchdogCheck,
 } from "../server/bridge-handlers";
 import {
@@ -124,6 +126,10 @@ import {
   type PaseoPluginNotificationInput,
 } from "../server/health-monitor";
 import {
+  findLatestAgyQuotaResetEvidence,
+  parseAgyQuotaResetCountdown,
+} from "../server/agy-runs";
+import {
   applyAhpActionToDetail,
   closeAllActiveSubscriptions,
   detailSnapshotFingerprint,
@@ -134,8 +140,10 @@ import {
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
 import { inspectWorkspaceFolder } from "../server/workspace-paths";
-import { listWorkspaceImages, readWorkspaceImage } from "../server/image-attachments";
+import { listAttachments, resolveAttachmentsForSend, selectAttachment } from "../server/attachments";
+import { setImageTransformer, transformImage } from "../server/image-transform";
 import {
+  augmentAntigravityQuotaReset,
   boundCardFileRefreshWaitMs,
   buildConfiguredBudgetUsageSource,
   clearUsageDashboardCache,
@@ -150,6 +158,7 @@ import {
   chatWatchSub,
   ChatWatchEventSchema,
   FilePreviewResultSchema,
+  getChatDraftRpc,
   sessionsWatchSub,
   SessionsWatchEventSchema,
   type ChatDraft,
@@ -866,62 +875,195 @@ test("workspace inspection maps linked Git worktrees to the primary repository",
   }
 });
 
-test("workspace image attachments validate containment, signatures, and the 2 MB limit", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-image-attachments-"));
-  const aliasRoot = `${root}-alias`;
-  const pngPath = path.join(root, "preview.png");
-  const badPath = path.join(root, "pretend.png");
-  const oversizedPath = path.join(root, "oversized.png");
-  const pngPrefix = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  fs.writeFileSync(pngPath, Buffer.concat([pngPrefix, Buffer.alloc(562 * 1024 - pngPrefix.length)]));
-  fs.writeFileSync(badPath, Buffer.from("not-a-png"));
-  fs.writeFileSync(
-    oversizedPath,
-    Buffer.concat([pngPrefix, Buffer.alloc(2 * 1024 * 1024 + 1 - pngPrefix.length)]),
-  );
-  fs.symlinkSync(root, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+test("attachments list phone uploads and workspace files, re-validate references, and compress large photos at send time", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-attachments-"));
+  const paseoHome = path.join(tmp, "paseo-home");
+  const uploads = path.join(paseoHome, "uploads");
+  const workspace = path.join(tmp, "repo");
+  const aliasRoot = `${workspace}-alias`;
+  const previousHome = process.env.PASEO_HOME;
+  const pngHeader = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+  pngHeader.writeUInt32BE(4032, 16);
+  pngHeader.writeUInt32BE(3024, 20);
+  const png = (size: number) => Buffer.concat([pngHeader, Buffer.alloc(size - pngHeader.length)]);
+  fs.mkdirSync(path.join(uploads, "upload_aaa"), { recursive: true });
+  fs.mkdirSync(path.join(uploads, "upload_bbb"), { recursive: true });
+  fs.mkdirSync(path.join(uploads, "stray"), { recursive: true });
+  fs.mkdirSync(path.join(workspace, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(uploads, "upload_aaa", "photo.png"), png(2 * 1024 * 1024));
+  fs.writeFileSync(path.join(uploads, "upload_bbb", "huge.png"), png(5 * 1024 * 1024 + 1));
+  fs.writeFileSync(path.join(uploads, "upload_bbb", "notes.bin"), Buffer.from("raw"));
+  fs.writeFileSync(path.join(uploads, "stray", "ignored.txt"), "x");
+  fs.writeFileSync(path.join(uploads, "top-level.txt"), "x");
+  fs.writeFileSync(path.join(workspace, "docs", "spec.pdf"), Buffer.from("%PDF-1.7"));
+  fs.writeFileSync(path.join(workspace, "pretend.png"), Buffer.from("not-a-png"));
+  fs.writeFileSync(path.join(workspace, "program.exe"), Buffer.from("MZ"));
+  fs.symlinkSync(workspace, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+  const compressorCalls: number[] = [];
+  const previousTransformer = setImageTransformer(async ({ maxEdge }) => {
+    compressorCalls.push(maxEdge);
+    return Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  });
+  process.env.PASEO_HOME = paseoHome;
   try {
-    const listed = listWorkspaceImages({ workspaceFolder: root, limit: 10 });
-    const canonicalPngPath = fs.realpathSync.native(pngPath);
-    const canonicalOversizedPath = fs.realpathSync.native(oversizedPath);
-    assert.ok(listed.entries.some((entry) => entry.path === canonicalPngPath));
-    assert.ok(!listed.entries.some((entry) => entry.path === canonicalOversizedPath));
-    assert.equal(readWorkspaceImage({ workspaceFolder: root, path: pngPath }).sizeBytes, 562 * 1024);
-    assert.equal(
-      readWorkspaceImage({
-        workspaceFolder: root,
-        path: path.join(aliasRoot, "preview.png"),
-      }).sizeBytes,
-      562 * 1024,
-      "an alternate filesystem path resolving inside the workspace must remain readable",
-    );
-    assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: badPath }), (error: unknown) => {
-      assert.ok(error instanceof BridgeError);
-      assert.equal(error.code, "IMAGE_SIGNATURE_MISMATCH");
-      return true;
+    const inbox = listAttachments({ source: "inbox" });
+    const inboxNames = inbox.entries.map((entry) => entry.displayName).sort();
+    assert.deepEqual(inboxNames, ["huge.png", "notes.bin", "photo.png"], "only files inside upload_* folders are listed");
+    const huge = inbox.entries.find((entry) => entry.displayName === "huge.png")!;
+    assert.equal(huge.kind, "file", "images above 5 MB fall back to path references");
+    assert.equal(inbox.entries.find((entry) => entry.displayName === "photo.png")!.kind, "image");
+
+    const workspaceList = listAttachments({ source: "workspace", workspaceFolder: workspace });
+    const workspaceNames = workspaceList.entries.map((entry) => entry.displayName).sort();
+    assert.deepEqual(workspaceNames, ["pretend.png", "spec.pdf"], "unknown binary types are not offered from workspaces");
+
+    const photo = await selectAttachment({
+      source: "inbox",
+      path: path.join(uploads, "upload_aaa", "photo.png"),
     });
-    assert.throws(
-      () =>
-        readWorkspaceImage({
-          workspaceFolder: root,
-          path: path.join(root, "..", "outside.png"),
-        }),
-      (error: unknown) => {
+    assert.equal(photo.kind, "image");
+    assert.match(photo.thumbnailDataUrl ?? "", /^data:image\/jpeg;base64,/);
+    const spec = await selectAttachment({
+      source: "workspace",
+      workspaceFolder: workspace,
+      path: path.join(aliasRoot, "docs", "spec.pdf"),
+    });
+    assert.equal(spec.kind, "file");
+    assert.equal(spec.thumbnailDataUrl, null);
+
+    const expectCode = async (promise: Promise<unknown>, code: string) => {
+      await assert.rejects(promise, (error: unknown) => {
         assert.ok(error instanceof BridgeError);
-        assert.equal(error.code, "IMAGE_OUTSIDE_WORKSPACE");
+        assert.equal(error.code, code);
         return true;
-      },
+      });
+    };
+    await expectCode(
+      selectAttachment({ source: "workspace", workspaceFolder: workspace, path: path.join(workspace, "pretend.png") }),
+      "IMAGE_SIGNATURE_MISMATCH",
     );
-    assert.throws(() => readWorkspaceImage({ workspaceFolder: root, path: oversizedPath }), (error: unknown) => {
-      assert.ok(error instanceof BridgeError);
-      assert.equal(error.code, "IMAGE_TOO_LARGE");
-      return true;
-    });
+    await expectCode(
+      selectAttachment({ source: "inbox", path: path.join(uploads, "stray", "ignored.txt") }),
+      "ATTACHMENT_OUTSIDE_ROOT",
+    );
+    await expectCode(
+      selectAttachment({ source: "inbox", path: path.join(workspace, "docs", "spec.pdf") }),
+      "ATTACHMENT_OUTSIDE_ROOT",
+    );
+    await expectCode(
+      selectAttachment({ source: "workspace", workspaceFolder: null, path: path.join(workspace, "docs", "spec.pdf") }),
+      "WORKSPACE_REQUIRED",
+    );
+
+    compressorCalls.length = 0;
+    const resolved = await resolveAttachmentsForSend([photo, spec]);
+    assert.deepEqual(compressorCalls, [2048], "a 2 MB 4032 px photo is downscaled once before sending");
+    assert.equal(resolved.images.length, 1);
+    assert.equal(resolved.images[0].mimeType, "image/jpeg");
+    assert.equal(resolved.images[0].dataBase64, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64"));
+    assert.match(resolved.promptSuffix, /附件文件/);
+    assert.ok(resolved.promptSuffix.includes(fs.realpathSync.native(path.join(workspace, "docs", "spec.pdf"))));
+
+    setImageTransformer(null);
+    const fallback = await resolveAttachmentsForSend([photo]);
+    assert.equal(fallback.images[0].mimeType, "image/png", "without a compressor the original image is sent");
+    assert.equal(fallback.images[0].sizeBytes, 2 * 1024 * 1024);
+
+    fs.rmSync(path.join(uploads, "upload_aaa", "photo.png"));
+    await expectCode(resolveAttachmentsForSend([photo]), "ATTACHMENT_NOT_FOUND");
   } finally {
+    setImageTransformer(previousTransformer);
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
     fs.rmSync(aliasRoot, { recursive: true, force: true });
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test(
+  "Windows image transform applies all 8 EXIF orientations (rotations and mirrors) before encoding",
+  { skip: process.platform !== "win32" ? "GDI+ transformer is Windows-only" : false },
+  async () => {
+    const { execFileSync } = await import("node:child_process");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-exif-"));
+    const runPs = (script: string, env: Record<string, string>) =>
+      execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+        { env: { ...process.env, ...env }, windowsHide: true, encoding: "utf8" },
+      );
+    try {
+      // 40x20 source: top-left red, top-right green, bottom-left blue, bottom-right yellow.
+      runPs(
+        String.raw`
+Add-Type -AssemblyName System.Drawing
+foreach ($o in 1..8) {
+  $bmp = New-Object System.Drawing.Bitmap 40, 20
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.FillRectangle([System.Drawing.Brushes]::Red, 0, 0, 20, 10)
+  $g.FillRectangle([System.Drawing.Brushes]::Lime, 20, 0, 20, 10)
+  $g.FillRectangle([System.Drawing.Brushes]::Blue, 0, 10, 20, 10)
+  $g.FillRectangle([System.Drawing.Brushes]::Yellow, 20, 10, 20, 10)
+  $g.Dispose()
+  $pi = [System.Runtime.Serialization.FormatterServices]::GetUninitializedObject([System.Drawing.Imaging.PropertyItem])
+  $pi.Id = 0x0112; $pi.Type = 3; $pi.Len = 2; $pi.Value = [byte[]]@($o, 0)
+  $bmp.SetPropertyItem($pi)
+  $bmp.Save((Join-Path $env:VSC_EXIF_DIR "o$o.jpg"), [System.Drawing.Imaging.ImageFormat]::Jpeg)
+  $bmp.Dispose()
+}`,
+        { VSC_EXIF_DIR: dir },
+      );
+      await Promise.all(
+        [1, 2, 3, 4, 5, 6, 7, 8].map(async (o) => {
+          const out = await transformImage({
+            bytes: fs.readFileSync(path.join(dir, `o${o}.jpg`)),
+            maxEdge: 4096,
+            quality: 95,
+          });
+          assert.ok(out, `orientation ${o} must transform`);
+          fs.writeFileSync(path.join(dir, `out${o}.jpg`), out);
+        }),
+      );
+      const report = runPs(
+        String.raw`
+Add-Type -AssemblyName System.Drawing
+$palette = @{ R = @(255,0,0); G = @(0,255,0); B = @(0,0,255); Y = @(255,255,0) }
+foreach ($o in 1..8) {
+  $bmp = New-Object System.Drawing.Bitmap (Join-Path $env:VSC_EXIF_DIR "out$o.jpg")
+  $w = $bmp.Width; $h = $bmp.Height; $code = ''
+  foreach ($pt in @(@(0.25,0.25), @(0.75,0.25), @(0.25,0.75), @(0.75,0.75))) {
+    $c = $bmp.GetPixel([int]($w * $pt[0]), [int]($h * $pt[1]))
+    $best = ''; $bestD = [double]::MaxValue
+    foreach ($k in $palette.Keys) {
+      $p = $palette[$k]
+      $d = [Math]::Pow($c.R - $p[0], 2) + [Math]::Pow($c.G - $p[1], 2) + [Math]::Pow($c.B - $p[2], 2)
+      if ($d -lt $bestD) { $bestD = $d; $best = $k }
+    }
+    $code += $best
+  }
+  $bmp.Dispose()
+  "$o $w" + 'x' + "$h $code"
+}`,
+        { VSC_EXIF_DIR: dir },
+      );
+      // Quadrants listed as TL, TR, BL, BR after the EXIF transform is applied.
+      const expected = [
+        "1 40x20 RGBY",
+        "2 40x20 GRYB",
+        "3 40x20 YBGR",
+        "4 40x20 BYRG",
+        "5 20x40 RBGY",
+        "6 20x40 BRYG",
+        "7 20x40 YGBR",
+        "8 20x40 GYRB",
+      ];
+      assert.deepEqual(report.trim().split(/\r?\n/).map((l) => l.trim()), expected);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("server handlers handle disconnected host, compose options filtering, create dedupe, follow-up running refusal, and live subscriptions teardown", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-srv-"));
@@ -1885,6 +2027,212 @@ test("server handlers support workspaceless chat creation, answering questions, 
 });
 
 
+test("Antigravity weekly limit countdown becomes an expiring absolute usage-dashboard signal", () => {
+  const parsed = parseAgyQuotaResetCountdown(
+    "You have exceeded your individual weekly usage limit. Please retry after it resets in 155h9m0s.",
+    "2026-12-09T19:56:53+08:00",
+  );
+  assert.deepEqual(parsed, {
+    observedAt: "2026-12-09T11:56:53.000Z",
+    resetsAt: "2026-12-15T23:05:53.000Z",
+    remainingSeconds: 558_540,
+    detail:
+      "You have exceeded your individual weekly usage limit. Please retry after it resets in 155h9m0s.",
+  });
+  assert.equal(
+    parseAgyQuotaResetCountdown("daily 5h request limit resets in 20m", parsed?.observedAt),
+    null,
+    "only the individual weekly usage-limit message is eligible",
+  );
+
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-quota-reset-"));
+  try {
+    const runDir = path.join(runsDir, "agy-mobile-selection-copy-20261209-194500");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: "agy-mobile-selection-copy-20261209-194500",
+        finished_at: "2026-12-09T19:56:53+08:00",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify({
+        status: "error",
+        detail:
+          "You have exceeded your individual weekly usage limit. Please retry after it resets in 155h9m0s.",
+      }),
+    );
+
+    const evidence = findLatestAgyQuotaResetEvidence(
+      Date.parse("2026-12-09T12:00:00Z"),
+      { runsDir },
+    );
+    assert.equal(evidence?.runId, "agy-mobile-selection-copy-20261209-194500");
+    assert.equal(evidence?.resetsAt, "2026-12-15T23:05:53.000Z");
+    assert.equal(
+      findLatestAgyQuotaResetEvidence(
+        Date.parse("2026-12-16T00:00:00Z"),
+        { runsDir },
+      ),
+      null,
+      "expired countdown evidence must not keep claiming a future reset",
+    );
+
+    const card: UsageSourceCard = {
+      id: "intel-ai-portals:antigravity",
+      title: "Gemini",
+      subtitle: null,
+      category: "enterprise_portal",
+      provider: "gemini",
+      status: "available",
+      statusLabel: "可用",
+      statusMessage: null,
+      observedAt: "2026-12-09T11:00:00.000Z",
+      sourceLabel: "internal quota portal",
+      limitations: [],
+      windows: [{
+        id: "weekly-0",
+        label: "Antigravity 最近 7 天用量（估算窗口）",
+        used: 0.04,
+        limit: 50,
+        remaining: 49.96,
+        percentUsed: 0.1,
+        percentRemaining: 99.9,
+        unit: "USD",
+        periodLabel: "滚动窗口",
+        resetsAt: null,
+      }],
+      facts: [
+        {
+          id: "estimated-reset",
+          label: "预计重置（个人周期）",
+          value: "约 12/15 PT",
+          tone: "warning",
+          prominence: "primary",
+        },
+      ],
+      breakdowns: [],
+    };
+    const augmented = augmentAntigravityQuotaReset([card], evidence);
+    assert.equal(augmented[0]?.facts[0]?.id, "agy-weekly-limit");
+    assert.equal(augmented[0]?.facts[0]?.value, "已用尽");
+    assert.equal(augmented[0]?.facts[1]?.id, "agy-weekly-reset-observed");
+    assert.equal(augmented[0]?.facts.some((item) => item.id === "estimated-reset"), false);
+    assert.equal(augmented[0]?.windows.length, 0);
+    const estimateFact = augmented[0]?.facts.find((item) => item.id === "rolling-estimate");
+    assert.equal(estimateFact?.prominence, "secondary");
+    assert.match(estimateFact?.value ?? "", /0\.04.*非 CLI 限额计量/);
+    assert.match(augmented[0]?.facts[1]?.value ?? "", /本机时间/);
+    assert.doesNotMatch(augmented[0]?.facts[1]?.value ?? "", /PT/);
+    assert.match(
+      augmented[0]?.limitations.at(-1) ?? "",
+      /不能套入 \$50 算剩余/,
+    );
+
+    const noEvidence = augmentAntigravityQuotaReset([card], null)[0];
+    assert.equal(noEvidence?.windows.length, 0);
+    assert.equal(
+      noEvidence?.facts.find((item) => item.id === "rolling-estimate")?.prominence,
+      "primary",
+    );
+    assert.equal(
+      noEvidence?.facts.find((item) => item.id === "cli-limit-status")?.prominence,
+      "secondary",
+    );
+
+    const oldTeamCard: UsageSourceCard = {
+      ...card,
+      id: "intel-ai-portals:team",
+      title: "团队",
+      windows: [],
+      facts: [],
+      breakdowns: [
+        {
+          id: "budget",
+          title: "预算已消耗（各自预算口径）",
+          unit: "USD",
+          rows: [
+            {
+              id: "team-1",
+              label: "示例团队（+1 团队）",
+              value: 3944,
+              valueLabel: "27%",
+            },
+          ],
+        },
+        {
+          id: "avg-copilot-curS",
+          title: "GitHub Copilot：本月实际花费 / 人",
+          unit: "USD",
+          rows: [
+            {
+              id: "me",
+              label: "我",
+              value: 459.69,
+              valueLabel: "$460",
+            },
+          ],
+        },
+        {
+          id: "avg-gemini-curS",
+          title: "Gemini：本月估算成本 / 人",
+          unit: "USD",
+          rows: [
+            {
+              id: "team-1",
+              label: "示例团队",
+              value: 14,
+              valueLabel: "$14",
+            },
+          ],
+        },
+      ],
+    };
+    const copilotCard: UsageSourceCard = {
+      ...card,
+      id: "intel-ai-portals:copilot-budget",
+      title: "GitHub Copilot",
+      windows: [{
+        id: "copilot-cap",
+        label: "本月已用",
+        used: 464.49,
+        limit: 1500,
+        remaining: 1035.51,
+        percentUsed: 31,
+        percentRemaining: 69,
+        unit: "USD",
+        periodLabel: "自然月",
+        resetsAt: null,
+      }],
+      facts: [],
+    };
+    const sanitizedTeam = augmentAntigravityQuotaReset(
+      [card, copilotCard, oldTeamCard],
+      evidence,
+    ).find((item) => item.id === oldTeamCard.id);
+    assert.equal(
+      sanitizedTeam?.breakdowns?.some((item) => item.id.startsWith("avg-gemini-")),
+      false,
+    );
+    assert.equal(
+      sanitizedTeam?.facts.some((item) => item.id === "gemini-team-coverage"),
+      true,
+    );
+    assert.equal(sanitizedTeam?.breakdowns?.[0]?.id, "avg-copilot-curS");
+    assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[0]?.value, 464.49);
+    assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[0]?.sublabel, "Copa · 当前个人实际花费");
+    assert.match(sanitizedTeam?.breakdowns?.[1]?.title ?? "", /Tokens/);
+    assert.equal(
+      sanitizedTeam?.breakdowns?.[1]?.rows[0]?.label,
+      "示例团队 · 直属团队",
+    );
+  } finally {
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
 test("health monitor detects Turn #11 silent interrupt, client-tool stall, idle stall, and live Antigravity runs", () => {
   clearHealthMonitorState();
   const tmpAgy = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-agy-runs-"));
@@ -2158,7 +2506,7 @@ test("applyAhpActionToDetail preserves completed turn references, updates pendin
     model: DEFAULT_MODEL_ID,
     toolCalls: [{ id: "tc-sub-1", name: "subagent", displayName: "子代理", arg: "audit", status: "completed" }],
     assistantParts: ["第一段", "第二段"],
-    finalAssistantText: "第一段\n\n第二段",
+    finalAssistantText: "第一段\n第二段",
     inputRequests: [],
     errors: [],
     state: "complete",
@@ -2178,7 +2526,7 @@ test("applyAhpActionToDetail preserves completed turn references, updates pendin
   };
 
   // Monotonic getTurnReplyText joins ALL parts (never collapses on tool call)
-  assert.equal(getTurnReplyText(completedTurn), "第一段\n\n第二段");
+  assert.equal(getTurnReplyText(completedTurn), "第一段\n第二段");
 
   let detail: SessionDetail = {
     resource: "ahp-session:/struct-1",
@@ -15003,12 +15351,18 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
         sessionUri,
         chatUri,
         prompt: "follow-up across socket drop",
+        model: DEFAULT_MODEL_ID,
         mode: "send",
       },
       { entriesDir },
     );
     assert.equal(dispatchCount, 1, "must NOT auto-resend duplicate dispatchAction");
     assert.equal(sentTurn.turnId, acceptedTurns[0].id, "reconciled turnId must match deterministic dispatched turnId");
+    assert.equal(
+      resolveSentTurnRequestedModel(sessionUri, sentTurn.turnId, null),
+      DEFAULT_MODEL_ID,
+      "accepted turn must retain the explicit bridge-requested model separately from host usage",
+    );
 
     // Read-only `checkSendRequestId` on `handleGetSessionDetail` confirms server receipt if phone missed RPC response
     const detailAfterAccepted = (await handleGetSessionDetail(
@@ -16577,6 +16931,31 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rHtml.mimeType, "text/html");
     assert.match(rHtml.content ?? "", /HTML 报告/);
 
+    let explicitWorkspaceContextReads = 0;
+    const rHtmlTap = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: "docs/guide.html",
+          workspaceHint: workspaceDir,
+          allowExternalAbsolute: true,
+        },
+        {
+          resolveSessionContext: async () => {
+            explicitWorkspaceContextReads += 1;
+            throw new Error("explicit relative preview must not fetch transcript context");
+          },
+        },
+      ),
+    );
+    assert.equal(rHtmlTap.ok, true);
+    assert.equal(rHtmlTap.kind, "html");
+    assert.equal(
+      explicitWorkspaceContextReads,
+      0,
+      "a tapped workspace-relative path must resolve from the already-known session folder",
+    );
+
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
     //    Use `pathToFileURL` so POSIX paths produce canonical `file:///tmp/...` (3 slashes),
     //    not `file:////tmp/...` (4 slashes, which is intentionally rejected as UNC).
@@ -17050,11 +17429,17 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rBadLink.errorCode, "UNSUPPORTED_LINK");
 
     // 9. Tool call filePath / lineStart / lineEnd / detail normalization end-to-end
+    const syntheticByokModel = ["customendpoint", "test-vendor/model-pro"].join("/");
     const normalizedTurn = normalizeAhpTurn(
       {
         id: "t-fp-1",
         startedAt: "2026-12-01T03:00:00Z",
-        message: { text: "inspect file" },
+        duration: 3500,
+        message: {
+          text: "inspect file",
+          model: { id: syntheticByokModel },
+        },
+        usage: { model: "mai-code-2" },
         responseParts: [
           {
             kind: "toolCall",
@@ -17086,6 +17471,12 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(normalizedTurn.toolCalls[0].lineStart, 2);
     assert.equal(normalizedTurn.toolCalls[0].lineEnd, 4);
     assert.match(normalizedTurn.toolCalls[1].detail ?? "", /--verify-full-command-preservation/);
+    assert.equal(
+      normalizedTurn.requestedModel,
+      syntheticByokModel,
+    );
+    assert.equal(normalizedTurn.model, "mai-code-2");
+    assert.equal(normalizedTurn.completedAt, "2026-12-01T03:00:03.500Z");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -23228,6 +23619,25 @@ test("card_file freshness follows snapshot generation, not upstream data cutoff,
     assert.equal(busy[0].refreshState, "refreshing");
     assert.match(busy[0].statusMessage ?? "", /另一个助手刷新进程仍在运行/);
 
+    const stillWaitingAt90Seconds = await evaluateCardFileSource(
+      {
+        id: "external-refresh-lock",
+        title: "External refresh",
+        kind: "card_file",
+        file,
+        refreshAfterSeconds: 3600,
+        staleAfterSeconds: 21600,
+        refreshCommand: [process.execPath, "-e", "process.exit(75)"],
+        refreshWaitMs: 1_000,
+      },
+      new Date(nowMs + 90_000).toISOString(),
+    );
+    assert.equal(
+      stillWaitingAt90Seconds[0].refreshState,
+      "refreshing",
+      "an external helper may outlive the short page wait and must not be falsely failed after 60 seconds",
+    );
+
     await new Promise((resolve) => setTimeout(resolve, 10));
     writeSnapshot(new Date(nowMs + 5_000).toISOString(), new Date(nowMs).toISOString().slice(0, 10));
     const futureMtime = new Date(Date.now() + 2_000);
@@ -23459,7 +23869,8 @@ test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in q
   });
   const other = card({ id: "paseo-claude:default", title: "Claude", provider: "claude" });
   const gateway = card({ id: "gateway", title: "Gateway", category: "gateway_budget", order: 20 });
-  const team = card({ id: "portal:team", title: "Team", order: 40 });
+  const team = card({ id: "portal:team", title: "Team", order: 19 });
+  const gemini = card({ id: "portal:gemini", title: "Gemini", order: 15 });
   const budget = card({
     id: "portal:budget",
     title: "Budget",
@@ -23468,10 +23879,10 @@ test("mergeAndOrderSourceCards lets an absorbing card replace Paseo's built-in q
     facts: [{ id: "used", label: "Used", value: "30" }],
   });
 
-  const merged = mergeAndOrderSourceCards([builtIn, other, team, gateway, budget]);
+  const merged = mergeAndOrderSourceCards([builtIn, other, team, gateway, gemini, budget]);
   assert.deepEqual(
     merged.map((c) => c.id),
-    ["portal:budget", "gateway", "portal:team", "paseo-claude:default"],
+    ["portal:budget", "portal:gemini", "portal:team", "gateway", "paseo-claude:default"],
     "absorbed card disappears; ordered cards first, unordered keep their relative order",
   );
   assert.deepEqual(merged[0].facts, budget.facts, "absorber keeps its own figures only");
@@ -23793,6 +24204,515 @@ test("live list and detail subscriptions detect cross-process pin-file changes w
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
     else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from handleSendFollowUp without cross-connection echo, resists stale resync, deduplicates late AHP echo, and isolates peer chats", async () => {
+  clearServerDedupeState();
+  clearHealthMonitorState();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-watch-pending-sync-"));
+  const entriesDir = path.join(tmp, "endpoints");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-pending-watch-${process.pid}-${Date.now()}`
+      : path.join(tmp, "pending-watch.sock");
+  const token = "pending-watch-token";
+  const sessionUri = "ahp-session:/pending-watch-s1";
+  const mainChatUri = "ahp-chat:/pending-watch-c1";
+  const peerChatUri = "ahp-chat:/pending-watch-c2";
+
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "pending-watch-instance",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+    "utf8",
+  );
+
+  const queuedByChat: Record<string, Array<{ id: string; kind: string; message: Record<string, unknown> }>> = {
+    [mainChatUri]: [],
+    [peerChatUri]: [],
+  };
+  const watchConn: { api: { sendText: (s: string) => void } | null } = { api: null };
+  let serverSeq = 10;
+
+  const server = createMockAhpServer(token, (api) => {
+    let connClientId = "";
+    api.onText = (raw) => {
+      const msg = JSON.parse(raw) as {
+        id?: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === "initialize") {
+        connClientId = String(msg.params?.clientId || "");
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "1.2.0",
+              serverSeq,
+              snapshots: [
+                {
+                  resource: ROOT_CHANNEL,
+                  fromSeq: 1,
+                  state: {
+                    agents: [
+                      {
+                        provider: "copilotcli",
+                        models: [{ id: "claude-opus-4.5", name: "Claude Opus 4.6" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "listSessions") {
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              items: [
+                {
+                  resource: sessionUri,
+                  defaultChat: mainChatUri,
+                  provider: "copilotcli",
+                  title: "Pending Queue Live Sync",
+                  status: SessionStatus.InProgress | SessionStatus.IsRead,
+                  modifiedAt: "2026-12-09T10:00:00Z",
+                  workingDirectories: [],
+                  chats: [
+                    {
+                      resource: mainChatUri,
+                      title: "Main",
+                      status: SessionStatus.InProgress | SessionStatus.IsRead,
+                    },
+                    {
+                      resource: peerChatUri,
+                      title: "Peer",
+                      status: SessionStatus.InProgress | SessionStatus.IsRead,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        const view = msg.params?.view as { turns?: number } | undefined;
+        if (channel === mainChatUri && view?.turns === 5 && !watchConn.api) {
+          watchConn.api = api;
+        }
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              snapshot: {
+                resource: channel,
+                fromSeq: 1,
+                serverSeq,
+                state:
+                  channel === sessionUri
+                    ? {
+                        title: "Pending Queue Live Sync",
+                        status: SessionStatus.InProgress | SessionStatus.IsRead,
+                        defaultChat: mainChatUri,
+                        chats: [
+                          {
+                            resource: mainChatUri,
+                            title: "Main",
+                            status: SessionStatus.InProgress | SessionStatus.IsRead,
+                          },
+                          {
+                            resource: peerChatUri,
+                            title: "Peer",
+                            status: SessionStatus.InProgress | SessionStatus.IsRead,
+                          },
+                        ],
+                      }
+                    : {
+                        modifiedAt: "2026-12-09T10:00:00Z",
+                        status: SessionStatus.InProgress,
+                        activeTurn: {
+                          id: "turn-running-1",
+                          startedAt: "2026-12-09T09:59:00Z",
+                          message: { text: "running", model: { id: "claude-opus-4.5" } },
+                          responseParts: [],
+                        },
+                        turns: [],
+                        queuedMessages: [...(queuedByChat[channel] ?? [])],
+                      },
+              },
+            },
+          }),
+        );
+      } else if (msg.method === "dispatchAction") {
+        const channel = String(msg.params?.channel || "");
+        const action = (msg.params?.action ?? {}) as Record<string, unknown>;
+        const clientSeq = msg.params?.clientSeq;
+        serverSeq += 1;
+        if (action.type === ActionType.ChatPendingMessageSet) {
+          const list = queuedByChat[channel] ?? (queuedByChat[channel] = []);
+          const item = {
+            id: String(action.id || ""),
+            kind: String(action.kind || "queued"),
+            message: (action.message ?? {}) as Record<string, unknown>,
+          };
+          const idx = list.findIndex((x) => x.id === item.id);
+          if (idx >= 0) list[idx] = item;
+          else list.push(item);
+        } else if (action.type === ActionType.ChatPendingMessageRemoved) {
+          const list = queuedByChat[channel] ?? [];
+          queuedByChat[channel] = list.filter((x) => x.id !== String(action.id || ""));
+        }
+        // Echo ONLY back to the dispatching connection (deliberately withholding cross-connection broadcast to `watchApi`!)
+        api.sendText(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "action",
+            params: {
+              channel,
+              action,
+              serverSeq,
+              origin: { clientId: connClientId, clientSeq },
+            },
+          }),
+        );
+      }
+    };
+  });
+
+  const detailEvents: ChatWatchEvent[] = [];
+  const detailAbort = new AbortController();
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(predicate(), "timed out waiting for live pending snapshot");
+  };
+
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  let detailPromise: Promise<void> | null = null;
+  try {
+    detailPromise = handleChatWatch(
+      { sessionUri, chatUri: mainChatUri, maxTurns: 5 },
+      {
+        paseo: {} as never,
+        signal: detailAbort.signal,
+        push: async (event) => {
+          detailEvents.push(ChatWatchEventSchema.parse(event));
+        },
+      },
+      { endpointOptions: { entriesDir } },
+    );
+    await waitUntil(() => detailEvents.some((ev) => ev.type === "snapshot"));
+
+    // 1. Queue first follow-up ("请继续")
+    const res1 = await handleSendFollowUp(
+      {
+        requestId: "req-watch-q1",
+        sessionUri,
+        chatUri: mainChatUri,
+        prompt: "请继续",
+        mode: "queue",
+      },
+      { entriesDir },
+    );
+    assert.equal(res1.mode, "queued");
+    assert.ok(res1.pendingId);
+
+    await waitUntil(() => {
+      const latest = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+      return latest?.type === "snapshot" && (latest.detail.pendingMessages?.length ?? 0) === 1;
+    });
+
+    // 2. Queue second follow-up with the EXACT SAME TEXT ("请继续")
+    const res2 = await handleSendFollowUp(
+      {
+        requestId: "req-watch-q2",
+        sessionUri,
+        chatUri: mainChatUri,
+        prompt: "请继续",
+        mode: "queue",
+      },
+      { entriesDir },
+    );
+    assert.equal(res2.mode, "queued");
+    assert.ok(res2.pendingId);
+    assert.notEqual(res1.pendingId, res2.pendingId);
+
+    await waitUntil(() => {
+      const latest = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+      return latest?.type === "snapshot" && (latest.detail.pendingMessages?.length ?? 0) === 2;
+    });
+
+    const afterSecond = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+    assert.ok(afterSecond?.type === "snapshot");
+    const snapSeqs = detailEvents
+      .filter((e): e is Extract<ChatWatchEvent, { type: "snapshot" }> => e.type === "snapshot")
+      .map((e) => e.snapshotSeq);
+    assert.ok(
+      snapSeqs.every((seq, idx) => typeof seq === "number" && (idx === 0 || seq > (snapSeqs[idx - 1] ?? 0))),
+      `handleChatWatch snapshotSeq must be strictly monotonic: ${JSON.stringify(snapSeqs)}`,
+    );
+    assert.deepEqual(
+      (afterSecond.detail.pendingMessages ?? []).map((pm) => ({ id: pm.id, text: pm.text })),
+      [
+        { id: res1.pendingId, text: "请继续" },
+        { id: res2.pendingId, text: "请继续" },
+      ],
+    );
+
+    // 3. Peer chat follow-up must NOT leak into main chat's watch stream
+    await handleSendFollowUp(
+      {
+        requestId: "req-watch-peer",
+        sessionUri,
+        chatUri: peerChatUri,
+        prompt: "peer only",
+        mode: "queue",
+      },
+      { entriesDir },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const afterPeer = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+    assert.equal(
+      afterPeer?.type === "snapshot" ? (afterPeer.detail.pendingMessages?.length ?? 0) : -1,
+      2,
+      "peer chat queued follow-up must not contaminate main chat watch stream",
+    );
+
+    // 4. Late cross-connection AHP echo of both items must be 100% deduplicated (still 2 items)
+    const countBeforeEcho = detailEvents.length;
+    for (const pm of [res1, res2]) {
+      serverSeq += 1;
+      watchConn.api?.sendText(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: mainChatUri,
+            serverSeq,
+            action: {
+              type: ActionType.ChatPendingMessageSet,
+              id: pm.pendingId,
+              kind: "queued",
+              message: { text: "请继续", model: { id: pm.model } },
+            },
+          },
+        }),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(detailEvents.length, countBeforeEcho, "duplicate late AHP echo must not emit redundant snapshot");
+
+    // 5. Removing item #1 via handleRemovePendingMessage immediately updates watch stream to 1 item
+    const rmRes = await handleRemovePendingMessage(
+      {
+        requestId: "req-watch-rm1",
+        sessionUri,
+        chatUri: mainChatUri,
+        id: res1.pendingId!,
+        kind: "queued",
+      },
+      { entriesDir },
+    );
+    assert.equal(rmRes.removed, true);
+    await waitUntil(() => {
+      const latest = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+      return latest?.type === "snapshot" && (latest.detail.pendingMessages?.length ?? 0) === 1;
+    });
+    const afterRm = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+    assert.deepEqual(
+      afterRm?.type === "snapshot" ? (afterRm.detail.pendingMessages ?? []).map((pm) => pm.id) : [],
+      [res2.pendingId],
+    );
+  } finally {
+    detailAbort.abort();
+    closeAllActiveSubscriptions();
+    if (detailPromise) await detailPromise;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = prevEp;
+    if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("draft read hardening: UTF-8 BOM, malformed inputDrafts normalization, multi-session read isolation, and fail-closed truncated/corrupt files", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-draft-read-hardening-"));
+  const prevState = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  clearServerDedupeState();
+
+  try {
+    const uriA = "ahp-session:/draft-hardening-a";
+    const uriB = "ahp-session:/draft-hardening-b";
+
+    // 1. UTF-8 BOM + malformed nested inputDrafts (`selected: null`, array inputDrafts on sibling,
+    //    and prototype-key entry) must read cleanly and satisfy strict RPC output Zod schema.
+    const rawFile = `\uFEFF${JSON.stringify({
+      [uriA]: {
+        sessionUri: uriA,
+        prompt: "带 BOM 的权威草稿",
+        model: null,
+        thinking: null,
+        inputDrafts: {
+          req1: {
+            q1: { selected: null, text: "保留回答", selectedMany: ["opt1", 123] },
+            __proto__: { text: "bad" },
+          },
+          reqBad: "not-an-object",
+        },
+        conflictSnapshots: [
+          {
+            id: "snap-1",
+            prompt: "冲突快照",
+            model: null,
+            thinking: null,
+            inputDrafts: [],
+            savedAt: "2026-12-09T10:00:00.000Z",
+          },
+        ],
+        revision: 4,
+        updatedAt: "2026-12-09T10:00:00.000Z",
+      },
+      [uriB]: {
+        sessionUri: uriB,
+        prompt: "另一会话草稿",
+        model: null,
+        thinking: null,
+        inputDrafts: [],
+        revision: 2,
+        updatedAt: "2026-12-09T10:01:00.000Z",
+      },
+    })}`;
+    fs.writeFileSync(getChatDraftsPath(), rawFile, "utf8");
+
+    const outA = getChatDraftRpc.output.parse(await handleGetChatDraft({ sessionUri: uriA }));
+    assert.equal(outA.draft?.prompt, "带 BOM 的权威草稿");
+    assert.equal(outA.currentRevision, 4);
+    assert.equal(outA.draft?.inputDrafts?.req1?.q1?.text, "保留回答");
+    assert.deepEqual(outA.draft?.inputDrafts?.req1?.q1?.selectedMany, ["opt1"]);
+    assert.equal(outA.draft?.inputDrafts?.req1?.q1?.selected, undefined);
+    assert.equal(outA.draft?.conflictSnapshots?.[0]?.inputDrafts, undefined);
+
+    const outB = getChatDraftRpc.output.parse(await handleGetChatDraft({ sessionUri: uriB }));
+    assert.equal(outB.draft?.prompt, "另一会话草稿");
+    assert.equal(outB.draft?.inputDrafts, undefined);
+
+    // 2. Transient filesystem lock (`EBUSY` on read, `EPERM` on atomic rename) recovers
+    //    transparently via bounded server retry without surfacing DRAFT_STORAGE_ERROR.
+    let readFaults = 0;
+    let renameFaults = 0;
+    const restoreFs = setDraftStorageFsForTests({
+      readFileSync(fp, enc) {
+        if (fp === getChatDraftsPath() && readFaults < 2) {
+          readFaults += 1;
+          const err = new Error("resource busy or locked") as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        }
+        return fs.readFileSync(fp, enc);
+      },
+      renameSync(oldPath, newPath) {
+        if (newPath === getChatDraftsPath() && renameFaults < 2) {
+          renameFaults += 1;
+          const err = new Error("operation not permitted") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        }
+        return fs.renameSync(oldPath, newPath);
+      },
+    });
+    try {
+      const recovered = await handleGetChatDraft({ sessionUri: uriA });
+      assert.equal(readFaults, 2, "read should retry past transient EBUSY locks");
+      assert.equal(recovered.draft?.prompt, "带 BOM 的权威草稿");
+
+      const saveRes = await handleSaveChatDraft({
+        sessionUri: uriA,
+        draft: {
+          sessionUri: uriA,
+          prompt: "锁恢复后写入成功",
+          model: null,
+          thinking: null,
+          revision: 5,
+          clientId: "client-lock-test",
+          updatedAt: "2026-12-09T10:02:00.000Z",
+        },
+        expectedRevision: 4,
+      });
+      assert.equal(renameFaults, 2, "atomic rename should retry past transient EPERM locks");
+      assert.equal(saveRes.saved, true);
+      assert.equal(saveRes.currentRevision, 5);
+    } finally {
+      restoreFs();
+    }
+
+    // 3. Persistent EACCES failure after retries fails closed without touching disk
+    const snapshotBeforeEacces = fs.readFileSync(getChatDraftsPath(), "utf8");
+    const restoreEacces = setDraftStorageFsForTests({
+      readFileSync(fp, enc) {
+        if (fp === getChatDraftsPath()) {
+          const err = new Error("permission denied") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        }
+        return fs.readFileSync(fp, enc);
+      },
+    });
+    try {
+      await assert.rejects(
+        () => handleGetChatDraft({ sessionUri: uriA }),
+        (err: unknown) => err instanceof BridgeError && err.code === "DRAFT_STORAGE_ERROR" && /EACCES/.test(err.message),
+      );
+    } finally {
+      restoreEacces();
+    }
+    assert.equal(fs.readFileSync(getChatDraftsPath(), "utf8"), snapshotBeforeEacces);
+
+    // 4. 0-byte truncated file and non-object JSON must fail closed without overwriting disk
+    fs.writeFileSync(getChatDraftsPath(), "", "utf8");
+    await assert.rejects(
+      () => handleGetChatDraft({ sessionUri: uriA }),
+      (err: unknown) => err instanceof BridgeError && err.code === "DRAFT_STORAGE_ERROR",
+    );
+    assert.equal(fs.readFileSync(getChatDraftsPath(), "utf8"), "");
+
+    fs.writeFileSync(getChatDraftsPath(), "[]", "utf8");
+    await assert.rejects(
+      () => handleGetChatDraft({ sessionUri: uriA }),
+      (err: unknown) => err instanceof BridgeError && err.code === "DRAFT_STORAGE_ERROR" && /invalid structure/i.test(err.message),
+    );
+    assert.equal(fs.readFileSync(getChatDraftsPath(), "utf8"), "[]");
+  } finally {
+    clearServerDedupeState();
     if (prevState === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
     fs.rmSync(tmp, { recursive: true, force: true });

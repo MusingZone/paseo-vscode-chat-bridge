@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   ChatSummary,
   ReadStateOverride,
   SessionHealth,
@@ -193,7 +193,7 @@ function getTurnAssistantText(turn: Turn): string {
   return (turn.assistantParts || [])
     .map((p) => p.replace(/\r\n/g, "\n").trim())
     .filter(Boolean)
-    .join("\n\n");
+    .join("\n");
 }
 
 function getTurnReplySource(turn: Turn): string {
@@ -501,25 +501,68 @@ export function formatCredits(credits: number | null | undefined): string {
 }
 
 export function formatTurnIdentityLine(
-  turn: Pick<Turn, "model" | "thinking" | "thinkingSource" | "usage">,
+  turn: Pick<Turn, "model" | "requestedModel" | "thinking" | "thinkingSource" | "usage">,
 ): string {
   const parts: string[] = [];
   const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
+  const tier = turn.thinking?.trim() ?? "";
   if (model) {
-    parts.push(`模型 ${model}`);
-  }
-  if (turn.thinking) {
-    const sourceLabel =
-      turn.thinkingSource === "default"
-        ? "默认"
-        : turn.thinkingSource === "explicit"
-          ? "指定"
-          : null;
-    parts.push(`档位 ${turn.thinking}${sourceLabel ? `（${sourceLabel}）` : ""}`);
-  } else if (turn.thinkingSource === "host_unexposed" || turn.thinkingSource === undefined) {
-    parts.push("档位未公开");
+    const identity = formatModelIdentityForDisplay(model);
+    parts.push(tier ? `${identity} · ${tier}` : identity);
   }
   return parts.join(" · ");
+}
+
+export function formatTurnThinkingDetail(
+  turn: Pick<Turn, "thinking" | "thinkingSource">,
+): string {
+  if (!turn.thinking) return "";
+  const sourceLabel =
+    turn.thinkingSource === "default"
+      ? "默认"
+      : turn.thinkingSource === "explicit"
+        ? "指定"
+        : null;
+  return `档位 ${turn.thinking}${sourceLabel ? `（${sourceLabel}）` : ""}`;
+}
+
+export interface TurnModelMismatch {
+  requestedModel: string;
+  actualModel: string;
+}
+
+function canonicalizeModelIdentity(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^customendpoint\//, "");
+}
+
+export function formatModelIdentityForDisplay(raw: string): string {
+  const trimmed = raw.trim();
+  const withoutPrefix = trimmed.replace(/^customendpoint\//i, "");
+  const slash = withoutPrefix.lastIndexOf("/");
+  return slash >= 0 ? withoutPrefix.slice(slash + 1) : withoutPrefix;
+}
+
+export function formatTurnIdentityWithThinking(
+  turn: Pick<Turn, "model" | "thinking" | "usage">,
+): string {
+  const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
+  const tier = turn.thinking?.trim() ?? "";
+  if (!model) return "";
+  const identity = formatModelIdentityForDisplay(model);
+  return tier ? `${identity} (${tier})` : identity;
+}
+
+export function resolveTurnModelMismatch(
+  turn: Pick<Turn, "model" | "requestedModel" | "usage">,
+): TurnModelMismatch | null {
+  const requested = turn.requestedModel?.trim() ?? "";
+  const actual = turn.usage?.model?.trim() || turn.model?.trim() || "";
+  if (!requested || !actual) return null;
+  if (/^auto$/i.test(requested) || /fusion$/i.test(requested)) return null;
+  if (canonicalizeModelIdentity(requested) === canonicalizeModelIdentity(actual)) {
+    return null;
+  }
+  return { requestedModel: requested, actualModel: actual };
 }
 
 export function formatTurnDuration(
@@ -538,7 +581,7 @@ export function formatTurnDuration(
 
 export function formatTurnUsageLine(
   usage: TurnUsage | null | undefined,
-  opts: { includeDuration?: boolean } = {},
+  opts: { includeDuration?: boolean; includeTokenCounts?: boolean } = {},
 ): string {
   if (!usage) return "";
   const parts: string[] = [];
@@ -550,36 +593,38 @@ export function formatTurnUsageLine(
   }
   const inStr = formatTokenCount(usage.inputTokens);
   const outStr = formatTokenCount(usage.outputTokens);
-  if (inStr || outStr) {
-    const cacheCount =
-      typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens > 0
-        ? formatTokenCount(usage.cacheReadTokens)
-        : "";
-    let cacheRatio: number | null = null;
-    if (
-      cacheCount &&
-      typeof usage.inputTokens === "number" &&
-      Number.isFinite(usage.inputTokens) &&
-      usage.inputTokens > 0 &&
-      typeof usage.cacheReadTokens === "number" &&
-      Number.isFinite(usage.cacheReadTokens) &&
-      usage.cacheReadTokens >= 0 &&
-      usage.cacheReadTokens <= usage.inputTokens
-    ) {
-      cacheRatio = (usage.cacheReadTokens / usage.inputTokens) * 100;
-    }
-    const cacheRatioLabel =
-      cacheRatio === null
-        ? ""
-        : cacheRatio > 0 && cacheRatio < 1
-          ? "<1%"
-          : `${Math.round(cacheRatio)}%`;
-    const cacheStr = cacheCount
-      ? cacheRatio === null
-        ? ` · 缓存 ${cacheCount}`
-        : ` · 缓存${cacheRatioLabel}`
+  const cacheCount =
+    typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens) && usage.cacheReadTokens > 0
+      ? formatTokenCount(usage.cacheReadTokens)
       : "";
-    parts.push(`入 ${inStr || "?"} / 出 ${outStr || "?"}${cacheStr}`);
+  let cacheRatio: number | null = null;
+  if (
+    cacheCount &&
+    typeof usage.inputTokens === "number" &&
+    Number.isFinite(usage.inputTokens) &&
+    usage.inputTokens > 0 &&
+    typeof usage.cacheReadTokens === "number" &&
+    Number.isFinite(usage.cacheReadTokens) &&
+    usage.cacheReadTokens >= 0 &&
+    usage.cacheReadTokens <= usage.inputTokens
+  ) {
+    cacheRatio = (usage.cacheReadTokens / usage.inputTokens) * 100;
+  }
+  const cacheRatioLabel =
+    cacheRatio === null
+      ? ""
+      : cacheRatio > 0 && cacheRatio < 1
+        ? "<1%"
+        : `${Math.round(cacheRatio)}%`;
+  const cacheStr = cacheCount
+    ? cacheRatio === null
+      ? `缓存 ${cacheCount}`
+      : `缓存${cacheRatioLabel}`
+    : "";
+  if (opts.includeTokenCounts !== false && (inStr || outStr)) {
+    parts.push(`入 ${inStr || "?"} / 出 ${outStr || "?"}${cacheStr ? ` · ${cacheStr}` : ""}`);
+  } else if (cacheStr) {
+    parts.push(cacheStr);
   }
   if (
     typeof usage.modelCallCount === "number" &&

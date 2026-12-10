@@ -48,18 +48,135 @@ export interface DraftStoreDiagnostic {
   saved: boolean;
 }
 
+export type DraftLoadErrorKind = "transport" | "corrupt_storage" | "disk_io" | "unknown";
+
+export interface ClassifiedDraftLoadError {
+  kind: DraftLoadErrorKind;
+  retryable: boolean;
+  retryAfterReconnect: boolean;
+  rawMessage: string;
+}
+
+export const DRAFT_LOAD_AUTO_RETRY_DELAYS_MS = [120, 350] as const;
+
 export function isRetryableDraftTransportError(err: unknown): boolean {
   const code =
     err && typeof err === "object" && "code" in err
       ? String((err as { code?: unknown }).code ?? "")
       : "";
   const message = err instanceof Error ? err.message : String(err ?? "");
-  if (/CONNECT_TIMEOUT|RPC_TIMEOUT|ECONN|ENET|EPIPE|NETWORK|DISCONNECT|OFFLINE/i.test(code)) {
+  if (
+    /CONNECT_TIMEOUT|RPC_TIMEOUT|DAEMON_REQUEST_TIMEOUT|DAEMON_CONNECTION_LOST|ECONN|ENET|EPIPE|ETIMEDOUT|NETWORK|DISCONNECT|OFFLINE|ABORT/i.test(
+      code,
+    )
+  ) {
     return true;
   }
-  return /liveness check timed out|rpc.*tim(?:e|ed)\s*out|request.*timed?\s*out|connection.*(?:closed|lost|reset)|websocket|network request failed|host unavailable|disconnected|offline|not connected/i.test(
+  return /liveness check timed out|ping timed out|timeout waiting for|no response to .+ after \d+\s*ms|(?:rpc|request|connection|connect|transport|relay|daemon)\b.*tim(?:e|ed)\s*out|transport (?:closed|disconnected|error)|connection.*(?:closed|lost|reset|refused|dropped|aborted|terminated)|websocket|socket hang up|network request failed|host unavailable|disconnected|offline|not connected|plugin\b.*(?:not running|stopping|reloading|restarting|unavailable|not ready|disposed)|unknown rpc method/i.test(
     message,
   );
+}
+
+export function classifyDraftLoadError(err: unknown): ClassifiedDraftLoadError {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  const rawMessage = (err instanceof Error ? err.message : String(err || "未知错误")).trim() || "未知错误";
+
+  if (
+    code === "DRAFT_STORAGE_CORRUPT" ||
+    /is corrupted|invalid json|invalid structure|unexpected token|refusing to overwrite existing draft data/i.test(
+      rawMessage,
+    )
+  ) {
+    return {
+      kind: "corrupt_storage",
+      retryable: false,
+      retryAfterReconnect: false,
+      rawMessage,
+    };
+  }
+
+  if (
+    code === "DRAFT_STORAGE_ERROR" ||
+    /failed to read (?:chat-drafts|draft)\.json|draft storage|\b(?:EACCES|EPERM|EBUSY|EAGAIN|EIO|ENOSPC|EROFS|EISDIR|EMFILE|ENFILE|ESHARE)\b|disk full/i.test(
+      rawMessage,
+    )
+  ) {
+    const transientDiskLock =
+      /^(?:EBUSY|EAGAIN|EMFILE|ENFILE|ESHARE)$/i.test(code) ||
+      /\b(?:EBUSY|EAGAIN|EMFILE|ENFILE|ESHARE)\b/i.test(rawMessage);
+    return {
+      kind: "disk_io",
+      retryable: transientDiskLock,
+      retryAfterReconnect: transientDiskLock,
+      rawMessage,
+    };
+  }
+
+  if (isRetryableDraftTransportError(err)) {
+    return {
+      kind: "transport",
+      retryable: true,
+      retryAfterReconnect: true,
+      rawMessage,
+    };
+  }
+
+  return {
+    kind: "unknown",
+    retryable: false,
+    retryAfterReconnect: false,
+    rawMessage,
+  };
+}
+
+export function formatDraftLoadErrorMessage(
+  classified: ClassifiedDraftLoadError,
+  scope: "chat" | "compose",
+): string {
+  const noun = scope === "compose" ? "新建草稿" : "草稿";
+  if (classified.kind === "transport") {
+    return `与主机连接暂时中断，暂未能读取服务端${noun}（已有文件未被覆盖，当前编辑内容已保留在内存中；连接恢复后会自动重试）：${classified.rawMessage}`;
+  }
+  if (classified.kind === "corrupt_storage") {
+    return `本地${scope === "compose" ? "新建草稿" : "草稿存储"}文件已损坏，未能读取（已有文件未被覆盖，当前编辑内容已保留在内存中）：${classified.rawMessage}`;
+  }
+  if (classified.kind === "disk_io") {
+    return scope === "compose"
+      ? `本地新建草稿读取失败（已有文件未被覆盖）：${classified.rawMessage}`
+      : `本地草稿存储读取失败（已有文件未被覆盖）：${classified.rawMessage}`;
+  }
+  return `${noun}读取失败（已有文件未被覆盖）：${classified.rawMessage}`;
+}
+
+export function shouldClearStaleDraftSaveWarningOnAuthoritativeGet(params: {
+  warningKind: "error" | "stale" | "conflict" | null | undefined;
+  hasPendingOrInFlightSave: boolean;
+  fetchStartClearSeq: number;
+  currentClearSeq: number;
+  existingAck: ServerAckVersion | null;
+  serverRevision: number | null;
+  isDiskEmpty: boolean;
+  isMemoryEmpty: boolean;
+  isContentEquivalent: boolean;
+}): boolean {
+  if (params.warningKind !== "error") return false;
+  if (params.hasPendingOrInFlightSave) return false;
+  if (
+    params.existingAck !== null &&
+    params.existingAck.revision !== null &&
+    params.serverRevision !== null &&
+    params.serverRevision < params.existingAck.revision
+  ) {
+    return false;
+  }
+  if (params.isDiskEmpty) {
+    return params.isMemoryEmpty;
+  }
+  if (params.currentClearSeq > params.fetchStartClearSeq) return false;
+  return params.isMemoryEmpty || params.isContentEquivalent;
 }
 
 type DraftStoreDiagnosticLogger = (diag: DraftStoreDiagnostic) => void;
@@ -94,6 +211,10 @@ const draftRevisionBySession = new Map<string, number>();
 const serverAckVersionBySession = new Map<string, ServerAckVersion>();
 const memoryDraftWarningsBySession = new Map<string, ChatDraftSaveWarning>();
 const warningListenersBySession = new Map<string, Set<(w: ChatDraftSaveWarning | null) => void>>();
+const chatSaveSettledListenersBySession = new Map<
+  string,
+  Set<(outcome: DraftSaveRpcOutcome<ChatDraft>) => void>
+>();
 
 // Monotonic edit-generation tracking so slow in-flight send/create completions NEVER
 // wipe a newer draft edited in the same mount, after unmount+re-enter, or after reopen.
@@ -190,6 +311,8 @@ function isSessionEntryEvictable(uri: string): boolean {
   if (debouncedChatSavesBySession.has(uri)) return false;
   const listeners = warningListenersBySession.get(uri);
   if (listeners && listeners.size > 0) return false;
+  const saveListeners = chatSaveSettledListenersBySession.get(uri);
+  if (saveListeners && saveListeners.size > 0) return false;
   const clearListeners = chatDraftExternalClearListenersBySession.get(uri);
   if (clearListeners && clearListeners.size > 0) return false;
   // Never silently evict unsaved memory-only drafts (save error, conflict, or stale warning)
@@ -390,6 +513,7 @@ let composeDraftEditEpoch = 0;
 let composeDraftClearSeq = 0;
 let memoryComposeSaveWarning: ComposeDraftSaveWarning | null = null;
 const composeWarningListeners = new Set<(w: ComposeDraftSaveWarning | null) => void>();
+const composeSaveSettledListeners = new Set<(outcome: DraftSaveRpcOutcome<ComposeDraft>) => void>();
 const composeDraftExternalClearListeners = new Set<(info: { clearedEpoch: number }) => void>();
 const retainedComposeDiscardIds = new Set<string>();
 const composeWriteState: {
@@ -604,6 +728,41 @@ export function subscribeMemoryDraftSaveWarning(
     set?.delete(listener);
     if (set && set.size === 0) warningListenersBySession.delete(sessionUri);
   };
+}
+
+export function subscribeChatDraftSaveSettled(
+  sessionUri: string,
+  listener: (outcome: DraftSaveRpcOutcome<ChatDraft>) => void,
+): () => void {
+  let set = chatSaveSettledListenersBySession.get(sessionUri);
+  if (!set) {
+    set = new Set();
+    chatSaveSettledListenersBySession.set(sessionUri, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) chatSaveSettledListenersBySession.delete(sessionUri);
+  };
+}
+
+function notifyChatDraftSaveSettled(
+  sessionUri: string,
+  outcome: DraftSaveRpcOutcome<ChatDraft>,
+): void {
+  const listeners = chatSaveSettledListenersBySession.get(sessionUri);
+  if (!listeners) return;
+  for (const fn of [...listeners]) {
+    try {
+      fn(outcome);
+    } catch {
+      reportDraftStoreDiagnostic({
+        event: "draft_settled_callback_error",
+        scope: "chat",
+        saved: Boolean(outcome.saved),
+      });
+    }
+  }
 }
 
 export function cancelDebouncedChatDraftSave(sessionUri: string): void {
@@ -849,6 +1008,7 @@ export function enqueueSerializedChatDraftSave(params: {
           setMemoryDraftSaveWarning(sessionUri, null);
         }
         notifyCallbacks(job.onSettledCallbacks, res);
+        notifyChatDraftSaveSettled(sessionUri, res);
         if (curState.pending) {
           drain();
         } else {
@@ -885,6 +1045,7 @@ export function enqueueSerializedChatDraftSave(params: {
       });
       const failedOutcome: DraftSaveRpcOutcome<ChatDraft> = res ?? { saved: false, reason: "storage_error" };
       notifyCallbacks([...job.onSettledCallbacks, ...droppedCallbacks], failedOutcome);
+      notifyChatDraftSaveSettled(sessionUri, failedOutcome);
       if (hasQueuedResolution && curState.pending) {
         drain();
       } else {
@@ -1357,6 +1518,25 @@ export function subscribeMemoryComposeSaveWarning(
   };
 }
 
+export function subscribeComposeDraftSaveSettled(
+  listener: (outcome: DraftSaveRpcOutcome<ComposeDraft>) => void,
+): () => void {
+  composeSaveSettledListeners.add(listener);
+  return () => {
+    composeSaveSettledListeners.delete(listener);
+  };
+}
+
+function notifyComposeDraftSaveSettled(outcome: DraftSaveRpcOutcome<ComposeDraft>): void {
+  for (const fn of [...composeSaveSettledListeners]) {
+    try {
+      fn(outcome);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
 export function cancelDebouncedComposeDraftSave(): void {
   if (debouncedComposeSave) {
     clearTimeout(debouncedComposeSave.timer);
@@ -1522,6 +1702,7 @@ export function enqueueSerializedComposeDraftSave(params: {
         ) {
           setMemoryComposeSaveWarning(null);
         }
+        notifyComposeDraftSaveSettled(res);
         if (composeWriteState.pending) {
           drain();
         }
@@ -1546,6 +1727,7 @@ export function enqueueSerializedComposeDraftSave(params: {
         serverRevision: res?.currentRevision ?? null,
         serverUpdatedAt: res?.currentUpdatedAt ?? null,
       });
+      notifyComposeDraftSaveSettled(res ?? { saved: false, reason: "storage_error" });
       if (hasQueuedResolution && composeWriteState.pending) {
         drain();
       }

@@ -14,6 +14,7 @@
 4. **Mobile-first ergonomics & draft safety.** Designed for thumb use on narrow screens:
    - Needs-input and running sessions sort to the top with a one-tap jump banner and foreground switch prompt.
    - Multiline text inputs (`client/ime-text-input.tsx`) use uncontrolled React Native state so iOS/Android CJK Pinyin IME composition never flickers or drops pre-edit syllables.
+   - Read-only output uses `client/selectable-output-text.tsx`: iOS must render a `readOnly`/`editable={false}` `TextInput` backed by `UITextView` because React Native `Text selectable` only exposes whole-paragraph native copy there, while Android/web retain native selectable text. Selection state temporarily suspends enclosing scroll views; file/external-link actions stay in separate chips so tap handlers never wrap range-selectable output.
    - New-chat and per-session follow-up drafts persist locally with server-assigned optimistic concurrency (CAS) revisions, ordered clear tombstones, and side-by-side conflict snapshots ("Keep Both") so unsent prompts are never silently lost.
 
 For credential handling, read-only storage guarantees, Markdown sanitization, and status-only push boundaries, see [SECURITY.md](../SECURITY.md).
