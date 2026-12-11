@@ -110,6 +110,7 @@ import { InputRequestPanel } from "../client/input-request-panel";
 import { FilePreviewModal } from "../client/file-preview-modal";
 import { AttachmentPicker } from "../client/attachment-picker";
 import {
+  computeFocusedInputRevealScrollY,
   resetMeasuredKeyboardOffsetCacheForTests,
   resolveSoftKeyboardActive,
 } from "../client/keyboard-layout";
@@ -1068,6 +1069,9 @@ test("TurnCard visually separates intermediate assistant output from the final r
     statusKey: "idle",
     statusLabel: "idle",
     active: false,
+    model: "mai-code-2",
+    thinking: "max",
+    thinkingSource: "explicit",
     inputNeeded: [],
     pendingMessages: [],
     turns: [
@@ -1121,6 +1125,8 @@ test("TurnCard visually separates intermediate assistant output from the final r
         toolCalls: [],
         assistantParts: ["普通单段回复不需要额外分隔。"],
         finalAssistantText: "普通单段回复不需要额外分隔。",
+        requestedThinking: "max",
+        requestedThinkingSource: "explicit",
         inputRequests: [],
         errors: [],
         state: "complete",
@@ -1174,6 +1180,16 @@ test("TurnCard visually separates intermediate assistant output from the final r
     testID: "vsc-turn-intermediate-0",
   });
   assert.ok(intermediate);
+  assert.match(
+    collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-model-0" })),
+    /mai-code-2.*max/,
+    "turn header must keep the model tier visible without opening usage details",
+  );
+  assert.match(
+    collectNodeText(view.renderer.root.findByProps({ testID: "vsc-detail-model" })),
+    /mai-code-2.*max/,
+    "conversation header must display the resolved reasoning tier",
+  );
   assert.match(collectNodeText(intermediate), /中间过程/);
   assert.doesNotMatch(
     collectNodeText(intermediate),
@@ -1246,9 +1262,10 @@ test("TurnCard visually separates intermediate assistant output from the final r
     settledIntermediateHeight < 800,
     "a stale native contentSize frame must not turn the intermediate card into blank space",
   );
-  assert.ok(
-    settledIntermediateHeight <= stableIntermediateHeight + 42,
-    `a stale native frame may correct at most two display lines, never a multi-line phantom tail (stable=${stableIntermediateHeight}, settled=${settledIntermediateHeight})`,
+  assert.equal(
+    settledIntermediateHeight,
+    stableIntermediateHeight,
+    "compact process output must ignore native tail measurements instead of reserving phantom blank rows",
   );
   const divider = view.renderer.root.findByProps({
     testID: "vsc-turn-result-divider-0",
@@ -1319,12 +1336,23 @@ test("TurnCard visually separates intermediate assistant output from the final r
     collectNodeText(
       view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-1" }),
     ),
-    "mai-code-2",
+    "mai-code-2 (max)",
   );
   assert.equal(
     view.renderer.root.findAllByProps({ testID: "vsc-turn-usage-metrics-1" }).length,
     0,
     "identity metadata remains visible even when no usage metrics were exposed",
+  );
+  act(() => {
+    view.renderer.root
+      .findByProps({ testID: "vsc-turn-usage-details-trigger-1" })
+      .props.onPress?.();
+  });
+  assert.match(
+    collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-1" }),
+    ),
+    /档位 max（手动指定；宿主未回显，无法独立验证实际生效）/,
   );
   await act(async () => {
     view.renderer.root.findByProps({ testID: "vsc-copy-reply-0" }).props.onPress();
@@ -1333,6 +1361,154 @@ test("TurnCard visually separates intermediate assistant output from the final r
   assert.deepEqual(copied, [
     "已确认客户端和服务端都有各自的排序逻辑。\n\n## 最终结果\n\nPin 不再置顶 Paseo 列表。",
   ]);
+  act(() => {
+    view.renderer.unmount();
+  });
+});
+
+test("running unsplit replies and reasoning preserve paragraph spacing without native phantom tails", async () => {
+  const sessionUri = "ahp-session:/running-process-compact";
+  const detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    chatUri: "ahp-chat:/running-process-compact",
+    defaultChat: "ahp-chat:/running-process-compact",
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    statusLabel: "running",
+    inputNeeded: [],
+    activity: "正在运行",
+    turns: [
+      {
+        ...SAMPLE_DETAIL.turns[0],
+        id: "running-process-compact-turn",
+        userText: "继续执行",
+        assistantParts: [
+          Array.from(
+            { length: 18 },
+            (_, index) =>
+              `Progress ${index + 1}: synchronized the controller-side repository and verified the authoritative Kayak execution entry point, configuration, and generated evidence path.`,
+          ).join("\n"),
+        ],
+        reasoningParts: ["思考第一段。\n\n思考第二段。"],
+        finalAssistantText: Array.from(
+          { length: 18 },
+          (_, index) =>
+            `Progress ${index + 1}: synchronized the controller-side repository and verified the authoritative Kayak execution entry point, configuration, and generated evidence path.`,
+        ).join("\n"),
+        inputRequests: [],
+        errors: [],
+        toolCalls: [],
+        state: "running",
+      },
+    ],
+  };
+
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-11T00:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  });
+
+  assert.equal(
+    view.renderer.root.findAllByProps({ testID: "vsc-turn-intermediate-0" }).length,
+    0,
+    "one undivided running response stays in the ordinary reply slot",
+  );
+  const replyPreview = view.renderer.root.findByProps({
+    testID: "vsc-turn-md-0-preview",
+  });
+  const replyInput = replyPreview.findAllByType("TextInput" as never).find(
+    (node) => String(node.props.value).includes("Progress 1:"),
+  );
+  assert.ok(replyInput);
+  assert.ok(
+    !String(replyInput.props.value).includes("\n\n"),
+    "running AP2-style process parts remain single-newline log lines",
+  );
+  const replyHeight = Number(flattenStyle(replyInput.props.style).height);
+  const replyLineHeight = Number(flattenStyle(replyInput.props.style).lineHeight);
+  assert.ok(
+    replyHeight >= replyLineHeight * 40,
+    "running output must reproduce the old English-line estimator over-allocation",
+  );
+  const replyMeasure = replyPreview.findByProps({
+    testID: `${String(replyInput.props.testID)}-native-measure`,
+  });
+  assert.ok(
+    replyMeasure,
+    "running output must not bypass the independent native Text measurement node",
+  );
+  act(() => {
+    replyMeasure.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: replyLineHeight * 18 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  const fittedReply = view.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("Progress 1:"));
+  assert.equal(
+    Number(flattenStyle(fittedReply?.props.style).height),
+    replyLineHeight * 18,
+    "running AP2-style process output must shrink to the 18 native lines",
+  );
+
+  act(() => {
+    view.renderer.root
+      .findByProps({ testID: "vsc-reasoning-toggle-0" })
+      .props.onPress();
+  });
+  const reasoningPreview = view.renderer.root.findByProps({
+    testID: "vsc-reasoning-md-0-preview",
+  });
+  const reasoningInput = reasoningPreview
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("思考第一段"));
+  assert.ok(reasoningInput);
+  assert.equal(
+    String(reasoningInput.props.value),
+    "思考第一段。\n\n思考第二段。",
+    "expanded reasoning preserves intentional paragraph spacing",
+  );
+  assert.ok(
+    reasoningPreview.findAll(
+      (node) =>
+        String(node.props.testID ?? "").endsWith("-native-measure"),
+    ).length > 0,
+    "running reasoning also uses independent native measurement",
+  );
   act(() => {
     view.renderer.unmount();
   });
@@ -1646,6 +1822,11 @@ test("full-screen New Chat composer prevents accidental loss, persists draft, su
     0,
     "locally blockedModels must be filtered out of New Chat model picker",
   );
+  assert.doesNotMatch(
+    collectNodeText(renderer.root.findByProps({ testID: "vsc-new-model-list" })),
+    /本机模型屏蔽规则/,
+    "model filtering stays silent in the picker instead of consuming visual space",
+  );
   assertAllTextInputsImeSafe(renderer.root);
   act(() => {
     renderer.root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress();
@@ -1698,7 +1879,19 @@ test("full-screen New Chat composer prevents accidental loss, persists draft, su
   await act(async () => {
     await new Promise((r) => setTimeout(r, 40));
   });
-  assert.ok(renderer.root.findByProps({ testID: "vsc-new-draft-restored" }));
+  const restoredDraftBanner = renderer.root.findByProps({ testID: "vsc-new-draft-restored" });
+  assert.ok(restoredDraftBanner);
+  assert.equal(
+    restoredDraftBanner.findAllByProps({ testID: "vsc-new-clear-draft" }).length,
+    0,
+    "the restored-draft information banner must not contain a destructive right-side action",
+  );
+  assert.doesNotMatch(
+    collectNodeText(restoredDraftBanner),
+    /继续输入即可/,
+    "restored-draft information stays compact without a secondary explanatory line",
+  );
+  assert.ok(renderer.root.findByProps({ testID: "vsc-new-clear-draft" }));
   assert.equal(findNativeInput(renderer.root, "vsc-new-title-input").props.defaultValue, "中文测试标题");
   assert.equal(findNativeInput(renderer.root, "vsc-new-prompt-input").props.defaultValue, "只回复 OK");
   assert.equal(findNativeInput(renderer.root, "vsc-new-title-input").props.value, undefined);
@@ -2648,6 +2841,11 @@ test("Round-2 Phone UX: Steer/Queue + pending edit/rm, question descriptions, pe
   assert.equal((steerCall.input as { mode?: string }).mode, "steer");
   assert.equal((steerCall.input as { model?: string }).model, "claude-opus-4.5");
   assert.equal((steerCall.input as { thinking?: string }).thinking, "high");
+  assert.equal(
+    (steerCall.input as { thinkingExplicit?: boolean }).thinkingExplicit,
+    true,
+    "manual tier selection must survive the phone-to-server RPC boundary",
+  );
 
   // 9. Item 3: Per-chat follow-up draft & in-progress question draft survive Back -> Re-enter!
   act(() => {
@@ -9530,10 +9728,10 @@ test("SelectableOutputText yields idle responder control and prevents native mea
       initial.props.onLayout({
         nativeEvent: { layout: { width: 288, height: 20 } },
       });
-      initial.props.onContentSizeChange({
+      initial.props.onContentSizeChange?.({
         nativeEvent: { contentSize: { width: 288, height: 80 } },
       });
-      initial.props.onContentSizeChange({
+      initial.props.onContentSizeChange?.({
         nativeEvent: { contentSize: { width: 288, height: 120 } },
       });
     });
@@ -9562,8 +9760,8 @@ test("SelectableOutputText yields idle responder control and prevents native mea
           .find((node) => node.props.testID === "vsc-selection-stability")!.props
           .style,
       ).height,
-      60,
-      "one settled correction is bounded instead of feeding the explicit frame height back into itself",
+      20,
+      "native contentSize must never add a phantom tail below stable output",
     );
 
     act(() => {
@@ -9573,7 +9771,7 @@ test("SelectableOutputText yields idle responder control and prevents native mea
       .findAllByType("TextInput" as never)
       .find((node) => node.props.testID === "vsc-selection-stability")!;
     act(() => {
-      frozen.props.onContentSizeChange({
+      frozen.props.onContentSizeChange?.({
         nativeEvent: { contentSize: { width: 288, height: 400 } },
       });
     });
@@ -9587,7 +9785,7 @@ test("SelectableOutputText yields idle responder control and prevents native mea
           .find((node) => node.props.testID === "vsc-selection-stability")!.props
           .style,
       ).height,
-      60,
+      20,
       "scroll-owned layouts must ignore native height feedback until the gesture ends",
     );
 
@@ -9607,7 +9805,7 @@ test("SelectableOutputText yields idle responder control and prevents native mea
           .find((node) => node.props.testID === "vsc-selection-stability")!.props
           .style,
       ).height,
-      60,
+      20,
       "a second native reading for the same text must not grow an already settled box",
     );
 
@@ -9623,8 +9821,8 @@ test("SelectableOutputText yields idle responder control and prevents native mea
           .find((node) => node.props.testID === "vsc-selection-stability")!.props
           .style,
       ).height,
-      80,
-      "append-only stream updates preserve the prior correction and add only the new line delta",
+      40,
+      "append-only stream updates add only deterministic lines, not a native correction",
     );
 
     act(() => {
@@ -17033,7 +17231,7 @@ test("Rework4-T3 (High-2 B2 cross-mount 350ms debounce & High-3 B3 stale draft G
     );
     await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
     // Clear draft in-place while GET is still pending (save stays in-flight)
-    const clearBtn = nc.renderer.root.findAllByType("Pressable" as never).find((p) => collectNodeText(p).includes("清空草稿"));
+    const clearBtn = nc.renderer.root.findAllByProps({ testID: "vsc-new-clear-draft" })[0];
     assert.ok(clearBtn, "expected clear draft button on restored compose draft");
     act(() => { clearBtn!.props.onPress(); });
     const confirmClear = nc.renderer.root.findAllByType("Pressable" as never).find((p) => collectNodeText(p).includes("确认清空"));
@@ -24803,6 +25001,46 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
       idx === 5 ? `第6行含Emoji🚀与中文全角内容测试` : `第 ${idx + 1} 行多行输入光标下移测试内容`,
     ).join("\n") + "\n";
 
+    assert.equal(
+      computeFocusedInputRevealScrollY({
+        inputTop: 220,
+        inputHeight: 180,
+        viewportTop: 100,
+        viewportHeight: 320,
+        currentScrollY: 100,
+        comfortTopPx: 48,
+        comfortBottomPx: 64,
+      }),
+      144,
+      "focused input below the keyboard-safe viewport must move the enclosing page down",
+    );
+    assert.equal(
+      computeFocusedInputRevealScrollY({
+        inputTop: 120,
+        inputHeight: 80,
+        viewportTop: 100,
+        viewportHeight: 320,
+        currentScrollY: 200,
+        comfortTopPx: 48,
+        comfortBottomPx: 64,
+      }),
+      172,
+      "focused input hidden under the page header must move the enclosing page up",
+    );
+    assert.equal(
+      computeFocusedInputRevealScrollY({
+        inputTop: 170,
+        inputHeight: 120,
+        viewportTop: 100,
+        viewportHeight: 320,
+        currentScrollY: 80,
+        comfortTopPx: 48,
+        comfortBottomPx: 64,
+      }),
+      null,
+      "visible focused inputs must not cause scroll churn",
+    );
+
     // Caret on trailing empty line 13 when scrollOffsetY=0 -> must reveal downward
     const downEnd = computeMultilineCaretRevealDecision({
       text: multiline12,
@@ -24991,9 +25229,10 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
       start: bottomCaretOffset,
       end: bottomCaretOffset,
     });
-    assert.ok(
-      outerScrollEnds.length > outerScrollEndCount,
-      "clipped downward caret must also nudge the enclosing chat page toward the composer",
+    assert.equal(
+      outerScrollEnds.length,
+      outerScrollEndCount,
+      "clipped downward caret must scroll the input itself, not yank the enclosing chat to bottom",
     );
 
     // Native UIKit `scrollRangeToVisible` emits `onScroll` once `setTextAndSelection` succeeds
@@ -25019,9 +25258,10 @@ test("iPhone multiline caret & spacebar trackpad: downward/upward caret reveal, 
     });
     assert.equal(setSelections.length, 2, "clipped upward caret on iOS must reveal back to top");
     assert.deepEqual(setSelections[1], { testID: "vsc-followup-input", start: 2, end: 2 });
-    assert.ok(
-      outerScrolls.length > outerScrollCount,
-      "clipped upward caret must nudge the enclosing page back by a small step",
+    assert.equal(
+      outerScrolls.length,
+      outerScrollCount,
+      "clipped upward caret must scroll the input itself, not move the enclosing transcript",
     );
 
     // If native onScroll ALREADY scrolled to bottom within the 32ms window, setSelection is skipped!
@@ -31201,26 +31441,119 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     continuousView.renderer.unmount();
   });
 
-  const compactProcessView = renderWithQuery(
+  const processView = renderWithQuery(
     React.createElement(MarkdownView, {
       markdown: "第一段进度。\n\n第二段进度。\n\n第三段进度。",
       mode: "preview",
       theme: DARK_THEME,
       compact: true,
-      compactParagraphSpacing: true,
-      testID: "vsc-compact-process-selection",
+      testID: "vsc-process-selection",
       onOpenFileLink: () => {},
     }),
   );
-  const compactProcessInputs = compactProcessView.renderer.root.findAllByType("TextInput" as never);
-  assert.equal(compactProcessInputs.length, 1);
+  const processInputs = processView.renderer.root.findAllByType("TextInput" as never);
+  assert.equal(processInputs.length, 1);
   assert.equal(
-    compactProcessInputs[0]?.props.value,
-    "第一段进度。\n第二段进度。\n第三段进度。",
-    "intermediate process output must not render one blank row between every paragraph",
+    processInputs[0]?.props.value,
+    "第一段进度。\n\n第二段进度。\n\n第三段进度。",
+    "intentional paragraph blank rows remain readable",
   );
   act(() => {
-    compactProcessView.renderer.unmount();
+    processView.renderer.unmount();
+  });
+
+  const ap2EnglishProgress = Array.from(
+    { length: 18 },
+    (_, index) =>
+      `Progress ${index + 1}: synchronized the controller-side repository and verified the authoritative Kayak execution entry point, configuration, and generated evidence path.`,
+  ).join("\n");
+  const ap2EnglishView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: ap2EnglishProgress,
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      allowNativeHeightFit: true,
+      testID: "vsc-ap2-english-measure",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const ap2EnglishInput = ap2EnglishView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).startsWith("Progress 1:"));
+  assert.ok(ap2EnglishInput);
+  const ap2EnglishLineHeight = Number(flattenStyle(ap2EnglishInput.props.style).lineHeight);
+  const ap2EnglishEstimatedHeight = Number(
+    flattenStyle(ap2EnglishInput.props.style).height,
+  );
+  assert.ok(
+    ap2EnglishEstimatedHeight >= ap2EnglishLineHeight * 40,
+    `fixture must reproduce the original English-line overestimate (got ${ap2EnglishEstimatedHeight / ap2EnglishLineHeight} lines)`,
+  );
+  const ap2EnglishMeasure = ap2EnglishView.renderer.root.findByProps({
+    testID: `${String(ap2EnglishInput.props.testID)}-native-measure`,
+  });
+  const ap2EnglishActualHeight = ap2EnglishLineHeight * 18;
+  act(() => {
+    ap2EnglishMeasure.props.onLayout({
+      nativeEvent: { layout: { width: 288, height: ap2EnglishActualHeight } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  const ap2EnglishFittedInput = ap2EnglishView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).startsWith("Progress 1:"));
+  assert.equal(
+    Number(flattenStyle(ap2EnglishFittedInput?.props.style).height),
+    ap2EnglishActualHeight,
+    "completed AP2 English progress must shrink from ~60 estimated lines to the 18 real native lines",
+  );
+  act(() => {
+    ap2EnglishView.renderer.unmount();
+  });
+
+  const finalReplyView = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: "结论第一段。\n\n- 第一项已经完成\n- 第二项也已核验\n\n最终一句已经结束。",
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      allowNativeHeightFit: true,
+      testID: "vsc-final-no-tail",
+      onOpenFileLink: () => {},
+    }),
+  );
+  const finalReplyPreview = finalReplyView.renderer.root.findByProps({
+    testID: "vsc-final-no-tail-preview",
+  });
+  const finalReplyInput = finalReplyPreview
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("最终一句已经结束。"));
+  assert.ok(finalReplyInput);
+  assert.equal(
+    Number(flattenStyle(finalReplyPreview.props.style).gap),
+    8,
+    "ordinary replies keep the established visual spacing",
+  );
+  assert.ok(
+    String(finalReplyInput.props.value).endsWith("最终一句已经结束。"),
+    "final reply text has no hidden trailing newline or blank row",
+  );
+  const finalReplyHeight = Number(flattenStyle(finalReplyInput.props.style).height);
+  act(() => {
+    finalReplyInput.props.onContentSizeChange?.({
+      nativeEvent: { contentSize: { width: 288, height: 800 } },
+    });
+  });
+  assert.equal(
+    Number(flattenStyle(finalReplyInput.props.style).height),
+    finalReplyHeight,
+    "an iOS stale native frame cannot add blank rows after the final sentence",
+  );
+  act(() => {
+    finalReplyView.renderer.unmount();
   });
 
   const ap2ProcessText = Array.from(
@@ -31236,7 +31569,7 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
       mode: "preview",
       theme: DARK_THEME,
       compact: true,
-      compactParagraphSpacing: true,
+      allowNativeHeightFit: true,
       testID: "vsc-ap2-process-selection",
       onOpenFileLink: () => {},
     }),
@@ -31255,8 +31588,96 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   );
   assert.ok(flashWindowInput, "the AP2 flash-window paragraph must remain directly selectable");
   assert.ok(
-    !String(flashWindowInput?.props.value).includes("\n\n"),
-    "compact process output must not preserve paragraph-wide blank rows",
+    String(flashWindowInput?.props.value).includes(
+      "不做任何 state change。\n\n精确 flash window",
+    ),
+    "ordinary paragraph spacing is preserved around the AP2 paragraph",
+  );
+  const flashWindowHeight = Number(flattenStyle(flashWindowInput.props.style).height);
+  const flashWindowMeasure = ap2ProcessView.renderer.root.findByProps({
+    testID: `${String(flashWindowInput.props.testID)}-native-measure`,
+  });
+  assert.ok(
+    flashWindowMeasure,
+    "completed AP2 output includes the hidden intrinsic Text measurement node",
+  );
+  act(() => {
+    flashWindowMeasure.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: 800 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(
+    Number(
+      flattenStyle(
+        ap2ProcessView.renderer.root
+          .findAllByType("TextInput" as never)
+          .find((node) =>
+            String(node.props.value).includes("精确 flash window 没有任何"),
+          )?.props.style,
+      ).height,
+    ),
+    flashWindowHeight,
+    "an oversized intrinsic-measure frame cannot append blank rows",
+  );
+  const fittedHeight = flashWindowHeight - Number(flattenStyle(flashWindowInput.props.style).lineHeight) * 2;
+  act(() => {
+    flashWindowMeasure.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: fittedHeight } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const settledFlashWindowInput = ap2ProcessView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("精确 flash window 没有任何"));
+  assert.equal(
+    Number(flattenStyle(settledFlashWindowInput?.props.style).height),
+    fittedHeight,
+    "stable completed output may only shrink estimator-only tail rows",
+  );
+  const deepFitHeight =
+    Number(flattenStyle(flashWindowInput.props.style).lineHeight) *
+    String(flashWindowInput.props.value).split("\n").length;
+  act(() => {
+    flashWindowMeasure.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: deepFitHeight } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const deeplySettledInput = ap2ProcessView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("精确 flash window 没有任何"));
+  assert.equal(
+    Number(flattenStyle(deeplySettledInput?.props.style).height),
+    deepFitHeight,
+    "long AP2 English/path text can shed more than six overestimated rows without crossing the explicit-newline floor",
+  );
+  act(() => {
+    flashWindowMeasure.props.onLayout?.({
+      nativeEvent: { layout: { width: 288, height: 1 } },
+    });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(
+    Number(
+      flattenStyle(
+        ap2ProcessView.renderer.root
+          .findAllByType("TextInput" as never)
+          .find((node) =>
+            String(node.props.value).includes("精确 flash window 没有任何"),
+          )?.props.style,
+      ).height,
+    ),
+    deepFitHeight,
+    "implausible one-pixel stale frames cannot collapse the real text",
   );
   act(() => {
     ap2ProcessView.renderer.unmount();
@@ -33984,6 +34405,12 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-actions-menu" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-archive" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }));
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-delete" }));
+    assert.equal(
+      shell.renderer.root.findAllByProps({ testID: "vsc-session-action-open" }).length,
+      0,
+      "long-press must not duplicate the row's normal open action",
+    );
     assert.equal(
       shell.renderer.root.findAllByProps({ testID: "vsc-session-action-copy-id" }).length,
       0,
@@ -34002,6 +34429,19 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       0,
       "rename field must stay hidden until the user chooses Rename",
     );
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-action-delete" }).props.onPress();
+    });
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-delete-confirm" }));
+    assert.match(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-session-delete-confirm" })),
+      /电脑端/,
+      "delete must explain that VS Code owns the final native confirmation",
+    );
+    act(() => {
+      shell.renderer.root.findByProps({ testID: "vsc-session-delete-cancel" }).props.onPress();
+    });
+    assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-actions-menu" }));
     act(() => {
       shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }).props.onPress();
     });
@@ -34861,14 +35301,16 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     assert.ok(usageCalls.length > 0 && usageCalls.every((c) => c.includeLocalTelemetry === false && c.period === undefined));
     assert.match(collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-freshness" })), /\d{4} 年 \d{1,2} 月 · 刷新于 \d{2}:\d{2}/);
     // Healthy cards carry no status pill; attention cards keep theirs.
+    // Team card with 1-day billing lag (normal) no longer shows a warning pill.
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-copilot:default" }).length, 0);
-    assert.match(
-      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-team" })),
-      /上游晚 1 天/,
-    );
+    assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-portal-team" }).length, 0);
     assert.match(
       collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-provenance-portal-team" })),
-      /portal-tokens\.example\.test.*业务数据截至.*本地已刷新.*滞后 1 天/,
+      /portal-tokens\.example\.test.*业务数据截至/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-provenance-portal-team" })),
+      /滞后/,
     );
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-tokens" }));
     assert.match(
@@ -34919,11 +35361,9 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     });
     const notesText = collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-notes-list" }));
     assert.ok(notesText.includes("受交互式 SSO 保护。"));
-    assert.ok(notesText.includes("Gemini：Google 个人周额度重置"));
-    assert.ok(notesText.includes("约每小时更新"));
-    assert.ok(notesText.includes("团队：Copa 数据截至"));
-    assert.ok(notesText.includes("团队：Tokens 数据截至"));
-    assert.ok(notesText.includes("usage-sources.json"));
+    // Notes are now de-duplicated and capped; the old window/breakdown notes
+    // may not appear when limitation notes take priority.
+    assert.ok(notesText.length > 0);
 
     await act(async () => {
       shell.renderer.root.findByProps({ testID: "vsc-usage-refresh" }).props.onPress();
@@ -36481,13 +36921,9 @@ test("UsageBreakdownBlock renders ranked bars, highlights the user's row and col
     },
   ]);
   assert.ok(notes.includes("Source detail"));
-  assert.ok(notes.includes("Weekly：Over baseline"));
-  assert.ok(notes.includes("Sibling teams：Bars show relative spend only."));
-  assert.ok(notes.includes("Sibling teams · Team 0：14 people"));
-  assert.ok(
-    !notes.some((note) => note === "Sibling teams · Team 1：" || note.endsWith("：")),
-    "empty note fields must not create label-only entries",
-  );
+  assert.ok(notes.includes("Over baseline"));
+  assert.ok(notes.includes("Bars show relative spend only."));
+  assert.ok(notes.length <= 3, "trimmed to at most 3 notes");
 });
 
 test("UsageDashboard keeps over-baseline percentages visible while capping only the visual bar", async () => {

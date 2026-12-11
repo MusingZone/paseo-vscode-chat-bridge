@@ -189,11 +189,14 @@ interface ParsedInlineReasoning {
   reasoningParts: string[];
 }
 
-function getTurnAssistantText(turn: Turn): string {
+function getTurnAssistantParts(turn: Turn): string[] {
   return (turn.assistantParts || [])
     .map((p) => p.replace(/\r\n/g, "\n").trim())
-    .filter(Boolean)
-    .join("\n");
+    .filter(Boolean);
+}
+
+function getTurnAssistantText(turn: Turn): string {
+  return getTurnAssistantParts(turn).join("\n");
 }
 
 function getTurnReplySource(turn: Turn): string {
@@ -427,10 +430,24 @@ export function getTurnDisplayParts(turn: Turn): {
   const finalText = turn.finalAssistantText
     ? turn.finalAssistantText.replace(/\r\n/g, "\n").trim()
     : "";
+  const assistantParts = getTurnAssistantParts(turn);
+  let finalPartStart = -1;
+  if (finalText) {
+    for (let index = assistantParts.length - 1; index >= 0; index -= 1) {
+      const tail = assistantParts.slice(index);
+      if (tail.join("\n") === finalText || tail.join("\n\n") === finalText) {
+        finalPartStart = index;
+        break;
+      }
+    }
+  }
+
   const hasDistinctFinal =
     Boolean(assistantText && finalText) &&
-    assistantText !== finalText &&
-    assistantText.endsWith(finalText);
+    (finalPartStart > 0 ||
+      (finalPartStart < 0 &&
+        assistantText !== finalText &&
+        assistantText.endsWith(finalText)));
 
   if (!hasDistinctFinal) {
     return {
@@ -441,7 +458,10 @@ export function getTurnDisplayParts(turn: Turn): {
     };
   }
 
-  const intermediateSource = assistantText.slice(0, assistantText.length - finalText.length).trim();
+  const intermediateSource =
+    finalPartStart > 0
+      ? assistantParts.slice(0, finalPartStart).join("\n")
+      : assistantText.slice(0, assistantText.length - finalText.length).trim();
   const intermediateParsed = parseInlineReasoning(intermediateSource, {
     hideUnclosed,
     holdPartialOpen: isRunning,
@@ -501,11 +521,20 @@ export function formatCredits(credits: number | null | undefined): string {
 }
 
 export function formatTurnIdentityLine(
-  turn: Pick<Turn, "model" | "requestedModel" | "thinking" | "thinkingSource" | "usage">,
+  turn: Pick<
+    Turn,
+    | "model"
+    | "requestedModel"
+    | "requestedThinking"
+    | "requestedThinkingSource"
+    | "thinking"
+    | "thinkingSource"
+    | "usage"
+  >,
 ): string {
   const parts: string[] = [];
   const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
-  const tier = turn.thinking?.trim() ?? "";
+  const tier = turn.thinking?.trim() || turn.requestedThinking?.trim() || "";
   if (model) {
     const identity = formatModelIdentityForDisplay(model);
     parts.push(tier ? `${identity} · ${tier}` : identity);
@@ -514,21 +543,34 @@ export function formatTurnIdentityLine(
 }
 
 export function formatTurnThinkingDetail(
-  turn: Pick<Turn, "thinking" | "thinkingSource">,
+  turn: Pick<
+    Turn,
+    "thinking" | "thinkingSource" | "requestedThinking" | "requestedThinkingSource"
+  >,
 ): string {
-  if (!turn.thinking) return "";
+  if (turn.thinking) {
+    const sourceLabel =
+      turn.thinkingSource === "default"
+        ? "默认"
+        : turn.thinkingSource === "explicit"
+          ? "指定"
+          : null;
+    return `档位 ${turn.thinking}${sourceLabel ? `（${sourceLabel}）` : ""}`;
+  }
+  if (!turn.requestedThinking) return "";
   const sourceLabel =
-    turn.thinkingSource === "default"
-      ? "默认"
-      : turn.thinkingSource === "explicit"
-        ? "指定"
-        : null;
-  return `档位 ${turn.thinking}${sourceLabel ? `（${sourceLabel}）` : ""}`;
+    turn.requestedThinkingSource === "default" ? "模型默认" : "手动指定";
+  return `档位 ${turn.requestedThinking}（${sourceLabel}；宿主未回显，无法独立验证实际生效）`;
 }
 
 export interface TurnModelMismatch {
   requestedModel: string;
   actualModel: string;
+}
+
+export interface TurnThinkingMismatch {
+  requestedThinking: string;
+  actualThinking: string;
 }
 
 function canonicalizeModelIdentity(raw: string): string {
@@ -542,11 +584,24 @@ export function formatModelIdentityForDisplay(raw: string): string {
   return slash >= 0 ? withoutPrefix.slice(slash + 1) : withoutPrefix;
 }
 
+export function formatModelAndThinkingDisplay(
+  model: string | null | undefined,
+  thinking: string | null | undefined,
+): string {
+  const safeModel = typeof model === "string" ? model.trim() : "";
+  const safeThinking = typeof thinking === "string" ? thinking.trim() : "";
+  if (!safeModel) return "";
+  return safeThinking ? `${safeModel} · ${safeThinking}` : safeModel;
+}
+
 export function formatTurnIdentityWithThinking(
-  turn: Pick<Turn, "model" | "thinking" | "usage">,
+  turn: Pick<
+    Turn,
+    "model" | "thinking" | "requestedThinking" | "usage"
+  >,
 ): string {
   const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
-  const tier = turn.thinking?.trim() ?? "";
+  const tier = turn.thinking?.trim() || turn.requestedThinking?.trim() || "";
   if (!model) return "";
   const identity = formatModelIdentityForDisplay(model);
   return tier ? `${identity} (${tier})` : identity;
@@ -563,6 +618,15 @@ export function resolveTurnModelMismatch(
     return null;
   }
   return { requestedModel: requested, actualModel: actual };
+}
+
+export function resolveTurnThinkingMismatch(
+  turn: Pick<Turn, "thinking" | "requestedThinking">,
+): TurnThinkingMismatch | null {
+  const requested = turn.requestedThinking?.trim().toLowerCase() ?? "";
+  const actual = turn.thinking?.trim().toLowerCase() ?? "";
+  if (!requested || !actual || requested === actual) return null;
+  return { requestedThinking: requested, actualThinking: actual };
 }
 
 export function formatTurnDuration(

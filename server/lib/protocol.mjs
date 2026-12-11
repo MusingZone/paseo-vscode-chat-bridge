@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.7.0';
+export const CLIENT_VERSION = '0.8.0';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'mai-code-2';
@@ -1011,16 +1011,32 @@ export function isModelEligible(model, blockedModels = []) {
   return findMatchingBlockedModelRule(model, blockedModels) === null;
 }
 
+function extractModelThinkingSpec(model) {
+  const props = model?.configSchema?.properties;
+  if (!props || typeof props !== 'object') return null;
+  for (const key of ['thinkingLevel', 'reasoningEffort', 'tier', 'autoTier']) {
+    const spec = props[key];
+    if (
+      spec &&
+      typeof spec === 'object' &&
+      Array.isArray(spec.enum) &&
+      spec.enum.length > 0
+    ) {
+      return { key, spec };
+    }
+  }
+  return null;
+}
+
 /**
- * Extract the model's advertised reasoning/thinking tiers from
- * `configSchema.properties.thinkingLevel.enum` or `reasoningEffort.enum`.
+ * Extract the model's advertised effort tiers from the native host schema.
+ * Copilot Fusion uses `tier` / `autoTier` while ordinary models advertise
+ * `thinkingLevel` / `reasoningEffort`.
  */
 export function extractModelThinkingLevels(model) {
-  const props = model?.configSchema?.properties;
-  if (!props || typeof props !== 'object') return [];
-  const spec = props.thinkingLevel || props.reasoningEffort;
-  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.enum)) return [];
-  return spec.enum.filter((x) => typeof x === 'string' && x.trim().length > 0);
+  const selected = extractModelThinkingSpec(model);
+  if (!selected) return [];
+  return selected.spec.enum.filter((x) => typeof x === 'string' && x.trim().length > 0);
 }
 
 /**
@@ -1029,10 +1045,9 @@ export function extractModelThinkingLevels(model) {
  * Returns `null` when the host does not advertise a default tier.
  */
 export function extractModelDefaultThinking(model) {
-  const props = model?.configSchema?.properties;
-  if (!props || typeof props !== 'object') return null;
-  const spec = props.thinkingLevel || props.reasoningEffort;
-  if (!spec || typeof spec !== 'object') return null;
+  const selected = extractModelThinkingSpec(model);
+  if (!selected) return null;
+  const spec = selected.spec;
   const raw = typeof spec.default === 'string' ? spec.default.trim().toLowerCase() : '';
   if (!raw) return null;
   if (Array.isArray(spec.enum) && spec.enum.length > 0) {
@@ -1128,8 +1143,8 @@ export function validateModelPolicy(modelId, availableModels = null, opts = {}) 
 }
 
 /**
- * Validate a thinking level against the model's advertised `configSchema.thinkingLevel.enum`
- * and build the protocol `ModelSelection` ({ id, config? }).
+ * Validate an effort tier against the model's advertised host schema and build
+ * the protocol `ModelSelection` ({ id, config? }).
  */
 export function buildModelSelection(modelId, thinkingLevel = null, availableModels = null) {
   if (!thinkingLevel) return { id: modelId };
@@ -1138,7 +1153,6 @@ export function buildModelSelection(modelId, thinkingLevel = null, availableMode
   if (!entry) {
     throw new BridgeError(`Cannot validate thinking level: model "${modelId}" is not in the host catalog.`, { code: 'MODEL_UNAVAILABLE' });
   }
-  const props = entry.configSchema?.properties;
   const allowed = extractModelThinkingLevels(entry);
   if (allowed.length === 0) {
     throw new BridgeError(`Model "${modelId}" has no thinking levels; omit --thinking.`, { code: 'THINKING_UNSUPPORTED' });
@@ -1148,10 +1162,8 @@ export function buildModelSelection(modelId, thinkingLevel = null, availableMode
       code: 'THINKING_UNSUPPORTED',
     });
   }
-  const configKey =
-    props && typeof props === 'object' && !props.thinkingLevel && props.reasoningEffort
-      ? 'reasoningEffort'
-      : 'thinkingLevel';
+  const selected = extractModelThinkingSpec(entry);
+  const configKey = selected?.key || 'thinkingLevel';
   return { id: modelId, config: { [configKey]: level } };
 }
 

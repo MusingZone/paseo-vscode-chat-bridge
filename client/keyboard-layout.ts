@@ -61,6 +61,97 @@ export function resolveBottomSafeAreaPadding(opts: {
   return opts.fallbackCompact ?? 22;
 }
 
+export interface FocusedInputRevealLayout {
+  inputTop: number;
+  inputHeight: number;
+  viewportTop: number;
+  viewportHeight: number;
+  currentScrollY: number;
+  comfortTopPx?: number;
+  comfortBottomPx?: number;
+}
+
+export function computeFocusedInputRevealScrollY(
+  input: FocusedInputRevealLayout,
+): number | null {
+  const values = [
+    input.inputTop,
+    input.inputHeight,
+    input.viewportTop,
+    input.viewportHeight,
+    input.currentScrollY,
+  ];
+  if (values.some((value) => !Number.isFinite(value))) return null;
+  if (input.inputHeight <= 0 || input.viewportHeight <= 0) return null;
+
+  const comfortTop = Math.max(0, input.comfortTopPx ?? 48);
+  const comfortBottom = Math.max(0, input.comfortBottomPx ?? 64);
+  const viewportBottom = input.viewportTop + input.viewportHeight;
+  const safeTop = input.viewportTop + Math.min(comfortTop, input.viewportHeight / 3);
+  const safeBottom =
+    viewportBottom - Math.min(comfortBottom, input.viewportHeight / 3);
+  const inputBottom = input.inputTop + input.inputHeight;
+  let delta = 0;
+
+  if (inputBottom > safeBottom) {
+    delta = inputBottom - safeBottom;
+  } else if (input.inputTop < safeTop) {
+    delta = input.inputTop - safeTop;
+  }
+  if (Math.abs(delta) < 1) return null;
+
+  return Math.max(0, Math.round(input.currentScrollY + delta));
+}
+
+interface WindowMeasurable {
+  measureInWindow?: (
+    callback: (x: number, y: number, width: number, height: number) => void,
+  ) => void;
+}
+
+interface ScrollWindowMeasurable extends WindowMeasurable {
+  scrollTo?: (options: { y: number; animated?: boolean }) => void;
+}
+
+export function revealFocusedInputInScrollView(params: {
+  input: WindowMeasurable | null;
+  scrollView: ScrollWindowMeasurable | null;
+  currentScrollY: () => number;
+  comfortTopPx?: number;
+  comfortBottomPx?: number;
+  animated?: boolean;
+}): void {
+  const input = params.input;
+  const scrollView = params.scrollView;
+  if (
+    !input ||
+    !scrollView ||
+    typeof input.measureInWindow !== "function" ||
+    typeof scrollView.measureInWindow !== "function" ||
+    typeof scrollView.scrollTo !== "function"
+  ) {
+    return;
+  }
+
+  input.measureInWindow((_inputX, inputY, _inputWidth, inputHeight) => {
+    scrollView.measureInWindow?.(
+      (_scrollX, viewportY, _viewportWidth, viewportHeight) => {
+        const targetY = computeFocusedInputRevealScrollY({
+          inputTop: inputY,
+          inputHeight,
+          viewportTop: viewportY,
+          viewportHeight,
+          currentScrollY: params.currentScrollY(),
+          comfortTopPx: params.comfortTopPx,
+          comfortBottomPx: params.comfortBottomPx,
+        });
+        if (targetY === null) return;
+        scrollView.scrollTo?.({ y: targetY, animated: params.animated !== false });
+      },
+    );
+  });
+}
+
 // Persist the last valid measured host header offset across detail/compose mounts so
 // first-entry keyboard avoidance starts accurate even if the initial transition frame
 // transiently reports `y = 0`.

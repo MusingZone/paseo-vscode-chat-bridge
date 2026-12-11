@@ -42,6 +42,8 @@ export interface NormalizedTurn {
   userText: string;
   model: string | null;
   requestedModel?: string | null;
+  requestedThinking?: string | null;
+  requestedThinkingSource?: 'explicit' | 'default';
   thinking?: string | null;
   thinkingSource?: TurnThinkingSource;
   usage?: NormalizedTurnUsage | null;

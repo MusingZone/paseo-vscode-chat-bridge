@@ -932,6 +932,8 @@ export function readSdkTranscript(sdkSessionId, { stateDir = defaultCopilotSessi
     const raw =
       (typeof d?.thinkingLevel === 'string' && d.thinkingLevel.trim()) ||
       (typeof d?.reasoningEffort === 'string' && d.reasoningEffort.trim()) ||
+      (typeof d?.tier === 'string' && d.tier.trim()) ||
+      (typeof d?.autoTier === 'string' && d.autoTier.trim()) ||
       null;
     return raw ? raw.trim().toLowerCase() : null;
   };

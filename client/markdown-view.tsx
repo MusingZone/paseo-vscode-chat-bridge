@@ -51,8 +51,8 @@ export interface MarkdownViewProps {
   onCopyCode?: (code: string, language: string) => void;
   /** Reports native read-only range selection so enclosing scroll views stop competing with handles. */
   onSelectionActiveChange?: (active: boolean) => void;
-  /** Intermediate/process output trades paragraph blank lines for a denser log-like layout. */
-  compactParagraphSpacing?: boolean;
+  /** Use an independent native Text layout to remove estimator-only rows, never to grow. */
+  allowNativeHeightFit?: boolean;
   /** Whether to show deduplicated quick-tap file chips below the message (default true when onOpenFileLink is set). */
   showFileChips?: boolean;
 }
@@ -86,6 +86,7 @@ interface CodeBlockCardProps {
   code: string;
   theme: PluginTheme;
   compact: boolean;
+  allowNativeHeightFit?: boolean;
   testID?: string;
   onCopyCode?: (code: string, language: string) => void;
   onSelectionActiveChange?: (active: boolean) => void;
@@ -96,6 +97,7 @@ const CodeBlockCard = memo(function CodeBlockCard({
   code,
   theme,
   compact,
+  allowNativeHeightFit = false,
   testID,
   onCopyCode,
   onSelectionActiveChange,
@@ -263,6 +265,7 @@ const CodeBlockCard = memo(function CodeBlockCard({
           <SelectableOutputText
             text={code}
             noWrap
+            allowNativeHeightFit={allowNativeHeightFit}
             selectionColor={theme.colors.accent}
             onSelectionActiveChange={onSelectionActiveChange}
             testID={testID ? `${testID}-selectable-code` : "vsc-code-selectable"}
@@ -317,7 +320,7 @@ export const MarkdownView = memo(function MarkdownView({
   onOpenFileLink,
   onCopyCode,
   onSelectionActiveChange,
-  compactParagraphSpacing = false,
+  allowNativeHeightFit = false,
   showFileChips,
 }: MarkdownViewProps) {
   const toast = useToast();
@@ -631,6 +634,7 @@ export const MarkdownView = memo(function MarkdownView({
           key={k}
           text={inlineSegmentsToSelectionText(line.segments)}
           selectionColor={theme.colors.accent}
+          allowNativeHeightFit={allowNativeHeightFit}
           onSelectionActiveChange={onSelectionActiveChange}
           testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
           style={{
@@ -650,6 +654,7 @@ export const MarkdownView = memo(function MarkdownView({
           <SelectableOutputText
             text={inlineSegmentsToSelectionText(line.segments)}
             selectionColor={theme.colors.accent}
+            allowNativeHeightFit={allowNativeHeightFit}
             onSelectionActiveChange={onSelectionActiveChange}
             testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
             style={styles.richQuoteText}
@@ -669,6 +674,7 @@ export const MarkdownView = memo(function MarkdownView({
           <SelectableOutputText
             text={`${Platform.OS === "ios" ? `${line.marker || "•"} ` : ""}${inlineSegmentsToSelectionText(line.segments)}`}
             selectionColor={theme.colors.accent}
+            allowNativeHeightFit={allowNativeHeightFit}
             onSelectionActiveChange={onSelectionActiveChange}
             testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
             style={[styles.richParagraph, { flex: 1 }]}
@@ -683,6 +689,7 @@ export const MarkdownView = memo(function MarkdownView({
         key={k}
         text={inlineSegmentsToSelectionText(line.segments)}
         selectionColor={theme.colors.accent}
+        allowNativeHeightFit={allowNativeHeightFit}
         onSelectionActiveChange={onSelectionActiveChange}
         testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
         style={styles.richParagraph}
@@ -744,9 +751,7 @@ export const MarkdownView = memo(function MarkdownView({
         groupedChars += candidateLength;
         index += 1;
       }
-      const displayLines = compactParagraphSpacing
-        ? grouped.filter((item) => item.kind !== "blank")
-        : grouped;
+      const displayLines = grouped;
       const textParts = displayLines.map(richLineToSelectionText);
       const text = textParts.join("\n");
       if (!text.trim()) continue;
@@ -755,6 +760,7 @@ export const MarkdownView = memo(function MarkdownView({
           key={`rb-${bIdx}-l-${start}`}
           text={text}
           selectionColor={theme.colors.accent}
+          allowNativeHeightFit={allowNativeHeightFit}
           onSelectionActiveChange={onSelectionActiveChange}
           testID={testID ? `${testID}-rich-text-${bIdx}-${start}` : undefined}
           style={styles.richParagraph}
@@ -796,6 +802,7 @@ export const MarkdownView = memo(function MarkdownView({
         <SelectableOutputText
           text={shownRaw}
           selectionColor={theme.colors.accent}
+          allowNativeHeightFit={allowNativeHeightFit}
           onSelectionActiveChange={onSelectionActiveChange}
           testID={testID ? `${testID}-raw-selectable` : "markdown-raw-selectable"}
           style={styles.rawText}
@@ -857,6 +864,7 @@ export const MarkdownView = memo(function MarkdownView({
               code={block.code}
               theme={theme}
               compact={compact}
+              allowNativeHeightFit={allowNativeHeightFit}
               testID={testID ? `${testID}-code-${bIdx}` : `vsc-code-${bIdx}`}
               onCopyCode={onCopyCode}
               onSelectionActiveChange={onSelectionActiveChange}

@@ -301,6 +301,7 @@ export function createBridgeChat(opts: {
   title?: string;
   model?: string;
   thinking?: string | null;
+  thinkingExplicit?: boolean;
   attachments?: Array<{
     id: string;
     displayName: string;
@@ -350,6 +351,7 @@ export function sendBridgeFollowUp(
     promptFile?: string;
     model?: string;
     thinking?: string | null;
+    thinkingExplicit?: boolean;
     attachments?: Array<{
       id: string;
       displayName: string;
@@ -443,6 +445,13 @@ export interface SetBridgeSessionArchivedResult {
   hostSynced: boolean;
 }
 
+export interface DeleteBridgeSessionResult {
+  ok: boolean;
+  resource: string;
+  requestAccepted: boolean;
+  requiresHostConfirmation: boolean;
+}
+
 export function setBridgeSessionTitle(
   ref: string,
   title: string,
@@ -460,3 +469,8 @@ export function setBridgeSessionArchived(
   isArchived: boolean,
   opts?: { endpointOptions?: Record<string, unknown> },
 ): Promise<SetBridgeSessionArchivedResult>;
+
+export function deleteBridgeSession(
+  ref: string,
+  opts?: { endpointOptions?: Record<string, unknown> },
+): Promise<DeleteBridgeSessionResult>;

@@ -15,6 +15,7 @@ import {
   View,
 } from "react-native";
 import {
+  deleteSessionRpc,
   saveUiStateRpc,
   renameSessionRpc,
   setSessionArchivedRpc,
@@ -643,7 +644,9 @@ export function ChatList({
   >({});
   const [pinInFlightBySession, setPinInFlightBySession] = useState<Record<string, boolean>>({});
   const [actionMenuSession, setActionMenuSession] = useState<SessionSummary | null>(null);
-  const [actionMenuMode, setActionMenuMode] = useState<"actions" | "rename">("actions");
+  const [actionMenuMode, setActionMenuMode] = useState<"actions" | "rename" | "delete">(
+    "actions",
+  );
   const [actionRenameDraft, setActionRenameDraft] = useState("");
   const [actionRenameRev, setActionRenameRev] = useState(0);
   const [actionMenuBusy, setActionMenuBusy] = useState(false);
@@ -654,6 +657,7 @@ export function ChatList({
   const setSessionRead = useRpc(setSessionReadRpc);
   const setSessionPinned = useRpc(setSessionPinnedRpc);
   const setSessionArchived = useRpc(setSessionArchivedRpc);
+  const deleteSession = useRpc(deleteSessionRpc);
   const renameSession = useRpc(renameSessionRpc);
   const setSessionReadRef = useRef(setSessionRead);
   const setSessionPinnedRef = useRef(setSessionPinned);
@@ -1307,8 +1311,8 @@ export function ChatList({
         gap: 8,
       },
       actionTile: {
-        width: compact ? ("48.5%" as const) : ("23.5%" as const),
-        minWidth: compact ? 136 : 120,
+        width: compact ? ("31.5%" as const) : ("31.5%" as const),
+        minWidth: compact ? 88 : 112,
         minHeight: 68,
         paddingHorizontal: 12,
         paddingVertical: 10,
@@ -1365,6 +1369,44 @@ export function ChatList({
         color: theme.colors.foregroundMuted,
         fontSize: 11,
         lineHeight: 15,
+      },
+      deleteWarning: {
+        flexDirection: "row" as const,
+        alignItems: "flex-start" as const,
+        gap: 10,
+        padding: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.statusDanger,
+        backgroundColor: theme.colors.surface1,
+      },
+      deleteWarningTitle: {
+        color: theme.colors.statusDanger,
+        fontSize: 14,
+        fontWeight: "700" as const,
+      },
+      deleteWarningBody: {
+        color: theme.colors.foreground,
+        fontSize: 12,
+        lineHeight: 18,
+      },
+      deleteBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 14,
+        borderRadius: 10,
+        backgroundColor: theme.colors.statusDanger,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexDirection: "row" as const,
+        gap: 6,
+      },
+      deleteBtnDisabled: {
+        opacity: 0.5,
+      },
+      deleteBtnText: {
+        color: theme.colors.accentForeground,
+        fontSize: 13,
+        fontWeight: "700" as const,
       },
     };
   }, [theme, compact]);
@@ -1695,6 +1737,33 @@ export function ChatList({
     [actionRenameDraft, renameSession, requestGuard, toast],
   );
 
+  const handleDeleteSessionRow = useCallback(
+    async (session: SessionSummary) => {
+      if (session.active) {
+        toast.error("对话仍在运行，请先停止当前轮次后再删除");
+        return;
+      }
+      setActionMenuBusy(true);
+      try {
+        const res = await deleteSession({
+          requestId: `list-delete-${Date.now()}`,
+          sessionUri: session.resource,
+        });
+        if (!res?.ok || !res.requestAccepted) {
+          toast.error(res?.error || "VS Code 未接受删除请求");
+          return;
+        }
+        toast.show("已打开 VS Code 原生删除确认；请在电脑端确认，列表会自动更新", {
+          variant: "info",
+        });
+        setActionMenuSession(null);
+      } finally {
+        if (requestGuard.isMounted()) setActionMenuBusy(false);
+      }
+    },
+    [deleteSession, requestGuard, toast],
+  );
+
   const handleSelectSessionRow = useCallback(
     (session: SessionSummary) => {
       setFocusedInputUri((prev) => (prev === session.resource ? null : prev));
@@ -1777,12 +1846,26 @@ export function ChatList({
       {actionMenuSession ? (
         <Modal
           open
-          title={actionMenuMode === "rename" ? "重命名对话" : "对话操作"}
+          title={
+            actionMenuMode === "rename"
+              ? "重命名对话"
+              : actionMenuMode === "delete"
+                ? "删除对话"
+                : "对话操作"
+          }
           icon={
             <Icon
-              name={actionMenuMode === "rename" ? "Pencil" : "MoreHorizontal"}
+              name={
+                actionMenuMode === "rename"
+                  ? "Pencil"
+                  : actionMenuMode === "delete"
+                    ? "Trash2"
+                    : "MoreHorizontal"
+              }
               size={18}
-              color={theme.colors.accent}
+              color={
+                actionMenuMode === "delete" ? theme.colors.statusDanger : theme.colors.accent
+              }
             />
           }
           onOpenChange={(nextOpen) => {
@@ -1793,7 +1876,64 @@ export function ChatList({
           }}
         >
           <Modal.Content scrollable>
-            {actionMenuMode === "rename" ? (
+            {actionMenuMode === "delete" ? (
+              <View testID="vsc-session-delete-confirm" style={{ gap: 12 }}>
+                <View style={styles.actionSheetHeader}>
+                  <Text style={styles.actionSheetTitle} numberOfLines={2}>
+                    {actionMenuSession.title}
+                  </Text>
+                  <Text style={styles.actionSheetMeta} numberOfLines={2}>
+                    #{shortIdFromUri(actionMenuSession.resource)}
+                    {" · "}
+                    {actionMenuSession.folderName || actionMenuSession.folder || "无工作区"}
+                  </Text>
+                </View>
+                <View style={styles.deleteWarning}>
+                  <Icon name="AlertTriangle" size={18} color={theme.colors.statusDanger} />
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <Text style={styles.deleteWarningTitle}>这会删除整个 VS Code 对话记录</Text>
+                    <Text style={styles.deleteWarningBody}>
+                      Paseo 会先请求 VS Code 原生删除命令；由于 AHP 1.2 不提供静默删除，最终确认仍会显示在电脑端。
+                      {actionMenuSession.active
+                        ? " 当前对话正在运行，请先停止当前轮次。"
+                        : ""}
+                    </Text>
+                  </View>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-delete-cancel"
+                    style={styles.secondaryBtn}
+                    disabled={actionMenuBusy}
+                    onPress={() => setActionMenuMode("actions")}
+                  >
+                    <Text style={styles.secondaryBtnText}>返回</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-delete-yes"
+                    style={[
+                      styles.deleteBtn,
+                      (actionMenuBusy || actionMenuSession.active) && styles.deleteBtnDisabled,
+                    ]}
+                    disabled={actionMenuBusy || actionMenuSession.active}
+                    onPress={() => {
+                      void handleDeleteSessionRow(actionMenuSession);
+                    }}
+                  >
+                    <Icon
+                      name="Trash2"
+                      size={16}
+                      color={theme.colors.accentForeground}
+                    />
+                    <Text style={styles.deleteBtnText}>
+                      {actionMenuBusy ? "正在请求…" : "在 VS Code 中删除…"}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : actionMenuMode === "rename" ? (
               <View testID="vsc-session-rename-editor" style={{ gap: 12 }}>
                 <Pressable
                   accessibilityRole="button"
@@ -1878,22 +2018,6 @@ export function ChatList({
                 </View>
 
                 <View style={styles.actionGrid}>
-                  <Pressable
-                    accessibilityRole="button"
-                    testID="vsc-session-action-open"
-                    style={[styles.actionTile, styles.actionTilePrimary]}
-                    onPress={() => {
-                      const target = actionMenuSession;
-                      setActionMenuSession(null);
-                      handleSelectSessionRow(target);
-                    }}
-                  >
-                    <View style={styles.actionTileIcon}>
-                      <Icon name="MessageSquare" size={18} color={theme.colors.accent} />
-                    </View>
-                    <Text style={[styles.actionTileText, { color: theme.colors.accent }]}>打开对话</Text>
-                  </Pressable>
-
                   <Pressable
                     accessibilityRole="button"
                     testID="vsc-session-action-read"
@@ -2005,6 +2129,26 @@ export function ChatList({
                     </Pressable>
                   ) : null}
 
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-session-action-delete"
+                    style={styles.actionGroupRow}
+                    disabled={actionMenuBusy}
+                    onPress={() => setActionMenuMode("delete")}
+                  >
+                    <Icon name="Trash2" size={17} color={theme.colors.statusDanger} />
+                    <View style={styles.actionGroupRowText}>
+                      <Text style={[styles.actionGroupTitle, { color: theme.colors.statusDanger }]}>
+                        删除对话…
+                      </Text>
+                      <Text style={styles.actionGroupHint}>
+                        {actionMenuSession.active
+                          ? "运行中不可删除；先停止当前轮次"
+                          : "会在电脑端 VS Code 打开最终确认"}
+                      </Text>
+                    </View>
+                    <Icon name="ChevronRight" size={15} color={theme.colors.statusDanger} />
+                  </Pressable>
                 </View>
               </View>
             )}

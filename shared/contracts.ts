@@ -233,6 +233,8 @@ export const TurnSchema = z.object({
   userText: z.string(),
   model: z.string().nullable(),
   requestedModel: z.string().nullable().optional(),
+  requestedThinking: z.string().nullable().optional(),
+  requestedThinkingSource: z.enum(["explicit", "default"]).optional(),
   thinking: z.string().nullable().optional(),
   thinkingSource: TurnThinkingSourceSchema.optional(),
   usage: TurnUsageSchema.nullable().optional(),
@@ -754,6 +756,7 @@ export const createChatRpc = defineRpc({
     title: z.string().optional(),
     model: z.string().min(1),
     thinking: z.string().nullable().optional(),
+    thinkingExplicit: z.boolean().optional(),
     attachments: z.array(MessageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
     allowWorktree: z.boolean().optional(),
     provider: z.string().optional(),
@@ -781,6 +784,7 @@ export const sendFollowUpRpc = defineRpc({
     prompt: z.string().min(1),
     model: z.string().optional(),
     thinking: z.string().nullable().optional(),
+    thinkingExplicit: z.boolean().optional(),
     attachments: z.array(MessageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
     mode: z.enum(["send", "steer", "queue"]).optional(),
     clientTurnId: z.string().min(1).max(80).optional(),
@@ -827,6 +831,7 @@ export const editPendingMessageRpc = defineRpc({
     prompt: z.string().min(1),
     model: z.string().optional(),
     thinking: z.string().nullable().optional(),
+    thinkingExplicit: z.boolean().optional(),
   }),
   output: z.object({
     resource: z.string(),
@@ -1127,6 +1132,21 @@ export const setSessionArchivedRpc = defineRpc({
     resource: z.string(),
     isArchived: z.boolean(),
     hostSynced: z.boolean(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const deleteSessionRpc = defineRpc({
+  name: "vsc.session.delete",
+  input: z.object({
+    requestId: z.string().max(160).optional(),
+    sessionUri: z.string().min(1).max(512),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resource: z.string(),
+    requestAccepted: z.boolean(),
+    requiresHostConfirmation: z.boolean(),
     error: z.string().nullable().optional(),
   }),
 });

@@ -3,6 +3,20 @@
 All notable changes to **VS Code Chat Bridge** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-11
+
+### Added
+- **Native conversation-delete handoff:** Chat-list long-press now offers a confirmed Delete action through the VS Code Agents companion. AHP 1.2 still has no silent delete mutation, so Paseo truthfully reports that it opened VS Code's final native confirmation instead of claiming deletion completed on the phone.
+
+### Changed
+- **Leaner chat actions and safer restored drafts:** Removed the redundant “Open conversation” long-press tile. Restored New Chat drafts now show an information-only banner, with destructive clearing moved behind the top-right overflow confirmation.
+- **Visible reasoning tiers:** Conversation and turn headers now show the model's resolved thinking tier, including a bridge-recorded request tier when Agent Host does not echo it back.
+
+### Fixed
+- **Keyboard-aware multiline visibility:** New Chat keeps its header outside `KeyboardAvoidingView` and scrolls the focused prompt into a measured comfort region; Chat Detail keeps recent output visible when the keyboard changes height while avoiding transcript jumps on each inner caret movement.
+- **Cancelled turns retain process output:** Terminal authoritative resyncs now preserve richer assistant/reasoning/tool data from cancelled, completed, or failed live turns instead of replacing it with a temporarily empty or truncated host snapshot.
+- **Thinking-tier inheritance survives host turn remaps:** Sent model/tier provenance is correlated by exact turn ID, prompt hash, or a bounded one-use timestamp fallback, so New Chat and follow-up/steer/queue/edit selections keep their tier even when VS Code rewrites the turn ID or omits the config on reload. Copilot Auto/Fusion's native `tier` / `autoTier` schema is handled alongside ordinary `thinkingLevel` / `reasoningEffort`.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
@@ -153,7 +167,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.5.0...v0.6.0

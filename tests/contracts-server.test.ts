@@ -25,6 +25,7 @@ import { serializeSessionSummary } from "#bridge/commands";
 import {
   beginInFlightReadMutation,
   clearInFlightReadMutationsForTests,
+  clearSentTurnSelectionCacheForTests,
   getChatDraftsPath,
   getDelegatedLaunchers,
   getDelegatedRunsDir,
@@ -34,10 +35,14 @@ import {
   readConfig,
   readUiState,
   readUiStateWithStatus,
+  rememberSentTurnSelection,
+  requestVscodeAgentSessionDelete,
+  resolveSentTurnSelection,
   sanitizeSessionUriParam as runtimeSanitizeSessionUriParam,
   sendPhonePush,
   setDraftStorageFsForTests,
   setPhonePushTransport,
+  setVscodeDeleteSyncTransport,
   updateUiState,
   writeConfig,
   type PhonePushRequest,
@@ -94,6 +99,7 @@ import {
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
   resolveSentTurnRequestedModel,
+  resolveSentTurnRequestedThinking,
   runOneShotWatchdogCheck,
 } from "../server/bridge-handlers";
 import {
@@ -136,6 +142,7 @@ import {
   diffSessionInputTransitions,
   handleChatWatch,
   handleSessionsWatch,
+  mergeAuthoritativeResyncDetail,
   resolveSessionPinState,
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
@@ -350,6 +357,173 @@ function sampleDetail(): SessionDetail {
     activity: null,
   };
 }
+
+test("sent turn model/tier provenance survives plugin state reload", () => {
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-sent-tier-"));
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  clearSentTurnSelectionCacheForTests();
+  try {
+    const remembered = rememberSentTurnSelection({
+      sessionUri: "ahp-session:/tier-persist",
+      chatUri: "ahp-chat:/tier-persist",
+      turnId: "turn-max",
+      model: "mai-code-2",
+      thinking: "max",
+      thinkingExplicit: true,
+    });
+    assert.equal(remembered?.thinking, "max");
+
+    clearSentTurnSelectionCacheForTests();
+    assert.deepEqual(
+      resolveSentTurnSelection({
+        sessionUri: "ahp-session:/tier-persist",
+        turnId: "turn-max",
+      }),
+      remembered,
+      "a plugin reload must recover the requested tier from local state",
+    );
+
+    const correlated = rememberSentTurnSelection({
+      sessionUri: "ahp-session:/tier-remapped",
+      chatUri: "ahp-chat:/tier-remapped",
+      turnId: "client-generated-id",
+      model: "mai-code-2",
+      thinking: "max",
+      thinkingExplicit: true,
+      promptText: "keep max across host turn-id remap",
+    });
+    assert.ok(correlated);
+    const remapped = resolveSentTurnSelection({
+      sessionUri: "ahp-session:/tier-remapped",
+      chatUri: "ahp-chat:/tier-remapped",
+      turnId: "host-rewritten-id",
+      turnStartedAt: new Date().toISOString(),
+      userText: "keep max across host turn-id remap",
+    });
+    assert.equal(remapped?.turnId, "host-rewritten-id");
+    assert.equal(remapped?.thinking, "max");
+    assert.equal(
+      resolveSentTurnSelection({
+        sessionUri: "ahp-session:/tier-remapped",
+        chatUri: "ahp-chat:/tier-remapped",
+        turnId: "different-host-turn",
+        turnStartedAt: new Date().toISOString(),
+        userText: "a different turn in the same session",
+      }),
+      null,
+      "a correlated selection must bind once and never leak to a later turn",
+    );
+
+    const legacy = rememberSentTurnSelection({
+      sessionUri: "ahp-session:/tier-remapped-legacy",
+      chatUri: "ahp-chat:/tier-remapped-legacy",
+      turnId: "legacy-client-id",
+      model: "mai-code-2",
+      thinking: "high",
+      thinkingExplicit: false,
+    });
+    const legacyRemapped = resolveSentTurnSelection({
+      sessionUri: "ahp-session:/tier-remapped-legacy",
+      chatUri: "ahp-chat:/tier-remapped-legacy",
+      turnId: "legacy-host-id",
+      turnStartedAt: new Date().toISOString(),
+    });
+    assert.equal(legacyRemapped?.turnId, "legacy-host-id");
+    assert.equal(
+      legacyRemapped?.thinking,
+      "high",
+      "older records without prompt hashes must still use bounded time correlation",
+    );
+  } finally {
+    clearSentTurnSelectionCacheForTests();
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("terminal authoritative resync preserves richer cancelled, completed, and failed turns", () => {
+  for (const state of ["cancelled", "complete", "error"] as const) {
+    const previous = sampleDetail();
+    previous.totalTurns = 1;
+    previous.turnOffset = 0;
+    previous.model = "mai-code-2";
+    previous.thinking = "max";
+    previous.thinkingSource = "explicit";
+    previous.turns = [{
+      id: "terminal-rich",
+      turnNumber: 1,
+      startedAt: "2026-12-11T12:00:00.000Z",
+      completedAt: "2026-12-11T12:00:10.000Z",
+      userText: "stop this turn",
+      model: "mai-code-2",
+      requestedModel: "mai-code-2",
+      requestedThinking: "max",
+      requestedThinkingSource: "explicit",
+      thinking: "max",
+      thinkingSource: "explicit",
+      usage: null,
+      toolCalls: [
+        {
+          id: "tool-1",
+          name: "read_file",
+          displayName: "Read file",
+          arg: "a.ts",
+          status: "completed",
+        },
+      ],
+      assistantParts: ["I will inspect first.", "Partial final answer."],
+      reasoningParts: ["Detailed interrupted reasoning."],
+      finalAssistantText: "Partial final answer.",
+      inputRequests: [],
+      errors: state === "error" ? ["failed"] : [],
+      state,
+    }];
+
+    const truncated: SessionDetail = {
+      ...previous,
+      turns: [{
+        ...previous.turns[0],
+        reasoningParts: [],
+        toolCalls: [],
+        assistantParts: ["Partial final answer."],
+      }],
+    };
+    const merged = mergeAuthoritativeResyncDetail(previous, truncated);
+    assert.deepEqual(
+      merged.turns[0].assistantParts,
+      ["I will inspect first.", "Partial final answer."],
+    );
+    assert.deepEqual(merged.turns[0].reasoningParts, ["Detailed interrupted reasoning."]);
+    assert.equal(merged.turns[0].toolCalls.length, 1);
+    assert.equal(merged.turns[0].state, state);
+
+    const missing = mergeAuthoritativeResyncDetail(previous, {
+      ...previous,
+      turns: [],
+    });
+    assert.equal(missing.turns.length, 1, `${state} turn must survive a stale empty resync`);
+    assert.deepEqual(missing.turns[0].assistantParts, previous.turns[0].assistantParts);
+  }
+
+  const running = {
+    ...sampleDetail(),
+    totalTurns: 1,
+    turnOffset: 0,
+    turns: [{
+      ...sampleDetail().turns[0],
+      id: "running-not-terminal",
+      turnNumber: 1,
+      state: "running" as const,
+    }],
+  };
+  assert.equal(
+    mergeAuthoritativeResyncDetail(running, { ...running, turns: [] }).turns.length,
+    0,
+    "running turns are not fabricated if an authoritative snapshot has not committed them",
+  );
+});
 
 test("applyAhpActionToDetail transitions running -> tool approval -> streaming -> complete cleanly", () => {
   let detail = sampleDetail();
@@ -573,6 +747,40 @@ test("filterSessionSummaries and model policy helpers behave accurately", () => 
     filterSessionSummaries(sessions, { query: "", filter: "all", folderPath: "C:\\work\\alpha\\" }).length,
     1,
   );
+});
+
+test("VS Code delete transport only reports a native confirmation request", async () => {
+  const captured: Array<{
+    operation: "delete";
+    sessionUri: string;
+    provider: string;
+    vscodeSessionUri: string;
+  }> = [];
+  const restore = setVscodeDeleteSyncTransport((request) => {
+    captured.push(request);
+    return {
+      ok: true,
+      requestAccepted: true,
+      requiresHostConfirmation: true,
+    };
+  });
+  try {
+    const result = await requestVscodeAgentSessionDelete({
+      sessionUri: "ahp-session:/delete-request-test",
+      provider: "copilotcli",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.requestAccepted, true);
+    assert.equal(result.requiresHostConfirmation, true);
+    assert.equal(captured[0]?.operation, "delete");
+    assert.equal(captured[0]?.sessionUri, "ahp-session:/delete-request-test");
+    assert.equal(
+      captured[0]?.vscodeSessionUri,
+      "agent-host-copilotcli:/delete-request-test",
+    );
+  } finally {
+    restore();
+  }
 });
 
 test("session list input transition diff detects only newly waiting live chats", () => {
@@ -2117,7 +2325,7 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
     };
     const augmented = augmentAntigravityQuotaReset([card], evidence);
     assert.equal(augmented[0]?.facts[0]?.id, "agy-weekly-limit");
-    assert.equal(augmented[0]?.facts[0]?.value, "已用尽");
+    assert.equal(augmented[0]?.facts[0]?.value, "$50/周 · 已用尽");
     assert.equal(augmented[0]?.facts[1]?.id, "agy-weekly-reset-observed");
     assert.equal(augmented[0]?.facts.some((item) => item.id === "estimated-reset"), false);
     assert.equal(augmented[0]?.windows.length, 0);
@@ -15180,7 +15388,19 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
                     agents: [
                       {
                         provider: "copilotcli",
-                        models: [{ id: DEFAULT_MODEL_ID, name: "Claude", maxInputTokens: 200000 }],
+                        models: [{
+                          id: DEFAULT_MODEL_ID,
+                          name: "Claude",
+                          maxInputTokens: 200000,
+                          configSchema: {
+                            properties: {
+                              thinkingLevel: {
+                                enum: ["low", "medium", "high", "xhigh", "max"],
+                                default: "medium",
+                              },
+                            },
+                          },
+                        }],
                       },
                     ],
                   },
@@ -15352,6 +15572,8 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
         chatUri,
         prompt: "follow-up across socket drop",
         model: DEFAULT_MODEL_ID,
+        thinking: "max",
+        thinkingExplicit: true,
         mode: "send",
       },
       { entriesDir },
@@ -15362,6 +15584,14 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
       resolveSentTurnRequestedModel(sessionUri, sentTurn.turnId, null),
       DEFAULT_MODEL_ID,
       "accepted turn must retain the explicit bridge-requested model separately from host usage",
+    );
+    assert.deepEqual(
+      resolveSentTurnRequestedThinking(sessionUri, sentTurn.turnId),
+      {
+        requestedThinking: "max",
+        requestedThinkingSource: "explicit",
+      },
+      "accepted turn must retain the explicit requested tier when the host drops model.config",
     );
 
     // Read-only `checkSendRequestId` on `handleGetSessionDetail` confirms server receipt if phone missed RPC response
@@ -15378,6 +15608,11 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
       (detailAfterAccepted.sendReceipt as Record<string, unknown>)?.status,
       "accepted",
     );
+    const acceptedDetailTurn = ((detailAfterAccepted.detail as Record<string, unknown>).turns as Array<
+      Record<string, unknown>
+    >).find((turn) => turn.id === sentTurn.turnId);
+    assert.equal(acceptedDetailTurn?.thinking, null);
+    assert.equal(acceptedDetailTurn?.requestedThinking, "max");
 
     // Case B: Running turn + `queue` (`chat/pendingMessageSet`) accepted by AHP before pipe drop -> reconciles cleanly!
     nextDispatchBehavior = "accept_and_drop_socket";
@@ -15387,12 +15622,66 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
         sessionUri,
         chatUri,
         prompt: "queued follow-up across socket drop",
+        model: DEFAULT_MODEL_ID,
+        thinking: "xhigh",
+        thinkingExplicit: true,
         mode: "queue",
       },
       { entriesDir },
     );
     assert.equal(dispatchCount, 2, "must dispatch exactly once for queue");
     assert.equal(sentQueued.pendingId, acceptedPending[0].id);
+    assert.deepEqual(
+      resolveSentTurnSelection({
+        sessionUri,
+        chatUri,
+        pendingId: sentQueued.pendingId!,
+      }),
+      {
+        sessionUri,
+        chatUri,
+        pendingId: sentQueued.pendingId,
+        model: DEFAULT_MODEL_ID,
+        thinking: "xhigh",
+        thinkingExplicit: true,
+        promptHash: resolveSentTurnSelection({
+          sessionUri,
+          chatUri,
+          pendingId: sentQueued.pendingId!,
+        })?.promptHash,
+        recordedAt: resolveSentTurnSelection({
+          sessionUri,
+          chatUri,
+          pendingId: sentQueued.pendingId!,
+        })?.recordedAt ?? "",
+      },
+      "queued send must persist its tier before host consumption",
+    );
+    const queuedConsumption = applyAhpActionToDetail(
+      detailAfterAccepted.detail as SessionDetail,
+      {
+        channel: chatUri,
+        action: {
+          type: ActionType.ChatTurnStarted,
+          turnId: "queued-consumed-turn",
+          queuedMessageId: sentQueued.pendingId,
+          startedAt: "2026-11-30T02:01:00Z",
+          message: {
+            text: "queued follow-up across socket drop",
+            model: { id: DEFAULT_MODEL_ID },
+          },
+        },
+      },
+    );
+    const queuedTurn = queuedConsumption.detail.turns.find(
+      (turn) => turn.id === "queued-consumed-turn",
+    );
+    assert.equal(
+      queuedTurn?.requestedThinking,
+      "xhigh",
+      "queued selection provenance must transfer to the eventual turn even when host drops model.config",
+    );
+    assert.equal(queuedTurn?.requestedThinkingSource, "explicit");
 
     // Case C: Wire drops after `dispatchAction` write and item is NOT observable (e.g. steering already consumed or dropped) ->
     // MUST throw `SEND_ACCEPTANCE_UNCERTAIN` without auto-retrying, and record `uncertain` receipt!
@@ -18073,7 +18362,20 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     { id: "gpt-5.1-mini", name: "GPT-5.1 Mini", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium"], default: "medium" } } } },
     { id: "gpt-5.1", name: "GPT-5.1", policyState: "enabled", isDefault: true, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium", "high", "xhigh", "max"], default: "medium" } } } },
     { id: "blocked-model-x", name: "Blocked Model X", policyState: "enabled", isDefault: true },
-    { id: "auto", name: "Auto Router", policyState: "enabled", isDefault: false },
+    {
+      id: "auto",
+      name: "Auto Router",
+      policyState: "enabled",
+      isDefault: false,
+      configSchema: {
+        properties: {
+          tier: {
+            enum: ["balance", "fusion-high", "fusion-max"],
+            default: "balance",
+          },
+        },
+      },
+    },
     { id: "claude-opus-4.5", name: "Claude Opus 4.5", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["medium", "max"] } } } },
     { id: "deepseek-chat", name: "DeepSeek Chat", policyState: "enabled", isDefault: false },
     { id: "mai-code-2", name: "MAI Code 2", policyState: "enabled", isDefault: false, configSchema: { properties: { thinkingLevel: { enum: ["low", "medium", "high", "xhigh", "max"], default: "medium" } } } },
@@ -18084,6 +18386,15 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
   assert.equal(extractModelDefaultThinking(catalog[2]), "medium");
   assert.equal(extractModelDefaultThinking(catalog[5]), null);
   assert.equal(extractModelDefaultThinking(catalog[6]), null);
+  assert.deepEqual(
+    extractModelThinkingLevels(catalog[4]),
+    ["balance", "fusion-high", "fusion-max"],
+  );
+  assert.equal(extractModelDefaultThinking(catalog[4]), "balance");
+  assert.deepEqual(
+    buildModelSelection("auto", "fusion-max", catalog),
+    { id: "auto", config: { tier: "fusion-max" } },
+  );
 
   // 2. Truthful turn thinking extraction (explicit, default, host_unexposed — never guesses!)
   assert.deepEqual(
@@ -18111,6 +18422,20 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
   assert.deepEqual(
     extractTurnThinkingInfo({ message: { model: { id: "deepseek-chat" } } }),
     { thinking: null, thinkingSource: "host_unexposed" },
+  );
+  assert.deepEqual(
+    extractTurnThinkingInfo({
+      message: {
+        model: {
+          id: "auto",
+          config: {
+            tier: "fusion-high",
+            "vscode.modelConfiguration.tier.source": "explicit",
+          },
+        },
+      },
+    }),
+    { thinking: "fusion-high", thinkingSource: "explicit" },
   );
 
   // 3. End-to-end mock AHP host: compose options, distinct session details, follow-up inheritance, and Settings RPCs
@@ -18326,6 +18651,37 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(dGptUnexp.detail.model, "gpt-5.1");
     assert.equal(dGptUnexp.detail.thinking, null);
     assert.equal(dGptUnexp.detail.thinkingSource, "host_unexposed");
+
+    rememberSentTurnSelection({
+      sessionUri: "ahp-session:/chat-gpt5-unexposed",
+      chatUri: "ahp-chat:/c-gpt5",
+      turnId: "client-id-rewritten-by-host",
+      model: "gpt-5.1",
+      thinking: "max",
+      thinkingExplicit: true,
+      promptText: "previous turn",
+    });
+    const dGptCorrelated = await handleGetSessionDetail({
+      sessionUri: "ahp-session:/chat-gpt5-unexposed",
+    });
+    assert.equal(
+      dGptCorrelated.detail.thinking,
+      "max",
+      "a host-unexposed tier must recover from correlated bridge provenance",
+    );
+    assert.equal(dGptCorrelated.detail.thinkingSource, "explicit");
+    assert.equal(dGptCorrelated.detail.turns[0]?.requestedThinking, "max");
+    const sentGptCorrelated = await handleSendFollowUp({
+      requestId: "inherit-gpt-remapped-max",
+      sessionUri: "ahp-session:/chat-gpt5-unexposed",
+      prompt: "continue with the same max tier",
+    });
+    assert.equal(sentGptCorrelated.model, "gpt-5.1");
+    assert.equal(
+      sentGptCorrelated.thinking,
+      "max",
+      "server-side follow-up inheritance must survive host turn-id rewrites",
+    );
 
     // 3b-live. Live vsc.chat.watch subscription snapshots MUST preserve per-conversation thinking & thinkingSource (Audit Finding #1)
     const watchEvents: ChatWatchEvent[] = [];

@@ -4,6 +4,7 @@ import {
   confirmBridgeToolCall,
   connectWithVersionCheck,
   createBridgeChat,
+  deleteBridgeSession,
   fetchBridgeSessions,
   fetchSessionDetail,
   releaseBridgeActiveClient,
@@ -41,8 +42,10 @@ import {
   type AhpModelEntry,
 } from "#bridge/protocol";
 import {
+  clearSentTurnSelectionCacheForTests,
   getBlockedModels,
   getInFlightReadMutation,
+  rememberSentTurnSelection,
   readChatDraft,
   readChatDraftEntry,
   readComposeDraft,
@@ -50,6 +53,7 @@ import {
   readConfig,
   readUiState,
   readUiStateWithStatus,
+  resolveSentTurnSelection,
   reconcileHostReadStateOverride,
   resolveStoredSessionPinState,
   updateUiState,
@@ -66,6 +70,7 @@ import {
   answerInputRpc,
   confirmToolRpc,
   createChatRpc,
+  deleteSessionRpc,
   editPendingMessageRpc,
   getAgyRunProgressRpc,
   getBridgeSettingsRpc,
@@ -256,12 +261,6 @@ function tagDefiniteSendError(err: unknown): unknown {
 
 const createDedupe = new Map<string, DedupeEntry<RpcOutput<typeof createChatRpc>>>();
 const sendDedupe = new Map<string, SendDedupeEntry>();
-const SENT_MODEL_REQUEST_TTL_MS = 24 * 60 * 60_000;
-const MAX_SENT_MODEL_REQUESTS = 500;
-const sentModelRequests = new Map<
-  string,
-  { requestedModel: string; createdAtMs: number }
->();
 const editPendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof editPendingMessageRpc>>>();
 const removePendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof removePendingMessageRpc>>>();
 const answerDedupe = new Map<string, DedupeEntry<RpcOutput<typeof answerInputRpc>>>();
@@ -320,50 +319,53 @@ export function clearServerDedupeState(): void {
   confirmDedupe.clear();
   lastComposeDraftWriteMeta = null;
   lastChatDraftWriteMeta.clear();
-  sentModelRequests.clear();
-}
-
-function sentModelRequestKey(sessionUri: string, turnId: string): string {
-  return `${sessionUri}\0${turnId}`;
-}
-
-function rememberSentModelRequest(
-  sessionUri: string,
-  turnId: string | null | undefined,
-  requestedModel: string | null | undefined,
-): void {
-  const model = requestedModel?.trim() ?? "";
-  if (!turnId || !model) return;
-  const nowMs = Date.now();
-  const key = sentModelRequestKey(sessionUri, turnId);
-  sentModelRequests.delete(key);
-  sentModelRequests.set(key, { requestedModel: model, createdAtMs: nowMs });
-  for (const [candidate, entry] of sentModelRequests) {
-    if (nowMs - entry.createdAtMs > SENT_MODEL_REQUEST_TTL_MS) {
-      sentModelRequests.delete(candidate);
-    }
-  }
-  while (sentModelRequests.size > MAX_SENT_MODEL_REQUESTS) {
-    const oldest = sentModelRequests.keys().next().value;
-    if (oldest === undefined) break;
-    sentModelRequests.delete(oldest);
-  }
+  clearSentTurnSelectionCacheForTests();
 }
 
 export function resolveSentTurnRequestedModel(
   sessionUri: string,
   turnId: string | null | undefined,
   hostRequestedModel: string | null | undefined,
+  context?: {
+    chatUri?: string | null;
+    turnStartedAt?: string | null;
+    userText?: string | null;
+  },
 ): string | null {
   if (!turnId) return hostRequestedModel?.trim() || null;
-  const nowMs = Date.now();
-  const key = sentModelRequestKey(sessionUri, turnId);
-  const recorded = sentModelRequests.get(key);
-  if (recorded && nowMs - recorded.createdAtMs <= SENT_MODEL_REQUEST_TTL_MS) {
-    return recorded.requestedModel;
-  }
-  if (recorded) sentModelRequests.delete(key);
+  const recorded = resolveSentTurnSelection({
+    sessionUri,
+    turnId,
+    chatUri: context?.chatUri,
+    turnStartedAt: context?.turnStartedAt,
+    userText: context?.userText,
+  });
+  if (recorded?.model) return recorded.model;
   return hostRequestedModel?.trim() || null;
+}
+
+export function resolveSentTurnRequestedThinking(
+  sessionUri: string,
+  turnId: string | null | undefined,
+  context?: {
+    chatUri?: string | null;
+    turnStartedAt?: string | null;
+    userText?: string | null;
+  },
+): Pick<Turn, "requestedThinking" | "requestedThinkingSource"> {
+  if (!turnId) return {};
+  const recorded = resolveSentTurnSelection({
+    sessionUri,
+    turnId,
+    chatUri: context?.chatUri,
+    turnStartedAt: context?.turnStartedAt,
+    userText: context?.userText,
+  });
+  if (!recorded?.thinking) return {};
+  return {
+    requestedThinking: recorded.thinking,
+    requestedThinkingSource: recorded.thinkingExplicit ? "explicit" : "default",
+  };
 }
 
 const VALID_QUESTION_KINDS = new Set<InputQuestionKind>([
@@ -951,7 +953,17 @@ export function mapSessionDetail(
       detail.resource,
       t.id,
       t.requestedModel ?? null,
+      {
+        chatUri: detail.chatUri,
+        turnStartedAt: t.startedAt,
+        userText: t.userText,
+      },
     ),
+    ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
+      chatUri: detail.chatUri,
+      turnStartedAt: t.startedAt,
+      userText: t.userText,
+    }),
     thinking: t.thinking ?? null,
     thinkingSource: t.thinkingSource ?? "host_unexposed",
     usage: t.usage ?? null,
@@ -1776,6 +1788,7 @@ export async function handleCreateChat(
           : input.thinking && input.thinking.trim()
             ? input.thinking.trim()
             : null,
+      thinkingExplicit: input.thinkingExplicit,
       provider: input.provider?.trim() || undefined,
       allowWorktree: input.allowWorktree === true,
       attachments: resolvedAttachments.images,
@@ -2025,14 +2038,12 @@ export async function handleSendFollowUp(
           : input.thinking && input.thinking.trim()
             ? input.thinking.trim()
             : null,
+      thinkingExplicit: input.thinkingExplicit,
       mode: effectiveMode,
       turnId: effectiveTurnId,
       pendingId: effectivePendingId,
       endpointOptions,
     });
-    if (sent.mode === "turn" && sent.turnId) {
-      rememberSentModelRequest(sent.resource, sent.turnId, input.model);
-    }
     sentIsDefaultChat = sent.isDefaultChat;
     if ((sent.mode === "queued" || sent.mode === "steering") && sent.pendingId) {
       emitPendingMessageChange({
@@ -2179,6 +2190,15 @@ export async function handleEditPendingMessage(
             : null,
       chat: input.chatUri ?? undefined,
       endpointOptions,
+    });
+    rememberSentTurnSelection({
+      sessionUri: res.resource,
+      chatUri: res.chatUri,
+      pendingId: res.id,
+      model: res.model ?? undefined,
+      thinking: res.thinking ?? null,
+      thinkingExplicit: input.thinkingExplicit === true,
+      promptText: res.text,
     });
     return {
       resource: res.resource,
@@ -3398,6 +3418,24 @@ export async function handleSetSessionArchived(
       resource: input.sessionUri.trim(),
       isArchived: input.isArchived,
       hostSynced: false,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
+export async function handleDeleteSession(
+  input: RpcInput<typeof deleteSessionRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof deleteSessionRpc>> {
+  try {
+    const res = await deleteBridgeSession(input.sessionUri, { endpointOptions });
+    return { ...res, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      resource: input.sessionUri.trim(),
+      requestAccepted: false,
+      requiresHostConfirmation: false,
       error: safeErrorMessage(err),
     };
   }

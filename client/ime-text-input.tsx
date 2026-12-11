@@ -12,6 +12,9 @@ export interface ImeSafeTextInputHandle {
   focus(): void;
   blur(): void;
   clear(): void;
+  measureInWindow?(
+    callback: (x: number, y: number, width: number, height: number) => void,
+  ): void;
 }
 
 export interface MultilineAutoGrowInput {
@@ -1159,6 +1162,15 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
             onSelectionActiveChangeRef.current?.(false);
           }
           syncAutoGrowMetrics();
+        },
+        measureInWindow: (callback) => {
+          (
+            inputRef.current as unknown as {
+              measureInWindow?: (
+                cb: (x: number, y: number, width: number, height: number) => void,
+              ) => void;
+            } | null
+          )?.measureInWindow?.(callback);
         },
       }),
       [syncAutoGrowMetrics, cancelPendingCaretReveal],

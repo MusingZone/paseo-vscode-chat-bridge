@@ -182,6 +182,19 @@ export interface InputPushDeliveryRecord {
   updatedAt: string;
 }
 
+export interface SentTurnSelectionRecord {
+  sessionUri: string;
+  chatUri?: string;
+  turnId?: string;
+  pendingId?: string;
+  model?: string;
+  thinking: string | null;
+  thinkingExplicit: boolean;
+  promptHash?: string;
+  promptText?: string;
+  recordedAt: string;
+}
+
 export interface UiStateRecord {
   version: 1;
   lastComposerSelection: ComposerSelectionPreferenceRecord | null;
@@ -250,6 +263,25 @@ export function getStateDir(): string;
 export function getDraftPath(): string;
 export function getChatDraftsPath(): string;
 export function getUiStatePath(): string;
+export function getSentTurnSelectionsPath(): string;
+export function rememberSentTurnSelection(
+  record: Omit<SentTurnSelectionRecord, 'recordedAt'>,
+): SentTurnSelectionRecord | null;
+export function resolveSentTurnSelection(input: {
+  sessionUri: string;
+  chatUri?: string | null;
+  turnId?: string | null;
+  pendingId?: string | null;
+  turnStartedAt?: string | null;
+  userText?: string | null;
+}): SentTurnSelectionRecord | null;
+export function promoteSentPendingSelection(input: {
+  sessionUri: string;
+  chatUri: string | null;
+  turnId: string;
+  pendingId: string;
+}): SentTurnSelectionRecord | null;
+export function clearSentTurnSelectionCacheForTests(): void;
 export function readUiState(): UiStateRecord;
 export function readUiStateWithStatus(): { ok: boolean; state: UiStateRecord; error: string | null };
 export function beginInFlightReadMutation(
@@ -299,6 +331,7 @@ export function buildVscodeAgentSessionResource(
 ): string | null;
 export interface VscodePinSyncRequest {
   version: 1;
+  operation?: 'pin';
   sessionUri: string;
   provider: string;
   vscodeSessionUri: string;
@@ -322,6 +355,30 @@ export function syncVscodeAgentSessionPinned(input: {
   isPinned: boolean;
   timeoutMs?: number;
 }): Promise<VscodePinSyncResult>;
+export interface VscodeDeleteSyncRequest {
+  version: 1;
+  operation: 'delete';
+  sessionUri: string;
+  provider: string;
+  vscodeSessionUri: string;
+}
+export interface VscodeDeleteSyncResult {
+  ok: boolean;
+  requestAccepted: boolean;
+  requiresHostConfirmation: boolean;
+  error?: string | null;
+}
+export type VscodeDeleteSyncTransport = (
+  request: VscodeDeleteSyncRequest,
+) => Promise<VscodeDeleteSyncResult> | VscodeDeleteSyncResult;
+export function setVscodeDeleteSyncTransport(
+  transport: VscodeDeleteSyncTransport | null,
+): () => void;
+export function requestVscodeAgentSessionDelete(input: {
+  sessionUri: string;
+  provider: string;
+  timeoutMs?: number;
+}): Promise<VscodeDeleteSyncResult>;
 export const PASEO_PLUGIN_ID: string;
 export const PASEO_CHATS_SCREEN_ID: string;
 export const MAX_SESSION_URI_CHARS: number;

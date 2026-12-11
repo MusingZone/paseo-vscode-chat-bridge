@@ -54,8 +54,11 @@ import {
   readUiState,
   reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
+  rememberSentTurnSelection,
+  resolveSentTurnSelection,
   resolveStoredSessionPinState,
   resolveSafePushSessionLabel,
+  requestVscodeAgentSessionDelete,
   runCodeAgentPs,
   runCodeAgentStop,
   sanitizeSessionUriParam,
@@ -94,6 +97,31 @@ import { inspectGitWorkspaceFolder } from './workspaces.mjs';
 
 const DEFAULT_PROVIDER = 'copilotcli';
 const DEFAULT_LS_LIMIT = 15;
+
+function extractModelSelectionThinking(modelSelection) {
+  return modelSelection?.config?.thinkingLevel ||
+    modelSelection?.config?.reasoningEffort ||
+    modelSelection?.config?.tier ||
+    modelSelection?.config?.autoTier ||
+    null;
+}
+
+function applySentTurnSelectionProvenance(sessionUri, turn, chatUri = null) {
+  const recorded = resolveSentTurnSelection({
+    sessionUri,
+    chatUri,
+    turnId: turn?.id,
+    turnStartedAt: turn?.startedAt,
+    userText: turn?.userText ?? turn?.message?.text,
+  });
+  if (!recorded) return turn;
+  return {
+    ...turn,
+    requestedModel: recorded.model || turn.requestedModel || null,
+    requestedThinking: recorded.thinking,
+    requestedThinkingSource: recorded.thinking ? (recorded.thinkingExplicit ? 'explicit' : 'default') : undefined,
+  };
+}
 
 // ─── Shared host & version-drift helper ─────────────────────────────────────
 
@@ -514,6 +542,8 @@ export function extractPendingMessages(chatState) {
     const rawThinking =
       (typeof pm.message?.model?.config?.thinkingLevel === 'string' && pm.message.model.config.thinkingLevel.trim()) ||
       (typeof pm.message?.model?.config?.reasoningEffort === 'string' && pm.message.model.config.reasoningEffort.trim()) ||
+      (typeof pm.message?.model?.config?.tier === 'string' && pm.message.model.config.tier.trim()) ||
+      (typeof pm.message?.model?.config?.autoTier === 'string' && pm.message.model.config.autoTier.trim()) ||
       null;
     const thinking = rawThinking ? rawThinking.trim().toLowerCase() : null;
     out.push({ id: pm.id, kind, text, model, thinking });
@@ -655,9 +685,21 @@ export async function fetchSessionDetail(ref, opts = {}) {
             if (chatState.modifiedAt) detail.modifiedAt = chatState.modifiedAt;
             const allRawTurns = Array.isArray(chatState.turns) ? chatState.turns : [];
             const rawTurns = allRawTurns.slice(-maxTurns);
-            const normalized = rawTurns.map((t) => normalizeAhpTurn(t, { active: false }));
+            const normalized = rawTurns.map((t) =>
+              applySentTurnSelectionProvenance(
+                summary.resource,
+                normalizeAhpTurn(t, { active: false }),
+                targetChat,
+              )
+            );
             if (chatState.activeTurn) {
-              normalized.push(normalizeAhpTurn(chatState.activeTurn, { active: true }));
+              normalized.push(
+                applySentTurnSelectionProvenance(
+                  summary.resource,
+                  normalizeAhpTurn(chatState.activeTurn, { active: true }),
+                  targetChat,
+                ),
+              );
             }
             const activeCount = chatState.activeTurn ? 1 : 0;
             const hostTotal =
@@ -682,8 +724,10 @@ export async function fetchSessionDetail(ref, opts = {}) {
             for (let i = normalized.length - 1; i >= 0; i--) {
               if (normalized[i].model) {
                 detail.model = normalized[i].model;
-                detail.thinking = normalized[i].thinking ?? null;
-                detail.thinkingSource = normalized[i].thinkingSource ?? 'host_unexposed';
+                detail.thinking = normalized[i].thinking ?? normalized[i].requestedThinking ?? null;
+                detail.thinkingSource = normalized[i].thinking
+                  ? normalized[i].thinkingSource ?? 'host_unexposed'
+                  : normalized[i].requestedThinkingSource ?? 'host_unexposed';
                 break;
               }
             }
@@ -713,17 +757,21 @@ export async function fetchSessionDetail(ref, opts = {}) {
               detail.thinkingSource = transcript.thinkingSource ?? 'host_unexposed';
             }
             if (detail.turns.length === 0 && transcript.turns.length > 0) {
-              detail.turns = transcript.turns;
+              detail.turns = transcript.turns.map((turn) =>
+                applySentTurnSelectionProvenance(summary.resource, turn, targetChat)
+              );
               detail.totalTurns = typeof transcript.totalTurns === 'number'
                 ? Math.max(transcript.totalTurns, transcript.turns.length)
                 : transcript.turns.length;
               detail.turnOffset = Math.max(0, detail.totalTurns - transcript.turns.length);
               detail.source = 'events.jsonl';
-              for (let i = transcript.turns.length - 1; i >= 0; i--) {
-                if (transcript.turns[i].model) {
-                  detail.model = transcript.turns[i].model;
-                  detail.thinking = transcript.turns[i].thinking ?? null;
-                  detail.thinkingSource = transcript.turns[i].thinkingSource ?? 'host_unexposed';
+              for (let i = detail.turns.length - 1; i >= 0; i--) {
+                if (detail.turns[i].model) {
+                  detail.model = detail.turns[i].model;
+                  detail.thinking = detail.turns[i].thinking ?? detail.turns[i].requestedThinking ?? null;
+                  detail.thinkingSource = detail.turns[i].thinking
+                    ? detail.turns[i].thinkingSource ?? 'host_unexposed'
+                    : detail.turns[i].requestedThinkingSource ?? 'host_unexposed';
                   break;
                 }
               }
@@ -1530,6 +1578,26 @@ export async function createBridgeChat(opts = {}) {
             : {}),
         },
       });
+      const createdChatSub = await client.subscribe(defaultChat, { view: { turns: 1 } });
+      const createdChatState = createdChatSub?.snapshot?.state;
+      const createdTurn =
+        createdChatState?.activeTurn ||
+        (Array.isArray(createdChatState?.turns) ? createdChatState.turns.at(-1) : null);
+      if (createdTurn?.id) {
+        rememberSentTurnSelection({
+          sessionUri,
+          chatUri: defaultChat,
+          turnId: createdTurn.id,
+          model: resolvedModel,
+          thinking: extractModelSelectionThinking(modelSelection),
+          promptText: prompt,
+          thinkingExplicit:
+            opts.thinkingExplicit === true ||
+            (opts.thinkingExplicit === undefined &&
+              opts.thinking !== undefined &&
+              opts.thinking !== null),
+        });
+      }
     } catch (err) {
       // Clean up orphan empty session if starting the initial turn failed
       try {
@@ -1548,9 +1616,11 @@ export async function createBridgeChat(opts = {}) {
       resource: sessionUri,
       chatUri: defaultChat,
       provider,
-      model: modelSelection.config ? `${resolvedModel} · ${modelSelection.config.thinkingLevel}` : resolvedModel,
+      model: extractModelSelectionThinking(modelSelection)
+        ? `${resolvedModel} · ${extractModelSelectionThinking(modelSelection)}`
+        : resolvedModel,
       modelId: resolvedModel,
-      thinking: modelSelection.config?.thinkingLevel || null,
+      thinking: extractModelSelectionThinking(modelSelection),
       workspaceless,
       folder: workspaceless ? '(workspaceless)' : cwdPath,
       folderUri: dirUri,
@@ -1616,6 +1686,36 @@ export async function cmdNew(opts = {}, io = { stdout: process.stdout, stderr: p
 }
 
 // ─── `vsc send REF` & reusable follow-up / steer / queue API ────────────────
+
+// Per-chat cache of the user's explicitly requested model, keyed by chat URI.
+// When the user sends a follow-up with an explicit model selection and Copilot
+// silently reroutes it internally, the next follow-up (within the TTL) still
+// uses the user's explicit choice rather than inheriting the rerouted model.
+// TTL: 5 minutes — long enough for consecutive follow-ups, short enough to
+// clear stale overrides after inactivity.
+const EXPLICIT_MODEL_TTL_MS = 5 * 60 * 1000;
+const MAX_EXPLICIT_MODEL_ENTRIES = 64;
+const _chatExplicitModelCache = new Map();
+
+function _rememberExplicitModelForChat(chatUri, modelId) {
+  const key = String(chatUri);
+  _chatExplicitModelCache.set(key, { modelId: String(modelId).trim(), atMs: Date.now() });
+  if (_chatExplicitModelCache.size > MAX_EXPLICIT_MODEL_ENTRIES) {
+    const oldest = _chatExplicitModelCache.keys().next().value;
+    _chatExplicitModelCache.delete(oldest);
+  }
+}
+
+function _getExplicitModelForChat(chatUri) {
+  const key = String(chatUri);
+  const entry = _chatExplicitModelCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.atMs > EXPLICIT_MODEL_TTL_MS) {
+    _chatExplicitModelCache.delete(key);
+    return null;
+  }
+  return entry.modelId;
+}
 
 export async function sendBridgeFollowUp(ref, opts = {}) {
   let sendPhase = 'pre_dispatch';
@@ -1705,13 +1805,39 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
       }
     }
     const lastTurnModelRaw =
+      (lastModelTurn?.id
+        ? resolveSentTurnSelection({
+            sessionUri: summary.resource,
+            chatUri,
+            turnId: lastModelTurn.id,
+            turnStartedAt: lastModelTurn.startedAt,
+            userText: lastModelTurn.message?.text,
+          })?.model
+        : null) ||
       lastModelTurn?.usage?.model ||
       lastModelTurn?.message?.model?.id ||
       summary._meta?.['vscode.promptCache']?.modelId ||
       null;
-    const lastTurnThinkingInfo = lastModelTurn
+    const recordedLastSelection = lastModelTurn?.id
+      ? resolveSentTurnSelection({
+          sessionUri: summary.resource,
+          chatUri,
+          turnId: lastModelTurn.id,
+          turnStartedAt: lastModelTurn.startedAt,
+          userText: lastModelTurn.message?.text,
+        })
+      : null;
+    const hostLastTurnThinking = lastModelTurn
       ? extractTurnThinkingInfo(lastModelTurn)
       : { thinking: null, thinkingSource: 'host_unexposed' };
+    const lastTurnThinkingInfo = hostLastTurnThinking.thinking
+      ? hostLastTurnThinking
+      : recordedLastSelection?.thinking
+        ? {
+            thinking: recordedLastSelection.thinking,
+            thinkingSource: recordedLastSelection.thinkingExplicit ? 'explicit' : 'default',
+          }
+        : hostLastTurnThinking;
 
     const findEligibleInCatalog = (id) => {
       if (!id || typeof id !== 'string' || !id.trim()) return null;
@@ -1722,9 +1848,24 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
 
     let resolvedModel;
     let thinking;
+    let thinkingExplicit =
+      opts.thinkingExplicit === true ||
+      (opts.thinkingExplicit === undefined &&
+        opts.thinking !== undefined &&
+        opts.thinking !== null);
     const inheritedModelEntry = findEligibleInCatalog(lastTurnModelRaw);
-    if (opts.model) {
-      resolvedModel = validateModelPolicy(opts.model, availableModels, { blockedModels });
+
+    // When no explicit model is provided but the user previously selected one
+    // within the TTL window (e.g. from mobile Paseo), prefer the user's last
+    // explicit choice over the inherited (possibly silently-rerouted) model.
+    const explicitOverride = !opts.model ? _getExplicitModelForChat(chatUri) : null;
+
+    if (opts.model || explicitOverride) {
+      const requestedModel = opts.model || explicitOverride;
+      resolvedModel = validateModelPolicy(requestedModel, availableModels, { blockedModels });
+      // Remember the user's explicit choice so subsequent follow-ups (within TTL)
+      // continue to use it even if Copilot silently reroutes the turn.
+      _rememberExplicitModelForChat(chatUri, resolvedModel);
       if (opts.thinking !== undefined) {
         thinking = opts.thinking ? String(opts.thinking).trim().toLowerCase() : null;
       } else if (
@@ -1737,6 +1878,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
           lastTurnThinkingInfo.thinking,
           availableModels
         );
+        thinkingExplicit = lastTurnThinkingInfo.thinkingSource === 'explicit';
       } else {
         thinking = null;
       }
@@ -1754,6 +1896,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
             lastTurnThinkingInfo.thinking,
             availableModels
           );
+          thinkingExplicit = lastTurnThinkingInfo.thinkingSource === 'explicit';
         }
       } else {
         const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
@@ -1782,6 +1925,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
                   : null,
                 availableModels
               );
+        if (opts.thinking === undefined) thinkingExplicit = false;
       }
     }
     const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);
@@ -1863,6 +2007,21 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
           };
         })();
 
+    const selectedThinking = extractModelSelectionThinking(modelSelection);
+    const selectionRecord = {
+      sessionUri: summary.resource,
+      chatUri,
+      model: resolvedModel,
+      thinking: selectedThinking,
+      thinkingExplicit,
+      promptText: prompt,
+    };
+    if (turnId) {
+      rememberSentTurnSelection({ ...selectionRecord, turnId });
+    } else if (pendingId) {
+      rememberSentTurnSelection({ ...selectionRecord, pendingId });
+    }
+
     if (client.closed) {
       throw new BridgeError('Connection to VS Code agent host closed', {
         code: 'CONNECTION_CLOSED',
@@ -1920,7 +2079,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
       mode: deliveryMode,
       title: summary.title || '',
       model: resolvedModel,
-      thinking: modelSelection.config?.thinkingLevel || null,
+      thinking: selectedThinking,
       ...(reconciled ? { reconciled: true } : {}),
     };
 
@@ -2911,6 +3070,51 @@ export async function setBridgeSessionPinned(ref, isPinned, opts = {}) {
     hostSynced,
     hostSyncError: hostSynced ? null : syncResult.error || null,
   };
+}
+
+export async function deleteBridgeSession(ref, opts = {}) {
+  const ctx = await connectWithVersionCheck({
+    requireKnownForWrite: false,
+    initialSubscriptions: [ROOT_CHANNEL],
+    endpointOptions: opts.endpointOptions || {},
+    includeCodeVersion: false,
+  });
+  try {
+    const sessions = await fetchAllSessions(ctx);
+    const summary = resolveSessionRef(ref, sessions, readLastLs()).session;
+    if (isStatusActive(summary.status)) {
+      throw new BridgeError('A running session cannot be deleted. Stop the active turn first.', {
+        code: 'SESSION_ACTIVE',
+      });
+    }
+    const provider =
+      typeof summary.provider === 'string' && summary.provider.trim()
+        ? summary.provider.trim()
+        : null;
+    if (!provider) {
+      throw new BridgeError('The VS Code Agent Host provider is unavailable.', {
+        code: 'PROVIDER_UNAVAILABLE',
+      });
+    }
+    const result = await requestVscodeAgentSessionDelete({
+      sessionUri: summary.resource,
+      provider,
+    });
+    if (result.ok !== true || result.requestAccepted !== true) {
+      throw new BridgeError(
+        result.error || 'VS Code did not accept the delete request.',
+        { code: 'HOST_DELETE_NOT_ACCEPTED' },
+      );
+    }
+    return {
+      ok: true,
+      resource: summary.resource,
+      requestAccepted: true,
+      requiresHostConfirmation: true,
+    };
+  } finally {
+    ctx.client?.close();
+  }
 }
 
 export async function setBridgeSessionArchived(ref, isArchived, opts = {}) {

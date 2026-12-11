@@ -8,6 +8,7 @@ import {
   formatFileSizeShort,
   formatRelativeTimeZh,
   formatSessionUsageLine,
+  formatTurnThinkingDetail,
   formatTurnIdentityLine,
   formatTurnIdentityWithThinking,
   formatTurnUsageLine,
@@ -18,6 +19,7 @@ import {
   hashPendingMessageText,
   normalizePathForMatch,
   resolveTurnModelMismatch,
+  resolveTurnThinkingMismatch,
   setBoundedMapEntry,
   sliceCodePoints,
   sliceGraphemes,
@@ -53,6 +55,28 @@ test("richOnlyForFileLinks keeps long documents as merged host Markdown and only
   assert.ok(doc.hasInteractiveInlineLinks);
   assert.ok(doc.blocks.length <= 3, `expected merged markdown chunks, got ${doc.blocks.length}`);
   assert.equal(doc.fileRefs[0]?.path, "docs/report.md");
+});
+
+test("file-link underscores and snake_case identifiers stay in deterministic rich blocks", () => {
+  const markdown = [
+    "- [dmr_btg_flow.py](<C:/Work/kayak/cbnt/dmr_btg_flow.py>)",
+    "- [FILE_MANIFEST.csv](<C:/Work/FILE_MANIFEST.csv>)",
+    "- 状态字段是 `ready_for_execution`，目标已登记。",
+  ].join("\n");
+  const split = splitMarkdownIntoInteractiveBlocks(markdown);
+  assert.deepEqual(
+    split.blocks.map((block) => block.kind),
+    ["rich"],
+    "underscores inside paths, labels, identifiers, and inline code must not create host Markdown fragments",
+  );
+  assert.equal(split.fileRefs.length, 2);
+
+  const emphasized = splitMarkdownIntoInteractiveBlocks("_真正需要强调的文字_");
+  assert.equal(
+    emphasized.blocks[0]?.kind,
+    "markdown",
+    "real Markdown emphasis must still use the host renderer",
+  );
 });
 
 test("resolveFileLinkPathFromBase keeps relative document links anchored to the opened file", () => {
@@ -637,6 +661,30 @@ test("turn display parts separate assistant process output from the final post-t
   assert.equal(split.reasoning, "需要定位排序层");
   assert.equal(getTurnReplyText(base), split.reply, "full reply remains monotonic");
 
+  for (const state of ["cancelled", "error"] as const) {
+    const terminal = getTurnDisplayParts({ ...base, state });
+    assert.equal(
+      terminal.intermediate,
+      split.intermediate,
+      `${state} must not collapse pre-tool process output into only the final answer`,
+    );
+    assert.equal(terminal.final, split.final);
+  }
+
+  const multiPartFinal: Turn = {
+    ...base,
+    assistantParts: ["过程 A", "过程 B", "结论第一段。", "结论第二段。"],
+    finalAssistantText: "结论第一段。\n\n结论第二段。",
+  };
+  const multiPartSplit = getTurnDisplayParts(multiPartFinal);
+  assert.equal(multiPartSplit.intermediate, "过程 A\n过程 B");
+  assert.equal(multiPartSplit.final, "结论第一段。\n\n结论第二段。");
+  assert.equal(
+    multiPartSplit.reply,
+    "过程 A\n过程 B\n结论第一段。\n结论第二段。",
+    "different server/client separators must not erase the process/final boundary",
+  );
+
   const undelimited: Turn = {
     ...base,
     assistantParts: ["普通的单段回复。"],
@@ -807,11 +855,13 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
   assert.equal(
     formatTurnIdentityLine({
       model: "mai-code-2",
+      requestedThinking: "max",
+      requestedThinkingSource: "explicit",
       thinking: null,
       thinkingSource: "host_unexposed",
       usage: null,
     }),
-    "mai-code-2",
+    "mai-code-2 · max",
   );
   // formatTurnIdentityWithThinking — model+tier grouped with parens
   assert.equal(
@@ -825,10 +875,35 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
   assert.equal(
     formatTurnIdentityWithThinking({
       model: "mai-code-2",
+      requestedThinking: "max",
       thinking: null,
       usage: null,
     }),
-    "mai-code-2",
+    "mai-code-2 (max)",
+  );
+  assert.equal(
+    formatTurnThinkingDetail({
+      thinking: null,
+      thinkingSource: "host_unexposed",
+      requestedThinking: "max",
+      requestedThinkingSource: "explicit",
+    }),
+    "档位 max（手动指定；宿主未回显，无法独立验证实际生效）",
+  );
+  assert.deepEqual(
+    resolveTurnThinkingMismatch({
+      requestedThinking: "max",
+      thinking: "high",
+    }),
+    { requestedThinking: "max", actualThinking: "high" },
+  );
+  assert.equal(
+    resolveTurnThinkingMismatch({
+      requestedThinking: "max",
+      thinking: null,
+    }),
+    null,
+    "host omission is unverified, not proof of a tier mismatch",
   );
   assert.equal(
     formatTurnIdentityWithThinking({

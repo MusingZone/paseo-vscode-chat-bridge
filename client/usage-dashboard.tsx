@@ -89,10 +89,12 @@ export function UsageBreakdownBlock({
   const [expanded, setExpanded] = useState(false);
   const showRowSublabel =
     breakdown.id === "budget" || breakdown.id.startsWith("avg-copilot-");
+  const isCopilotComparison = breakdown.id.startsWith("avg-copilot-");
   const collapsedRows = breakdown.collapsedRows ?? BREAKDOWN_COLLAPSED_ROWS;
   const canCollapse = breakdown.rows.length > collapsedRows;
   const rows = expanded || !canCollapse ? breakdown.rows : breakdown.rows.slice(0, collapsedRows);
   const testId = `vsc-usage-breakdown-${cardId}-${breakdown.id}`;
+  const barHeight = isCopilotComparison ? 6 : 4;
   return (
     <View
       testID={testId}
@@ -165,7 +167,7 @@ export function UsageBreakdownBlock({
             {share !== null ? (
               <View
                 style={{
-                  height: 4,
+                  height: barHeight,
                   borderRadius: 999,
                   backgroundColor: theme.colors.surface2,
                   overflow: "hidden",
@@ -250,35 +252,45 @@ export function formatWindowAmount(value: number, unit: string | null | undefine
 /** Unique, trimmed limitation notes across all cards, in card order (shown once at the bottom). */
 export function collectUsageNotes(sources: ReadonlyArray<UsageSourceCard>): string[] {
   const seen = new Set<string>();
-  const notes: string[] = [];
-  const add = (raw: string | null | undefined, prefix = "") => {
+  const limitations: string[] = [];
+  const alerts: string[] = [];
+  const breakdowns: string[] = [];
+  const addLimitation = (raw: string | null | undefined) => {
     const note = raw?.trim();
-    if (!note) return;
-    const text = prefix ? `${prefix}：${note}` : note;
-    if (text && !seen.has(text)) {
-      seen.add(text);
-      notes.push(text);
+    if (note && !seen.has(note)) {
+      seen.add(note);
+      limitations.push(note);
+    }
+  };
+  const addAlert = (raw: string | null | undefined) => {
+    const note = raw?.trim();
+    if (note && !seen.has(note)) {
+      seen.add(note);
+      alerts.push(note);
+    }
+  };
+  const addBreakdown = (raw: string | null | undefined) => {
+    const note = raw?.trim();
+    if (note && !seen.has(note)) {
+      seen.add(note);
+      breakdowns.push(note);
     }
   };
   for (const card of sources) {
     for (const raw of card.limitations) {
-      add(raw);
-    }
-    for (const fact of card.facts) {
-      if (fact.prominence !== "secondary") continue;
-      add(`${fact.label}：${fact.value}`, card.title);
+      addLimitation(raw);
     }
     for (const win of card.windows) {
-      add(win.note, win.label);
-    }
-    for (const breakdown of card.breakdowns ?? []) {
-      add(breakdown.note, breakdown.title);
-      for (const row of breakdown.rows) {
-        add(row.sublabel, `${breakdown.title} · ${row.label}`);
+      if (win.tone && win.tone !== "default") {
+        addAlert(win.note);
       }
     }
+    for (const breakdown of card.breakdowns ?? []) {
+      addBreakdown(breakdown.note);
+    }
   }
-  return notes;
+  // Limitations (up to 5) + all alert notes + up to 1 breakdown contextual note
+  return [...limitations.slice(0, 5), ...alerts, ...breakdowns.slice(0, 1)];
 }
 
 export function formatUsageMonthLabel(iso: string | null | undefined, nowMs: number = Date.now()): string {
@@ -878,17 +890,19 @@ export function UsageDashboardView({
 
   const renderCard = (card: UsageSourceCard) => {
     const primaryFacts = card.facts.filter((fact) => fact.prominence !== "secondary");
-    const observedDateTimeZone =
+    const isEnterpriseCard =
       card.category === "enterprise_portal" &&
       (card.id.endsWith(":copilot-budget") ||
         card.id.endsWith(":team") ||
-        card.id.endsWith(":antigravity"))
-        ? "America/Los_Angeles"
-        : undefined;
-    const upstreamLagDays =
+        card.id.endsWith(":antigravity"));
+    const observedDateTimeZone = isEnterpriseCard ? "America/Los_Angeles" : undefined;
+    const rawLagDays =
       card.status === "available"
         ? resolveUsageDataLagDays(card.observedAt, Date.now(), observedDateTimeZone)
         : null;
+    // Tokens billing is naturally 1 day behind; only flag when truly stale.
+    const upstreamLagDays =
+      rawLagDays !== null && rawLagDays > 1 ? rawLagDays : null;
     const statusTone =
       upstreamLagDays !== null
         ? theme.colors.statusWarning

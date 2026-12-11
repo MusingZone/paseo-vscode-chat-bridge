@@ -69,6 +69,37 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+async function beginNativeSessionDelete(resource) {
+  const commands = await vscode.commands.getCommands(true);
+  if (!commands.includes('agentSession.delete')) {
+    throw new Error('VS Code agentSession.delete is unavailable.');
+  }
+  const item = { resource };
+  const pending = vscode.commands.executeCommand(
+    'agentSession.delete',
+    {
+      $mid: AGENT_SESSION_CONTEXT_ID,
+      session: item,
+      sessions: [item],
+    },
+  );
+  const early = await Promise.race([
+    pending.then(
+      () => ({ settled: true, error: null }),
+      (error) => ({ settled: true, error }),
+    ),
+    new Promise((resolve) => setTimeout(resolve, 250, { settled: false, error: null })),
+  ]);
+  if (early?.error) {
+    throw early.error;
+  }
+  if (!early?.settled) {
+    void pending.catch((error) => {
+      console.warn('[vscode-chat-session-sync] native delete command failed', error);
+    });
+  }
+}
+
 async function claimAndHandleRequest(root, requestId) {
   const requestPath = path.join(root, 'requests', `${requestId}.json`);
   const claimPath = `${requestPath}.claim`;
@@ -86,56 +117,78 @@ async function claimAndHandleRequest(root, requestId) {
   try {
     const stat = await fs.promises.stat(requestPath);
     if (!stat.isFile() || stat.size > REQUEST_MAX_BYTES) {
-      throw new Error('Pin sync request is missing or too large.');
+      throw new Error('Session sync request is missing or too large.');
     }
     const request = JSON.parse(await fs.promises.readFile(requestPath, 'utf8'));
+    const operation =
+      request?.operation === 'pin' || request?.operation === 'delete'
+        ? request.operation
+        : typeof request?.isPinned === 'boolean'
+          ? 'pin'
+          : null;
     if (
       request?.version !== 1 ||
       request?.requestId !== requestId ||
-      typeof request?.isPinned !== 'boolean' ||
       typeof request?.sessionUri !== 'string' ||
       typeof request?.vscodeSessionUri !== 'string' ||
+      (operation === 'pin' && typeof request?.isPinned !== 'boolean') ||
+      (operation !== 'pin' && operation !== 'delete') ||
       !UI_RESOURCE_RE.test(request.vscodeSessionUri) ||
       !Number.isFinite(request?.expiresAtMs) ||
       request.expiresAtMs < Date.now()
     ) {
-      throw new Error('Pin sync request is invalid or expired.');
+      throw new Error('Session sync request is invalid or expired.');
     }
 
     const resource = vscode.Uri.parse(request.vscodeSessionUri);
-    const commands = await vscode.commands.getCommands(true);
-    if (
-      commands.includes('sessionsViewPane.pinSession') &&
-      commands.includes('sessionsViewPane.unpinSession')
-    ) {
-      await vscode.commands.executeCommand(
-        request.isPinned
-          ? 'sessionsViewPane.pinSession'
-          : 'sessionsViewPane.unpinSession',
-        {
-          sessionId: `local-agent-host:${request.vscodeSessionUri}`,
-          resource,
-        },
-      );
+    if (operation === 'delete') {
+      await beginNativeSessionDelete(resource);
+      response = {
+        version: 1,
+        requestId,
+        operation,
+        ok: true,
+        requestAccepted: true,
+        requiresHostConfirmation: true,
+        hostSynced: true,
+        completedAt: new Date().toISOString(),
+      };
     } else {
-      const item = { resource };
-      await vscode.commands.executeCommand(
-        request.isPinned ? 'agentSession.pin' : 'agentSession.unpin',
-        {
-          $mid: AGENT_SESSION_CONTEXT_ID,
-          session: item,
-          sessions: [item],
-        },
-      );
+      const commands = await vscode.commands.getCommands(true);
+      if (
+        commands.includes('sessionsViewPane.pinSession') &&
+        commands.includes('sessionsViewPane.unpinSession')
+      ) {
+        await vscode.commands.executeCommand(
+          request.isPinned
+            ? 'sessionsViewPane.pinSession'
+            : 'sessionsViewPane.unpinSession',
+          {
+            sessionId: `local-agent-host:${request.vscodeSessionUri}`,
+            resource,
+          },
+        );
+      } else {
+        const item = { resource };
+        await vscode.commands.executeCommand(
+          request.isPinned ? 'agentSession.pin' : 'agentSession.unpin',
+          {
+            $mid: AGENT_SESSION_CONTEXT_ID,
+            session: item,
+            sessions: [item],
+          },
+        );
+      }
+      response = {
+        version: 1,
+        requestId,
+        operation,
+        ok: true,
+        isPinned: request.isPinned,
+        hostSynced: true,
+        completedAt: new Date().toISOString(),
+      };
     }
-    response = {
-      version: 1,
-      requestId,
-      ok: true,
-      isPinned: request.isPinned,
-      hostSynced: true,
-      completedAt: new Date().toISOString(),
-    };
   } catch (error) {
     response = {
       version: 1,
@@ -143,7 +196,7 @@ async function claimAndHandleRequest(root, requestId) {
       ok: false,
       isPinned: null,
       hostSynced: false,
-      error: error instanceof Error ? error.message.slice(0, 512) : 'Pin command failed.',
+      error: error instanceof Error ? error.message.slice(0, 512) : 'Session command failed.',
       completedAt: new Date().toISOString(),
     };
   } finally {
@@ -176,7 +229,7 @@ async function scanRequests(root) {
     }));
   } catch (error) {
     if (error?.code !== 'ENOENT') {
-      console.warn('[vscode-chat-pin-sync] request scan failed', error);
+      console.warn('[vscode-chat-session-sync] request scan failed', error);
     }
   } finally {
     scanInFlight = false;
@@ -189,11 +242,12 @@ function writeHeartbeat(root) {
       version: 1,
       pid: process.pid,
       extension: 'musingzone.vscode-chat-pin-sync',
+      operations: ['pin', 'delete'],
       workspace: vscode.workspace.workspaceFile?.toString() || null,
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
-    console.warn('[vscode-chat-pin-sync] failed to publish heartbeat', error);
+    console.warn('[vscode-chat-session-sync] failed to publish heartbeat', error);
   }
 }
 
@@ -211,7 +265,7 @@ async function activate() {
       void scanRequests(root);
     });
   } catch (error) {
-    console.warn('[vscode-chat-pin-sync] request watcher failed; polling remains active', error);
+    console.warn('[vscode-chat-session-sync] request watcher failed; polling remains active', error);
   }
   fallbackTimer = setInterval(() => {
     void scanRequests(root);

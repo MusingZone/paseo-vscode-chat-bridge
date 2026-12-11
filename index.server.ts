@@ -4,6 +4,7 @@ import {
   handleAnswerInput,
   handleConfirmTool,
   handleCreateChat,
+  handleDeleteSession,
   handleEditPendingMessage,
   handleGetAgyRunProgress,
   handleGetBridgeSettings,
@@ -49,6 +50,7 @@ import {
   chatWatchSub,
   confirmToolRpc,
   createChatRpc,
+  deleteSessionRpc,
   editPendingMessageRpc,
   filePreviewRpc,
   getAgyRunProgressRpc,
@@ -183,6 +185,8 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("session.set_pinned", () => handleSetSessionPinned(input)));
   server.handle(setSessionArchivedRpc, (input) =>
     instrumentRpc("session.set_archived", () => handleSetSessionArchived(input)));
+  server.handle(deleteSessionRpc, (input) =>
+    instrumentRpc("session.delete", () => handleDeleteSession(input)));
   server.handle(getBridgeSettingsRpc, (input) =>
     instrumentRpc("settings.get", () => handleGetBridgeSettings(input)));
   server.handle(saveBridgeSettingsRpc, (input) =>

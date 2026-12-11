@@ -64,6 +64,7 @@ import {
   formatClockHm,
   formatCredits,
   formatDurationZh,
+  formatModelAndThinkingDisplay,
   formatRelativeTimeZh,
   formatSessionUsageLine,
   formatTurnThinkingDetail,
@@ -77,6 +78,7 @@ import {
   isUncertainFollowUpSendError,
   partitionSessionChats,
   resolveTurnModelMismatch,
+  resolveTurnThinkingMismatch,
   setBoundedMapEntry,
   shortIdFromUri,
   sliceGraphemes,
@@ -697,6 +699,8 @@ export function areTurnsEqual(a: Turn, b: Turn): boolean {
     a.startedAt === b.startedAt &&
     (a.completedAt ?? null) === (b.completedAt ?? null) &&
     (a.requestedModel ?? null) === (b.requestedModel ?? null) &&
+    (a.requestedThinking ?? null) === (b.requestedThinking ?? null) &&
+    (a.requestedThinkingSource ?? null) === (b.requestedThinkingSource ?? null) &&
     a.userText === b.userText &&
     a.model === b.model &&
     (a.thinking ?? null) === (b.thinking ?? null) &&
@@ -1152,7 +1156,9 @@ const TurnCard = memo(function TurnCard({
           ? "已中断"
           : "";
 
+  const turnThinkingDetail = formatTurnThinkingDetail(turn);
   const usageDetailLine = [
+    turnThinkingDetail,
     formatTurnUsageLine(turn.usage, {
       includeDuration: false,
     }),
@@ -1170,6 +1176,7 @@ const TurnCard = memo(function TurnCard({
     .filter(Boolean)
     .join(" · ");
   const modelMismatch = resolveTurnModelMismatch(turn);
+  const thinkingMismatch = resolveTurnThinkingMismatch(turn);
   const hasUsageDetails = Boolean(usageDetailLine);
   const showUsageDetails = hasUsageDetails && (usageDetailsHovered || usageDetailsPinned);
 
@@ -1231,7 +1238,8 @@ const TurnCard = memo(function TurnCard({
         </View>
         {turn.model ? (
           <SelectableOutputText
-            text={turn.model}
+            text={formatTurnIdentityWithThinking(turn)}
+            testID={`vsc-turn-model-${idx}`}
             selectionColor={theme.colors.accent}
             onSelectionActiveChange={onSelectionActiveChange}
             style={{ color: theme.colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}
@@ -1265,6 +1273,31 @@ const TurnCard = memo(function TurnCard({
               {formatModelIdentityForDisplay(modelMismatch.actualModel)}
             </Text>
             。结果不应被视为指定模型产出。
+          </Text>
+        </View>
+      ) : null}
+      {thinkingMismatch ? (
+        <View
+          testID={`vsc-turn-thinking-mismatch-${idx}`}
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 8,
+            borderRadius: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            backgroundColor: theme.colors.surface2,
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.statusWarning,
+          }}
+        >
+          <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+          <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: 12, lineHeight: 17 }}>
+            档位未按选择执行：请求{" "}
+            <Text style={{ fontWeight: "700" }}>{thinkingMismatch.requestedThinking}</Text>
+            ，宿主实际回显{" "}
+            <Text style={{ fontWeight: "700" }}>{thinkingMismatch.actualThinking}</Text>
+            。结果不应被视为指定档位产出。
           </Text>
         </View>
       ) : null}
@@ -1749,6 +1782,7 @@ const TurnCard = memo(function TurnCard({
                 mode={viewMode}
                 theme={theme}
                 compact={true}
+                allowNativeHeightFit
                 testID={`vsc-reasoning-md-${idx}`}
                 onOpenFileLink={onOpenFileLink}
                 onSelectionActiveChange={onSelectionActiveChange}
@@ -1787,7 +1821,7 @@ const TurnCard = memo(function TurnCard({
                 mode={viewMode}
                 theme={theme}
                 compact={compact}
-                compactParagraphSpacing
+                allowNativeHeightFit
                 testID={`vsc-turn-intermediate-md-${idx}`}
                 onOpenFileLink={onOpenFileLink}
                 onSelectionActiveChange={onSelectionActiveChange}
@@ -1889,6 +1923,7 @@ const TurnCard = memo(function TurnCard({
             mode={viewMode}
             theme={theme}
             compact={compact}
+            allowNativeHeightFit
             testID={`vsc-turn-md-${idx}`}
             onOpenFileLink={onOpenFileLink}
             onSelectionActiveChange={onSelectionActiveChange}
@@ -2015,7 +2050,7 @@ const TurnCard = memo(function TurnCard({
               {hasUsageDetails ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="查看本轮 Token 与调用详情"
+                  accessibilityLabel="查看本轮档位、Token 与调用详情"
                   accessibilityState={{ expanded: showUsageDetails }}
                   accessibilityHint="桌面悬停查看；手机点按固定或收起"
                   testID={`vsc-turn-usage-details-trigger-${idx}`}
@@ -2349,6 +2384,7 @@ export function ChatDetail({
   const draftLoadErrorRef = useRef<ClassifiedDraftLoadError | null>(null);
   const fetchChatDraftRef = useRef(fetchChatDraft);
   const followUpModelRef = useRef<string | null>(null);
+  const followUpModelExplicitRef = useRef<boolean>(false);
   const blockedModelsRef = useRef<string[] | undefined>(undefined);
   const subscriptionStatusRef = useRef<string>("connecting");
   const runChatDraftLoadRef = useRef<
@@ -2402,6 +2438,14 @@ export function ChatDetail({
   }, [sessionUri]);
   const [followUpModel, setFollowUpModel] = useState<string | null>(() =>
     initialActivePreserved ? (initialActivePreserved.model ?? null) : (initialMemDraft?.model ?? null),
+  );
+  // Track whether the model was explicitly chosen by the user (vs inherited from
+  // the chat's last turn).  When the user picks a model on mobile Paseo and the
+  // bridge sends it, the explicit flag must survive send-completion draft clears
+  // and the model-overwrite useEffect so the next follow-up still carries the
+  // user's intent — even if Copilot silently rerouted the last turn.
+  const [followUpModelExplicit, setFollowUpModelExplicit] = useState<boolean>(() =>
+    Boolean(initialActivePreserved?.model ?? initialMemDraft?.model),
   );
   const [followUpThinking, setFollowUpThinking] = useState<string | null>(() =>
     initialActivePreserved ? (initialActivePreserved.thinking ?? null) : (initialMemDraft?.thinking ?? null),
@@ -2833,6 +2877,42 @@ export function ChatDetail({
     keyboardVisible,
     inputFocused: anyInputFocused,
   });
+  const composerRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleKeepRecentOutputVisible = useCallback((delayMs = 0) => {
+    if (composerRevealTimerRef.current !== null) {
+      clearTimeout(composerRevealTimerRef.current);
+    }
+    composerRevealTimerRef.current = setTimeout(() => {
+      composerRevealTimerRef.current = null;
+      if (
+        !nearBottomRef.current ||
+        textSelectingRef.current ||
+        isScrollInteractionActiveNow()
+      ) {
+        return;
+      }
+      scrollRef.current?.scrollToEnd?.({ animated: true });
+    }, Math.max(0, delayMs));
+  }, [isScrollInteractionActiveNow]);
+  useEffect(() => {
+    if (isKeyboardActive && inputFocused && composerOpen) {
+      scheduleKeepRecentOutputVisible(120);
+    }
+  }, [
+    composerOpen,
+    inputFocused,
+    isKeyboardActive,
+    kavViewportHeight,
+    scheduleKeepRecentOutputVisible,
+  ]);
+  useEffect(() => {
+    return () => {
+      if (composerRevealTimerRef.current !== null) {
+        clearTimeout(composerRevealTimerRef.current);
+        composerRevealTimerRef.current = null;
+      }
+    };
+  }, []);
   const onInputInteractionActiveChangeRef = useRef(onInputInteractionActiveChange);
   const isInputInteractionActive =
     isKeyboardActive || isFollowUpSelecting || isInnerInputSelecting;
@@ -3123,6 +3203,7 @@ export function ChatDetail({
         setFollowUpPrompt("");
         setFollowUpImageAttachments([]);
         setFollowUpModel(null);
+        setFollowUpModelExplicit(false);
         setFollowUpThinking(null);
         setFollowUpThinkingExplicit(false);
         setSourcePending(null);
@@ -3158,6 +3239,7 @@ export function ChatDetail({
           setSourcePending(latest?.sourcePending ?? null);
           setFollowUpPrompt(untouchedPrompt);
           setFollowUpModel(latest?.model ?? null);
+          setFollowUpModelExplicit(Boolean(latest?.model));
           setFollowUpThinking(latest?.thinking ?? null);
           setFollowUpThinkingExplicit(latestExplicit);
           setComposerOpen(false);
@@ -3278,6 +3360,7 @@ export function ChatDetail({
     flushPendingChatDraftRef.current = flushPendingChatDraft;
     followUpPromptRef.current = followUpPrompt;
     followUpModelRef.current = followUpModel;
+    followUpModelExplicitRef.current = followUpModelExplicit;
     userTouchedThinkingRef.current = followUpThinkingExplicit;
     editingPendingRef.current = editingPending;
     activePreservedEditIdRef.current = activePreservedEditId;
@@ -3429,6 +3512,7 @@ export function ChatDetail({
     followUpPromptRef.current = nextPrompt;
     setFollowUpPrompt(nextPrompt);
     setFollowUpModel(activePe ? (activePe.model ?? null) : (mem?.model ?? null));
+    setFollowUpModelExplicit(Boolean(activePe?.model ?? mem?.model));
     setFollowUpThinking(activePe ? (activePe.thinking ?? null) : (mem?.thinking ?? null));
     setFollowUpThinkingExplicit(nextThinkingExplicit);
     const nextInputs = mem?.inputDrafts ?? {};
@@ -3776,6 +3860,7 @@ export function ChatDetail({
         );
         if (matchedActivePe.model && !peModelBlocked) {
           setFollowUpModel(matchedActivePe.model);
+          setFollowUpModelExplicit(true);
         }
         if (!peModelBlocked && isDraftThinkingExplicit(matchedActivePe)) {
           setFollowUpThinking(matchedActivePe.thinking ?? null);
@@ -3817,6 +3902,7 @@ export function ChatDetail({
         );
         if (disk.model && !liveModel && !diskModelBlocked) {
           setFollowUpModel(disk.model);
+          setFollowUpModelExplicit(true);
         }
         if (!diskModelBlocked && !userTouchedThinkingRef.current && isDraftThinkingExplicit(disk)) {
           setFollowUpThinking(disk.thinking ?? null);
@@ -3978,6 +4064,7 @@ export function ChatDetail({
     if (blockedModels.length === 0 || !followUpModel) return;
     if (isPolicyBlockedModelId(followUpModel, blockedModels)) {
       setFollowUpModel(null);
+      setFollowUpModelExplicit(false);
       setFollowUpThinking(null);
       setFollowUpThinkingExplicit(false);
       userTouchedThinkingRef.current = false;
@@ -4649,17 +4736,37 @@ export function ChatDetail({
     }
 
     // If an explicit per-chat draft model was unavailable/blocked, normalize to resolved fallback.
+    // BUT: never overwrite a model that the user explicitly selected (from mobile Paseo or
+    // the model picker) just because the last turn was silently rerouted by Copilot.
     if (followUpModel && resolvedFollowUp.source !== "draft") {
-      setFollowUpModel(matched.id);
-      if (followUpThinking !== resolvedFollowUp.thinking) {
-        setFollowUpThinking(resolvedFollowUp.thinking);
+      if (followUpModelExplicit) {
+        // User explicitly chose this model — keep it as long as it's still eligible.
+        // Only fall back if it's actually blocked or truly unavailable (which the
+        // resolver would catch by setting source to something other than "draft").
+        if (isPolicyBlockedModelId(followUpModel, blockedModels)) {
+          setFollowUpModel(matched.id);
+          setFollowUpModelExplicit(false);
+          if (followUpThinking !== resolvedFollowUp.thinking) {
+            setFollowUpThinking(resolvedFollowUp.thinking);
+          }
+          setFollowUpThinkingExplicit(false);
+          userTouchedThinkingRef.current = false;
+        }
+        // Otherwise: the user's explicit model survives. Don't overwrite.
+      } else {
+        setFollowUpModel(matched.id);
+        if (followUpThinking !== resolvedFollowUp.thinking) {
+          setFollowUpThinking(resolvedFollowUp.thinking);
+        }
+        setFollowUpThinkingExplicit(false);
+        userTouchedThinkingRef.current = false;
       }
-      setFollowUpThinkingExplicit(false);
-      userTouchedThinkingRef.current = false;
       return;
     }
 
-    if (followUpModel && followUpModel !== matched.id) {
+    // When followUpModel is inherited (not explicit), keep it in sync with the
+    // resolved model.  When explicit, don't silently change it.
+    if (followUpModel && followUpModel !== matched.id && !followUpModelExplicit) {
       setFollowUpModel(matched.id);
     }
 
@@ -4684,6 +4791,7 @@ export function ChatDetail({
     composeOptionsQuery.data,
     resolvedFollowUp,
     followUpModel,
+    followUpModelExplicit,
     followUpThinking,
     followUpThinkingExplicit,
     editingPending,
@@ -4906,6 +5014,7 @@ export function ChatDetail({
         setSourcePending(existingNormalOrigin);
         setFollowUpPrompt(existingNormalPrompt);
         setFollowUpModel(existingNormalModel);
+        setFollowUpModelExplicit(Boolean(existingNormalModel));
         setFollowUpThinking(existingNormalThinking);
         setFollowUpThinkingExplicit(existingNormalThinkingExplicit);
         userTouchedThinkingRef.current = existingNormalThinkingExplicit;
@@ -5095,6 +5204,7 @@ export function ChatDetail({
       followUpPromptRef.current = restoredPrompt;
       setFollowUpPrompt(restoredPrompt);
       setFollowUpModel(restoredModel);
+      setFollowUpModelExplicit(Boolean(restoredModel));
       setFollowUpThinking(restoredThinking);
       setFollowUpThinkingExplicit(restoredThinkingExplicit);
       userTouchedThinkingRef.current = restoredThinkingExplicit;
@@ -5367,6 +5477,7 @@ export function ChatDetail({
       setSourcePending(null);
       setFollowUpPrompt(rec.text);
       setFollowUpModel(safeModel);
+      setFollowUpModelExplicit(Boolean(safeModel));
       setFollowUpThinking(safeThinking);
       setFollowUpThinkingExplicit(safeThinkingExplicit);
       userTouchedThinkingRef.current = safeThinkingExplicit;
@@ -5632,6 +5743,7 @@ export function ChatDetail({
               setSourcePending(latestForTarget?.sourcePending ?? null);
               setFollowUpPrompt(untouchedNormalPrompt);
               setFollowUpModel(latestForTarget?.model ?? null);
+              setFollowUpModelExplicit(Boolean(latestForTarget?.model));
               setFollowUpThinking(latestForTarget?.thinking ?? null);
               setFollowUpThinkingExplicit(nextNormalExplicit);
               setFollowUpResetRev((n) => n + 1);
@@ -5722,6 +5834,7 @@ export function ChatDetail({
             setFollowUpPrompt("");
             setFollowUpImageAttachments([]);
             setFollowUpModel(null);
+            setFollowUpModelExplicit(false);
             setFollowUpThinking(null);
             setFollowUpThinkingExplicit(false);
             setSourcePending(null);
@@ -5929,6 +6042,7 @@ export function ChatDetail({
       sentPreservedEditEpoch: number;
       model?: string;
       thinking?: string | null;
+      thinkingExplicit?: boolean;
       attachments?: MessageAttachment[];
       mode: "send" | "steer" | "queue";
       baseRequestId: string;
@@ -5956,6 +6070,7 @@ export function ChatDetail({
         prompt: payload.prompt,
         model: payload.model,
         thinking: payload.thinking,
+        thinkingExplicit: payload.thinkingExplicit,
         attachments: payload.attachments,
         mode: payload.mode,
         ...(payload.sourcePendingOrigin &&
@@ -8995,6 +9110,7 @@ export function ChatDetail({
       setSendError(null);
       setFollowUpPrompt(snap.prompt);
       setFollowUpModel(snap.model ?? null);
+      setFollowUpModelExplicit(Boolean(snap.model));
       setFollowUpThinking(snap.thinking ?? null);
       setFollowUpThinkingExplicit(snapThinkingExplicit);
       userTouchedThinkingRef.current = snapThinkingExplicit;
@@ -9110,11 +9226,19 @@ export function ChatDetail({
     const token = requestGuard.begin("send", { sentRawPrompt: rawPrompt }, { lock: true });
     setSendError(null);
 
+    // NEVER defer model inheritance to the server when the user explicitly chose a
+    // model (even if the VS Code model-picker state is stale because the selection
+    // came from mobile Paseo through the bridge).  The explicit choice must always
+    // survive through follow-ups even when Copilot silently reroutes the last turn.
     const shouldDeferInheritanceToServer =
-      !selectedModelObj && !userTouchedFollowUpRef.current && !followUpModel;
+      !selectedModelObj && !userTouchedFollowUpRef.current && !followUpModel && !followUpModelExplicit;
     const chosenModel = shouldDeferInheritanceToServer
       ? undefined
       : selectedModelObj?.id ||
+        (followUpModelExplicit && followUpModel &&
+         !isPolicyBlockedModelId(followUpModel, blockedModels)
+          ? followUpModel
+          : null) ||
         (effectiveFollowUpModelId && !isPolicyBlockedModelId(effectiveFollowUpModelId, blockedModels)
           ? effectiveFollowUpModelId
           : undefined);
@@ -9129,6 +9253,9 @@ export function ChatDetail({
       : !followUpThinkingExplicit && !followUpModel
         ? undefined
         : followUpThinking;
+    const chosenThinkingExplicit =
+      followUpThinkingExplicit ||
+      resolvedFollowUp?.thinkingStatus === "inherited_explicit";
 
     let activeOrigin: PendingMessageOrigin | null = null;
     if (editingPending) {
@@ -9207,6 +9334,7 @@ export function ChatDetail({
       sentPreservedEditEpoch,
       model: chosenModel,
       thinking: chosenThinking,
+      thinkingExplicit: chosenThinkingExplicit,
       attachments: followUpImageAttachments,
       mode,
       baseRequestId: activeBaseReqId,
@@ -11868,7 +11996,11 @@ export function ChatDetail({
                   ) : null}
                   {detail?.model ? (
                     <SelectableOutputText
-                      text={detail.model}
+                      text={formatModelAndThinkingDisplay(
+                        detail.model,
+                        detail.thinking,
+                      )}
+                      testID="vsc-detail-model"
                       selectionColor={theme.colors.accent}
                       onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                       style={compact ? styles.metaTextInline : styles.metaText}
@@ -13346,6 +13478,7 @@ export function ChatDetail({
                                 setEditingPending(pm);
                                 setFollowUpPrompt(pm.text);
                                 setFollowUpModel(pm.model ?? null);
+                                setFollowUpModelExplicit(Boolean(pm.model));
                                 setFollowUpThinking(pm.thinking ?? null);
                                 setFollowUpThinkingExplicit(pmThinkingExplicit);
                                 setFollowUpResetRev((n) => n + 1);
@@ -13791,6 +13924,7 @@ export function ChatDetail({
                                 setConfirmDiscardPreservedId(null);
                                 setFollowUpPrompt(pe.text);
                                 setFollowUpModel(pe.model ?? null);
+                                setFollowUpModelExplicit(Boolean(pe.model));
                                 setFollowUpThinking(pe.thinking ?? null);
                                 setFollowUpThinkingExplicit(peExplicit);
                                 setFollowUpResetRev((n) => n + 1);
@@ -14626,23 +14760,16 @@ export function ChatDetail({
                           entry.kind === "confirmRemovePending",
                       );
                       onInputFocus();
+                      scheduleKeepRecentOutputVisible(80);
                     }}
                     onBlur={() => {
                       inputFocusedRef.current = false;
                       setInputFocused(false);
                     }}
-                    onCaretEdgeChange={(caret) => {
-                      if (!caret.shouldReveal || !caret.direction) return;
-                      setTimeout(() => {
-                        if (caret.direction === "down") {
-                          scrollRef.current?.scrollToEnd?.({ animated: true });
-                        } else {
-                          scrollRef.current?.scrollTo?.({
-                            y: Math.max(0, lastScrollYRef.current - 56),
-                            animated: true,
-                          });
-                        }
-                      }, 0);
+                    onAutoGrowMetricsChange={() => {
+                      if (inputFocusedRef.current) {
+                        scheduleKeepRecentOutputVisible();
+                      }
                     }}
                     onChangeText={(text) => {
                       userTouchedFollowUpRef.current = true;
@@ -14810,6 +14937,7 @@ export function ChatDetail({
                             setConvertedEditNotice(null);
                             setFollowUpPrompt(normalPrompt);
                             setFollowUpModel(latest?.model ?? null);
+                            setFollowUpModelExplicit(Boolean(latest?.model));
                             setFollowUpThinking(latest?.thinking ?? null);
                             setFollowUpThinkingExplicit(latestExplicit);
                             setFollowUpResetRev((n) => n + 1);
@@ -14847,6 +14975,7 @@ export function ChatDetail({
                             setConvertedEditNotice(null);
                             setFollowUpPrompt(nextNormalPrompt);
                             setFollowUpModel(latest?.model ?? null);
+                            setFollowUpModelExplicit(Boolean(latest?.model));
                             setFollowUpThinking(latest?.thinking ?? null);
                             setFollowUpThinkingExplicit(latestExplicit);
                             setFollowUpResetRev((n) => n + 1);
@@ -15141,7 +15270,9 @@ export function ChatDetail({
               {!followUpCompactChrome ? (
                 <View style={[styles.modelPickerHeader, { flexShrink: 0 }]}>
                   <Text style={styles.metaText} numberOfLines={1}>
-                    {`选择模型（${filteredModels.length} 项${isFollowUpListScrollable ? " · 可滑动" : ""}）`}
+                    {`选择模型（${filteredModels.length} 项${
+                      isFollowUpListScrollable ? " · 可滑动" : ""
+                    }）`}
                   </Text>
                   <Pressable
                     accessibilityRole="button"
@@ -15425,6 +15556,7 @@ export function ChatDetail({
                           const draftThinking = nextThinkingExplicit ? nextThink : null;
                           userTouchedThinkingRef.current = nextThinkingExplicit;
                           setFollowUpModel(m.id);
+                          setFollowUpModelExplicit(true);
                           setFollowUpThinking(nextThink);
                           setFollowUpThinkingExplicit(nextThinkingExplicit);
                           rotateSendRequestIdForTarget(sendTargetKey);

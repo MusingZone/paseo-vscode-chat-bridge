@@ -24,12 +24,13 @@ export interface SelectableOutputTextProps {
   selectionColor?: string;
   /** Lines never wrap (e.g. inside a horizontal ScrollView); height follows explicit newlines only. */
   noWrap?: boolean;
+  /** Stable, completed output may shrink an overestimated frame from an actual native measurement. */
+  allowNativeHeightFit?: boolean;
   children?: ReactNode;
   onSelectionActiveChange?: (active: boolean) => void;
 }
 
 const OutputTextLayoutFreezeContext = createContext(false);
-const OUTPUT_MEASUREMENT_SETTLE_MS = 48;
 
 export function OutputTextLayoutBoundary({
   frozen,
@@ -176,35 +177,6 @@ function estimateWrappedLineCount(
   return Math.max(1, lines);
 }
 
-interface OutputTextHeightState {
-  text: string;
-  width: number;
-  estimatedHeight: number;
-  value: number;
-  nativeSettled: boolean;
-}
-
-function resolveOutputTextHeight(
-  state: OutputTextHeightState,
-  text: string,
-  estimatedHeight: number,
-  width: number,
-): number {
-  const sameWidth = Math.abs(state.width - width) < 1;
-  if (!sameWidth) return estimatedHeight;
-  if (state.text === text) {
-    return Math.max(estimatedHeight, state.value);
-  }
-  if (state.text && text.startsWith(state.text)) {
-    const appendedLineHeight = Math.max(
-      0,
-      estimatedHeight - state.estimatedHeight,
-    );
-    return Math.max(estimatedHeight, state.value + appendedLineHeight);
-  }
-  return estimatedHeight;
-}
-
 interface SelectableChildProps {
   accessibilityRole?: string;
   children?: ReactNode;
@@ -246,6 +218,7 @@ export const SelectableOutputText = memo(function SelectableOutputText({
   numberOfLines,
   selectionColor,
   noWrap = false,
+  allowNativeHeightFit = false,
   onSelectionActiveChange,
   children,
 }: SelectableOutputTextProps) {
@@ -264,122 +237,39 @@ export const SelectableOutputText = memo(function SelectableOutputText({
     lineHeight * Math.max(1, estimatedLines),
   );
   const layoutFrozen = useContext(OutputTextLayoutFreezeContext);
-  const [measuredHeight, setMeasuredHeight] = useState<OutputTextHeightState>(() => ({
-    text,
-    width: measuredWidth,
-    estimatedHeight,
-    value: estimatedHeight,
-    nativeSettled: false,
-  }));
   const pendingMeasuredWidthRef = useRef<number | null>(null);
-  const pendingMeasuredHeightRef = useRef<{
+  const pendingNativeTextHeightRef = useRef<{
     text: string;
     width: number;
-    estimatedHeight: number;
     value: number;
   } | null>(null);
   const metricsFrameRef = useRef<ReturnType<typeof requestAnimationFrame> | null>(null);
-  const metricsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestTextRef = useRef(text);
+  const [nativeTextHeight, setNativeTextHeight] = useState<{
+    text: string;
+    width: number;
+    value: number;
+  } | null>(null);
   const latestWidthRef = useRef(measuredWidth);
+  const latestTextRef = useRef(text);
   const latestLayoutFrozenRef = useRef(layoutFrozen);
-  const latestEstimatedHeightRef = useRef(estimatedHeight);
   useLayoutEffect(() => {
     latestTextRef.current = text;
     latestWidthRef.current = measuredWidth;
     latestLayoutFrozenRef.current = layoutFrozen;
-    latestEstimatedHeightRef.current = estimatedHeight;
-  }, [text, measuredWidth, layoutFrozen, estimatedHeight]);
+  }, [text, measuredWidth, layoutFrozen]);
   const contentHeight =
-    typeof numberOfLines === "number"
-      ? estimatedHeight
-      : resolveOutputTextHeight(
-          measuredHeight,
-          text,
-          estimatedHeight,
-          measuredWidth,
-        );
+    allowNativeHeightFit &&
+    nativeTextHeight &&
+    nativeTextHeight.text === text &&
+    Math.abs(nativeTextHeight.width - measuredWidth) < 1
+      ? Math.max(
+          lineHeight * countExplicitLines(text),
+          Math.min(estimatedHeight, nativeTextHeight.value),
+        )
+      : estimatedHeight;
   const selectionActiveRef = useRef(false);
   const preserveInteractiveChildren =
     Platform.OS === "ios" && children !== undefined && hasInteractiveChildren(children);
-
-  const commitPendingHeight = useCallback(() => {
-    metricsTimerRef.current = null;
-    const pending = pendingMeasuredHeightRef.current;
-    if (
-      !pending ||
-      latestLayoutFrozenRef.current
-    ) {
-      return;
-    }
-    if (pending.text !== latestTextRef.current) {
-      pendingMeasuredHeightRef.current = null;
-      return;
-    }
-    if (Math.abs(pending.width - latestWidthRef.current) >= 1) {
-      return;
-    }
-    pendingMeasuredHeightRef.current = null;
-    setMeasuredHeight((previous) => {
-      const inherited = resolveOutputTextHeight(
-        previous,
-        pending.text,
-        pending.estimatedHeight,
-        pending.width,
-      );
-      if (
-        previous.text === pending.text &&
-        Math.abs(previous.width - pending.width) < 1 &&
-        previous.nativeSettled
-      ) {
-        return previous;
-      }
-      if (typeof numberOfLines === "number") {
-        return {
-          text: pending.text,
-          width: pending.width,
-          estimatedHeight: pending.estimatedHeight,
-          value: pending.estimatedHeight,
-          nativeSettled: true,
-        };
-      }
-      // Wrapped line estimation is deterministic and already accounts for CJK
-      // width. Native contentSize can over-report badly while an intermediate
-      // streaming block is being replaced by a final-only suffix, so only allow
-      // a two-line correction instead of preserving a 35% phantom tail.
-      const maxNativeCorrection = lineHeight * 2;
-      // Accept one bounded correction; the native frame height cannot become
-      // the next input to an unbounded explicit-height feedback loop.
-      const value = Math.max(
-        inherited,
-        Math.min(pending.value, inherited + maxNativeCorrection),
-      );
-      return {
-        text: pending.text,
-        width: pending.width,
-        estimatedHeight: pending.estimatedHeight,
-        value,
-        nativeSettled: true,
-      };
-    });
-  }, [lineHeight, numberOfLines]);
-
-  const armPendingHeightCommit = useCallback(() => {
-    if (metricsTimerRef.current !== null) {
-      clearTimeout(metricsTimerRef.current);
-      metricsTimerRef.current = null;
-    }
-    if (
-      latestLayoutFrozenRef.current ||
-      !pendingMeasuredHeightRef.current
-    ) {
-      return;
-    }
-    metricsTimerRef.current = setTimeout(
-      commitPendingHeight,
-      OUTPUT_MEASUREMENT_SETTLE_MS,
-    );
-  }, [commitPendingHeight]);
 
   const flushPendingMetrics = useCallback(() => {
     metricsFrameRef.current = null;
@@ -391,10 +281,26 @@ export const SelectableOutputText = memo(function SelectableOutputText({
         Math.abs(previous - pendingWidth) < 1 ? previous : pendingWidth,
       );
     }
-    if (pendingMeasuredHeightRef.current) {
-      armPendingHeightCommit();
+    const pendingHeight = pendingNativeTextHeightRef.current;
+    if (pendingHeight) {
+      pendingNativeTextHeightRef.current = null;
+      if (
+        pendingHeight.text === latestTextRef.current &&
+        Math.abs(pendingHeight.width - latestWidthRef.current) < 1
+      ) {
+        setNativeTextHeight((previous) => {
+          if (
+            previous?.text === pendingHeight.text &&
+            Math.abs(previous.width - pendingHeight.width) < 1 &&
+            previous.value === pendingHeight.value
+          ) {
+            return previous;
+          }
+          return pendingHeight;
+        });
+      }
     }
-  }, [armPendingHeightCommit]);
+  }, []);
 
   const scheduleMetricsFrame = useCallback(() => {
     if (metricsFrameRef.current !== null) return;
@@ -413,13 +319,9 @@ export const SelectableOutputText = memo(function SelectableOutputText({
       ) {
         cancelAnimationFrame(metricsFrameRef.current);
       }
-      if (metricsTimerRef.current !== null) {
-        clearTimeout(metricsTimerRef.current);
-      }
       metricsFrameRef.current = null;
-      metricsTimerRef.current = null;
       pendingMeasuredWidthRef.current = null;
-      pendingMeasuredHeightRef.current = null;
+      pendingNativeTextHeightRef.current = null;
     },
     [],
   );
@@ -434,16 +336,12 @@ export const SelectableOutputText = memo(function SelectableOutputText({
         cancelAnimationFrame(metricsFrameRef.current);
         metricsFrameRef.current = null;
       }
-      if (metricsTimerRef.current !== null) {
-        clearTimeout(metricsTimerRef.current);
-        metricsTimerRef.current = null;
-      }
       return;
     }
-    if (
-      pendingMeasuredWidthRef.current !== null ||
-      pendingMeasuredHeightRef.current !== null
-    ) {
+    if (pendingMeasuredWidthRef.current !== null) {
+      scheduleMetricsFrame();
+    }
+    if (pendingNativeTextHeightRef.current !== null) {
       scheduleMetricsFrame();
     }
   }, [layoutFrozen, scheduleMetricsFrame]);
@@ -509,7 +407,7 @@ export const SelectableOutputText = memo(function SelectableOutputText({
     onSelectionActiveChange?.(false);
   };
 
-  return (
+  const nativeTextInput = (
     <TextInput
       accessibilityLabel={accessibilityLabel}
       testID={testID}
@@ -542,24 +440,6 @@ export const SelectableOutputText = memo(function SelectableOutputText({
       // Idle text must yield UIKit pan ownership; only an active range owns the responder.
       onResponderTerminationRequest={() => !selectionActiveRef.current}
       onBlur={clearSelection}
-      onContentSizeChange={(event) => {
-        const next = Math.ceil(event.nativeEvent.contentSize.height);
-        if (Number.isFinite(next) && next > 0) {
-          const pending = pendingMeasuredHeightRef.current;
-          pendingMeasuredHeightRef.current = {
-            text,
-            width: latestWidthRef.current,
-            estimatedHeight: latestEstimatedHeightRef.current,
-            value: Math.max(
-              lineHeight,
-              next,
-              pending?.text === text ? pending.value : 0,
-            ),
-          };
-          if (latestLayoutFrozenRef.current) return;
-          scheduleMetricsFrame();
-        }
-      }}
       style={[
         style,
         {
@@ -578,5 +458,64 @@ export const SelectableOutputText = memo(function SelectableOutputText({
         },
       ]}
     />
+  );
+
+  if (!allowNativeHeightFit || !widthAffectsEstimate) {
+    return nativeTextInput;
+  }
+
+  const flatStyle = Array.isArray(style)
+    ? style.reduce<TextStyle>(
+        (acc, item) =>
+          item && typeof item === "object"
+            ? Object.assign(acc, item)
+            : acc,
+        {},
+      )
+    : style && typeof style === "object"
+      ? (style as TextStyle)
+      : {};
+  return (
+    <>
+      <Text
+        accessible={false}
+        importantForAccessibility="no-hide-descendants"
+        pointerEvents="none"
+        testID={testID ? `${testID}-native-measure` : undefined}
+        onLayout={(event) => {
+          const height = Math.ceil(event.nativeEvent.layout.height);
+          if (!Number.isFinite(height) || height <= 0) return;
+          pendingNativeTextHeightRef.current = {
+            text,
+            width: latestWidthRef.current,
+            value: height,
+          };
+          if (!latestLayoutFrozenRef.current) scheduleMetricsFrame();
+        }}
+        style={[
+          {
+            position: "absolute",
+            opacity: 0,
+            width: measuredWidth,
+            color: flatStyle.color,
+            padding: 0,
+            margin: 0,
+          },
+          {
+            fontFamily: flatStyle.fontFamily,
+            fontSize,
+            lineHeight,
+            fontWeight: flatStyle.fontWeight,
+            fontStyle: flatStyle.fontStyle,
+            letterSpacing: flatStyle.letterSpacing,
+            textAlign: flatStyle.textAlign,
+            textTransform: flatStyle.textTransform,
+          },
+        ]}
+      >
+        {text}
+      </Text>
+      {nativeTextInput}
+    </>
   );
 });

@@ -514,12 +514,18 @@ export function extractTurnThinkingInfo(turn) {
   const rawTier =
     (typeof cfg.thinkingLevel === 'string' && cfg.thinkingLevel.trim()) ||
     (typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort.trim()) ||
+    (typeof cfg.tier === 'string' && cfg.tier.trim()) ||
+    (typeof cfg.autoTier === 'string' && cfg.autoTier.trim()) ||
     null;
   if (!rawTier) {
     return { thinking: null, thinkingSource: 'host_unexposed' };
   }
   const tier = rawTier.trim().toLowerCase();
-  const rawSource = cfg['vscode.modelConfiguration.thinkingLevel.source'];
+  const rawSource =
+    cfg['vscode.modelConfiguration.thinkingLevel.source'] ??
+    cfg['vscode.modelConfiguration.reasoningEffort.source'] ??
+    cfg['vscode.modelConfiguration.tier.source'] ??
+    cfg['vscode.modelConfiguration.autoTier.source'];
   const thinkingSource = rawSource === 'default' ? 'default' : 'explicit';
   return { thinking: tier, thinkingSource };
 }

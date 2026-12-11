@@ -2001,6 +2001,8 @@ function requiresHostMarkdownRendering(lines: readonly string[]): boolean {
     let inCodeSpan = false;
     let escapeNext = false;
     let openBracket = -1;
+    let linkDestinationDepth = 0;
+    let linkDestinationPending = false;
     for (let p = 0; p < line.length; p += 1) {
       const ch = line[p];
       if (escapeNext) {
@@ -2016,7 +2018,31 @@ function requiresHostMarkdownRendering(lines: readonly string[]): boolean {
         continue;
       }
       if (inCodeSpan) continue;
-      if (ch === "_") return true;
+      if (linkDestinationPending) {
+        if (ch === "(") {
+          linkDestinationDepth = 1;
+          linkDestinationPending = false;
+        } else if (!/\s/.test(ch)) {
+          linkDestinationPending = false;
+        } else {
+          continue;
+        }
+      }
+      if (linkDestinationDepth > 0) {
+        if (ch === "(") linkDestinationDepth += 1;
+        else if (ch === ")") linkDestinationDepth -= 1;
+        continue;
+      }
+      if (
+        ch === "_" &&
+        openBracket < 0 &&
+        !(
+          /[A-Za-z0-9]/.test(line[p - 1] || "") &&
+          /[A-Za-z0-9]/.test(line[p + 1] || "")
+        )
+      ) {
+        return true;
+      }
       if (
         ch === "[" &&
         line[p - 1] !== "!" &&
@@ -2028,7 +2054,11 @@ function requiresHostMarkdownRendering(lines: readonly string[]): boolean {
         ch === "]" &&
         openBracket >= 0
       ) {
-        if (line[p + 1] !== "(" && line[p + 1] !== "[") return true;
+        if (line[p + 1] === "(") {
+          linkDestinationPending = true;
+        } else if (line[p + 1] !== "[") {
+          return true;
+        }
         openBracket = -1;
       }
     }

@@ -74,7 +74,7 @@ import {
   computeOverlaySheetMetrics,
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
-import { ImeSafeTextInput } from "./ime-text-input";
+import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
 import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
 import {
   OutputTextLayoutBoundary,
@@ -82,6 +82,7 @@ import {
   useOutputTextScrollFreeze,
 } from "./selectable-output-text";
 import {
+  revealFocusedInputInScrollView,
   resolveBottomSafeAreaPadding,
   resolveSoftKeyboardActive,
   useMeasuredKeyboardOffset,
@@ -178,6 +179,7 @@ export function NewChatComposer({
 }: NewChatModalProps) {
   const toast = useToast();
   const scrollViewRef = useRef<ScrollView>(null);
+  const promptInputRef = useRef<ImeSafeTextInputHandle>(null);
   const outputScrollFreeze = useOutputTextScrollFreeze();
   const resetOutputScrollFreeze = outputScrollFreeze.reset;
   useEffect(() => {
@@ -280,6 +282,38 @@ export function NewChatComposer({
   const keyboardVisibleRef = useRef(keyboardVisible);
   const modelSearchFocusedRef = useRef(false);
   const modelPickerKeyboardDismissedRef = useRef(false);
+  const promptRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const schedulePromptInputReveal = useCallback((delayMs = 0) => {
+    if (promptRevealTimerRef.current !== null) {
+      clearTimeout(promptRevealTimerRef.current);
+    }
+    promptRevealTimerRef.current = setTimeout(() => {
+      promptRevealTimerRef.current = null;
+      revealFocusedInputInScrollView({
+        input: promptInputRef.current,
+        scrollView: scrollViewRef.current as
+          | (ScrollView & {
+              measureInWindow?: (
+                callback: (x: number, y: number, width: number, height: number) => void,
+              ) => void;
+            })
+          | null,
+        currentScrollY: () => scrollYRef.current,
+        comfortTopPx: compact ? 56 : 40,
+        comfortBottomPx: compact ? 76 : 56,
+      });
+    }, Math.max(0, delayMs));
+  }, [compact]);
+
+  useEffect(() => {
+    return () => {
+      if (promptRevealTimerRef.current !== null) {
+        clearTimeout(promptRevealTimerRef.current);
+        promptRevealTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useLayoutEffect(() => {
     openRef.current = open;
@@ -321,8 +355,13 @@ export function NewChatComposer({
       }
       modelSearchFocusedRef.current = false;
       setModelSearchFocused(false);
+    } else if (
+      keyboardVisible &&
+      focusedFieldIdRef.current === "prompt"
+    ) {
+      schedulePromptInputReveal(120);
     }
-  }, [keyboardVisible]);
+  }, [keyboardVisible, schedulePromptInputReveal]);
 
   const dismissModelPickerKeyboardIfNeeded = useCallback(() => {
     if (focusedFieldIdRef.current !== null) return;
@@ -1282,6 +1321,7 @@ export function NewChatComposer({
       title?: string;
       model: string;
       thinking: string | null;
+      thinkingExplicit: boolean;
       allowWorktree: boolean;
       attachments: MessageAttachment[];
     }) =>
@@ -1293,6 +1333,7 @@ export function NewChatComposer({
         title: payload.title,
         model: payload.model,
         thinking: payload.thinking,
+        thinkingExplicit: payload.thinkingExplicit,
         allowWorktree: payload.allowWorktree,
         attachments: payload.attachments,
       }),
@@ -1457,6 +1498,7 @@ export function NewChatComposer({
       title: title.trim() || undefined,
       model: chosenModel,
       thinking: chosenThinking,
+      thinkingExplicit: userTouchedThinkingRef.current,
       allowWorktree,
       attachments: imageAttachments,
     });
@@ -2072,12 +2114,6 @@ export function NewChatComposer({
 
   return (
     <View ref={containerRef} onLayout={onContainerLayout} style={styles.root}>
-      <KeyboardAvoidingView
-        style={styles.root}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={keyboardVerticalOffset}
-        testID="vsc-new-chat-screen"
-      >
       <OverlayDismissRegion
         active={hasVisibleBackdrop}
         onDismiss={dismissTransientOverlays}
@@ -2101,18 +2137,27 @@ export function NewChatComposer({
         {hasUnsavedContent && step === "edit" ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="清空草稿"
+            accessibilityLabel="打开草稿操作"
             testID="vsc-new-clear-draft"
             style={styles.headerClearBtn}
-            onPress={() => overlay.open("discardConfirm", "clear")}
+            onPress={() => {
+              Keyboard.dismiss();
+              overlay.open("discardConfirm", "clear");
+            }}
           >
-            <Text style={styles.headerClearText}>清空</Text>
+            <Icon name="MoreHorizontal" size={20} color={theme.colors.foreground} />
           </Pressable>
         ) : (
           <View style={{ width: MIN_TOUCH_TARGET }} />
         )}
       </OverlayDismissRegion>
 
+      <KeyboardAvoidingView
+        style={styles.root}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        keyboardVerticalOffset={keyboardVerticalOffset}
+        testID="vsc-new-chat-screen"
+      >
       {discardMode !== null ? (
         <View style={styles.discardBanner} testID="vsc-new-discard-confirm">
           <Text style={styles.discardTitle}>
@@ -2347,13 +2392,6 @@ export function NewChatComposer({
           <View style={styles.draftInfoBar} testID="vsc-new-draft-restored">
             <Icon name="FileText" size={16} color={theme.colors.accent} />
             <Text style={styles.draftInfoText}>已恢复上次未发送的草稿。</Text>
-            <Pressable
-              accessibilityRole="button"
-              style={styles.linkBtn}
-              onPress={() => overlay.open("discardConfirm", "clear")}
-            >
-              <Text style={styles.linkText}>清空草稿</Text>
-            </Pressable>
           </View>
         ) : null}
 
@@ -2722,6 +2760,7 @@ export function NewChatComposer({
             <View style={styles.section}>
               <Text style={styles.label}>首条提示词</Text>
               <ImeSafeTextInput
+                ref={promptInputRef}
                 accessibilityLabel="首条提示词"
                 testID="vsc-new-prompt-input"
                 style={styles.textarea}
@@ -2730,21 +2769,20 @@ export function NewChatComposer({
                 placeholderTextColor={theme.colors.foregroundMuted}
                 initialValue={prompt}
                 resetRevision={promptRev}
-                onFocus={() => handleComposerFieldFocus("prompt")}
+                onFocus={() => {
+                  handleComposerFieldFocus("prompt");
+                  schedulePromptInputReveal();
+                }}
                 onBlur={() => handleComposerFieldBlur("prompt")}
                 onSelectionActiveChange={setIsInputSelecting}
                 onCaretEdgeChange={(caret) => {
-                  if (!caret.shouldReveal || !caret.direction) return;
-                  setTimeout(() => {
-                    if (caret.direction === "down") {
-                      scrollViewRef.current?.scrollToEnd?.({ animated: true });
-                    } else {
-                      scrollViewRef.current?.scrollTo?.({
-                        y: Math.max(0, scrollYRef.current - 56),
-                        animated: true,
-                      });
-                    }
-                  }, 0);
+                  if (!caret.shouldReveal) return;
+                  schedulePromptInputReveal();
+                }}
+                onAutoGrowMetricsChange={() => {
+                  if (focusedFieldIdRef.current === "prompt") {
+                    schedulePromptInputReveal();
+                  }
                 }}
                 onChangeText={(text) => {
                   userTouchedDraftRef.current = true;
@@ -2763,7 +2801,7 @@ export function NewChatComposer({
             {/* Model selector trigger (overlay sheet renders at viewport level so bottom scroll never clips it) */}
             <View testID="vsc-new-model-section" style={styles.section}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text style={styles.label}>模型（已过滤受限模型）</Text>
+                <Text style={styles.label}>模型</Text>
                 {selectedModel && selectedModel.thinkingLevels.length === 0 ? (
                   <Pressable
                     accessibilityRole="button"
@@ -2956,7 +2994,7 @@ export function NewChatComposer({
                 }}
               >
                 <Text style={styles.label} numberOfLines={1}>
-                  {`选择模型（共 ${filteredModels.length} 项${isModelListScrollable ? " · 可滑动" : ""}）`}
+                  {`选择模型（${filteredModels.length} 项${isModelListScrollable ? " · 可滑动" : ""}）`}
                 </Text>
                 <Pressable
                   accessibilityRole="button"

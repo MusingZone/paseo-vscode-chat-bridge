@@ -2968,6 +2968,7 @@ export function augmentAntigravityQuotaReset(
                     value: personalCopilotUsed,
                     valueLabel: `$${personalCopilotUsed.toFixed(2)}`,
                     sublabel: "Copa · 当前个人实际花费",
+                    highlight: true,
                   };
                 }
                 return {
@@ -2975,6 +2976,7 @@ export function augmentAntigravityQuotaReset(
                   label: row.label
                     .replace(" 人均（+1）", " · 人均")
                     .replace(" 人均（+2）", " · 人均"),
+                  highlight: false,
                 };
               }),
             };
@@ -2988,19 +2990,13 @@ export function augmentAntigravityQuotaReset(
         });
       return {
         ...card,
-        subtitle: "个人 · 直属团队 · 上级组织",
+        subtitle: "Copilot 花费对比 · 团队预算概况",
         facts: [
           ...(card.facts ?? []).filter((item) => item.id !== teamGeminiNote.id),
           teamGeminiNote,
         ],
         breakdowns,
-        limitations: [
-          ...(card.limitations ?? []).filter(
-            (item) => !item.includes("无法诚实换算为团队当前人均"),
-          ),
-          "Gemini 月账把席位费、估算 token 成本和个人滚动/周额度混在不同周期里，无法诚实换算为团队当前人均，所以只保留口径说明，不再展示 Gemini 团队人均。",
-          "AI 总预算账本是 Tokens 的多工具分配/消耗快照，不是 Copilot Spending Cap 的实时余额；GitHub Copilot 实际花费优先以 Copa 为准。",
-        ],
+        limitations: [],
       };
     }
     if (cardId !== "antigravity" && !cardId.endsWith(":antigravity")) return card;
@@ -3047,7 +3043,7 @@ export function augmentAntigravityQuotaReset(
       ? {
           id: "agy-weekly-limit",
           label: "Antigravity CLI 周额度",
-          value: "已用尽",
+          value: "$50/周 · 已用尽",
           tone: "danger",
           prominence: "primary",
         }

@@ -36,6 +36,7 @@ import {
 import {
   getInFlightReadMutation,
   isHermeticTestRuntime,
+  promoteSentPendingSelection,
   readUiState,
   reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
@@ -74,6 +75,7 @@ import {
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
   resolveSentTurnRequestedModel,
+  resolveSentTurnRequestedThinking,
   safeErrorMessage,
 } from "./bridge-handlers";
 import {
@@ -488,6 +490,9 @@ function turnFingerprint(t: Turn): string {
     t.startedAt ?? "",
     t.state,
     t.model ?? "",
+    t.requestedModel ?? "",
+    t.requestedThinking ?? "",
+    t.requestedThinkingSource ?? "",
     t.thinking ?? "",
     t.thinkingSource ?? "",
     t.userText,
@@ -764,6 +769,155 @@ function recomputeAssistantFinal(turn: Turn): void {
     }
   }
   turn.finalAssistantText = "";
+}
+
+function isTerminalTurnState(state: Turn["state"] | undefined): boolean {
+  return state === "complete" || state === "cancelled" || state === "error";
+}
+
+function mergeTerminalTextParts(
+  previous: readonly string[],
+  incoming: readonly string[],
+): string[] {
+  if (previous.length === 0) return [...incoming];
+  if (incoming.length === 0) return [...previous];
+  const previousText = previous.join("\n\n").trim();
+  const incomingText = incoming.join("\n\n").trim();
+  if (!previousText) return [...incoming];
+  if (!incomingText) return [...previous];
+  if (incomingText === previousText || incomingText.startsWith(previousText)) {
+    return [...incoming];
+  }
+  if (
+    previousText.endsWith(incomingText) ||
+    previousText.length >= incomingText.length
+  ) {
+    return [...previous];
+  }
+  return [...incoming];
+}
+
+function mergeTerminalToolCalls(
+  previous: readonly ToolCall[],
+  incoming: readonly ToolCall[],
+): ToolCall[] {
+  const incomingById = new Map(incoming.map((tool) => [tool.id, tool]));
+  const merged: ToolCall[] = [];
+  const seen = new Set<string>();
+  for (const previousTool of previous) {
+    const incomingTool = incomingById.get(previousTool.id);
+    const nextTool = incomingTool
+      ? {
+          ...previousTool,
+          ...incomingTool,
+          arg: incomingTool.arg || previousTool.arg,
+          detail: incomingTool.detail ?? previousTool.detail,
+          errorMessage: incomingTool.errorMessage ?? previousTool.errorMessage,
+          filePath: incomingTool.filePath ?? previousTool.filePath,
+          filePaths:
+            incomingTool.filePaths && incomingTool.filePaths.length > 0
+              ? incomingTool.filePaths
+              : previousTool.filePaths,
+          lineStart: incomingTool.lineStart ?? previousTool.lineStart,
+          lineEnd: incomingTool.lineEnd ?? previousTool.lineEnd,
+        }
+      : { ...previousTool };
+    merged.push(nextTool);
+    if (nextTool.id) seen.add(nextTool.id);
+  }
+  for (const incomingTool of incoming) {
+    if (incomingTool.id && seen.has(incomingTool.id)) continue;
+    merged.push({ ...incomingTool });
+    if (incomingTool.id) seen.add(incomingTool.id);
+  }
+  return merged;
+}
+
+function mergeTerminalTurn(previous: Turn, incoming: Turn): Turn {
+  if (!isTerminalTurnState(previous.state)) return incoming;
+  if (incoming.id !== previous.id) return incoming;
+  const incomingTerminal = isTerminalTurnState(incoming.state);
+  return {
+    ...previous,
+    ...incoming,
+    startedAt: incoming.startedAt ?? previous.startedAt,
+    completedAt: incoming.completedAt ?? previous.completedAt,
+    userText: incoming.userText || previous.userText,
+    model: incoming.model ?? previous.model,
+    requestedModel: incoming.requestedModel ?? previous.requestedModel,
+    requestedThinking: incoming.requestedThinking ?? previous.requestedThinking,
+    requestedThinkingSource:
+      incoming.requestedThinkingSource ?? previous.requestedThinkingSource,
+    thinking: incoming.thinking ?? previous.thinking,
+    thinkingSource:
+      incoming.thinking && incoming.thinkingSource
+        ? incoming.thinkingSource
+        : previous.thinking
+          ? previous.thinkingSource
+          : incoming.thinkingSource,
+    usage: incoming.usage ?? previous.usage,
+    toolCalls: mergeTerminalToolCalls(previous.toolCalls, incoming.toolCalls),
+    assistantParts: mergeTerminalTextParts(
+      previous.assistantParts,
+      incoming.assistantParts,
+    ),
+    reasoningParts: mergeTerminalTextParts(
+      previous.reasoningParts ?? [],
+      incoming.reasoningParts ?? [],
+    ),
+    finalAssistantText:
+      incoming.finalAssistantText || previous.finalAssistantText,
+    inputRequests: [
+      ...new Set([...previous.inputRequests, ...incoming.inputRequests]),
+    ],
+    errors: [...new Set([...previous.errors, ...incoming.errors])],
+    state: incomingTerminal ? incoming.state : previous.state,
+  };
+}
+
+export function mergeAuthoritativeResyncDetail(
+  previous: SessionDetail,
+  incoming: SessionDetail,
+): SessionDetail {
+  const previousTerminal = previous.turns.filter((turn) =>
+    isTerminalTurnState(turn.state),
+  );
+  const previousById = new Map(previousTerminal.map((turn) => [turn.id, turn]));
+  const incomingIds = new Set(incoming.turns.map((turn) => turn.id));
+  const mergedTurns = incoming.turns.map((turn) => {
+    const prior = previousById.get(turn.id);
+    return prior ? mergeTerminalTurn(prior, turn) : turn;
+  });
+  const previousLast = previous.turns[previous.turns.length - 1];
+  if (
+    previousLast &&
+    isTerminalTurnState(previousLast.state) &&
+    !incomingIds.has(previousLast.id)
+  ) {
+    mergedTurns.push(previousLast);
+  }
+  mergedTurns.sort((a, b) => a.turnNumber - b.turnNumber);
+
+  const latestWithModel = [...mergedTurns]
+    .reverse()
+    .find((turn) => Boolean(turn.model || turn.requestedModel));
+  return {
+    ...incoming,
+    turns: mergedTurns,
+    totalTurns: Math.max(incoming.totalTurns, previous.totalTurns, mergedTurns.length),
+    turnOffset: Math.min(incoming.turnOffset, previous.turnOffset),
+    model: latestWithModel?.model ?? incoming.model ?? previous.model,
+    thinking:
+      latestWithModel?.thinking ??
+      latestWithModel?.requestedThinking ??
+      incoming.thinking ??
+      previous.thinking,
+    thinkingSource: latestWithModel?.thinking
+      ? latestWithModel.thinkingSource
+      : latestWithModel?.requestedThinkingSource ??
+        incoming.thinkingSource ??
+        previous.thinkingSource,
+  };
 }
 
 function upsertInputNeeded(list: SessionDetail["inputNeeded"], item: SessionDetail["inputNeeded"][number]): void {
@@ -1300,6 +1454,8 @@ export function applyAhpActionToDetail(
       const rawPendingThinking =
         (typeof cfgObj?.thinkingLevel === "string" && cfgObj.thinkingLevel.trim()) ||
         (typeof cfgObj?.reasoningEffort === "string" && cfgObj.reasoningEffort.trim()) ||
+        (typeof cfgObj?.tier === "string" && cfgObj.tier.trim()) ||
+        (typeof cfgObj?.autoTier === "string" && cfgObj.autoTier.trim()) ||
         null;
       const item: PendingMessage = {
         id,
@@ -1389,9 +1545,40 @@ export function applyAhpActionToDetail(
       const modelId = message?.model?.id || next.model;
       const turnThinking = extractTurnThinkingInfo({ message });
       if (modelId) next.model = modelId;
-      next.thinking = turnThinking.thinking;
-      next.thinkingSource = turnThinking.thinkingSource;
       const queuedMessageId = typeof action.queuedMessageId === "string" ? action.queuedMessageId : null;
+      if (queuedMessageId && turnId) {
+        promoteSentPendingSelection({
+          sessionUri: current.resource,
+          chatUri: channel ?? current.chatUri,
+          turnId,
+          pendingId: queuedMessageId,
+        });
+      }
+      const requestedModel = resolveSentTurnRequestedModel(
+        current.resource,
+        turnId,
+        modelId,
+        {
+          chatUri: channel ?? current.chatUri,
+          turnStartedAt:
+            typeof action.startedAt === "string" ? action.startedAt : nowIso,
+          userText: String(message?.text || ""),
+        },
+      );
+      const requestedThinking = resolveSentTurnRequestedThinking(
+        current.resource,
+        turnId,
+        {
+          chatUri: channel ?? current.chatUri,
+          turnStartedAt:
+            typeof action.startedAt === "string" ? action.startedAt : nowIso,
+          userText: String(message?.text || ""),
+        },
+      );
+      next.thinking = turnThinking.thinking ?? requestedThinking.requestedThinking ?? null;
+      next.thinkingSource = turnThinking.thinking
+        ? turnThinking.thinkingSource
+        : requestedThinking.requestedThinkingSource ?? "host_unexposed";
       if (queuedMessageId && next.pendingMessages && next.pendingMessages.length > 0) {
         next.pendingMessages = next.pendingMessages.filter((x) => x.id !== queuedMessageId);
       }
@@ -1407,6 +1594,8 @@ export function applyAhpActionToDetail(
             startedAt: typeof action.startedAt === "string" ? action.startedAt : nowIso,
             userText: String(message?.text || "").replace(/\r\n/g, "\n"),
             model: modelId,
+            requestedModel,
+            ...requestedThinking,
             thinking: turnThinking.thinking,
             thinkingSource: turnThinking.thinkingSource,
             usage: null,
@@ -1418,6 +1607,19 @@ export function applyAhpActionToDetail(
             state: "running",
           },
         ];
+      } else if (
+        (!existing.requestedModel && requestedModel) ||
+        (!existing.requestedThinking && requestedThinking.requestedThinking)
+      ) {
+        next.turns = current.turns.map((turn) =>
+          turn.id === existing.id
+            ? {
+                ...turn,
+                requestedModel: requestedModel ?? turn.requestedModel,
+                ...requestedThinking,
+              }
+            : turn,
+        );
       }
       next.activity = "正在思考…";
       setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress, channel);
@@ -2770,7 +2972,17 @@ async function buildDetailSnapshotOnClient(
           detail.resource,
           t.id,
           t.requestedModel ?? null,
+          {
+            chatUri: detail.chatUri,
+            turnStartedAt: t.startedAt,
+            userText: t.userText,
+          },
         ),
+        ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
+          chatUri: detail.chatUri,
+          turnStartedAt: t.startedAt,
+          userText: t.userText,
+        }),
         thinking: t.thinking ?? null,
         thinkingSource: t.thinkingSource ?? "host_unexposed",
         usage: t.usage ?? null,
@@ -2796,8 +3008,10 @@ async function buildDetailSnapshotOnClient(
       for (let i = detail.turns.length - 1; i >= 0; i -= 1) {
         if (detail.turns[i].model) {
           detail.model = detail.turns[i].model;
-          detail.thinking = detail.turns[i].thinking ?? null;
-          detail.thinkingSource = detail.turns[i].thinkingSource ?? "host_unexposed";
+          detail.thinking = detail.turns[i].thinking ?? detail.turns[i].requestedThinking ?? null;
+          detail.thinkingSource = detail.turns[i].thinking
+            ? detail.turns[i].thinkingSource ?? "host_unexposed"
+            : detail.turns[i].requestedThinkingSource ?? "host_unexposed";
           break;
         }
       }
@@ -2839,7 +3053,17 @@ async function buildDetailSnapshotOnClient(
                 detail.resource,
                 t.id,
                 t.requestedModel ?? null,
+                {
+                  chatUri: detail.chatUri,
+                  turnStartedAt: t.startedAt,
+                  userText: t.userText,
+                },
               ),
+              ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
+                chatUri: detail.chatUri,
+                turnStartedAt: t.startedAt,
+                userText: t.userText,
+              }),
               thinking: t.thinking ?? null,
               thinkingSource: t.thinkingSource ?? "host_unexposed",
               usage: null,
@@ -2861,8 +3085,10 @@ async function buildDetailSnapshotOnClient(
             for (let i = fallbackTurns.length - 1; i >= 0; i -= 1) {
               if (fallbackTurns[i].model) {
                 detail.model = fallbackTurns[i].model;
-                detail.thinking = fallbackTurns[i].thinking ?? null;
-                detail.thinkingSource = fallbackTurns[i].thinkingSource ?? "host_unexposed";
+                detail.thinking = fallbackTurns[i].thinking ?? fallbackTurns[i].requestedThinking ?? null;
+                detail.thinkingSource = fallbackTurns[i].thinking
+                  ? fallbackTurns[i].thinkingSource ?? "host_unexposed"
+                  : fallbackTurns[i].requestedThinkingSource ?? "host_unexposed";
                 break;
               }
             }
@@ -3547,7 +3773,10 @@ export async function handleChatWatch(
                 if (prevChatUri && fresh.subscribedChatUri && prevChatUri !== fresh.subscribedChatUri) {
                   try { client.unsubscribe(prevChatUri); } catch {}
                 }
-                liveDetail = { ...fresh.detail, activity: keepActivity };
+                liveDetail = {
+                  ...mergeAuthoritativeResyncDetail(liveDetail, fresh.detail),
+                  activity: keepActivity,
+                };
                 subscribedChatUri = fresh.subscribedChatUri;
                 liveSameFolderActiveCount = fresh.sameFolderActiveSessionCount;
                 liveExcludedAgyRunIds = fresh.excludedAgyRunIds;

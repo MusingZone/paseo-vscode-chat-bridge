@@ -49,6 +49,10 @@ export function getUiStatePath() {
   return path.join(getStateDir(), 'ui-state.json');
 }
 
+export function getSentTurnSelectionsPath() {
+  return path.join(getStateDir(), 'sent-turn-selections.json');
+}
+
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -175,6 +179,278 @@ function writeJsonAtomic(filePath, data, errorCode = 'DRAFT_STORAGE_ERROR', labe
       { code: errorCode },
     );
   }
+}
+
+const SENT_TURN_SELECTION_TTL_MS = 30 * 24 * 60 * 60_000;
+const MAX_SENT_TURN_SELECTIONS = 500;
+let sentTurnSelectionCache = null;
+let sentTurnSelectionCachePath = '';
+let sentTurnSelectionPersistBlocked = false;
+
+function persistSentTurnSelectionsEnabled() {
+  return process.env.NODE_ENV !== 'test' || Boolean(process.env.VSC_BRIDGE_STATE_DIR);
+}
+
+function normalizeSentTurnSelection(raw) {
+  if (!isPlainObject(raw)) return null;
+  const sessionUri = typeof raw.sessionUri === 'string' ? raw.sessionUri.trim() : '';
+  const chatUri = typeof raw.chatUri === 'string' ? raw.chatUri.trim() : '';
+  const turnId = typeof raw.turnId === 'string' ? raw.turnId.trim() : '';
+  const pendingId = typeof raw.pendingId === 'string' ? raw.pendingId.trim() : '';
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  const thinking = typeof raw.thinking === 'string' && raw.thinking.trim()
+    ? raw.thinking.trim().toLowerCase()
+    : null;
+  const recordedAt = typeof raw.recordedAt === 'string' ? raw.recordedAt.trim() : '';
+  const promptHash =
+    typeof raw.promptHash === 'string' && /^[a-f0-9]{64}$/i.test(raw.promptHash.trim())
+      ? raw.promptHash.trim().toLowerCase()
+      : null;
+  const boundToHostTurn = raw.boundToHostTurn === true;
+  if (
+    !sessionUri ||
+    sessionUri.length > 512 ||
+    (!turnId && !pendingId) ||
+    turnId.length > 160 ||
+    pendingId.length > 160 ||
+    chatUri.length > 512 ||
+    model.length > 256 ||
+    (thinking && thinking.length > 64) ||
+    !recordedAt
+  ) {
+    return null;
+  }
+  return {
+    sessionUri,
+    ...(chatUri ? { chatUri } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(pendingId ? { pendingId } : {}),
+    ...(model ? { model } : {}),
+    thinking,
+    thinkingExplicit: raw.thinkingExplicit === true,
+    ...(boundToHostTurn ? { boundToHostTurn: true } : {}),
+    ...(promptHash ? { promptHash } : {}),
+    recordedAt,
+  };
+}
+
+function loadSentTurnSelections() {
+  const filePath = getSentTurnSelectionsPath();
+  if (sentTurnSelectionCache && sentTurnSelectionCachePath === filePath) {
+    return sentTurnSelectionCache;
+  }
+  if (!persistSentTurnSelectionsEnabled()) {
+    sentTurnSelectionCachePath = filePath;
+    sentTurnSelectionCache = new Map();
+    sentTurnSelectionPersistBlocked = false;
+    return sentTurnSelectionCache;
+  }
+  sentTurnSelectionPersistBlocked = false;
+  let rows = [];
+  try {
+    const { exists, data } = readJsonObjectStrict(filePath, 'sent-turn-selections.json');
+    if (exists && Array.isArray(data?.entries)) rows = data.entries;
+  } catch (err) {
+    sentTurnSelectionPersistBlocked = true;
+    console.error(`[vscode-chat-bridge] Failed to read sent turn selections: ${err?.message || String(err)}`);
+  }
+  const cutoff = Date.now() - SENT_TURN_SELECTION_TTL_MS;
+  const map = new Map();
+  for (const raw of rows) {
+    const normalized = normalizeSentTurnSelection(raw);
+    if (!normalized) continue;
+    const recordedMs = Date.parse(normalized.recordedAt);
+    if (!Number.isFinite(recordedMs) || recordedMs < cutoff) continue;
+    const key = normalized.turnId
+      ? `turn\0${normalized.sessionUri}\0${normalized.turnId}`
+      : `pending\0${normalized.sessionUri}\0${normalized.chatUri || ''}\0${normalized.pendingId}`;
+    map.delete(key);
+    map.set(key, normalized);
+  }
+  sentTurnSelectionCachePath = filePath;
+  sentTurnSelectionCache = map;
+  return map;
+}
+
+function persistSentTurnSelections(cache) {
+  if (!persistSentTurnSelectionsEnabled()) return;
+  if (sentTurnSelectionPersistBlocked) return;
+  const entries = [...cache.values()].sort((a, b) => Date.parse(a.recordedAt) - Date.parse(b.recordedAt));
+  try {
+    writeJsonAtomic(
+      getSentTurnSelectionsPath(),
+      { version: 1, entries },
+      'SENT_TURN_SELECTION_STORAGE_ERROR',
+      'sent turn selection state',
+    );
+  } catch (err) {
+    console.error(`[vscode-chat-bridge] Failed to persist sent turn selection: ${err?.message || String(err)}`);
+  }
+}
+
+function pruneSentTurnSelections(cache) {
+  const cutoff = Date.now() - SENT_TURN_SELECTION_TTL_MS;
+  for (const [key, entry] of cache) {
+    if (Date.parse(entry.recordedAt) < cutoff) cache.delete(key);
+  }
+  while (cache.size > MAX_SENT_TURN_SELECTIONS) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function bindSentTurnSelectionToHostTurn(cache, record, hostTurnId) {
+  const normalizedHostTurnId = typeof hostTurnId === 'string' ? hostTurnId.trim() : '';
+  if (!record || !normalizedHostTurnId || record.turnId === normalizedHostTurnId) {
+    return record;
+  }
+  const oldKey = record.turnId
+    ? `turn\0${record.sessionUri}\0${record.turnId}`
+    : `pending\0${record.sessionUri}\0${record.chatUri || ''}\0${record.pendingId || ''}`;
+  const hostKey = `turn\0${record.sessionUri}\0${normalizedHostTurnId}`;
+  const bound = {
+    ...record,
+    turnId: normalizedHostTurnId,
+    boundToHostTurn: true,
+  };
+  delete bound.pendingId;
+  cache.delete(oldKey);
+  cache.delete(hostKey);
+  cache.set(hostKey, bound);
+  pruneSentTurnSelections(cache);
+  persistSentTurnSelections(cache);
+  return bound;
+}
+
+function publicSentTurnSelection(record) {
+  if (!record) return null;
+  const result = { ...record };
+  delete result.boundToHostTurn;
+  return result;
+}
+
+export function rememberSentTurnSelection(record) {
+  const promptHash = typeof record?.promptHash === 'string' && record.promptHash.trim()
+    ? record.promptHash.trim()
+    : typeof record?.promptText === 'string' && record.promptText.length > 0
+      ? crypto.createHash('sha256').update(record.promptText.replace(/\r\n/g, '\n'), 'utf8').digest('hex')
+      : null;
+  const normalized = normalizeSentTurnSelection({
+    ...record,
+    ...(promptHash ? { promptHash } : {}),
+    recordedAt: new Date().toISOString(),
+  });
+  if (!normalized) return null;
+  const cache = loadSentTurnSelections();
+  const key = normalized.turnId
+    ? `turn\0${normalized.sessionUri}\0${normalized.turnId}`
+    : `pending\0${normalized.sessionUri}\0${normalized.chatUri || ''}\0${normalized.pendingId}`;
+  cache.delete(key);
+  cache.set(key, normalized);
+  pruneSentTurnSelections(cache);
+  persistSentTurnSelections(cache);
+  return { ...normalized };
+}
+
+export function resolveSentTurnSelection(input) {
+  if (!input || typeof input !== 'object') return null;
+  const cache = loadSentTurnSelections();
+  const sessionUri = typeof input.sessionUri === 'string' ? input.sessionUri.trim() : '';
+  const chatUri = typeof input.chatUri === 'string' ? input.chatUri.trim() : '';
+  const turnId = typeof input.turnId === 'string' ? input.turnId.trim() : '';
+  const pendingId = typeof input.pendingId === 'string' ? input.pendingId.trim() : '';
+  const key = turnId
+    ? `turn\0${sessionUri}\0${turnId}`
+    : `pending\0${sessionUri}\0${chatUri}\0${pendingId}`;
+  const found = cache.get(key);
+  if (found) {
+    if (turnId && !found.boundToHostTurn) {
+      found.boundToHostTurn = true;
+      persistSentTurnSelections(cache);
+    }
+    return publicSentTurnSelection(found);
+  }
+  if (!sessionUri || !turnId || pendingId) return null;
+
+  const startedMs =
+    typeof input.turnStartedAt === 'string' && input.turnStartedAt.trim()
+      ? Date.parse(input.turnStartedAt)
+      : Number.NaN;
+  const promptText = typeof input.userText === 'string' ? input.userText.replace(/\r\n/g, '\n') : '';
+  const promptHash = promptText
+    ? crypto.createHash('sha256').update(promptText, 'utf8').digest('hex')
+    : null;
+  const candidates = [...cache.values()].filter((entry) =>
+    Boolean(entry.turnId) &&
+    entry.boundToHostTurn !== true &&
+    entry.sessionUri === sessionUri &&
+    (!chatUri || !entry.chatUri || entry.chatUri === chatUri)
+  );
+  if (candidates.length === 0) return null;
+
+  const byDistance = (a, b) => {
+    const aMs = Date.parse(a.recordedAt);
+    const bMs = Date.parse(b.recordedAt);
+    if (Number.isFinite(startedMs)) {
+      const aDistance = Number.isFinite(aMs) ? Math.abs(startedMs - aMs) : Number.POSITIVE_INFINITY;
+      const bDistance = Number.isFinite(bMs) ? Math.abs(startedMs - bMs) : Number.POSITIVE_INFINITY;
+      if (aDistance !== bDistance) return aDistance - bDistance;
+    }
+    return bMs - aMs;
+  };
+  if (promptHash) {
+    const hashMatches = candidates
+      .filter((entry) => entry.promptHash === promptHash)
+      .sort(byDistance);
+    if (hashMatches[0]) {
+      return publicSentTurnSelection(
+        bindSentTurnSelectionToHostTurn(cache, hashMatches[0], turnId),
+      );
+    }
+  }
+  if (!Number.isFinite(startedMs)) return null;
+  const timeMatches = candidates
+    .filter((entry) => {
+      if (promptHash && entry.promptHash) return false;
+      const recordedMs = Date.parse(entry.recordedAt);
+      return Number.isFinite(recordedMs) && Math.abs(startedMs - recordedMs) <= 120_000;
+    })
+    .sort(byDistance);
+  return timeMatches[0]
+    ? publicSentTurnSelection(
+        bindSentTurnSelectionToHostTurn(cache, timeMatches[0], turnId),
+      )
+    : null;
+}
+
+export function promoteSentPendingSelection(input) {
+  const pending = resolveSentTurnSelection({
+    sessionUri: input?.sessionUri,
+    chatUri: input?.chatUri,
+    pendingId: input?.pendingId,
+  });
+  if (!pending || !input?.turnId) return null;
+  const promoted = rememberSentTurnSelection({
+    sessionUri: pending.sessionUri,
+    chatUri: pending.chatUri,
+    turnId: input.turnId,
+    model: pending.model,
+    thinking: pending.thinking,
+    thinkingExplicit: pending.thinkingExplicit,
+    promptHash: pending.promptHash,
+  });
+  const pendingKey = `pending\0${pending.sessionUri}\0${pending.chatUri || ''}\0${pending.pendingId}`;
+  const cache = loadSentTurnSelections();
+  cache.delete(pendingKey);
+  persistSentTurnSelections(cache);
+  return promoted;
+}
+
+export function clearSentTurnSelectionCacheForTests() {
+  sentTurnSelectionCache = null;
+  sentTurnSelectionCachePath = '';
+  sentTurnSelectionPersistBlocked = false;
 }
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -1456,6 +1732,7 @@ const VSCODE_PIN_SYNC_TIMEOUT_MS = 4000;
 const VSCODE_PIN_SYNC_EXPIRES_MS = 30_000;
 const PIN_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,80}$/i;
 let vscodePinSyncTransport = null;
+let vscodeDeleteSyncTransport = null;
 
 export function getVscodePinSyncDir() {
   return path.join(getStateDir(), 'vscode-pin-sync');
@@ -1539,6 +1816,7 @@ export async function syncVscodeAgentSessionPinned({
   const vscodeSessionUri = buildVscodeAgentSessionResource(sessionUri, provider);
   const request = {
     version: 1,
+    operation: 'pin',
     sessionUri,
     provider,
     vscodeSessionUri,
@@ -1614,6 +1892,113 @@ export async function syncVscodeAgentSessionPinned({
       hostSynced: false,
       isPinned: Boolean(isPinned),
       error: err instanceof Error ? err.message : 'VS Code pin sync failed.',
+    };
+  } finally {
+    for (const file of [
+      requestPath,
+      `${requestPath}.claim`,
+      responsePath,
+    ]) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // Best-effort cleanup of this exact request only.
+      }
+    }
+  }
+}
+
+export function setVscodeDeleteSyncTransport(transport) {
+  const previous = vscodeDeleteSyncTransport;
+  vscodeDeleteSyncTransport = typeof transport === 'function' ? transport : null;
+  return () => {
+    vscodeDeleteSyncTransport = previous;
+  };
+}
+
+export async function requestVscodeAgentSessionDelete({
+  sessionUri,
+  provider,
+  timeoutMs = VSCODE_PIN_SYNC_TIMEOUT_MS,
+}) {
+  const vscodeSessionUri = buildVscodeAgentSessionResource(sessionUri, provider);
+  const request = {
+    version: 1,
+    operation: 'delete',
+    sessionUri,
+    provider,
+    vscodeSessionUri,
+  };
+  if (!vscodeSessionUri) {
+    return {
+      ok: false,
+      requestAccepted: false,
+      requiresHostConfirmation: false,
+      error: 'Cannot map the Agent Host session to a VS Code Agents resource.',
+    };
+  }
+  if (vscodeDeleteSyncTransport) {
+    try {
+      const result = await vscodeDeleteSyncTransport(request);
+      if (result && typeof result.ok === 'boolean') return result;
+    } catch (err) {
+      return {
+        ok: false,
+        requestAccepted: false,
+        requiresHostConfirmation: false,
+        error: err instanceof Error ? err.message : 'VS Code delete transport failed.',
+      };
+    }
+    return {
+      ok: false,
+      requestAccepted: false,
+      requiresHostConfirmation: false,
+      error: 'VS Code delete transport returned an invalid result.',
+    };
+  }
+  if (isHermeticTestRuntime()) {
+    return {
+      ok: false,
+      requestAccepted: false,
+      requiresHostConfirmation: false,
+      error: 'blocked:test-runner',
+    };
+  }
+  if (process.env.VSC_BRIDGE_PIN_SYNC === 'off') {
+    return {
+      ok: false,
+      requestAccepted: false,
+      requiresHostConfirmation: false,
+      error: 'VS Code session sync is disabled.',
+    };
+  }
+
+  const root = getVscodePinSyncDir();
+  const requestId = crypto.randomBytes(16).toString('hex');
+  const requestPath = path.join(root, 'requests', `${requestId}.json`);
+  const responsePath = path.join(root, 'responses', `${requestId}.json`);
+  const payload = {
+    ...request,
+    requestId,
+    expiresAtMs: Date.now() + VSCODE_PIN_SYNC_EXPIRES_MS,
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    fs.mkdirSync(path.join(root, 'requests'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'responses'), { recursive: true });
+    writeJsonAtomic(
+      requestPath,
+      payload,
+      'SESSION_SYNC_STORAGE_ERROR',
+      'VS Code session sync request',
+    );
+    return await waitForPinSyncResponse(requestId, timeoutMs);
+  } catch (err) {
+    return {
+      ok: false,
+      requestAccepted: false,
+      requiresHostConfirmation: false,
+      error: err instanceof Error ? err.message : 'VS Code delete request failed.',
     };
   } finally {
     for (const file of [
