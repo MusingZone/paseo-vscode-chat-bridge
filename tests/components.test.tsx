@@ -27664,8 +27664,8 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     });
     await act(async () => {
       view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForTestNode(view.renderer, "vsc-send-uncertain-banner");
     assert.equal(rpcSendCalls.length, 1);
     const reqA1 = String(rpcSendCalls[0].requestId);
     assert.equal(dispatchesByChat[chatA].length, 1);
@@ -27810,6 +27810,10 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     );
     // Return to Peer A -> Peer A's unresolved uncertain state MUST be restored!
     await switchPeer("Peer A");
+    await waitForTestNode(
+      view.renderer,
+      "vsc-send-uncertain-banner",
+    );
     assert.ok(
       view.renderer.root.findAllByProps({ testID: "vsc-send-uncertain-banner" }).length > 0,
       "returning to Peer A must restore unresolved uncertain state recorded while on Peer B",
@@ -27873,8 +27877,8 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     nextAhpFault = "drop_after_dispatch_no_record";
     await act(async () => {
       view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForTestNode(view.renderer, "vsc-send-uncertain-banner");
     const reqAConcurrent = String(rpcSendCalls[rpcSendCalls.length - 1].requestId);
     assert.ok(view.renderer.root.findAllByProps({ testID: "vsc-send-uncertain-banner" }).length > 0);
     // Switch to Peer B and trigger a separate uncertain send on Peer B with a distinct requestId
@@ -27888,14 +27892,14 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     });
     await act(async () => {
       view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForTestNode(view.renderer, "vsc-send-uncertain-banner");
     const reqBConcurrent = String(rpcSendCalls[rpcSendCalls.length - 1].requestId);
     assert.notEqual(reqBConcurrent, reqAConcurrent, "concurrent Peer A & Peer B uncertain sends must hold distinct requestIds");
     assert.ok(view.renderer.root.findAllByProps({ testID: "vsc-send-uncertain-banner" }).length > 0);
     // Return to Peer A and cancel ONLY Peer A's uncertain send
     await switchPeer("Peer A");
-    assert.ok(view.renderer.root.findAllByProps({ testID: "vsc-send-uncertain-banner" }).length > 0);
+    await waitForTestNode(view.renderer, "vsc-send-uncertain-banner");
     act(() => {
       view.renderer.root.findByProps({ testID: "vsc-send-uncertain-cancel" }).props.onPress();
     });

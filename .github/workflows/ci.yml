@@ -29,7 +29,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
       - name: Paseo plugin unit and component tests
-        run: npm run test:plugin
+        run: npm run test:plugin -- --test-concurrency=1
       - name: Standalone CLI unit tests
         run: npm run test:cli
       - name: Local toolchain regression tests
