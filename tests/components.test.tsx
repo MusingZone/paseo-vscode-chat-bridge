@@ -471,6 +471,24 @@ function renderWithQuery(element: React.ReactElement) {
   return { renderer, qc };
 }
 
+async function waitForTestNode(
+  renderer: TestRenderer.ReactTestRenderer,
+  testID: string,
+  timeoutMs = 1_500,
+): Promise<TestRenderer.ReactTestInstance> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const found = renderer.root.findAllByProps({ testID });
+    if (found.length > 0) return found[0];
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${testID}`);
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+}
+
 test("ChatDetail exposes requested-vs-actual model mismatches instead of silently displaying the executed model", async () => {
   const sessionUri = "ahp-session:/model-mismatch";
   const requested = ["customendpoint", "test-vendor/model-pro"].join("/");
@@ -19691,11 +19709,17 @@ test("Reading position end-to-end scroll commands: first-visit bottom, deliberat
     assert.equal(peekMemoryReadingPosition(makeReadingPositionKey(sessionB, null))?.offsetY, 310);
 
     // Stage chat switching preserves main chat's 780 independently
-    act(() => {
-      wideSwitch.renderer.root.findByProps({ testID: "vsc-stages-toggle" }).props.onPress();
-    });
+    const stagesToggle = await waitForTestNode(
+      wideSwitch.renderer,
+      "vsc-stages-toggle",
+    );
+    act(() => stagesToggle.props.onPress());
+    const stageItem = await waitForTestNode(
+      wideSwitch.renderer,
+      `vsc-stage-item-${stageA}`,
+    );
     await act(async () => {
-      wideSwitch.renderer.root.findByProps({ testID: `vsc-stage-item-${stageA}` }).props.onPress();
+      stageItem.props.onPress();
       await new Promise((r) => setTimeout(r, 25));
     });
     assert.equal(lastSubscribedChat, stageA);
