@@ -1999,6 +1999,21 @@ test("disconnected chat list exposes VS Code launch only after seven failures an
       .findAllByProps({ testID: "vsc-launch-vscode" }).length,
     0,
   );
+  act(() => {
+    emit({
+      type: "disconnected",
+      reason: "lost",
+      reconnecting: false,
+      attempt: 8,
+      maxAttempts: 8,
+      updatedAt: "2026-12-12T23:39:00Z",
+    });
+  });
+  assert.ok(
+    renderer.root.findByProps({ testID: "vsc-list-disconnected-banner" })
+      .findByProps({ testID: "vsc-launch-vscode" }),
+    "server attempt 8 must expose launch even when the client outage counter reset",
+  );
   act(() => renderer.unmount());
   resetChatListCacheForTests();
 });

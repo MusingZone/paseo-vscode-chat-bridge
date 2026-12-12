@@ -1,6 +1,6 @@
 {
   "name": "paseo-vscode-chat-bridge",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Mobile-first Paseo plugin and zero-dependency Node CLI for browsing, live-streaming, answering, and starting native VS Code Agent Host chats.",
   "license": "MIT",
   "author": "MusingZone <musingzone@gmail.com>",

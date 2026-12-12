@@ -991,7 +991,11 @@ export function ChatList({
     }
   }, [launchVscode, requestGuard, toast]);
   const renderLaunchVscodeButton = () => {
-    if (disconnectFailureCount < VSCODE_LAUNCH_AFTER_FAILED_RETRIES) return null;
+    const observedFailureCount = Math.max(
+      disconnectFailureCount,
+      typeof state.retryAttempt === "number" ? state.retryAttempt : 0,
+    );
+    if (observedFailureCount < VSCODE_LAUNCH_AFTER_FAILED_RETRIES) return null;
     return (
       <Pressable
         accessibilityRole="button"
