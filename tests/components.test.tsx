@@ -2018,6 +2018,127 @@ test("disconnected chat list exposes VS Code launch only after seven failures an
   resetChatListCacheForTests();
 });
 
+test("disconnected chat list preserves failure threshold across component remount and subscription attempt reset", async () => {
+  resetChatListCacheForTests();
+  let mount = 0;
+  let emit!: (event: unknown) => void;
+  setHarness({
+    rpc: async () => ({}),
+    subscribe: (method, _input, onEvent) => {
+      assert.equal(method, "vsc.sessions.watch");
+      mount += 1;
+      emit = onEvent;
+      onEvent({
+        type: "disconnected",
+        reason: "VS Code is not running",
+        reconnecting: true,
+        attempt: 1,
+        maxAttempts: 8,
+        updatedAt: `2026-12-12T23:4${mount}:00Z`,
+      });
+      return () => {};
+    },
+  });
+  const first = renderWithQuery(
+    <ChatList
+      theme={LIGHT_THEME}
+      compact
+      selectedSessionUri={null}
+      refreshNonce={0}
+      connectionScopeKey="host-remount"
+      onRequestRefresh={() => {}}
+      onSelectSession={() => {}}
+      onOpenNewChat={() => {}}
+    />,
+  );
+  for (let attempt = 2; attempt <= 6; attempt += 1) {
+    await act(async () => {
+      emit({
+        type: "disconnected",
+        reason: "VS Code is not running",
+        reconnecting: true,
+        attempt,
+        maxAttempts: 8,
+        updatedAt: `2026-12-12T23:5${attempt}:00Z`,
+      });
+    });
+  }
+  await act(async () => { first.renderer.unmount(); });
+
+  const second = renderWithQuery(
+    <ChatList
+      theme={LIGHT_THEME}
+      compact
+      selectedSessionUri={null}
+      refreshNonce={0}
+      connectionScopeKey="host-remount"
+      onRequestRefresh={() => {}}
+      onSelectSession={() => {}}
+      onOpenNewChat={() => {}}
+    />,
+  );
+  await act(async () => {});
+  assert.ok(
+    second.renderer.root.findAllByProps({ testID: "vsc-launch-vscode" }).length > 0,
+    "a rebuilt subscription's first failure must continue the prior outage count",
+  );
+  await act(async () => { second.renderer.unmount(); });
+  const otherHost = renderWithQuery(
+    <ChatList
+      theme={LIGHT_THEME}
+      compact
+      selectedSessionUri={null}
+      refreshNonce={0}
+      connectionScopeKey="host-other"
+      onRequestRefresh={() => {}}
+      onSelectSession={() => {}}
+      onOpenNewChat={() => {}}
+    />,
+  );
+  await act(async () => {});
+  assert.equal(
+    otherHost.renderer.root.findAllByProps({ testID: "vsc-launch-vscode" }).length,
+    0,
+    "a different host must not inherit another host's outage count",
+  );
+  await act(async () => { otherHost.renderer.unmount(); });
+  resetChatListCacheForTests();
+});
+
+test("subscription transport failures share the delayed VS Code launch threshold", async () => {
+  resetChatListCacheForTests();
+  setHarness({
+    rpc: async () => ({}),
+    subscribe: (method) => {
+      assert.equal(method, "vsc.sessions.watch");
+      return () => {};
+    },
+    getSubscriptionState: () => ({ status: "closed" }),
+  });
+  for (let mount = 1; mount <= 7; mount += 1) {
+    const view = renderWithQuery(
+      <ChatList
+        theme={LIGHT_THEME}
+        compact
+        selectedSessionUri={null}
+        refreshNonce={mount}
+        connectionScopeKey="host-closed"
+        onRequestRefresh={() => {}}
+        onSelectSession={() => {}}
+        onOpenNewChat={() => {}}
+      />,
+    );
+    await act(async () => {});
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-launch-vscode" }).length > 0,
+      mount >= 7,
+      `closed subscription mount ${mount} should not expose launch before failure seven`,
+    );
+    await act(async () => { view.renderer.unmount(); });
+  }
+  resetChatListCacheForTests();
+});
+
 test("full-screen New Chat composer prevents accidental loss, persists draft, supports workspaceless, and keeps every TextInput IME-safe", async () => {
   const createdPayloads: Array<Record<string, unknown>> = [];
   const diskState: { draft: ComposeDraft | null } = { draft: null };
@@ -10574,17 +10695,35 @@ test("SelectableOutputText yields idle responder control and prevents native mea
           <SelectableOutputText
             text="带文件链接的正文"
             testID="vsc-selection-interactive"
+            onSelectionActiveChange={(active) => selectionTransitions.push(active)}
           >
             <Text onPress={() => {}}>带文件链接的正文</Text>
           </SelectableOutputText>
         </OutputTextLayoutBoundary>,
       );
     });
+    const interactiveSelectionInput = renderer!.root
+      .findAllByType("TextInput" as never)
+      .find((node) => node.props.testID === "vsc-selection-interactive");
     assert.ok(
-      renderer!.root
-        .findAllByProps({ testID: "vsc-selection-interactive" })
-        .some((node) => node.props.selectable === true),
-      "iOS paragraphs with tappable children must still expose native text selection",
+      interactiveSelectionInput,
+      "iOS output with formerly interactive children must stay on the UITextView range-selection path",
+    );
+    assert.equal(interactiveSelectionInput.props.readOnly, true);
+    act(() => {
+      interactiveSelectionInput.props.onSelectionChange?.({
+        nativeEvent: { selection: { start: 1, end: 5 } },
+      });
+    });
+    assert.deepEqual(selectionTransitions, [true, false, true]);
+    assert.equal(
+      renderer!.root.findAll(
+        (node) =>
+          node.props.testID === "vsc-selection-interactive" &&
+          typeof node.props.onPress === "function",
+      ).length,
+      0,
+      "nested links must move to separate chips instead of replacing range selection",
     );
   } finally {
     if (renderer) {
@@ -20570,6 +20709,65 @@ test("Reading position end-to-end scroll commands: first-visit bottom, deliberat
     else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
+});
+
+test("iOS final-answer paragraphs with inline file references remain range-selectable", async () => {
+  const selectionStates: boolean[] = [];
+  const linkedPaths = Array.from(
+    { length: 5 },
+    (_, index) => `[file-${index + 1}](file:///C:/Models/model-${index + 1}.json)`,
+  );
+  const finalAnswer = [
+    "已完成网关模型列表更新。",
+    "",
+    "涉及文件：" + linkedPaths.join(" · "),
+    "",
+    "最终验收已完成。",
+  ].join("\n");
+  const view = renderWithQuery(
+    React.createElement(MarkdownView, {
+      markdown: finalAnswer,
+      mode: "preview",
+      theme: DARK_THEME,
+      compact: true,
+      allowNativeHeightFit: true,
+      testID: "vsc-linked-final-answer",
+      onOpenFileLink: () => {},
+      onSelectionActiveChange: (active) => selectionStates.push(active),
+    }),
+  );
+  const linkedSelection = view.renderer.root
+    .findAllByType("TextInput" as never)
+    .find((node) => String(node.props.value).includes("file:///C:/Models/model-5.json") ||
+      String(node.props.value).includes("file-5"));
+  assert.ok(
+    linkedSelection,
+    "a final paragraph containing inline file references must still render as a range-selectable UITextView",
+  );
+  assert.equal(linkedSelection.props.readOnly, true);
+  assert.equal(linkedSelection.props.editable, false);
+  act(() => {
+    linkedSelection.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 2, end: 18 } },
+    });
+  });
+  assert.deepEqual(selectionStates, [true]);
+  assert.equal(
+    linkedSelection.props.onResponderTerminationRequest?.({}),
+    false,
+    "the active native selection keeps responder control while handles are dragged",
+  );
+  assert.ok(
+    view.renderer.root.findAll(
+      (node) =>
+        typeof node.props?.testID === "string" &&
+        node.props.testID.startsWith("vsc-linked-final-answer-file-chip-"),
+    ).length >= 5,
+    "all file actions remain directly tappable through separate chips",
+  );
+  act(() => {
+    view.renderer.unmount();
+  });
 });
 
 test("Header decluttering & overflow menu Preview/Source: narrow widths (320/360/390px) and wide mode, accessible mode selection & raw indicator, mode retention across collapse/expand, and BackHandler/backdrop dismissal", async () => {
@@ -31990,8 +32188,8 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
     }),
   );
 
-  // 1. iOS keeps direct taps on interactive rich text, while the dedicated chips
-  //    remain available as a larger target and as a fallback for host-rendered tables.
+  // 1. iOS keeps rich body text on the range-selectable UITextView path, while the
+  //    dedicated chips provide large direct targets for file/external links.
   const fullRenderedMdText = collectNodeText(mdView.renderer.root);
   assert.ok(!fullRenderedMdText.includes("**"), "bold wrappers around file/external links must not leak literal **");
   const firstFileChip = mdView.renderer.root.findByProps({ testID: "vsc-p2-md-file-chip-0" });
@@ -32014,21 +32212,33 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   });
   assert.equal(openedRefs[1].path, "C:\\Work\\Cloud Sync - Corp\\notes.md");
   assert.equal(openedRefs[1].lineStart, 5);
-  const inlineBoldFileLink = mdView.renderer.root.findAll(
+  const inlineBoldSelection = mdView.renderer.root
+    .findAllByType("TextInput" as never)
+    .find(
+      (node) =>
+        node.props.testID === "vsc-p2-md-rich-text-0-0" &&
+        String(node.props.value).includes("docs/guide.md"),
+    );
+  assert.ok(inlineBoldSelection, "bold file-link text must remain range-selectable on iOS");
+  assert.equal(inlineBoldSelection.props.readOnly, true);
+  assert.equal(inlineBoldSelection.props.editable, false);
+  act(() => {
+    inlineBoldSelection.props.onSelectionChange?.({
+      nativeEvent: { selection: { start: 1, end: 12 } },
+    });
+  });
+  const inlineBoldFileAction = mdView.renderer.root.findAll(
     (n) =>
-      n.type === Text &&
       typeof n.props?.testID === "string" &&
       n.props.testID.startsWith("vsc-p2-md-filelink-") &&
-      collectNodeText(n).includes("docs/guide.md"),
+      typeof n.props.onPress === "function",
   )[0];
-  assert.ok(inlineBoldFileLink, "bold file links must stay directly tappable on iOS");
-  assert.equal(
-    mdView.renderer.root.findByProps({ testID: "vsc-p2-md-rich-text-0-0" }).props.selectable,
-    undefined,
-    "interactive iOS rich text must not let whole-paragraph selection steal the first tap",
+  assert.ok(
+    inlineBoldFileAction,
+    "linked text keeps a separate near-line file action while its body remains range-selectable",
   );
   act(() => {
-    inlineBoldFileLink.props.onPress();
+    inlineBoldFileAction.props.onPress();
   });
   assert.equal(openedRefs[2].path, "docs/guide.md");
   assert.equal(openedRefs[2].lineStart, 10);
@@ -32133,9 +32343,10 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   );
   const rawHtmlLinks = rawHtmlView.renderer.root.findAll(
     (n) =>
-      n.type === Text &&
+      n.type === ("Pressable" as never) &&
       typeof n.props?.testID === "string" &&
-      n.props.testID.startsWith("vsc-raw-html-filelink-"),
+      n.props.testID.startsWith("vsc-raw-html-filelink-") &&
+      typeof n.props.onPress === "function",
   );
   assert.equal(rawHtmlLinks.length, 2, "safe raw-HTML preview must preserve local file taps");
   act(() => {
@@ -33255,9 +33466,10 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   // must remain interactive even when surrounding text is selectable.
   const inlineReplyLinks = shell.renderer.root.findAll(
     (n) =>
-      n.type === Text &&
+      n.type === ("Pressable" as never) &&
       typeof n.props?.testID === "string" &&
-      n.props.testID.startsWith("vsc-turn-md-0-filelink-"),
+      n.props.testID.startsWith("vsc-turn-md-0-filelink-") &&
+      typeof n.props.onPress === "function",
   );
   assert.equal(inlineReplyLinks.length, 2, "iOS assistant links must retain direct press handlers");
   const tsInlineLink = inlineReplyLinks.find((n) => collectNodeText(n).includes("file-preview.ts"));

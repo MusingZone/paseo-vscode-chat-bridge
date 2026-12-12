@@ -456,6 +456,31 @@ export const MarkdownView = memo(function MarkdownView({
         lineHeight: compact ? 21 : 22,
         minWidth: 14,
       },
+      richInlineActions: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        gap: 6,
+        paddingTop: 2,
+      },
+      richInlineAction: {
+        minHeight: MIN_TOUCH_TARGET,
+        maxWidth: "100%" as const,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 5,
+      },
+      richInlineActionText: {
+        color: theme.colors.accent,
+        fontSize: 12,
+        fontWeight: "600" as const,
+        flexShrink: 1,
+      },
       richHr: {
         height: 1,
         backgroundColor: theme.colors.border,
@@ -621,6 +646,49 @@ export const MarkdownView = memo(function MarkdownView({
       }
     });
 
+  const renderIosRichActions = (segments: InlineRichSegment[], keyPrefix: string) => {
+    if (Platform.OS !== "ios") return null;
+    const actions = segments.flatMap((segment, sIdx) => {
+      if (segment.kind === "file-link") {
+        const lineBadge = formatLineRangeBadge(segment.ref.lineStart, segment.ref.lineEnd);
+        return [(
+          <Pressable
+            key={`${keyPrefix}-file-${sIdx}`}
+            accessibilityRole="button"
+            accessibilityLabel={`预览文件 ${segment.ref.displayLabel}`}
+            testID={testID ? `${testID}-filelink-${sIdx}` : undefined}
+            style={styles.richInlineAction}
+            onPress={() => onOpenFileLink?.(segment.ref)}
+          >
+            <Icon name="FileText" size={12} color={theme.colors.accent} />
+            <Text style={styles.richInlineActionText} numberOfLines={1}>
+              {segment.label}{lineBadge ? ` ${lineBadge}` : ""}
+            </Text>
+          </Pressable>
+        )];
+      }
+      if (segment.kind === "external-link" && isSafeExternalHref(segment.url)) {
+        return [(
+          <Pressable
+            key={`${keyPrefix}-external-${sIdx}`}
+            accessibilityRole="link"
+            accessibilityLabel={`打开外部链接 ${segment.label}`}
+            testID={testID ? `${testID}-ext-${sIdx}` : undefined}
+            style={styles.richInlineAction}
+            onPress={() => handleOpenExternalUrl(segment.url)}
+          >
+            <Icon name="ExternalLink" size={12} color={theme.colors.accent} />
+            <Text style={styles.richInlineActionText} numberOfLines={1}>{segment.label}</Text>
+          </Pressable>
+        )];
+      }
+      return [];
+    });
+    return actions.length > 0
+      ? <View style={styles.richInlineActions}>{actions}</View>
+      : null;
+  };
+
   const renderRichLine = (line: RichMarkdownLine, bIdx: number, lIdx: number) => {
     const k = `rb-${bIdx}-l-${lIdx}`;
     if (line.kind === "blank") return null;
@@ -630,8 +698,8 @@ export const MarkdownView = memo(function MarkdownView({
       const fontSize =
         level === 1 ? (compact ? 18 : 20) : level === 2 ? (compact ? 16 : 18) : compact ? 15 : 16;
       return (
+        <View key={k} style={{ gap: 4 }}>
         <SelectableOutputText
-          key={k}
           text={inlineSegmentsToSelectionText(line.segments)}
           selectionColor={theme.colors.accent}
           allowNativeHeightFit={allowNativeHeightFit}
@@ -644,8 +712,12 @@ export const MarkdownView = memo(function MarkdownView({
             fontWeight: "700",
           }}
         >
-          {renderInlineSegments(line.segments, k, theme.colors.foreground)}
+          {Platform.OS === "ios"
+            ? undefined
+            : renderInlineSegments(line.segments, k, theme.colors.foreground)}
         </SelectableOutputText>
+        {renderIosRichActions(line.segments, k)}
+        </View>
       );
     }
     if (line.kind === "quote") {
@@ -659,8 +731,11 @@ export const MarkdownView = memo(function MarkdownView({
             testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
             style={styles.richQuoteText}
           >
-            {renderInlineSegments(line.segments, k, theme.colors.foregroundMuted)}
+            {Platform.OS === "ios"
+              ? undefined
+              : renderInlineSegments(line.segments, k, theme.colors.foregroundMuted)}
           </SelectableOutputText>
+          {renderIosRichActions(line.segments, k)}
         </View>
       );
     }
@@ -671,22 +746,27 @@ export const MarkdownView = memo(function MarkdownView({
           {Platform.OS === "ios" ? null : (
             <Text style={styles.richListMarker}>{line.marker || "•"}</Text>
           )}
-          <SelectableOutputText
-            text={`${Platform.OS === "ios" ? `${line.marker || "•"} ` : ""}${inlineSegmentsToSelectionText(line.segments)}`}
-            selectionColor={theme.colors.accent}
-            allowNativeHeightFit={allowNativeHeightFit}
-            onSelectionActiveChange={onSelectionActiveChange}
-            testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
-            style={[styles.richParagraph, { flex: 1 }]}
-          >
-            {renderInlineSegments(line.segments, k, theme.colors.foreground)}
-          </SelectableOutputText>
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <SelectableOutputText
+              text={`${Platform.OS === "ios" ? `${line.marker || "•"} ` : ""}${inlineSegmentsToSelectionText(line.segments)}`}
+              selectionColor={theme.colors.accent}
+              allowNativeHeightFit={allowNativeHeightFit}
+              onSelectionActiveChange={onSelectionActiveChange}
+              testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
+              style={styles.richParagraph}
+            >
+              {Platform.OS === "ios"
+                ? undefined
+                : renderInlineSegments(line.segments, k, theme.colors.foreground)}
+            </SelectableOutputText>
+            {renderIosRichActions(line.segments, k)}
+          </View>
         </View>
       );
     }
     return (
+      <View key={k} style={{ gap: 4 }}>
       <SelectableOutputText
-        key={k}
         text={inlineSegmentsToSelectionText(line.segments)}
         selectionColor={theme.colors.accent}
         allowNativeHeightFit={allowNativeHeightFit}
@@ -694,8 +774,12 @@ export const MarkdownView = memo(function MarkdownView({
         testID={testID ? `${testID}-rich-text-${bIdx}-${lIdx}` : undefined}
         style={styles.richParagraph}
       >
-        {renderInlineSegments(line.segments, k, theme.colors.foreground)}
+        {Platform.OS === "ios"
+          ? undefined
+          : renderInlineSegments(line.segments, k, theme.colors.foreground)}
       </SelectableOutputText>
+      {renderIosRichActions(line.segments, k)}
+      </View>
     );
   };
 
@@ -765,18 +849,20 @@ export const MarkdownView = memo(function MarkdownView({
           testID={testID ? `${testID}-rich-text-${bIdx}-${start}` : undefined}
           style={styles.richParagraph}
         >
-          {displayLines.map((item, groupedIndex) => (
-            <Text key={`${bIdx}-${start}-${groupedIndex}`}>
-              {groupedIndex > 0 ? "\n" : null}
-              {item.kind === "blank"
-                ? ""
-                : renderInlineSegments(
+          {Platform.OS === "ios"
+            ? undefined
+            : displayLines.map((item, groupedIndex) => (
+                <Text key={`${bIdx}-${start}-${groupedIndex}`}>
+                  {groupedIndex > 0 ? "\n" : null}
+                  {item.kind === "blank"
+                    ? ""
+                    : renderInlineSegments(
                     item.segments,
                     `rb-${bIdx}-l-${start + groupedIndex}`,
                     theme.colors.foreground,
                   )}
-            </Text>
-          ))}
+                </Text>
+              ))}
         </SelectableOutputText>,
       );
     }

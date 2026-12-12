@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-13
+
+### Fixed
+- **Host-scoped reconnect evidence survives remounts:** Start VS Code now uses a host-scoped outage window kept outside the list component, so component navigation, manual subscription restarts, and transport `error`/`closed` states continue the same failure count instead of resetting it. Successful snapshots reset only the current host. The server's authoritative attempt remains the fast path.
+- **Preview survives plugin reload and a cold first open:** The byte-bounded latest-reply projection is now persisted in private local bridge state after an authoritative snapshot. A process-restart miss can recover only the target session's exact SDK tail (at most 16 MiB) before Agent Host restore; the live catalog must still match host/session/chat identity, and stale or invalid entries are discarded.
+- **iOS linked-final-answer selection:** Paragraphs that contain file or external links no longer downgrade to whole-paragraph `Text selectable`. Their body remains a range-selectable read-only UITextView, while exact 44px file/link actions render immediately beside the paragraph and retain direct tap behavior.
+
 ## [0.8.3] - 2026-12-12
 
 ### Fixed
@@ -200,7 +207,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.0...v0.8.1

@@ -155,6 +155,11 @@ import {
   resolveSessionPinState,
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
+import {
+  clearChatPreviews,
+  readLatestCompletedReplyFromSdkTail,
+  selectSdkPreviewRow,
+} from "../server/chat-preview";
 import { inspectWorkspaceFolder } from "../server/workspace-paths";
 import { listAttachments, resolveAttachmentsForSend, selectAttachment } from "../server/attachments";
 import { setImageTransformer, transformImage } from "../server/image-transform";
@@ -1947,6 +1952,7 @@ test("progressive chat watch previews a verified recent reply before host restor
       if (msg.method === "listSessions") reply({
         items: [{ resource: sessionUri, defaultChat: chatUri, provider: "copilotcli", status: SessionStatus.InProgress, chats, modifiedAt }],
       });
+
       if (msg.method !== "subscribe") return;
       const channel = msg.params.channel;
       if (channel === sessionUri) {
@@ -2033,6 +2039,10 @@ test("progressive chat watch previews a verified recent reply before host restor
     } finally {
       await first.close();
     }
+    clearChatPreviews();
+    const persistedPath = path.join(getStateDir(), "reply-previews.json");
+    assert.ok(fs.existsSync(persistedPath), "authoritative preview must survive a plugin process/cache restart");
+    assert.ok(fs.statSync(persistedPath).size < 512 * 1024, "reply preview cache must stay bounded");
     // Leave Agent Host's session response blocked until the preview is observed.
     holdSession = true;
     const warm = run();
@@ -2071,6 +2081,86 @@ test("progressive chat watch previews a verified recent reply before host restor
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("bounded SDK tail restores only the latest completed prompt and final reply", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-sdk-preview-"));
+  const sdkSessionId = "sdk-preview-12345678";
+  const sessionDir = path.join(stateDir, sdkSessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const line = (type: string, data: Record<string, unknown>) =>
+    JSON.stringify({ type, timestamp: "2026-12-13T00:00:00Z", data });
+  fs.writeFileSync(
+    path.join(sessionDir, "events.jsonl"),
+    [
+      line("user.message", { content: "Older question" }),
+      line("assistant.message", { content: "Older reply" }),
+      line("assistant.turn_end", {}),
+      line("user.message", { content: "Newest question" }),
+      line("assistant.message", {
+        content: "Intermediate tool plan",
+        toolRequests: [{ name: "powershell", arguments: { command: "noop" } }],
+      }),
+      line("assistant.message", { content: "Final reply" }),
+      line("assistant.turn_end", {}),
+    ].join("\n") + "\n",
+  );
+  try {
+    const preview = await readLatestCompletedReplyFromSdkTail(sdkSessionId, {
+      stateDir,
+      maxBytes: 1024,
+    });
+    assert.deepEqual(preview, {
+      prompt: "Newest question",
+      reply: "Intermediate tool plan\n\nFinal reply",
+    });
+    assert.equal(
+      await readLatestCompletedReplyFromSdkTail("../../escape", { stateDir }),
+      null,
+    );
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("SDK preview row selection accepts only exact or unambiguous singleton chat mappings", () => {
+  const exact = selectSdkPreviewRow(
+    [
+      { chatUri: "ahp-chat:/other", sdkSessionId: "sdk-other" },
+      { chatUri: "ahp-chat:/target", sdkSessionId: "sdk-target" },
+    ],
+    "ahp-chat:/target",
+  );
+  assert.equal(exact?.sdkSessionId, "sdk-target");
+  assert.equal(
+    selectSdkPreviewRow(
+      [{ chatUri: "ahp-chat:/legacy", sdkSessionId: "sdk-legacy" }],
+      "ahp-chat:/default-with-rewritten-uri",
+    )?.sdkSessionId,
+    "sdk-legacy",
+  );
+  assert.equal(
+    selectSdkPreviewRow(
+      [
+        { chatUri: "ahp-chat:/one", sdkSessionId: "sdk-one" },
+        { chatUri: "ahp-chat:/two", sdkSessionId: "sdk-two" },
+      ],
+      "ahp-chat:/missing",
+    ),
+    null,
+  );
+  assert.equal(
+    selectSdkPreviewRow(
+      [
+        { chatUri: "ahp-chat:/one", sdkSessionId: "sdk-one" },
+        { chatUri: "ahp-chat:/two", sdkSessionId: "sdk-two" },
+      ],
+      "ahp-chat:/rewritten-default",
+      true,
+    )?.sdkSessionId,
+    "sdk-one",
+    "only the default-chat path may reuse the first chat_order row",
+  );
 });
 
 test("subscriptions auto-reconnect with bounded backoff while mounted, refresh sliding-window turn numbers, stop at cap, and abort cleanly", async () => {

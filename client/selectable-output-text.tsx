@@ -1,9 +1,7 @@
 import type { NativeSyntheticEvent, TextInputSelectionChangeEventData, TextStyle } from "react-native";
 import { Dimensions, Platform, Text, TextInput, type StyleProp } from "react-native";
 import {
-  Children,
   createContext,
-  isValidElement,
   memo,
   useCallback,
   useContext,
@@ -177,29 +175,6 @@ function estimateWrappedLineCount(
   return Math.max(1, lines);
 }
 
-interface SelectableChildProps {
-  accessibilityRole?: string;
-  children?: ReactNode;
-  onLongPress?: unknown;
-  onPress?: unknown;
-}
-
-function hasInteractiveChildren(node: ReactNode): boolean {
-  return Children.toArray(node).some((child) => {
-    if (!isValidElement<SelectableChildProps>(child)) return false;
-    const role = child.props.accessibilityRole;
-    if (
-      typeof child.props.onPress === "function" ||
-      typeof child.props.onLongPress === "function" ||
-      role === "button" ||
-      role === "link"
-    ) {
-      return true;
-    }
-    return hasInteractiveChildren(child.props.children);
-  });
-}
-
 /**
  * Range selection for read-only output on iOS.
  *
@@ -207,8 +182,8 @@ function hasInteractiveChildren(node: ReactNode): boolean {
  * native `copy:` action copies the whole attributed paragraph; it does not
  * expose selection handles. A read-only TextInput uses UITextView selection
  * instead, preserving range/caret drag selection without showing a keyboard.
- * Rich lines with interactive descendants must remain `Text`: TextInput only
- * accepts a flat value and would silently discard nested links and their taps.
+ * Callers must keep link actions as separate chips/rows on iOS; nested press
+ * handlers inside a TextInput are not a valid range-selection surface.
  */
 export const SelectableOutputText = memo(function SelectableOutputText({
   text,
@@ -268,9 +243,6 @@ export const SelectableOutputText = memo(function SelectableOutputText({
         )
       : estimatedHeight;
   const selectionActiveRef = useRef(false);
-  const preserveInteractiveChildren =
-    Platform.OS === "ios" && children !== undefined && hasInteractiveChildren(children);
-
   const flushPendingMetrics = useCallback(() => {
     metricsFrameRef.current = null;
     if (latestLayoutFrozenRef.current) return;
@@ -356,12 +328,6 @@ export const SelectableOutputText = memo(function SelectableOutputText({
     [onSelectionActiveChange],
   );
 
-  useEffect(() => {
-    if (!preserveInteractiveChildren || !selectionActiveRef.current) return;
-    selectionActiveRef.current = false;
-    onSelectionActiveChange?.(false);
-  }, [preserveInteractiveChildren, onSelectionActiveChange]);
-
   if (Platform.OS !== "ios") {
     return (
       <Text
@@ -370,20 +336,6 @@ export const SelectableOutputText = memo(function SelectableOutputText({
         testID={testID}
         numberOfLines={numberOfLines}
         selectionColor={selectionColor}
-        style={[style, { userSelect: "text" as const }]}
-      >
-        {children ?? text}
-      </Text>
-    );
-  }
-
-  if (preserveInteractiveChildren) {
-    return (
-      <Text
-        selectable
-        accessibilityLabel={accessibilityLabel}
-        testID={testID}
-        numberOfLines={numberOfLines}
         style={[style, { userSelect: "text" as const }]}
       >
         {children ?? text}

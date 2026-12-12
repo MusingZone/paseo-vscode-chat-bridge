@@ -47,6 +47,9 @@ import {
   emitClientListSync,
   extractSessionDefaultChatModifiedAt,
   getCachedListSnapshot,
+  getCachedConnectionFailureCount,
+  recordCachedConnectionFailure,
+  clearCachedConnectionFailures,
   resetCachedListSnapshotForTests,
   setCachedListSnapshot,
   subscribeClientListSync,
@@ -66,6 +69,7 @@ export interface ChatListProps {
   selectedSessionUri: string | null;
   workspaceDirectory?: string | null;
   refreshNonce: number;
+  connectionScopeKey?: string | null;
   hasDraft?: boolean;
   query?: string;
   onQueryChange?: (value: string) => void;
@@ -613,6 +617,7 @@ export function ChatList({
   selectedSessionUri,
   workspaceDirectory,
   refreshNonce,
+  connectionScopeKey,
   hasDraft,
   query: controlledQuery,
   onQueryChange,
@@ -644,8 +649,11 @@ export function ChatList({
     const cached = getCachedListSnapshot();
     return Boolean(cached && cached.receivedOnce && cached.sessions.length > 0);
   });
-  const [disconnectFailureCount, setDisconnectFailureCount] = useState(0);
-  const lastDisconnectSignatureRef = useRef<string | null>(null);
+  const failureScopeKey = connectionScopeKey || "default";
+  const [disconnectFailureCount, setDisconnectFailureCount] = useState(() =>
+    getCachedConnectionFailureCount(failureScopeKey),
+  );
+  const countedSubscriptionFailureRef = useRef(false);
   const [localAckBySession, setLocalAckBySession] = useState<
     Record<string, ClientLocalAckOverride>
   >({});
@@ -762,7 +770,8 @@ export function ChatList({
     if (!requestGuard.isMounted()) return;
     setIsWarmCachePendingLive(false);
     if (event.type === "snapshot") {
-      lastDisconnectSignatureRef.current = null;
+      clearCachedConnectionFailures(failureScopeKey);
+      countedSubscriptionFailureRef.current = false;
       setDisconnectFailureCount(0);
       setLocalAckBySession((prev) => {
         const keys = Object.keys(prev);
@@ -842,16 +851,12 @@ export function ChatList({
         };
       });
     } else {
-      const signature = [
-        event.updatedAt,
-        event.reason,
-        event.reconnecting ? "1" : "0",
-        typeof event.attempt === "number" ? String(event.attempt) : "",
-      ].join("\0");
-      if (lastDisconnectSignatureRef.current !== signature) {
-        lastDisconnectSignatureRef.current = signature;
-        setDisconnectFailureCount((count) => count + 1);
-      }
+      setDisconnectFailureCount(recordCachedConnectionFailure(failureScopeKey, {
+        updatedAt: event.updatedAt,
+        reason: event.reason,
+        reconnecting: Boolean(event.reconnecting),
+        attempt: event.attempt,
+      }));
       setState((prev) => ({
         ...prev,
         disconnectedReason: event.reason,
@@ -862,7 +867,7 @@ export function ChatList({
         receivedOnce: true,
       }));
     }
-  }, [requestGuard]);
+  }, [failureScopeKey, requestGuard]);
 
   const safeRefreshNonce =
     typeof refreshNonce === "number" && Number.isFinite(refreshNonce) && refreshNonce >= 0
@@ -870,6 +875,23 @@ export function ChatList({
       : 0;
   const subInput = useMemo(() => ({ nonce: safeRefreshNonce }), [safeRefreshNonce]);
   const subscription = useSubscription(sessionsWatchSub, subInput, handleEvent);
+  useEffect(() => {
+    const failed = subscription.status === "error" || subscription.status === "closed";
+    if (!failed) {
+      countedSubscriptionFailureRef.current = false;
+      return;
+    }
+    if (countedSubscriptionFailureRef.current) return;
+    countedSubscriptionFailureRef.current = true;
+    setDisconnectFailureCount(recordCachedConnectionFailure(failureScopeKey, {
+      kind: `subscription-${subscription.status}`,
+      updatedAt: new Date().toISOString(),
+      reason: subscription.status === "error"
+        ? subscription.error.message
+        : "plugin subscription closed",
+      unique: true,
+    }));
+  }, [failureScopeKey, subscription.status, subscription.status === "error" ? subscription.error.message : ""]);
 
   const flatListRef = useRef<FlatList<SessionSummary>>(null);
   const [focusedInputUri, setFocusedInputUri] = useState<string | null>(null);
@@ -1928,7 +1950,11 @@ export function ChatList({
 
   const isLoading = !state.receivedOnce && subscription.status === "connecting";
   const isDisconnected = Boolean(state.disconnectedReason) && state.sessions.length === 0;
-  const subError = subscription.status === "error" ? subscription.error.message : null;
+  const subError = subscription.status === "error"
+    ? subscription.error.message
+    : subscription.status === "closed"
+      ? "实时订阅已关闭，请重新连接。"
+      : null;
   const actionMenuIsUnread = actionMenuSession
     ? localReadBySession[actionMenuSession.resource]
       ? !localReadBySession[actionMenuSession.resource].isRead
@@ -2544,6 +2570,7 @@ export function ChatList({
             <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
             <Text style={styles.secondaryBtnText}>重试连接</Text>
           </Pressable>
+          {renderLaunchVscodeButton()}
         </View>
       ) : null}
 

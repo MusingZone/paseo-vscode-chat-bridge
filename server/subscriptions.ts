@@ -85,7 +85,14 @@ import {
   reconcileListWeakAgyMatches,
   safeErrorMessage,
 } from "./bridge-handlers";
-import { clearChatPreviews, findChatPreview, lastCompletedReply, projectChatPreview, rememberChatPreview } from "./chat-preview";
+import {
+  clearChatPreviews,
+  findChatPreview,
+  lastCompletedReply,
+  projectChatPreview,
+  rememberChatPreview,
+  restoreChatPreviewFromSdk,
+} from "./chat-preview";
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
@@ -2845,7 +2852,7 @@ async function buildDetailSnapshotOnClient(
   maxTurns: number,
   evalHealthOpts?: { nowMs?: number; stallThresholdMs?: number; clientToolStallMs?: number },
   progressive?: {
-    onSummary: (summary: AhpSessionSummary) => void;
+    onSummary: (summary: AhpSessionSummary) => void | Promise<void>;
     onPreview: (preview: ChatPreview) => void;
   },
 ): Promise<{
@@ -2861,7 +2868,15 @@ async function buildDetailSnapshotOnClient(
   if (!summary) {
     throw new Error(`未找到 VS Code 对话：${sessionUri}`);
   }
-  progressive?.onSummary(summary);
+  const summaryPreview = progressive?.onSummary(summary);
+  if (summaryPreview) {
+    void Promise.resolve(summaryPreview).catch((error) => {
+      console.warn(
+        "[vscode-chat-bridge] Bounded cold reply preview failed:",
+        error instanceof Error ? error.name : "unknown",
+      );
+    });
+  }
 
   const summaryChats = Array.isArray(summary.chats) ? summary.chats : [];
   const speculativeChatUri =
@@ -3395,9 +3410,16 @@ export async function handleChatWatch(
           input.maxTurns,
           { ...healthEvalOpts, nowMs: nowFn() },
           progressiveDelivery ? {
-            onSummary: (summary) => {
+            onSummary: async (summary) => {
               if (classifyStatus(summary.status).isArchived) return;
-              const preview = findChatPreview(ctx.endpoint, summary, input.chatUri, nowFn());
+              const preview =
+                findChatPreview(ctx.endpoint, summary, input.chatUri, nowFn()) ??
+                await restoreChatPreviewFromSdk(
+                  ctx.endpoint,
+                  summary,
+                  input.chatUri,
+                  nowFn(),
+                );
               if (preview) emitPreview(preview);
             },
             onPreview: emitPreview,

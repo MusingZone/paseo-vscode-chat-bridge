@@ -692,11 +692,13 @@ export function VscodeChatsShell({
           />
         ) : (
           <ChatList
+            key={host?.id}
             theme={theme}
             compact
             selectedSessionUri={selectedSessionUri}
             workspaceDirectory={effectiveWorkspaceDirectory}
             refreshNonce={listRefreshNonce}
+            connectionScopeKey={host?.id}
             hasDraft={hasComposeDraft}
             query={listQuery}
             onQueryChange={setListQuery}
@@ -715,11 +717,13 @@ export function VscodeChatsShell({
         <View style={styles.splitRow}>
           <View style={styles.listPane}>
             <ChatList
+              key={host?.id}
               theme={theme}
               compact={false}
               selectedSessionUri={selectedSessionUri}
               workspaceDirectory={effectiveWorkspaceDirectory}
               refreshNonce={listRefreshNonce}
+              connectionScopeKey={host?.id}
               hasDraft={hasComposeDraft}
               query={listQuery}
               onQueryChange={setListQuery}

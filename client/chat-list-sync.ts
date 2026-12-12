@@ -66,6 +66,11 @@ export type ClientListSyncEvent =
  * while `sessionsWatchSub` reconnects and streams fresh status.
  */
 let cachedListSnapshot: CachedListSnapshot | null = null;
+interface CachedConnectionFailureState {
+  count: number;
+  lastSignature: string | null;
+}
+const cachedConnectionFailures = new Map<string, CachedConnectionFailureState>();
 const listSyncListeners = new Set<(event: ClientListSyncEvent) => void>();
 
 export function getCachedListSnapshot(): CachedListSnapshot | null {
@@ -78,6 +83,46 @@ export function setCachedListSnapshot(snapshot: CachedListSnapshot | null): void
 
 export function resetCachedListSnapshotForTests(): void {
   cachedListSnapshot = null;
+  cachedConnectionFailures.clear();
+}
+
+export function getCachedConnectionFailureCount(scopeKey: string): number {
+  return cachedConnectionFailures.get(scopeKey)?.count ?? 0;
+}
+
+export function recordCachedConnectionFailure(
+  scopeKey: string,
+  event: {
+    updatedAt: string;
+    reason: string;
+    reconnecting?: boolean;
+    attempt?: number | null;
+    kind?: string;
+    unique?: boolean;
+  },
+): number {
+  const state = cachedConnectionFailures.get(scopeKey) ?? { count: 0, lastSignature: null };
+  const signature = [
+    event.kind ?? "disconnected",
+    event.updatedAt,
+    event.reason,
+    event.reconnecting ? "1" : "0",
+    typeof event.attempt === "number" ? String(event.attempt) : "",
+  ].join("\0");
+  if (!event.unique && state.lastSignature === signature) return state.count;
+  const next = {
+    count: Math.max(
+      state.count + 1,
+      typeof event.attempt === "number" ? event.attempt : 0,
+    ),
+    lastSignature: signature,
+  };
+  cachedConnectionFailures.set(scopeKey, next);
+  return next.count;
+}
+
+export function clearCachedConnectionFailures(scopeKey: string): void {
+  cachedConnectionFailures.delete(scopeKey);
 }
 
 export function subscribeClientListSync(
