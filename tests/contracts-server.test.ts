@@ -170,6 +170,7 @@ import {
   setUsageDashboardTestHooks,
 } from "../server/usage-dashboard";
 import { inferToolCallFileTarget } from "../shared/file-links";
+import { applyChatWindowDelta } from "../shared/chat-window";
 import {
   chatWatchSub,
   ChatWatchEventSchema,
@@ -1916,6 +1917,161 @@ test("server handlers handle disconnected host, compose options filtering, creat
   }
 });
 
+
+test("progressive chat watch previews a verified recent reply before host restore and streams small deltas", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-progressive-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath = process.platform === "win32"
+    ? `\\\\.\\pipe\\vsc-progressive-${crypto.randomUUID()}` : path.join(tmp, "ahp.sock");
+  const sessionUri = "ahp-session:/progressive";
+  const chatUri = "ahp-chat:/progressive-main";
+  const peerUri = "ahp-chat:/progressive-peer";
+  const token = "progressive-fixture";
+  const chats = [chatUri, peerUri].map((resource) => ({ resource, status: SessionStatus.InProgress }));
+  let modifiedAt = "2026-11-25T12:00:00Z";
+  let holdSession = false;
+  let holdSessionUntilChatRequest = true;
+  let failFirstChatSubscribe = true;
+  let pendingSessionReply: (() => void) | null = null;
+  let concurrentRestoreObserved = false;
+  const heldSession: { release?: () => void } = {};
+  const resumeSession = () => heldSession.release?.();
+  let activeSocket: MockClientApi | undefined;
+  const server = createMockAhpServer(token, (api) => {
+    activeSocket = api;
+    api.onText = (text) => {
+      const msg = JSON.parse(text);
+      const reply = (result: object) => api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+      if (msg.method === "initialize") reply({ protocolVersion: "1.2.0", snapshots: [] });
+      if (msg.method === "listSessions") reply({
+        items: [{ resource: sessionUri, defaultChat: chatUri, provider: "copilotcli", status: SessionStatus.InProgress, chats, modifiedAt }],
+      });
+      if (msg.method !== "subscribe") return;
+      const channel = msg.params.channel;
+      if (channel === sessionUri) {
+        const send = () => reply({ snapshot: { resource: channel, fromSeq: 4, state: {
+          defaultChat: chatUri, status: SessionStatus.InProgress, chats,
+        } } });
+        if (holdSession) heldSession.release = send;
+        else if (holdSessionUntilChatRequest) pendingSessionReply = send;
+        else send();
+      } else {
+        if (holdSessionUntilChatRequest && pendingSessionReply) {
+          concurrentRestoreObserved = true;
+          holdSessionUntilChatRequest = false;
+          pendingSessionReply();
+          pendingSessionReply = null;
+        }
+        if (failFirstChatSubscribe) {
+          failFirstChatSubscribe = false;
+          api.sendText(JSON.stringify({
+            jsonrpc: "2.0", id: msg.id,
+            error: { code: -32000, message: "chat restore raced session restore" },
+          }));
+          return;
+        }
+        // What the live host emits with a subscription handshake: a delta
+        // already represented by the snapshot sequence.
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", method: "action", params: {
+          channel, serverSeq: 4, action: { type: ActionType.ChatDelta, turnId: "active", content: "DUPLICATE" },
+        } }));
+        reply({ snapshot: { resource: channel, fromSeq: 4, state: {
+          status: SessionStatus.InProgress,
+          turns: [{
+            id: "history", state: "complete", message: { text: "question", model: { id: "test" } },
+            responseParts: [{ kind: "markdown", content: "history".repeat(20_000) }],
+          }],
+          activeTurn: { id: "active", message: { text: "current", model: { id: "test" } },
+            responseParts: [{ kind: "markdown", content: "current reply" }] },
+        } } });
+      }
+    };
+  });
+  const run = (requestedChatUri?: string, legacy = false) => {
+    const events: ChatWatchEvent[] = [];
+    const abort = new AbortController();
+    const result = handleChatWatch(
+      { sessionUri, chatUri: requestedChatUri, maxTurns: 8, delivery: legacy ? undefined : "progressive-v1" },
+      { paseo: {} as never, signal: abort.signal, push: async (ev) => { events.push(ChatWatchEventSchema.parse(ev)); } },
+      { endpointOptions: { entriesDir } },
+    );
+    const next = async (predicate: () => boolean) => {
+      const deadline = Date.now() + 4500;
+      while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.ok(predicate(), `expected frame; received ${events.map((e) => e.type).join(", ")}`);
+    };
+    return { events, next, close: async () => { abort.abort(); await result; } };
+  };
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  fs.writeFileSync(path.join(entriesDir, "ep.json"), JSON.stringify({
+    schemaVersion: 2, type: "editor", pid: process.pid, instanceId: crypto.randomUUID(),
+    protocolVersion: "1.2.0", connectionToken: token, endpoint: { type: "socket", path: pipePath },
+  }));
+  try {
+    const first = run();
+    try {
+      await first.next(() => first.events.length >= 2);
+      const [preview, initial] = first.events;
+      assert.equal(preview.type, "preview", preview.type === "disconnected" ? preview.reason : undefined);
+      assert.equal(initial.type, "snapshot");
+      assert.equal(preview.preview.cached, false);
+      assert.equal(preview.preview.truncated, true);
+      assert.equal(concurrentRestoreObserved, true, "session and catalog-validated chat restore must overlap");
+      assert.ok(Buffer.byteLength(JSON.stringify(preview)) < 32 * 1024);
+      assert.equal(initial.detail.turns[1].finalAssistantText, "current reply");
+      activeSocket?.sendText(JSON.stringify({ jsonrpc: "2.0", method: "action", params: {
+        channel: chatUri, serverSeq: 5, action: { type: ActionType.ChatDelta, turnId: "active", content: " live" },
+      } }));
+      await first.next(() => first.events.length >= 3);
+      const delta = first.events[2];
+      assert.equal(delta.type, "delta");
+      assert.equal(delta.baseSeq, initial.snapshotSeq);
+      assert.deepEqual(delta.upsert.map((turn) => turn.id), ["active"]);
+      assert.ok(Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(initial)) / 20);
+      assert.match(applyChatWindowDelta(initial.detail, delta)?.turns[1].finalAssistantText ?? "", / live$/);
+    } finally {
+      await first.close();
+    }
+    // Leave Agent Host's session response blocked until the preview is observed.
+    holdSession = true;
+    const warm = run();
+    try {
+      await warm.next(() => warm.events.length === 1 && Boolean(heldSession.release));
+      assert.equal(warm.events[0].type, "preview");
+      assert.equal(warm.events[0].preview.cached, true);
+      resumeSession();
+      await warm.next(() => warm.events.some((e) => e.type === "snapshot"));
+    } finally {
+      await warm.close();
+    }
+    for (const selection of [peerUri, undefined]) {
+      if (!selection) modifiedAt = "2026-11-25T12:05:00Z";
+      delete heldSession.release;
+      const cold = run(selection);
+      try {
+        await cold.next(() => Boolean(heldSession.release));
+        assert.deepEqual(cold.events, [], "no preview from a different chat or an obsolete revision");
+        resumeSession();
+        await cold.next(() => cold.events.some((e) => e.type === "snapshot"));
+      } finally {
+        await cold.close();
+      }
+    }
+    holdSession = false;
+    const legacy = run(undefined, true);
+    try {
+      await legacy.next(() => legacy.events.length > 0);
+      assert.equal(legacy.events[0].type, "snapshot");
+      assert.equal(legacy.events[0].streamId, undefined);
+    } finally {
+      await legacy.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test("subscriptions auto-reconnect with bounded backoff while mounted, refresh sliding-window turn numbers, stop at cap, and abort cleanly", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-reconn-"));

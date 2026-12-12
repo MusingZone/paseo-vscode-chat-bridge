@@ -38,6 +38,7 @@ import {
   stopChatRpc,
   type AgyRunProgress,
   type ChatDraft,
+  type ChatPreview,
   type ChatSummary,
   type ChatWatchEvent,
   type InputNeededItem,
@@ -57,6 +58,7 @@ import {
   type Turn,
   type TurnUsage,
 } from "../shared/contracts";
+import { applyChatWindowDelta } from "../shared/chat-window";
 import {
   DEFAULT_BOUNDED_MAP_MAX,
   countGraphemes,
@@ -2459,6 +2461,11 @@ export function ChatDetail({
   const [viewMode, setViewMode] = useState<MarkdownDisplayMode>("preview");
   const [streamState, setStreamState] = useState<DetailStreamState>(INITIAL_DETAIL_STATE);
   const streamStateRef = useRef<DetailStreamState>(INITIAL_DETAIL_STATE);
+  const [openingPreview, setOpeningPreview] = useState<{ watchId: string; preview: ChatPreview } | null>(null);
+  const [slowOpening, setSlowOpening] = useState(false);
+  const wireSnapshotRef = useRef<Extract<ChatWatchEvent, { type: "snapshot" }> | null>(null);
+  const recoveringWireRef = useRef<string | null>(null);
+  const [wireRecovering, setWireRecovering] = useState(false);
   const [settledEmptyTurnsKey, setSettledEmptyTurnsKey] = useState<string | null>(null);
   const [hasUnreadOutput, setHasUnreadOutput] = useState(false);
   const [isNearBottom, setIsNearBottom] = useState(() => initialSavedReadingPos?.mode !== "offset");
@@ -2551,6 +2558,12 @@ export function ChatDetail({
   // Derive session detail & chat topology BEFORE `useExclusiveOverlay` so every overlay's
   // availability guard is 100% isomorphic with its JSX mount condition (zero ghost backdrops).
   const detail = streamState.detail;
+  const readOnlyDetail = streamState.fallback || wireRecovering;
+  useEffect(() => {
+    if (!readOnlyDetail) return;
+    setRenameEditorOpen(false);
+    setArchiveConfirmOpen(false);
+  }, [readOnlyDetail]);
   const detailTurnCount = detail?.turns.length ?? -1;
   useEffect(() => {
     if (detailTurnCount !== 0 || switchingChat) {
@@ -2658,29 +2671,32 @@ export function ChatDetail({
   const compactRef = useRef(compact);
   const overlayAvailability = useMemo<Record<keyof ChatDetailOverlayMap, boolean>>(
     () => ({
-      modelPicker: Boolean(detail) && !streamState.fallback && !isViewingStageChat && composerOpen,
+      modelPicker: Boolean(detail) && !readOnlyDetail && !isViewingStageChat && composerOpen,
       toolbarMore: true,
       stagesDrawer: Boolean(detail) && partitionedChats.stageChats.length > 0,
       confirmSend:
         Boolean(detail) &&
-        !streamState.fallback &&
+        !readOnlyDetail &&
         !isViewingStageChat &&
         composerOpen &&
         !editingPending,
-      confirmStop: Boolean(detail) && isTurnRunning,
+      confirmStop: Boolean(detail) && !readOnlyDetail && isTurnRunning,
       confirmRemovePending:
-        Boolean(detail) && !isViewingStageChat && (detail?.pendingMessages?.length ?? 0) > 0,
+        Boolean(detail) &&
+        !readOnlyDetail &&
+        !isViewingStageChat &&
+        (detail?.pendingMessages?.length ?? 0) > 0,
       confirmDraftOverwrite:
         Boolean(detail) &&
-        !streamState.fallback &&
+        !readOnlyDetail &&
         !isViewingStageChat &&
         Boolean(draftSaveWarning && draftSaveWarning.kind !== "error"),
       confirmCancelInput:
-        Boolean(detail) && !streamState.fallback && (detail?.inputNeeded?.length ?? 0) > 0,
+        Boolean(detail) && !readOnlyDetail && (detail?.inputNeeded?.length ?? 0) > 0,
     }),
     [
       detail,
-      streamState.fallback,
+      readOnlyDetail,
       isViewingStageChat,
       composerOpen,
       compact,
@@ -3505,6 +3521,8 @@ export function ChatDetail({
     userRemovingIdsRef.current.clear();
     preEditNormalDraftRef.current = null;
     setChatSelection({ sessionUri, chatUri: null });
+    recoveringWireRef.current = null;
+    setWireRecovering(false);
     switchingChatRef.current = false;
     setSwitchingChat(false);
     dismissAllOverlays();
@@ -4312,6 +4330,10 @@ export function ChatDetail({
       }
 
       const mergedDetail = next.detail ? mergeStableDetail(cur.detail, next.detail) : null;
+      if (recoveringWireRef.current) {
+        recoveringWireRef.current = null;
+        setWireRecovering(false);
+      }
       if (
         cur.receivedOnce &&
         mergedDetail === cur.detail &&
@@ -4337,10 +4359,71 @@ export function ChatDetail({
     [dispatchPendingQueue, persistChatDraftNow, sessionUri],
   );
 
+  const subInput = useMemo(
+    () => ({
+      sessionUri,
+      chatUri: selectedChatUri,
+      maxTurns,
+      nonce,
+      delivery: "progressive-v1" as const,
+      watchId: createClientRequestId("watch"),
+    }),
+    [sessionUri, selectedChatUri, maxTurns, nonce],
+  );
   const handleEvent = useCallback(
-    (event: ChatWatchEvent) => {
+    (incoming: ChatWatchEvent) => {
       if (!requestGuard.isMounted()) return;
+      // The SDK calls the latest handler even for an event from the prior subscription.
+      // Untagged legacy snapshots are still accepted during a rolling update.
+      const sequenced = incoming.type === "preview" || incoming.type === "delta" ||
+        (incoming.type === "snapshot" && !!incoming.streamId);
+      if ((incoming.watchId || sequenced) && incoming.watchId !== subInput.watchId) return;
+      if (recoveringWireRef.current === subInput.watchId) return;
+      if (incoming.type === "preview") {
+        if (
+          incoming.preview.sessionUri === sessionUri &&
+          (!selectedChatUri || selectedChatUri === incoming.preview.chatUri) &&
+          !wireSnapshotRef.current &&
+          !streamStateRef.current.detail
+        ) {
+          setOpeningPreview({ watchId: subInput.watchId, preview: incoming.preview });
+        }
+        return;
+      }
+      let event: Extract<ChatWatchEvent, { type: "snapshot" | "disconnected" }>;
+      if (incoming.type === "delta") {
+        if (incoming.meta.resource !== sessionUri) return;
+        const base = wireSnapshotRef.current;
+        if (
+          base?.streamId === incoming.streamId &&
+          (base.snapshotSeq ?? 0) >= incoming.snapshotSeq
+        ) return;
+        const detail =
+          base?.streamId === incoming.streamId &&
+          base.snapshotSeq === incoming.baseSeq &&
+          incoming.snapshotSeq === incoming.baseSeq + 1
+            ? applyChatWindowDelta(base.detail, incoming)
+            : null;
+        if (!detail || !base) {
+          // Retain the last good UI and ask for one new baseline per broken stream.
+          if (!recoveringWireRef.current) {
+            recoveringWireRef.current = subInput.watchId;
+            deferredSnapshotRef.current = null;
+            setWireRecovering(true);
+            bumpNonce(Boolean(loadingOlderRef.current));
+          }
+          return;
+        }
+        event = { ...base, detail, updatedAt: incoming.updatedAt, snapshotSeq: incoming.snapshotSeq };
+      } else {
+        event = incoming;
+      }
       if (event.type === "snapshot") {
+        if (event.detail.resource !== sessionUri) return;
+        const base = wireSnapshotRef.current;
+        if (event.streamId && base?.streamId === event.streamId &&
+          (base.snapshotSeq ?? 0) >= (event.snapshotSeq ?? 0)) return;
+        wireSnapshotRef.current = event;
         const next: DetailStreamState = {
           detail: event.detail,
           fallback: event.fallback,
@@ -4364,6 +4447,7 @@ export function ChatDetail({
         }
         applyDetailSnapshot(next, false, arrivedWithoutInFlightRead);
       } else {
+        wireSnapshotRef.current = null;
         // Discard any stale pre-disconnect deferred snapshot so drag-end can never
         // overwrite the live disconnected status banner.
         deferredSnapshotRef.current = null;
@@ -4406,28 +4490,28 @@ export function ChatDetail({
         setStreamState(resolved);
       }
     },
-    [applyDetailSnapshot, dispatchPendingQueue, isScrollInteractionActiveNow, requestGuard],
-  );
-
-  const subInput = useMemo(
-    () => ({
-      sessionUri,
-      chatUri: selectedChatUri,
-      maxTurns,
-      nonce,
-    }),
-    [sessionUri, selectedChatUri, maxTurns, nonce],
+    [applyDetailSnapshot, bumpNonce, dispatchPendingQueue, isScrollInteractionActiveNow, requestGuard, selectedChatUri, sessionUri, subInput.watchId],
   );
   // Keep `activeSubMaxTurnsRef` synchronized strictly at the passive-effect boundary
   // immediately before `useSubscription` re-subscribes so every snapshot carries the exact
   // `maxTurns` requested by the subscription that produced it (even for synchronous emits).
   useEffect(() => {
     activeSubMaxTurnsRef.current = subInput.maxTurns;
+    wireSnapshotRef.current = null;
   }, [subInput]);
   const subscription = useSubscription(chatWatchSub, subInput, handleEvent);
   useLayoutEffect(() => {
     subscriptionStatusRef.current = subscription.status;
   }, [subscription.status]);
+
+  const waitingForFirstDetail = !detail && !streamState.disconnectedReason &&
+    subscription.status !== "error" && subscription.status !== "closed";
+  useEffect(() => {
+    setSlowOpening(false);
+    if (!waitingForFirstDetail) return;
+    const timer = setTimeout(() => setSlowOpening(true), 3500);
+    return () => clearTimeout(timer);
+  }, [subInput.watchId, waitingForFirstDetail]);
 
   // Clear stale confirmed optimistic placeholders on explicit reconnect (`nonce` bump)
   // or subscription transport error/close, while preserving in-flight RPCs and allowing
@@ -4536,7 +4620,7 @@ export function ChatDetail({
             turns: Math.min(20, maxTurnsRef.current),
           })
           .then((res) => {
-            if (!requestGuard.isLatest(probeToken) || !res?.detail) return;
+            if (!requestGuard.isLatest(probeToken) || !res?.detail || recoveringWireRef.current) return;
             const liveCur = streamStateRef.current;
             if (
               !liveCur.detail ||
@@ -6875,7 +6959,7 @@ export function ChatDetail({
   }, [mutationScopeKey]);
 
   const handleConfirmRemovePending = () => {
-    if (!confirmingRemovePending) return;
+    if (readOnlyDetail || !confirmingRemovePending) return;
     if (requestGuard.isLocked("removePending") || removePendingMutation.isPending) return;
     const token = requestGuard.begin(
       "removePending",
@@ -9359,6 +9443,7 @@ export function ChatDetail({
   );
 
   const handleDispatchSend = (mode: "send" | "steer" | "queue") => {
+    if (readOnlyDetail) return;
     inlineOutboundConfirmation.clear();
     if (mode === "queue") {
       dismissFloatingOverlays();
@@ -10014,6 +10099,146 @@ export function ChatDetail({
         paddingBottom: compact ? 36 : 28,
         gap: 14,
       },
+      openingScroll: {
+        flex: 1,
+        minHeight: 0,
+      },
+      openingContent: {
+        flexGrow: 1,
+        padding: compact ? 14 : pad,
+        paddingTop: compact ? 18 : 24,
+        paddingBottom: compact ? 32 : 28,
+      },
+      openingSurface: {
+        width: "100%" as const,
+        maxWidth: 720,
+        alignSelf: "center" as const,
+        gap: 14,
+      },
+      openingEyebrow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        paddingHorizontal: 2,
+      },
+      openingEyebrowDot: {
+        width: 7,
+        height: 7,
+        borderRadius: 999,
+        backgroundColor: theme.colors.accent,
+      },
+      openingEyebrowText: {
+        flex: 1,
+        color: theme.colors.accent,
+        fontSize: 12,
+        fontWeight: "600" as const,
+        lineHeight: 18,
+        textAlign: "left" as const,
+      },
+      openingCard: {
+        overflow: "hidden" as const,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
+      openingCardHeader: {
+        paddingHorizontal: 16,
+        paddingTop: 16,
+        paddingBottom: 13,
+        gap: 5,
+      },
+      openingCardTitle: {
+        color: theme.colors.foreground,
+        fontSize: 17,
+        lineHeight: 23,
+        fontWeight: "700" as const,
+        textAlign: "left" as const,
+      },
+      openingCardMeta: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 18,
+        textAlign: "left" as const,
+      },
+      openingPrompt: {
+        paddingHorizontal: 16,
+        paddingVertical: 13,
+        gap: 6,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+      },
+      openingSectionLabel: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 11,
+        lineHeight: 16,
+        fontWeight: "600" as const,
+        textAlign: "left" as const,
+      },
+      openingPromptText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 13,
+        lineHeight: 20,
+        textAlign: "left" as const,
+      },
+      openingReply: {
+        paddingHorizontal: 16,
+        paddingTop: 14,
+        paddingBottom: 16,
+        gap: 8,
+      },
+      openingReplyText: {
+        color: theme.colors.foreground,
+        fontSize: 15,
+        lineHeight: 23,
+        textAlign: "left" as const,
+      },
+      openingStatus: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 9,
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+      },
+      openingStatusText: {
+        flex: 1,
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 18,
+        textAlign: "left" as const,
+      },
+      openingLoadingHeader: {
+        flexDirection: "row" as const,
+        alignItems: "flex-start" as const,
+        gap: 12,
+      },
+      openingLoadingIcon: {
+        width: 40,
+        height: 40,
+        borderRadius: 12,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        backgroundColor: theme.colors.surface2,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+      },
+      openingLoadingCopy: {
+        flex: 1,
+        minWidth: 0,
+        gap: 5,
+      },
+      openingSkeleton: {
+        gap: 8,
+        paddingTop: 3,
+      },
+      openingSkeletonLine: {
+        height: 8,
+        borderRadius: 999,
+        backgroundColor: theme.colors.surface2,
+      },
       unreadJumpPill: {
         position: "absolute" as const,
         bottom: 12,
@@ -10467,7 +10692,8 @@ export function ChatDetail({
   const statusKey = detail?.statusKey || "unknown";
   const toneColor = statusColor(statusKey, theme);
   const shortId = shortIdFromUri(sessionUri);
-  const subError = subscription.status === "error" ? subscription.error.message : null;
+  const subError = subscription.status === "error" ? subscription.error.message
+    : subscription.status === "closed" ? "实时订阅已关闭。" : null;
   const isDetailScrollMounted =
     !(!detail && !streamState.receivedOnce && subscription.status === "connecting") &&
     !(!detail && (streamState.disconnectedReason || subError));
@@ -10840,7 +11066,7 @@ export function ChatDetail({
   // while allowing subsequent live host / cross-pane changes (both Read -> Unread and Unread -> Read)
   // to converge cleanly without being undone or clobbered.
   useEffect(() => {
-    if (!detail || detail.resource !== sessionUri || !isViewingPrimaryChat) return;
+    if (readOnlyDetail || !detail || detail.resource !== sessionUri || !isViewingPrimaryChat) return;
     const hasInFlightToggle = Boolean(inFlightReadToggleSeqRef.current[sessionUri]);
 
     if (detail.isRead !== false) {
@@ -10951,12 +11177,14 @@ export function ChatDetail({
     sessionUri,
     isViewingPrimaryChat,
     localReadOverrideState,
+    readOnlyDetail,
     requestGuard,
     setVisitLocalReadOverride,
     emitDetailReadSync,
   ]);
 
   const handleToggleReadState = useCallback(() => {
+    if (readOnlyDetail) return;
     const targetUri = sessionUri;
     const prevIsRead = effectiveIsRead;
     const nextIsRead = !prevIsRead;
@@ -11057,11 +11285,13 @@ export function ChatDetail({
     requestGuard,
     t,
     toast,
+    readOnlyDetail,
     setVisitLocalReadOverride,
     emitDetailReadSync,
   ]);
 
   const handleRenameSession = useCallback(() => {
+    if (readOnlyDetail) return;
     const targetUri = sessionUri;
     const nextTitle = renameInputText.replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
     if (!nextTitle || nextTitle === detail?.title || sessionMetadataBusy) return;
@@ -11090,9 +11320,10 @@ export function ChatDetail({
       .finally(() => {
         if (requestGuard.isMounted()) setSessionMetadataBusy(false);
       });
-  }, [bumpNonce, detail?.title, renameInputText, renameSession, requestGuard, sessionMetadataBusy, sessionUri, toast]);
+  }, [bumpNonce, detail?.title, readOnlyDetail, renameInputText, renameSession, requestGuard, sessionMetadataBusy, sessionUri, toast]);
 
   const handleToggleSessionPinned = useCallback(() => {
+    if (readOnlyDetail) return;
     const targetUri = sessionUri;
     if (!detail || sessionMetadataBusy) return;
     const nextIsPinned = !detail.isPinned;
@@ -11127,9 +11358,10 @@ export function ChatDetail({
       .finally(() => {
         if (requestGuard.isMounted()) setSessionMetadataBusy(false);
       });
-  }, [bumpNonce, detail, requestGuard, sessionMetadataBusy, sessionUri, setSessionPinned, toast]);
+  }, [bumpNonce, detail, readOnlyDetail, requestGuard, sessionMetadataBusy, sessionUri, setSessionPinned, toast]);
 
   const handleSetSessionArchived = useCallback(() => {
+    if (readOnlyDetail) return;
     const targetUri = sessionUri;
     if (!detail || sessionMetadataBusy) return;
     const nextIsArchived = !detail.isArchived;
@@ -11160,7 +11392,7 @@ export function ChatDetail({
       .finally(() => {
         if (requestGuard.isMounted()) setSessionMetadataBusy(false);
       });
-  }, [bumpNonce, detail, requestGuard, sessionMetadataBusy, sessionUri, setSessionArchived, toast]);
+  }, [bumpNonce, detail, readOnlyDetail, requestGuard, sessionMetadataBusy, sessionUri, setSessionArchived, toast]);
 
   const handleSaveSessionAlias = useCallback(
     (nextAliasRaw: string | null) => {
@@ -11809,7 +12041,7 @@ export function ChatDetail({
               style={[styles.toolActions, { flexShrink: 0, gap: collapsedLayout.gap }]}
               testID="vsc-collapsed-toolbar-actions"
             >
-              {isTurnRunning ? (
+              {!readOnlyDetail && isTurnRunning ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="停止当前回复"
@@ -11939,7 +12171,8 @@ export function ChatDetail({
                       accessibilityRole="button"
                       accessibilityLabel={effectiveIsRead ? "将本对话标为未读" : "将本对话标为已读"}
                       testID="vsc-detail-toggle-read"
-                      style={styles.btn}
+                      disabled={readOnlyDetail}
+                      style={[styles.btn, readOnlyDetail ? styles.btnDisabled : null]}
                       onPress={() => {
                         dismissFloatingOverlays();
                         handleToggleReadState();
@@ -11991,7 +12224,7 @@ export function ChatDetail({
                   </>
                 ) : null}
 
-                {isTurnRunning ? (
+                {!readOnlyDetail && isTurnRunning ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="停止当前回复"
@@ -12369,13 +12602,13 @@ export function ChatDetail({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={detail?.isPinned ? "取消本对话星标" : "为本对话加星标"}
-                accessibilityState={{ disabled: sessionMetadataBusy }}
+                accessibilityState={{ disabled: sessionMetadataBusy || readOnlyDetail }}
                 testID="vsc-detail-toggle-pin"
-                disabled={sessionMetadataBusy || !detail}
+                disabled={sessionMetadataBusy || readOnlyDetail || !detail}
                 style={[
                   styles.toolbarMoreMenuItem,
                   detail?.isPinned ? styles.nestedChipActive : null,
-                  sessionMetadataBusy ? { opacity: 0.55 } : null,
+                  sessionMetadataBusy || readOnlyDetail ? { opacity: 0.55 } : null,
                 ]}
                 onPress={handleToggleSessionPinned}
               >
@@ -12394,10 +12627,11 @@ export function ChatDetail({
                 accessibilityLabel="重命名本对话"
                 accessibilityState={{ expanded: renameEditorOpen }}
                 testID="vsc-detail-rename"
-                disabled={sessionMetadataBusy || !detail}
+                disabled={sessionMetadataBusy || readOnlyDetail || !detail}
                 style={[
                   styles.toolbarMoreMenuItem,
                   renameEditorOpen ? styles.nestedChipActive : null,
+                  readOnlyDetail ? { opacity: 0.55 } : null,
                 ]}
                 onPress={() => {
                   setArchiveConfirmOpen(false);
@@ -12416,10 +12650,11 @@ export function ChatDetail({
                 accessibilityLabel={detail?.isArchived ? "恢复本对话" : "归档本对话"}
                 accessibilityState={{ expanded: archiveConfirmOpen }}
                 testID="vsc-detail-archive"
-                disabled={sessionMetadataBusy || !detail}
+                disabled={sessionMetadataBusy || readOnlyDetail || !detail}
                 style={[
                   styles.toolbarMoreMenuItem,
                   archiveConfirmOpen ? styles.nestedChipActive : null,
+                  readOnlyDetail ? { opacity: 0.55 } : null,
                 ]}
                 onPress={() => {
                   setRenameEditorOpen(false);
@@ -12440,9 +12675,11 @@ export function ChatDetail({
                   accessibilityRole="button"
                   accessibilityLabel={effectiveIsRead ? "将本对话标为未读" : "将本对话标为已读"}
                   testID="vsc-detail-toggle-read"
+                  disabled={readOnlyDetail}
                   style={[
                     styles.toolbarMoreMenuItem,
                     !effectiveIsRead ? styles.nestedChipActive : null,
+                    readOnlyDetail ? { opacity: 0.55 } : null,
                   ]}
                   onPress={() => {
                     overlay.close("toolbarMore");
@@ -12896,13 +13133,109 @@ export function ChatDetail({
           keyboardVerticalOffset={keyboardVerticalOffset}
         >
         <View style={styles.kavInner} onLayout={handleKavLayout} testID="vsc-kav-inner">
-        {!detail && !streamState.receivedOnce && subscription.status === "connecting" ? (
+        {waitingForFirstDetail ? (
           <View style={styles.bodyWrap}>
-            <View style={styles.centerState} testID="vsc-detail-loading">
-              <Icon name="RefreshCw" size={26} color={theme.colors.foregroundMuted} />
-              <Text style={styles.centerTitle}>正在加载对话内容…</Text>
-              <Text style={styles.centerBody}>正在连接 VS Code Agent Host 获取对话快照。</Text>
-            </View>
+            {openingPreview?.watchId === subInput.watchId ? (
+              <ScrollView
+                testID="vsc-detail-preview"
+                style={styles.openingScroll}
+                contentContainerStyle={styles.openingContent}
+              >
+                <View style={styles.openingSurface}>
+                  <View style={styles.openingEyebrow}>
+                    <View style={styles.openingEyebrowDot} />
+                    <Text style={styles.openingEyebrowText}>先同步最近内容，完整会话仍在恢复</Text>
+                  </View>
+                  <View style={styles.openingCard} testID="vsc-detail-preview-card">
+                    <View style={styles.openingCardHeader}>
+                      <Text style={styles.openingCardTitle}>
+                        {openingPreview.preview.cached ? "上次同步的回复" : "最近完成的回复"}
+                      </Text>
+                      <Text style={styles.openingCardMeta}>
+                        {openingPreview.preview.truncated ? "只读节选" : "只读预览"} · 发送与确认会在完整连接后开放
+                      </Text>
+                    </View>
+                    {openingPreview.preview.prompt ? (
+                      <View style={styles.openingPrompt} testID="vsc-detail-preview-prompt">
+                        <Text style={styles.openingSectionLabel}>上一轮提问</Text>
+                        <Text selectable style={styles.openingPromptText}>
+                          {openingPreview.preview.prompt}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <View style={styles.openingReply}>
+                      <Text style={styles.openingSectionLabel}>最近回复</Text>
+                      <Text selectable style={styles.openingReplyText} testID="vsc-detail-preview-reply">
+                        {openingPreview.preview.reply}
+                      </Text>
+                    </View>
+                    <View style={styles.openingStatus} testID="vsc-detail-preview-status">
+                      <Icon name="RefreshCw" size={15} color={theme.colors.foregroundMuted} />
+                      <Text style={styles.openingStatusText}>
+                        {slowOpening ? "VS Code 仍在恢复完整会话，可继续等待。" : "正在同步完整会话与实时状态…"}
+                      </Text>
+                      {slowOpening ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btn}
+                          onPress={() => bumpNonce()}
+                        >
+                          <Text style={styles.btnText}>重新连接</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+                </View>
+              </ScrollView>
+            ) : (
+              <ScrollView
+                testID="vsc-detail-loading"
+                style={styles.openingScroll}
+                contentContainerStyle={styles.openingContent}
+              >
+                <View style={styles.openingSurface}>
+                  <View style={styles.openingEyebrow}>
+                    <View style={styles.openingEyebrowDot} />
+                    <Text style={styles.openingEyebrowText}>VS Code 对话</Text>
+                  </View>
+                  <View style={styles.openingCard} testID="vsc-detail-loading-card">
+                    <View style={[styles.openingCardHeader, styles.openingLoadingHeader]}>
+                      <View style={styles.openingLoadingIcon}>
+                        <Icon name="MessageSquare" size={19} color={theme.colors.accent} />
+                      </View>
+                      <View style={styles.openingLoadingCopy}>
+                        <Text style={styles.openingCardTitle} testID="vsc-detail-loading-title">
+                          {slowOpening ? "VS Code 仍在恢复会话…" : "正在打开对话"}
+                        </Text>
+                        <Text style={styles.openingCardMeta}>
+                          {slowOpening
+                            ? "这次冷启动稍慢，已保留连接并继续等待。"
+                            : "先建立连接，再同步最近轮次与实时状态。"}
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={[styles.openingReply, styles.openingSkeleton]}>
+                      <View style={[styles.openingSkeletonLine, { width: "88%" }]} />
+                      <View style={[styles.openingSkeletonLine, { width: "72%" }]} />
+                      <View style={[styles.openingSkeletonLine, { width: "58%" }]} />
+                    </View>
+                    <View style={styles.openingStatus}>
+                      <Icon name="RefreshCw" size={15} color={theme.colors.foregroundMuted} />
+                      <Text style={styles.openingStatusText}>连接与恢复过程不会触发聊天操作。</Text>
+                      {slowOpening ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btn}
+                          onPress={() => bumpNonce()}
+                        >
+                          <Text style={styles.btnText}>重新连接</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+                </View>
+              </ScrollView>
+            )}
           </View>
         ) : !detail && (streamState.disconnectedReason || subError) ? (
           <View style={styles.bodyWrap}>
@@ -12996,6 +13329,14 @@ export function ChatDetail({
               onMomentumScrollEnd={handleMomentumScrollEnd}
               onContentSizeChange={handleContentSizeChange}
             >
+              {wireRecovering ? (
+                <View style={styles.alertCard} testID="vsc-detail-resync" accessibilityRole="alert">
+                  <Text style={styles.alertTitle}>正在重新同步 · 暂时只读</Text>
+                  <Pressable accessibilityRole="button" style={styles.btn} onPress={() => bumpNonce()}>
+                    <Text style={styles.btnText}>重新连接</Text>
+                  </Pressable>
+                </View>
+              ) : null}
               {streamState.fallback || streamState.versionWarning ? (
                 <View style={styles.alertCard} testID="vsc-detail-fallback-banner">
                   <Text style={styles.alertTitle}>
@@ -13137,7 +13478,7 @@ export function ChatDetail({
                       onToggleTools={toggleTools}
                       onTogglePrompt={togglePrompt}
                       onCopyReply={handleCopy}
-                      onQuoteReply={!isViewingStageChat && !streamState.fallback ? handleQuoteReply : undefined}
+                      onQuoteReply={!isViewingStageChat && !readOnlyDetail ? handleQuoteReply : undefined}
                       onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                       onOpenFileLink={handleOpenFileLink}
                       onOpenStageChat={handleOpenStageChat}
@@ -13215,9 +13556,9 @@ export function ChatDetail({
                     <Text style={styles.alertTitle}>{health.label}</Text>
                   </View>
                   {health.detail ? <Text style={styles.alertText}>{health.detail}</Text> : null}
-                  {!streamState.fallback || (health.state === "interrupted" && currentFailureKey) ? (
+                  {!readOnlyDetail || (!wireRecovering && health.state === "interrupted" && currentFailureKey) ? (
                     <View style={styles.confirmRow}>
-                      {!streamState.fallback &&
+                      {!readOnlyDetail &&
                       health.state === "stalled_client_tool" &&
                       health.stuckClientId ? (
                         <Pressable
@@ -13245,7 +13586,7 @@ export function ChatDetail({
                           </Text>
                         </Pressable>
                       ) : null}
-                      {!streamState.fallback && isTurnRunning ? (
+                      {!readOnlyDetail && isTurnRunning ? (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-health-stop"
@@ -13255,7 +13596,7 @@ export function ChatDetail({
                           <Text style={styles.btnDangerText}>停止当前轮</Text>
                         </Pressable>
                       ) : null}
-                      {!streamState.fallback && health.canRetry && health.retryPrompt ? (
+                      {!readOnlyDetail && health.canRetry && health.retryPrompt ? (
                         <Pressable
                           accessibilityRole="button"
                           testID="vsc-health-retry"
@@ -13320,7 +13661,7 @@ export function ChatDetail({
                   sessionUri={sessionUri}
                   chatUri={detail.chatUri ?? selectedChatUri}
                   items={detail.inputNeeded}
-                  fallback={streamState.fallback}
+                  fallback={readOnlyDetail}
                   savedInputDrafts={inputDrafts}
                   isAnswerInputFocused={answerInputFocused}
                   confirmingCancelItemId={confirmingCancelInputItemId}
@@ -13339,7 +13680,7 @@ export function ChatDetail({
             </ScrollView>
             </OutputTextLayoutBoundary>
 
-            {detail && detail.inputNeeded.length > 0 && !isNearBottom ? (
+            {detail && !readOnlyDetail && detail.inputNeeded.length > 0 && !isNearBottom ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="跳转到待处理问题或工具确认"
@@ -13371,7 +13712,7 @@ export function ChatDetail({
             testID="vsc-docked-banners"
           >
             {(() => {
-              if (!detail || isViewingStageChat) return null;
+              if (!detail || wireRecovering || isViewingStageChat) return null;
               const secondaryBannerItemCount =
                 pendingDisplayItems.length +
                 removedPendingRecords.length +
@@ -13486,7 +13827,7 @@ export function ChatDetail({
                       {pendingQueueSummary.removingBadgeText}
                     </Text>
                   ) : null}
-                  {editingPending && !streamState.fallback && !pendingListExpanded ? (
+                  {editingPending && !readOnlyDetail && !pendingListExpanded ? (
                     <Text
                       style={{
                         fontSize: 11,
@@ -13690,10 +14031,10 @@ export function ChatDetail({
                               pm.kind === "steering" ? `撤回插队消息 #${idx + 1}` : `移除排队消息 #${idx + 1}`
                             }
                             testID={`vsc-pending-remove-${pm.id}`}
-                            disabled={removePendingMutation.isPending || isOptimisticRemoving}
+                                    disabled={readOnlyDetail || removePendingMutation.isPending || isOptimisticRemoving}
                             style={[
                               styles.pendingRemoveBtn,
-                              removePendingMutation.isPending || isOptimisticRemoving ? styles.btnDisabled : null,
+                                      readOnlyDetail || removePendingMutation.isPending || isOptimisticRemoving ? styles.btnDisabled : null,
                             ]}
                             onPress={() => {
                               setRemoveRequestId(createClientRequestId("rmq"));
@@ -14273,7 +14614,7 @@ export function ChatDetail({
                 </View>
               </View>
             ) : null}
-            {confirmingStop && isTurnRunning ? (
+            {confirmingStop && !readOnlyDetail && isTurnRunning ? (
               <View style={{ gap: 8 }} testID="vsc-stop-confirm">
                 <View style={styles.alertHeader}>
                   <Icon name="AlertTriangle" size={18} color={theme.colors.statusDanger} />
@@ -14289,7 +14630,7 @@ export function ChatDetail({
                     disabled={stopMutation.isPending}
                     style={[styles.btn, styles.btnDangerFill, stopMutation.isPending ? styles.btnDisabled : null]}
                     onPress={() => {
-                      if (requestGuard.isLocked("stop") || stopMutation.isPending) return;
+                      if (readOnlyDetail || requestGuard.isLocked("stop") || stopMutation.isPending) return;
                       const reqId = createClientRequestId("stop");
                       const token = requestGuard.begin("stop", undefined, { lock: true });
                       stopMutation.mutate({
@@ -14315,11 +14656,11 @@ export function ChatDetail({
                   </Pressable>
                 </View>
               </View>
-            ) : streamState.fallback ? (
+            ) : readOnlyDetail ? (
               <View style={styles.refusalNote} testID="vsc-followup-fallback-refused">
                 <Icon name="CircleAlert" size={16} color={theme.colors.statusWarning} />
                 <Text style={styles.metaText}>
-                  当前为单次降级只读快照（非实时），暂不支持发送追问。
+                  {wireRecovering ? "正在重新同步，暂不支持发送追问。" : "当前为单次降级只读快照（非实时），暂不支持发送追问。"}
                 </Text>
               </View>
             ) : isViewingStageChat ? (
@@ -15890,7 +16231,7 @@ export function ChatDetail({
           navigation={navigation}
           theme={theme}
           compact={compact}
-          onInsertToComposer={!isViewingStageChat && !streamState.fallback ? handleInsertToComposer : undefined}
+          onInsertToComposer={!isViewingStageChat && !readOnlyDetail ? handleInsertToComposer : undefined}
         />
     </View>
   );

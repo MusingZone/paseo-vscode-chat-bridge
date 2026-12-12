@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SubscriptionEvent, SubscriptionInput } from "@getpaseo/plugin";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
@@ -34,6 +35,7 @@ import {
   type AhpActionEnvelope,
   type AhpChatSummary,
   type AhpClient,
+  type AhpSessionSummary,
 } from "#bridge/protocol";
 import {
   getInFlightReadMutation,
@@ -55,6 +57,8 @@ import {
 } from "#bridge/store";
 import type {
   AgyRunStatus,
+  ChatPreview,
+  ChatWatchEvent,
   chatWatchSub,
   PendingMessage,
   SessionDetail,
@@ -63,6 +67,7 @@ import type {
   ToolCall,
   Turn,
 } from "../shared/contracts";
+import { diffChatWindow } from "../shared/chat-window";
 import {
   computeSessionOngoing,
   resolveEffectiveSessionReadState,
@@ -80,6 +85,7 @@ import {
   reconcileListWeakAgyMatches,
   safeErrorMessage,
 } from "./bridge-handlers";
+import { clearChatPreviews, findChatPreview, lastCompletedReply, projectChatPreview, rememberChatPreview } from "./chat-preview";
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
@@ -166,6 +172,7 @@ export function pinStateFingerprint(
 const activeClosers = new Set<() => void>();
 
 export function closeAllActiveSubscriptions(): void {
+  clearChatPreviews();
   for (const close of [...activeClosers]) {
     try {
       close();
@@ -2837,6 +2844,10 @@ async function buildDetailSnapshotOnClient(
   requestedChatUri: string | null | undefined,
   maxTurns: number,
   evalHealthOpts?: { nowMs?: number; stallThresholdMs?: number; clientToolStallMs?: number },
+  progressive?: {
+    onSummary: (summary: AhpSessionSummary) => void;
+    onPreview: (preview: ChatPreview) => void;
+  },
 ): Promise<{
   detail: SessionDetail;
   subscribedChatUri: string | null;
@@ -2850,13 +2861,28 @@ async function buildDetailSnapshotOnClient(
   if (!summary) {
     throw new Error(`未找到 VS Code 对话：${sessionUri}`);
   }
+  progressive?.onSummary(summary);
 
-  const sessSub = await client.subscribe(summary.resource);
-  const sessSubSnap = sessSub?.snapshot as { serverSeq?: unknown; state?: unknown } | undefined;
-  const sessionSnapshotServerSeq =
-    typeof sessSubSnap?.serverSeq === "number" && Number.isFinite(sessSubSnap.serverSeq)
-      ? sessSubSnap.serverSeq
-      : null;
+  const summaryChats = Array.isArray(summary.chats) ? summary.chats : [];
+  const speculativeChatUri =
+    (requestedChatUri &&
+      (summaryChats.length === 0 || summaryChats.some((chat) => chat.resource === requestedChatUri))
+      ? requestedChatUri
+      : null) ||
+    summary.defaultChat ||
+    summaryChats[0]?.resource ||
+    null;
+  const sessionSubscribe = client.subscribe(summary.resource);
+  const speculativeChatSubscribe = speculativeChatUri
+    ? client.subscribe(speculativeChatUri, { view: { turns: maxTurns } })
+        .then((subscription) => ({ subscription, error: null as Error | null }))
+        .catch((error: unknown) => ({
+          subscription: null,
+          error: error instanceof Error ? error : new Error(String(error)),
+        }))
+    : Promise.resolve({ subscription: null, error: null as Error | null });
+  const [sessSub, speculativeChat] = await Promise.all([sessionSubscribe, speculativeChatSubscribe]);
+  const sessionSnapshotServerSeq = snapshotSequence(sessSub?.snapshot);
   const sessState = (sessSub?.snapshot?.state || {}) as {
     title?: string;
     status?: number;
@@ -2918,12 +2944,17 @@ async function buildDetailSnapshotOnClient(
 
   let chatSnapshotServerSeq: number | null = null;
   if (targetChat) {
-    const chatSub = await client.subscribe(targetChat, { view: { turns: maxTurns } });
-    const chatSubSnap = chatSub?.snapshot as { serverSeq?: unknown; state?: unknown } | undefined;
-    chatSnapshotServerSeq =
-      typeof chatSubSnap?.serverSeq === "number" && Number.isFinite(chatSubSnap.serverSeq)
-        ? chatSubSnap.serverSeq
-        : null;
+    let chatSub =
+      targetChat === speculativeChatUri ? speculativeChat.subscription : undefined;
+    if (!chatSub && speculativeChat.subscription && speculativeChatUri) {
+      try { client.unsubscribe(speculativeChatUri); } catch {}
+    }
+    if (!chatSub) {
+      // A host may reject a chat subscription that races its session restore. Once the
+      // validated session subscription is ready, retry on the authoritative chat.
+      chatSub = await client.subscribe(targetChat, { view: { turns: maxTurns } });
+    }
+    chatSnapshotServerSeq = snapshotSequence(chatSub?.snapshot);
     const chatState = chatSub?.snapshot?.state as {
       modifiedAt?: string;
       turns?: Array<Record<string, unknown>>;
@@ -3006,6 +3037,11 @@ async function buildDetailSnapshotOnClient(
         }
       }
     }
+  }
+
+  if (progressive && (!requestedChatUri || detail.chatUri === requestedChatUri)) {
+    const preview = projectChatPreview(detail);
+    if (preview) progressive.onPreview(preview);
   }
 
   // Strictly read-only enrichment/fallback if turns or model missing
@@ -3092,9 +3128,14 @@ async function buildDetailSnapshotOnClient(
   };
 }
 
+function snapshotSequence(snapshot?: { fromSeq?: number; serverSeq?: number }): number | null {
+  const seq = snapshot?.fromSeq ?? snapshot?.serverSeq;
+  return typeof seq === "number" && Number.isSafeInteger(seq) ? seq : null;
+}
+
 export async function handleChatWatch(
   input: SubscriptionInput<typeof chatWatchSub>,
-  { push, signal }: PluginSubscriptionContext<SubscriptionEvent<typeof chatWatchSub>>,
+  { push: pushEvent, signal }: PluginSubscriptionContext<SubscriptionEvent<typeof chatWatchSub>>,
   options?: WatchRuntimeOptions,
 ): Promise<void> {
   const { endpointOptions, backoffMs, maxAttempts } = resolveWatchOptions(options);
@@ -3111,6 +3152,9 @@ export async function handleChatWatch(
   let consecutiveFailures = 0;
   let hasEmittedInitialSnapshot = false;
   let activeInputNotifySig = "";
+  const progressiveDelivery = input.delivery === "progressive-v1";
+  const watchId = progressiveDelivery ? input.watchId : undefined;
+  const push = (frame: ChatWatchEvent) => pushEvent(watchId ? { ...frame, watchId } : frame);
   const nowFn = options?.now ?? (() => Date.now());
   const setWatchTimer = options?.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearWatchTimer = options?.clearTimer ?? ((h: ReturnType<typeof setTimeout>) => clearTimeout(h));
@@ -3138,6 +3182,7 @@ export async function handleChatWatch(
         ctx = await connectWithVersionCheck({
           requireKnownForWrite: false,
           initialSubscriptions: [],
+          includeCodeVersion: false,
           endpointOptions,
         });
       } catch (err) {
@@ -3231,6 +3276,13 @@ export async function handleChatWatch(
       let liveMutationSeq = 0;
       let snapshotSeq = 0;
       let resyncRetriesInBurst = 0;
+      const streamId = progressiveDelivery ? randomUUID() : undefined;
+      let sentDetail: SessionDetail | null = null;
+      let queuedFrame: Extract<ChatWatchEvent, { type: "snapshot" }> | null = null;
+      let previewDelivery: Promise<void> | undefined;
+      let frameDelivery: Promise<void> | undefined;
+      let lastPreviewRevision: string | null | undefined;
+      let lastPreviewTurn: Turn | undefined;
 
       const clearInputRetryTimer = () => {
         inputPushRetryCoordinator?.cancel();
@@ -3273,6 +3325,39 @@ export async function handleChatWatch(
       };
       activeCleanup = closeAttempt;
 
+      // Coalesce updates behind an in-flight write; derive each delta from the
+      // last delivered state, not from an intermediate state we skipped.
+      const sendQueuedFrame = async () => {
+        try {
+          if (previewDelivery) await previewDelivery;
+          while (queuedFrame && !attemptClosed && !signal.aborted) {
+            const frame = queuedFrame;
+            queuedFrame = null;
+            const delta = sentDetail && streamId ? diffChatWindow(sentDetail, frame.detail) : null;
+            const nextSeq = snapshotSeq + 1;
+            try {
+              await push(delta && streamId ? {
+                type: "delta",
+                streamId,
+                baseSeq: snapshotSeq,
+                snapshotSeq: nextSeq,
+                updatedAt: frame.updatedAt,
+                ...delta,
+              } : { ...frame, snapshotSeq: nextSeq, streamId });
+              sentDetail = frame.detail;
+              snapshotSeq = nextSeq;
+            } catch (error) {
+              if (!attemptClosed && !signal.aborted) {
+                console.warn("[vscode-chat-bridge] Chat stream frame delivery failed:", error instanceof Error ? error.name : "unknown");
+                closeAttempt();
+              }
+            }
+          }
+        } finally {
+          frameDelivery = undefined;
+        }
+      };
+
       let disconnectReason: string | null = null;
       const bufferedEnvelopes: LiveAhpActionEnvelope[] = [];
       let liveReady = false;
@@ -3293,12 +3378,30 @@ export async function handleChatWatch(
       });
 
       try {
+        let previewSent = false;
+        const emitPreview = (preview: ChatPreview) => {
+          if (previewSent || hasEmittedInitialSnapshot || attemptClosed || signal.aborted) return;
+          previewSent = true;
+          previewDelivery = push({ type: "preview", preview }).catch((error: unknown) => {
+            if (!attemptClosed && !signal.aborted) {
+              console.warn("[vscode-chat-bridge] Chat preview delivery failed:", error instanceof Error ? error.name : "unknown");
+            }
+          });
+        };
         const initial = await buildDetailSnapshotOnClient(
           client,
           input.sessionUri,
           input.chatUri,
           input.maxTurns,
           { ...healthEvalOpts, nowMs: nowFn() },
+          progressiveDelivery ? {
+            onSummary: (summary) => {
+              if (classifyStatus(summary.status).isArchived) return;
+              const preview = findChatPreview(ctx.endpoint, summary, input.chatUri, nowFn());
+              if (preview) emitPreview(preview);
+            },
+            onPreview: emitPreview,
+          } : undefined,
         );
         if (signal.aborted) {
           closeAttempt();
@@ -3662,13 +3765,27 @@ export async function handleChatWatch(
             return;
           }
           lastPushedSnapshotFp = snapFp;
-          snapshotSeq += 1;
-          void push({
+          const completedReply = lastCompletedReply(liveDetail.turns);
+          if (lastPreviewTurn !== completedReply || lastPreviewRevision !== liveDetail.sessionModifiedAt || liveDetail.isArchived) {
+            lastPreviewTurn = completedReply;
+            lastPreviewRevision = liveDetail.sessionModifiedAt;
+            rememberChatPreview(ctx.endpoint, liveDetail, projectChatPreview(liveDetail, completedReply), nowFn());
+          }
+          const frame = {
             type: "snapshot",
             detail: liveDetail,
             fallback: false,
             versionWarning: null,
             updatedAt: new Date(nowFn()).toISOString(),
+          } as const;
+          if (streamId) {
+            queuedFrame = frame;
+            frameDelivery ??= Promise.resolve().then(sendQueuedFrame);
+            return;
+          }
+          snapshotSeq += 1;
+          void push({
+            ...frame,
             snapshotSeq,
           }).catch(() => {
             // Ignore push error if subscription aborted concurrently
@@ -3926,6 +4043,10 @@ export async function handleChatWatch(
         activeCleanup = null;
       }
 
+      if (signal.aborted) return;
+
+      // Close the previous delivery before announcing a disconnect or opening a new stream.
+      await (frameDelivery ?? previewDelivery);
       if (signal.aborted) return;
 
       consecutiveFailures += 1;

@@ -677,6 +677,7 @@ export function VscodeChatsShell({
       ) : compact ? (
         selectedSessionUri ? (
           <ChatDetail
+            key={host?.id}
             theme={theme}
             compact
             bottomInset={bottomInset}
@@ -736,6 +737,7 @@ export function VscodeChatsShell({
           <View style={styles.detailPane}>
             {selectedSessionUri ? (
               <ChatDetail
+                key={host?.id}
                 theme={theme}
                 compact={false}
                 bottomInset={bottomInset}

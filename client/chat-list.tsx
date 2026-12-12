@@ -25,6 +25,7 @@ import {
   type SessionSummary,
   type SessionsWatchEvent,
 } from "../shared/contracts";
+
 import { launchVscodeRpc } from "../shared/vscode-launch-contract";
 import {
   filterSessionSummaries,
@@ -56,6 +57,8 @@ import { ImeSafeTextInput } from "./ime-text-input";
 import { useBridgeTranslation } from "./i18n";
 import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
+
+const VSCODE_LAUNCH_AFTER_FAILED_RETRIES = 7;
 
 export interface ChatListProps {
   theme: PluginTheme;
@@ -641,6 +644,8 @@ export function ChatList({
     const cached = getCachedListSnapshot();
     return Boolean(cached && cached.receivedOnce && cached.sessions.length > 0);
   });
+  const [disconnectFailureCount, setDisconnectFailureCount] = useState(0);
+  const lastDisconnectSignatureRef = useRef<string | null>(null);
   const [localAckBySession, setLocalAckBySession] = useState<
     Record<string, ClientLocalAckOverride>
   >({});
@@ -757,6 +762,8 @@ export function ChatList({
     if (!requestGuard.isMounted()) return;
     setIsWarmCachePendingLive(false);
     if (event.type === "snapshot") {
+      lastDisconnectSignatureRef.current = null;
+      setDisconnectFailureCount(0);
       setLocalAckBySession((prev) => {
         const keys = Object.keys(prev);
         if (keys.length === 0) return prev;
@@ -835,6 +842,16 @@ export function ChatList({
         };
       });
     } else {
+      const signature = [
+        event.updatedAt,
+        event.reason,
+        event.reconnecting ? "1" : "0",
+        typeof event.attempt === "number" ? String(event.attempt) : "",
+      ].join("\0");
+      if (lastDisconnectSignatureRef.current !== signature) {
+        lastDisconnectSignatureRef.current = signature;
+        setDisconnectFailureCount((count) => count + 1);
+      }
       setState((prev) => ({
         ...prev,
         disconnectedReason: event.reason,
@@ -973,19 +990,23 @@ export function ChatList({
       if (requestGuard.isMounted()) setLaunchingVscode(false);
     }
   }, [launchVscode, requestGuard, toast]);
-  const renderLaunchVscodeButton = () => (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ disabled: launchingVscode, busy: launchingVscode }}
-      disabled={launchingVscode}
-      style={[styles.secondaryBtn, launchingVscode ? { opacity: 0.6 } : null]}
-      onPress={() => void onLaunchVscode()}
-      testID="vsc-launch-vscode"
-    >
-      <Icon name="Play" size={16} color={theme.colors.foreground} />
-      <Text style={styles.secondaryBtnText}>{launchingVscode ? "正在启动…" : "启动 VS Code"}</Text>
-    </Pressable>
-  );
+  const renderLaunchVscodeButton = () => {
+    if (disconnectFailureCount < VSCODE_LAUNCH_AFTER_FAILED_RETRIES) return null;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityHint="连续连接失败后才允许从手机启动电脑端 VS Code"
+        accessibilityState={{ disabled: launchingVscode, busy: launchingVscode }}
+        disabled={launchingVscode}
+        style={[styles.secondaryBtn, launchingVscode ? { opacity: 0.6 } : null]}
+        onPress={() => void onLaunchVscode()}
+        testID="vsc-launch-vscode"
+      >
+        <Icon name="Play" size={16} color={theme.colors.foreground} />
+        <Text style={styles.secondaryBtnText}>{launchingVscode ? "正在启动…" : "启动 VS Code"}</Text>
+      </Pressable>
+    );
+  };
 
   const tryAutoScrollToTopForInput = useCallback((key: string | null) => {
     if (!key) return;

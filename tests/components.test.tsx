@@ -1905,7 +1905,7 @@ test("interactive phone answering (ask_user multi-choice + freeform) and tool co
   });
 });
 
-test("disconnected chat list launches VS Code once and exposes the action with cached chats", async () => {
+test("disconnected chat list exposes VS Code launch only after seven failures and launches once", async () => {
   resetChatListCacheForTests();
   let emit!: (event: unknown) => void;
   let completeLaunch!: (value: unknown) => void;
@@ -1937,6 +1937,30 @@ test("disconnected chat list launches VS Code once and exposes the action with c
       onOpenNewChat={() => {}}
     />,
   );
+  assert.equal(renderer.root.findAllByProps({ testID: "vsc-launch-vscode" }).length, 0);
+  for (let attempt = 2; attempt <= 6; attempt += 1) {
+    await act(async () => {
+      emit({
+        type: "disconnected",
+        reason: "VS Code is not running",
+        reconnecting: true,
+        attempt,
+        maxAttempts: 8,
+        updatedAt: `2026-12-12T23:${String(30 + attempt).padStart(2, "0")}:00Z`,
+      });
+    });
+    assert.equal(renderer.root.findAllByProps({ testID: "vsc-launch-vscode" }).length, 0);
+  }
+  await act(async () => {
+    emit({
+      type: "disconnected",
+      reason: "VS Code is not running",
+      reconnecting: true,
+      attempt: 7,
+      maxAttempts: 8,
+      updatedAt: "2026-12-12T23:37:00Z",
+    });
+  });
   const button = renderer.root.findByProps({ testID: "vsc-launch-vscode" });
   await act(async () => {
     button.props.onPress();
@@ -1961,11 +1985,19 @@ test("disconnected chat list launches VS Code once and exposes the action with c
       versionWarning: null,
       updatedAt: new Date().toISOString(),
     });
-    emit({ type: "disconnected", reason: "lost", updatedAt: new Date().toISOString() });
+    emit({
+      type: "disconnected",
+      reason: "lost",
+      reconnecting: true,
+      attempt: 1,
+      maxAttempts: 8,
+      updatedAt: "2026-12-12T23:38:00Z",
+    });
   });
-  assert.ok(
+  assert.equal(
     renderer.root.findByProps({ testID: "vsc-list-disconnected-banner" })
-      .findByProps({ testID: "vsc-launch-vscode" }),
+      .findAllByProps({ testID: "vsc-launch-vscode" }).length,
+    0,
   );
   act(() => renderer.unmount());
   resetChatListCacheForTests();
@@ -6697,6 +6729,111 @@ test("Mobile round-2 Issue 1 regression: manual removal of queued/steering items
   act(() => {
     renderer.unmount();
   });
+});
+
+test("progressive chat entry displays a read-only preview, hands off to sequenced live content, and locks stale actions on recovery", async () => {
+  const sessionUri = "ahp-session:/progressive-ui";
+  const chatUri = "ahp-chat:/progressive-ui-main";
+  const calls: string[] = [];
+  const handlers: Array<(event: ChatWatchEvent) => void> = [];
+  const updatedAt = "2026-12-12T13:50:00Z";
+  const detail: SessionDetail = {
+    resource: sessionUri, chatUri, defaultChat: chatUri, title: "Progressive session", provider: "test",
+    status: 1, statusKey: "running", statusLabel: "running", folder: "", folderName: null, workspaceless: true,
+    model: null, modifiedAt: updatedAt, createdAt: updatedAt, chats: [], inputNeeded: [], pendingMessages: [],
+    totalTurns: 1, turnOffset: 0, source: "ahp", activity: null,
+    turns: [{
+      id: "hello", turnNumber: 1, startedAt: updatedAt, userText: "question", model: null, toolCalls: [],
+      assistantParts: ["Live body"], finalAssistantText: "Live body", inputRequests: [], errors: [], state: "complete",
+    }],
+  };
+  setHarness({
+    rpc: async (method) => {
+      calls.push(method);
+      if (method === "vsc.chat-draft.get" || method === "vsc.draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") return {};
+      throw new Error("unexpected rpc: " + method);
+    },
+    subscribe: (method, input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        const { delivery, watchId } = input as { delivery: string; watchId: string };
+        assert.equal(delivery, "progressive-v1");
+        assert.ok(watchId);
+        handlers.push((event) => onEvent({ ...event, watchId }));
+      }
+      return () => {};
+    },
+  });
+  const { renderer: chat } = renderWithQuery(
+    React.createElement(VscodeChatsShell, { theme: DARK_THEME, compact: true, initialSessionUri: sessionUri }),
+  );
+  try {
+    await act(async () => {});
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-loading-card" }).length > 0);
+    assert.equal(
+      flattenStyle(chat.root.findByProps({ testID: "vsc-detail-loading-title" }).props.style).textAlign,
+      "left",
+    );
+    const preview: ChatWatchEvent = {
+      type: "preview",
+      preview: { sessionUri, chatUri, prompt: "Question prompt", reply: "Cached body", cached: true, truncated: false },
+    };
+    const snapshot: ChatWatchEvent = {
+      type: "snapshot", detail, updatedAt, streamId: "first", snapshotSeq: 1, fallback: false, versionWarning: null,
+    };
+    const { turns, ...meta } = detail;
+    const delta: ChatWatchEvent = {
+      type: "delta", updatedAt, streamId: "first", baseSeq: 1, snapshotSeq: 2, meta,
+      turnOrder: ["hello"], upsert: [{ ...turns[0], finalAssistantText: "Updated live body", assistantParts: ["Updated live body"] }],
+    };
+    await act(async () => {
+      handlers.at(-1)?.({ ...preview, preview: { ...preview.preview, sessionUri: "ahp-session:/wrong" } });
+    });
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-detail-preview" }).length, 0);
+    await act(async () => { handlers.at(-1)?.(preview); });
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-preview" }).length > 0);
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-preview-card" }).length > 0);
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-preview-prompt" }).length > 0);
+    assert.equal(
+      flattenStyle(chat.root.findByProps({ testID: "vsc-detail-preview-reply" }).props.style).textAlign,
+      "left",
+    );
+    assert.ok(!calls.includes("vsc.session.set_read"));
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-followup-input" }).length === 0);
+    await act(async () => { handlers.at(-1)?.(snapshot); });
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-detail-preview" }).length, 0);
+    assert.match(JSON.stringify(chat.toJSON()), /Live body/);
+    const liveStop = chat.root.findAllByProps({ testID: "vsc-detail-stop" });
+    assert.ok(liveStop.length > 0);
+    await act(async () => { liveStop[0].props.onPress(); });
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-stop-confirm" }).length > 0);
+    await act(async () => {
+      handlers.at(-1)?.(delta);
+      handlers.at(-1)?.(snapshot); // An out-of-order keyframe cannot roll back the delta.
+    });
+    assert.match(JSON.stringify(chat.toJSON()), /Updated live body/);
+    await act(async () => {
+      handlers.at(-1)?.({ ...delta, baseSeq: 3, snapshotSeq: 4 });
+      handlers.at(-1)?.({ ...delta, baseSeq: 4, snapshotSeq: 5 });
+    });
+    assert.equal(handlers.length, 2, "a gap should request one new baseline");
+    assert.match(JSON.stringify(chat.toJSON()), /Updated live body/);
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-resync" }).length > 0);
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-stop-confirm" }).length, 0);
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-detail-stop" }).length, 0);
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-followup-input" }).length, 0);
+    await act(async () => { handlers[0]({ ...snapshot, streamId: "retired", snapshotSeq: 6 }); });
+    assert.match(JSON.stringify(chat.toJSON()), /Updated live body/);
+    await act(async () => { handlers.at(-1)?.({ ...snapshot, streamId: "reconnected" }); });
+    assert.match(JSON.stringify(chat.toJSON()), /Live body/);
+    assert.doesNotMatch(JSON.stringify(chat.toJSON()), /Updated live body/);
+    assert.equal(chat.root.findAllByProps({ testID: "vsc-detail-resync" }).length, 0);
+    assert.ok(chat.root.findAllByProps({ testID: "vsc-detail-stop" }).length > 0);
+  } finally {
+    await act(async () => { chat.unmount(); });
+  }
 });
 
 test("Mobile round-2 Issue 2 regression: multiline inputs keep stable IME-safe geometry across keyboard toggle, disable scrollEnabled while content fits, block mid-selection contentSize/scrollToEnd/LayoutAnimation/keyboardFrame churn, and pause outer ScrollView during selection", async () => {
@@ -15946,7 +16083,7 @@ test("Rework2-T7: Unmount mid-send/mid-create clears disk draft without touching
         if (method === "vsc.chat.watch") {
           onEvent({
             type: "snapshot",
-            detail: { ...SAMPLE_DETAIL, inputNeeded: [], pendingMessages: [] },
+            detail: { ...SAMPLE_DETAIL, resource: "ahp-session:/rework2-t7-kb", inputNeeded: [], pendingMessages: [] },
             fallback: false,
             versionWarning: null,
             updatedAt: "2026-11-29T07:40:00Z",

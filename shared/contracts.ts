@@ -1499,17 +1499,47 @@ export const sessionsWatchSub = defineSubscription({
   event: SessionsWatchEventSchema,
 });
 
+export const ChatPreviewSchema = z.object({
+  sessionUri: z.string(),
+  chatUri: z.string(),
+  prompt: z.string().max(600),
+  reply: z.string().min(1).max(4200),
+  truncated: z.boolean(),
+  cached: z.boolean(),
+});
+export type ChatPreview = z.infer<typeof ChatPreviewSchema>;
+
+const chatWatchIdSchema = z.string().min(1).max(36).optional();
 export const ChatWatchEventSchema = z.discriminatedUnion("type", [
   z.object({
+    type: z.literal("preview"),
+    watchId: chatWatchIdSchema,
+    preview: ChatPreviewSchema,
+  }),
+  z.object({
     type: z.literal("snapshot"),
+    watchId: chatWatchIdSchema,
     detail: SessionDetailSchema,
     fallback: z.boolean(),
     versionWarning: z.string().nullable(),
     updatedAt: z.string(),
     snapshotSeq: z.number().int().nonnegative().optional(),
+    streamId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("delta"),
+    watchId: chatWatchIdSchema,
+    streamId: z.string(),
+    baseSeq: z.number().int().positive(),
+    snapshotSeq: z.number().int().positive(),
+    updatedAt: z.string(),
+    meta: SessionDetailSchema.omit({ turns: true }),
+    turnOrder: z.array(z.string()),
+    upsert: z.array(TurnSchema),
   }),
   z.object({
     type: z.literal("disconnected"),
+    watchId: chatWatchIdSchema,
     reason: z.string(),
     reconnecting: z.boolean().optional(),
     retryInMs: z.number().int().nonnegative().optional(),
@@ -1527,6 +1557,8 @@ export const chatWatchSub = defineSubscription({
     chatUri: z.string().nullable().optional(),
     maxTurns: z.number().int().min(1).max(50),
     nonce: z.number().int().nonnegative().optional(),
+    delivery: z.literal("progressive-v1").optional(),
+    watchId: chatWatchIdSchema,
   }),
   event: ChatWatchEventSchema,
 });

@@ -5,6 +5,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-12
+
+### Changed
+- **Faster chat entry:** Show a small read-only reply preview while VS Code synchronizes the conversation. Recent views can reuse a memory-only preview after the host confirms the same chat and revision. Once the live catalog validates the target chat, session and chat restoration overlap instead of waiting in series; a racing chat rejection safely retries after the session is ready. Negotiated clients then receive changed turns instead of repeatedly transferring unchanged history.
+- **Refined mobile loading card:** Opening state now uses a top-aligned, left-reading hierarchy with a compact status line, lightweight visual skeleton, clearly labeled prompt/reply sections, and a reconnect action only when recovery is slow. It keeps raw text rendering and does not add animations, Markdown parsing, or extra network reads.
+
+### Fixed
+- **Safe progressive recovery:** Sequence gaps retain the last readable view but immediately disable send, stop, pending removal, read state, rename, pin, and archive actions until a fresh sequenced baseline arrives.
+- **Accidental launch guard:** “启动 VS Code” stays hidden during the initial reconnect attempts and appears only after seven connection failures in the current broken-connection period. A successful snapshot hides it again.
+
 ## [0.8.1] - 2026-12-12
 
 ### Changed
@@ -185,7 +195,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.1...v0.7.0
