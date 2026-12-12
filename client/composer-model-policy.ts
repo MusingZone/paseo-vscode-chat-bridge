@@ -16,9 +16,9 @@ export function requiresLowRiskActionConfirmation(policy: unknown): boolean {
 
 /**
  * Legacy memory preference helpers kept as safe no-ops for backward API
- * compatibility with existing exports/tests. Per-send selections are strictly
- * scoped to the active draft/conversation and NEVER leak across conversations
- * or mutate New Chat defaults.
+ * compatibility with existing exports/tests. Accepted sends persist per-model
+ * tiers on the server; unsent selections remain scoped to their draft, and
+ * existing conversations still inherit their own model and tier.
  */
 export function peekMemoryComposerPreference(): ComposerPreferenceSnapshot {
   return { lastSelection: null, thinkingByModel: {} };
@@ -72,10 +72,27 @@ function classifyUnavailableReason(
   modelId: string,
   blockedModels: readonly string[],
   allModels?: readonly ModelOption[],
-): "blocked" | "unavailable" {
+): "blocked" | "hidden" | "unavailable" {
   const lower = modelId.trim().toLowerCase();
   const raw = allModels?.find((m) => m.id.toLowerCase() === lower);
-  return isPolicyBlockedModelId(modelId, blockedModels, raw?.name) ? "blocked" : "unavailable";
+  if (isPolicyBlockedModelId(modelId, blockedModels, raw?.name)) return "blocked";
+  return raw?.hiddenInVscode ? "hidden" : "unavailable";
+}
+
+export function rememberedModelThinking(
+  model: ModelOption,
+  preferences: Readonly<Record<string, string | null>> | null | undefined,
+): { found: boolean; thinking: string | null } {
+  if (!preferences || model.thinkingLevels.length === 0) return { found: false, thinking: null };
+  const entry = Object.entries(preferences).find(
+    ([id]) => id.toLowerCase() === model.id.toLowerCase(),
+  );
+  if (!entry) return { found: false, thinking: null };
+  if (entry[1] === null) return { found: true, thinking: null };
+  const tier = normalizeTier(entry[1]);
+  return tier && model.thinkingLevels.includes(tier)
+    ? { found: true, thinking: tier }
+    : { found: false, thinking: null };
 }
 
 export type NewChatThinkingStatus =
@@ -90,16 +107,18 @@ export interface NewChatModelResolution {
   source: "draft" | "configured_default" | "product_default" | "host_default" | "none";
   /** Non-null when a draft or configured default model was unavailable or policy-blocked. */
   fellBackFrom: string | null;
-  fellBackReason: "blocked" | "unavailable" | null;
+  fellBackReason: "blocked" | "hidden" | "unavailable" | null;
   thinkingStatus: NewChatThinkingStatus;
   fellBackThinkingFrom: string | null;
 }
 
 /**
- * Pure deterministic model/thinking resolver for NewChatComposer (ZERO cross-conversation leaks):
+ * Pure deterministic model/thinking resolver for NewChatComposer:
  *   1. Restored unsent New Chat compose draft model/tier (if eligible & available on host)
  *   2. Persisted configured defaultModel / defaultThinking from plugin settings (`config.json`)
  *   3. Host default (`isDefault` -> `policyState === "enabled"` -> first eligible) with native default tier
+ * The caller applies an accepted per-model tier preference only when there is
+ * no restored draft.
  */
 export function resolveNewChatModelAndThinking(params: {
   draftModel?: string | null;
@@ -114,6 +133,7 @@ export function resolveNewChatModelAndThinking(params: {
 }): NewChatModelResolution {
   const blocked = params.blockedModels ?? [];
   const eligible = params.models.filter((m) => !isPolicyBlockedModelId(m.id, blocked, m.name));
+  const visible = eligible.filter((m) => !m.hiddenInVscode);
   if (eligible.length === 0) {
     return {
       model: null,
@@ -127,7 +147,7 @@ export function resolveNewChatModelAndThinking(params: {
   }
 
   let fellBackFrom: string | null = null;
-  let fellBackReason: "blocked" | "unavailable" | null = null;
+  let fellBackReason: "blocked" | "hidden" | "unavailable" | null = null;
 
   // 1. Active unsent compose draft selection
   const draftId = params.draftModel?.trim() || "";
@@ -186,7 +206,7 @@ export function resolveNewChatModelAndThinking(params: {
   const configuredId = params.defaultModel?.trim() || "";
   const isExplicitConfig = params.defaultModelConfigured !== false && Boolean(configuredId);
   if (isExplicitConfig) {
-    const matchedConfigured = findEligibleModel(eligible, configuredId);
+    const matchedConfigured = findEligibleModel(visible, configuredId);
     if (matchedConfigured) {
       const cfgTier = normalizeTier(params.defaultThinking);
       if (matchedConfigured.thinkingLevels.length === 0) {
@@ -239,7 +259,7 @@ export function resolveNewChatModelAndThinking(params: {
   }
 
   if (!isExplicitConfig) {
-    const matchedProduct = findEligibleModel(eligible, configuredId);
+    const matchedProduct = findEligibleModel(visible, configuredId);
     const cfgTier = normalizeTier(params.defaultThinking);
     if (matchedProduct) {
       if (matchedProduct.thinkingLevels.length === 0) {
@@ -274,12 +294,16 @@ export function resolveNewChatModelAndThinking(params: {
         fellBackThinkingFrom: cfgTier,
       };
     }
+    if (!fellBackFrom && findEligibleModel(eligible, configuredId)?.hiddenInVscode) {
+      fellBackFrom = configuredId;
+      fellBackReason = "hidden";
+    }
   }
 
   // Host default / first eligible model (prefers un-clobbered host recommendedDefaultModel)
   const hostFallback =
-    findEligibleModel(eligible, params.recommendedDefaultModel) ||
-    findHostDefaultEligibleModel(eligible, blocked);
+    findEligibleModel(visible, params.recommendedDefaultModel) ||
+    findHostDefaultEligibleModel(visible, blocked);
 
   if (!hostFallback) {
     return {
@@ -358,7 +382,7 @@ export interface FollowUpModelResolution {
   source: "draft" | "chat" | "configured_default" | "host_default" | "none";
   /** Non-null when the draft or existing chat model was unavailable/blocked and we fell back. */
   fellBackFrom: string | null;
-  fellBackReason: "blocked" | "unavailable" | null;
+  fellBackReason: "blocked" | "hidden" | "unavailable" | null;
   /** Truthful explanation of where `thinking` came from (never fabricates host tier). */
   thinkingStatus: FollowUpThinkingStatus;
   /** Non-null when the conversation's or draft's previous tier was unsupported by the resolved model. */
@@ -391,6 +415,7 @@ export function resolveFollowUpModelAndThinking(params: {
 }): FollowUpModelResolution {
   const blocked = params.blockedModels ?? [];
   const eligible = params.models.filter((m) => !isPolicyBlockedModelId(m.id, blocked, m.name));
+  const visible = eligible.filter((m) => !m.hiddenInVscode);
   if (eligible.length === 0) {
     return {
       model: null,
@@ -404,7 +429,7 @@ export function resolveFollowUpModelAndThinking(params: {
   }
 
   let fellBackFrom: string | null = null;
-  let fellBackReason: "blocked" | "unavailable" | null = null;
+  let fellBackReason: "blocked" | "hidden" | "unavailable" | null = null;
 
   const draftId = params.draftModel?.trim() || "";
   const chatId = params.chatModel?.trim() || "";
@@ -577,7 +602,7 @@ export function resolveFollowUpModelAndThinking(params: {
   const configuredId = params.defaultModel?.trim() || "";
   const isExplicitConfig = params.defaultModelConfigured !== false && Boolean(configuredId);
   if (isExplicitConfig) {
-    const matchedConfigured = findEligibleModel(eligible, configuredId);
+    const matchedConfigured = findEligibleModel(visible, configuredId);
     if (matchedConfigured) {
       const cfgTier = normalizeTier(params.defaultThinking);
       const validCfgTier =
@@ -596,8 +621,8 @@ export function resolveFollowUpModelAndThinking(params: {
   }
 
   const hostFallback =
-    findEligibleModel(eligible, params.recommendedDefaultModel) ||
-    findHostDefaultEligibleModel(eligible, blocked);
+    findEligibleModel(visible, params.recommendedDefaultModel) ||
+    findHostDefaultEligibleModel(visible, blocked);
 
   if (!hostFallback) {
     return {

@@ -41,14 +41,34 @@ export interface AhpModelEntry {
   id: string;
   name?: string;
   policyState?: string;
+  _meta?: {
+    byokModelIdentifier?: string;
+    [key: string]: unknown;
+  };
   configSchema?: {
     properties?: {
       thinkingLevel?: {
         enum?: string[];
+        enumLabels?: string[];
+        enumItemLabels?: string[];
         default?: string;
       };
       reasoningEffort?: {
         enum?: string[];
+        enumLabels?: string[];
+        enumItemLabels?: string[];
+        default?: string;
+      };
+      tier?: {
+        enum?: string[];
+        enumLabels?: string[];
+        enumItemLabels?: string[];
+        default?: string;
+      };
+      autoTier?: {
+        enum?: string[];
+        enumLabels?: string[];
+        enumItemLabels?: string[];
         default?: string;
       };
     };
@@ -196,10 +216,10 @@ export class AhpClient {
   notify(method: string, params?: Record<string, unknown>): void;
   dispatchAction(channel: string, action: Record<string, unknown>): number;
   dispatchActionAndWait(channel: string, action: Record<string, unknown>, opts?: number | { timeoutMs?: number }): Promise<AhpActionEnvelope>;
-  listSessions(): Promise<AhpSessionSummary[]>;
+  listSessions(opts?: { strict?: boolean }): Promise<AhpSessionSummary[]>;
   subscribe<T = Record<string, unknown>>(channel: string, opts?: Record<string, unknown>): Promise<AhpSnapshotResponse<T>>;
   unsubscribe(channel: string): void;
-  createSession(opts: { channel: string; provider?: string; workingDirectories?: string[] }): Promise<Record<string, unknown>>;
+  createSession(opts: { channel: string; provider?: string; workingDirectories?: string[]; config?: Record<string, unknown> }): Promise<Record<string, unknown>>;
   createChat(opts: { channel: string; chat: string; title?: string; initialMessage?: Record<string, unknown> }): Promise<Record<string, unknown>>;
   getProviderModels(provider?: string): AhpModelEntry[];
   close(): void;
@@ -222,6 +242,11 @@ export function findMatchingBlockedModelRule(
 ): string | null;
 export function isModelEligible(model: AhpModelEntry | null | undefined, blockedModels?: readonly string[]): boolean;
 export function extractModelThinkingLevels(model: AhpModelEntry | null | undefined): string[];
+export function extractModelThinkingPresentation(model: AhpModelEntry | null | undefined): {
+  kind: 'reasoning' | 'routing';
+  labels: Record<string, string>;
+};
+export function indexStandaloneRoutingTierParents(models: readonly AhpModelEntry[]): Map<string, string>;
 export function extractModelDefaultThinking(model: AhpModelEntry | null | undefined): string | null;
 export function findHostDefaultEligibleModel(
   models: readonly AhpModelEntry[] | null | undefined,
@@ -267,6 +292,12 @@ export function pathBasenameCrossPlatform(fsPath: string): string;
 export function normalizeDirKey(dirPath: string): string;
 export function defaultUserDataDir(): string;
 export function defaultEndpointsDir(): string;
-export function discoverEndpoints(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry[];
-export function requireEndpoint(opts?: { entriesDir?: string; legacyMetadataPath?: string; checkPid?: (pid: number) => boolean }): EndpointEntry;
+export interface EndpointDiscoveryOptions {
+  entriesDir?: string;
+  legacyMetadataPath?: string;
+  checkPid?: (pid: number) => boolean;
+  checkEndpoint?: (entry: EndpointEntry) => boolean;
+}
+export function discoverEndpoints(opts?: EndpointDiscoveryOptions): EndpointEntry[];
+export function requireEndpoint(opts?: EndpointDiscoveryOptions): EndpointEntry;
 export function redactEndpoint(entry: EndpointEntry): EndpointEntry;

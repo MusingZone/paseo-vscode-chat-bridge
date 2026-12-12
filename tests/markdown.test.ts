@@ -6,6 +6,7 @@ import {
   DEFAULT_BOUNDED_MAP_MAX,
   countGraphemes,
   formatFileSizeShort,
+  formatModelAndThinkingDisplay,
   formatRelativeTimeZh,
   formatSessionUsageLine,
   formatTurnThinkingDetail,
@@ -18,6 +19,7 @@ import {
   hasMoreGraphemesThan,
   hashPendingMessageText,
   normalizePathForMatch,
+  resolveCopilotTurnPromotion,
   resolveTurnModelMismatch,
   resolveTurnThinkingMismatch,
   setBoundedMapEntry,
@@ -40,6 +42,69 @@ import {
 import { resolveBottomSafeAreaPadding } from "../client/keyboard-layout";
 import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
+
+test("Fusion identity and published promotion labels keep selection, execution, and billing distinct", () => {
+  const usage = {
+    model: "gpt-5.1",
+    inputTokens: 100,
+    outputTokens: 20,
+    cacheReadTokens: 50,
+    credits: 1.5,
+    sessionCredits: null,
+    cost: null,
+    durationMs: null,
+  };
+  const fusion = {
+    startedAt: "2026-12-11T12:00:00Z",
+    completedAt: "2026-12-11T12:01:00Z",
+    requestedModel: "auto",
+    requestedThinking: "fusion-max",
+    thinking: "fusion-max",
+    model: "gpt-5.1",
+    usage,
+  };
+  assert.equal(formatTurnIdentityWithThinking(fusion, "copilotcli"), "Fusion Max → gpt-5.1");
+  assert.equal(formatTurnIdentityWithThinking(fusion, "other-provider"), "gpt-5.1");
+  assert.equal(formatModelAndThinkingDisplay("auto", "route-opaque", "copilotcli", { thinkingLabel: "High" }), "Fusion High");
+  assert.equal(formatModelAndThinkingDisplay("auto", "route-opaque", "copilotcli"), "Fusion route-opaque");
+  assert.equal(formatTurnIdentityWithThinking({ ...fusion, requestedThinking: "route-opaque" }, "copilotcli", { thinkingLabel: "Max" }), "Fusion Max → gpt-5.1");
+  assert.equal(formatTurnIdentityWithThinking({ ...fusion, requestedModel: "route-opaque", requestedThinking: null, thinking: null }, "copilotcli", { fusionRouter: true, thinkingLabel: "Max" }), "Fusion Max → gpt-5.1");
+  assert.equal(resolveTurnModelMismatch({ requestedModel: "route-opaque", model: "gpt-5.1", usage: null }, { fusionRouter: true }), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, requestedModel: "route-opaque" }, "copilotcli", { fusionRouter: true })?.badge, "7折活动");
+  assert.deepEqual(resolveTurnModelMismatch({ requestedModel: "confusion", model: "gpt-5.1", usage: null }), { requestedModel: "confusion", actualModel: "gpt-5.1" });
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, requestedModel: "confusion" }, "copilotcli"), null);
+  assert.equal(formatModelAndThinkingDisplay("confusion", "high", "copilotcli"), "confusion · high");
+  assert.equal(formatModelAndThinkingDisplay("auto", "high", "copilotcli", { fusionRouter: false }), "auto · high");
+  assert.equal(resolveCopilotTurnPromotion(fusion, "copilotcli")?.badge, "7折活动");
+  assert.match(
+    resolveCopilotTurnPromotion(fusion, "copilotcli")!.details.join(" "),
+    /付费 Copilot.*实际计量.*不再另行折算/,
+  );
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, startedAt: "2026-12-08T23:59:59Z" }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, completedAt: "2027-01-01T00:00:00Z" }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, startedAt: null }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...fusion, usage: { ...usage, credits: null } }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion(fusion, "other-provider"), null);
+
+  const mai = {
+    ...fusion,
+    requestedModel: "mai-code-2",
+    model: "mai-code-2",
+    usage: { ...usage, model: "mai-code-2" },
+  };
+  assert.equal(resolveCopilotTurnPromotion(mai, "copilotcli")?.badge, "限时优惠");
+  assert.match(resolveCopilotTurnPromotion(mai, "copilotcli")!.details.join(" "), /5 折/);
+  assert.ok(resolveCopilotTurnPromotion({ ...mai, requestedModel: "mai-code-2-flash", usage: { ...usage, model: "mai-code-2-flash" } }, "copilotcli"));
+  assert.equal(resolveCopilotTurnPromotion({ ...mai, completedAt: "2027-05-17T00:00:00Z" }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...mai, requestedModel: "mai-code-1.1-flash", usage: { ...usage, model: "mai-code-1.1-flash" } }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...mai, requestedModel: ["customendpoint", "test-vendor/mai-code-2"].join("/") }, "copilotcli"), null);
+  assert.equal(resolveCopilotTurnPromotion({ ...mai, requestedModel: null }, "copilotcli"), null);
+  const fusionMai = { ...mai, requestedModel: "auto" };
+  assert.match(resolveCopilotTurnPromotion(fusionMai, "copilotcli")!.details.join(" "), /叠加.*实际计量/);
+  const gemini = { ...mai, requestedModel: "gemini-3.8-flash", usage: { ...usage, model: "gemini-3.8-flash" } };
+  assert.match(resolveCopilotTurnPromotion(gemini, "copilotcli")!.details.join(" "), /限时价格/);
+  assert.equal(resolveTurnModelMismatch({ requestedModel: "fusion-high", model: "gpt-5.1", usage: null }), null);
+});
 
 test("richOnlyForFileLinks keeps long documents as merged host Markdown and only file-link paragraphs as rich lines", () => {
   const plain = Array.from({ length: 300 }, (_, i) => `Paragraph ${i} plain text.`).join("\n\n");

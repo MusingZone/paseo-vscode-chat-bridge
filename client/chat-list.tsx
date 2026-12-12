@@ -25,8 +25,11 @@ import {
   type SessionSummary,
   type SessionsWatchEvent,
 } from "../shared/contracts";
+import { launchVscodeRpc } from "../shared/vscode-launch-contract";
 import {
   filterSessionSummaries,
+  formatModelAndThinkingDisplay,
+  formatModelIdentityForDisplay,
   formatRelativeTimeZh,
   isSessionUnread,
   normalizePathForMatch,
@@ -109,6 +112,7 @@ function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
     (a.pinSource ?? null) === (b.pinSource ?? null) &&
     a.modifiedAt === b.modifiedAt &&
     a.model === b.model &&
+    a.modelSource === b.modelSource &&
     a.chatCount === b.chatCount &&
     a.folder === b.folder &&
     a.folderName === b.folderName &&
@@ -518,7 +522,8 @@ const SessionRow = memo(function SessionRow({
 
         {item.model ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
-            {item.model}
+            {item.modelSource === "stored" ? "上次所选 · " : ""}
+            {formatModelAndThinkingDisplay(formatModelIdentityForDisplay(item.model), null, item.provider)}
           </Text>
         ) : null}
 
@@ -650,6 +655,7 @@ export function ChatList({
   const [actionRenameDraft, setActionRenameDraft] = useState("");
   const [actionRenameRev, setActionRenameRev] = useState(0);
   const [actionMenuBusy, setActionMenuBusy] = useState(false);
+  const deleteSessionInFlightRef = useRef(false);
   const readMutSeqBySessionRef = useRef<Record<string, number>>({});
   const emittingOwnReadSyncRef = useRef(false);
   const saveUiState = useRpc(saveUiStateRpc);
@@ -933,6 +939,53 @@ export function ChatList({
     latestInputUriRef.current = latestInputSession?.resource ?? null;
     latestInputKeyRef.current = latestInputKey;
   }, [query, needsResumeRetry, onRequestRefresh, latestInputSession, latestInputKey]);
+
+  const launchVscode = useRpc(launchVscodeRpc);
+  const [launchingVscode, setLaunchingVscode] = useState(false);
+  const launchingVscodeRef = useRef(false);
+  const launchRetryTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => {
+    for (const timer of launchRetryTimersRef.current) clearTimeout(timer);
+    launchRetryTimersRef.current = [];
+  }, []);
+  const onLaunchVscode = useCallback(async () => {
+    if (launchingVscodeRef.current) return;
+    launchingVscodeRef.current = true;
+    setLaunchingVscode(true);
+    try {
+      const result = await launchVscode({});
+      if (!requestGuard.isMounted()) return;
+      if (result.status === "failed" || result.status === "unsupported") {
+        toast.error(result.message);
+        return;
+      }
+      toast.show(result.message);
+      for (const timer of launchRetryTimersRef.current) clearTimeout(timer);
+      launchRetryTimersRef.current = [3_000, 12_000, 25_000].map((ms) =>
+        setTimeout(() => onRequestRefreshRef.current?.(), ms),
+      );
+    } catch (error) {
+      if (requestGuard.isMounted()) {
+        toast.error(`启动 VS Code 失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      launchingVscodeRef.current = false;
+      if (requestGuard.isMounted()) setLaunchingVscode(false);
+    }
+  }, [launchVscode, requestGuard, toast]);
+  const renderLaunchVscodeButton = () => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled: launchingVscode, busy: launchingVscode }}
+      disabled={launchingVscode}
+      style={[styles.secondaryBtn, launchingVscode ? { opacity: 0.6 } : null]}
+      onPress={() => void onLaunchVscode()}
+      testID="vsc-launch-vscode"
+    >
+      <Icon name="Play" size={16} color={theme.colors.foreground} />
+      <Text style={styles.secondaryBtnText}>{launchingVscode ? "正在启动…" : "启动 VS Code"}</Text>
+    </Pressable>
+  );
 
   const tryAutoScrollToTopForInput = useCallback((key: string | null) => {
     if (!key) return;
@@ -1287,11 +1340,8 @@ export function ChatList({
         fontWeight: "600" as const,
       },
       actionSheetHeader: {
-        padding: 14,
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
+        paddingHorizontal: 2,
+        paddingBottom: 2,
         gap: 5,
       },
       actionSheetTitle: {
@@ -1307,36 +1357,35 @@ export function ChatList({
       },
       actionGrid: {
         flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
         gap: 8,
       },
       actionTile: {
-        width: compact ? ("31.5%" as const) : ("31.5%" as const),
-        minWidth: compact ? 88 : 112,
-        minHeight: 68,
-        paddingHorizontal: 12,
+        flex: 1,
+        minWidth: 0,
+        minHeight: 78,
+        paddingHorizontal: 6,
         paddingVertical: 10,
         borderRadius: 11,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
-        flexDirection: "row" as const,
         alignItems: "center" as const,
-        gap: 9,
-      },
-      actionTilePrimary: {
-        backgroundColor: theme.colors.surface2,
-        borderColor: theme.colors.accent,
+        justifyContent: "center" as const,
+        gap: 5,
       },
       actionTileIcon: {
-        width: 28,
+        width: 32,
+        height: 32,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surface2,
         alignItems: "center" as const,
+        justifyContent: "center" as const,
       },
       actionTileText: {
         color: theme.colors.foreground,
         fontSize: 13,
         fontWeight: "600" as const,
-        flexShrink: 1,
+        textAlign: "center" as const,
       },
       actionGroup: {
         borderRadius: 12,
@@ -1739,25 +1788,52 @@ export function ChatList({
 
   const handleDeleteSessionRow = useCallback(
     async (session: SessionSummary) => {
+      if (deleteSessionInFlightRef.current) return;
       if (session.active) {
         toast.error("对话仍在运行，请先停止当前轮次后再删除");
         return;
       }
+      deleteSessionInFlightRef.current = true;
       setActionMenuBusy(true);
       try {
         const res = await deleteSession({
           requestId: `list-delete-${Date.now()}`,
           sessionUri: session.resource,
         });
-        if (!res?.ok || !res.requestAccepted) {
-          toast.error(res?.error || "VS Code 未接受删除请求");
+        if (!requestGuard.isMounted()) return;
+        if (!res?.ok) {
+          toast.error(
+            res?.uncertain
+              ? `删除结果未确认，请先刷新列表核实，暂勿重复删除。${res.error || ""}`
+              : res?.error || "删除对话失败",
+          );
+          if (res?.uncertain) {
+            setActionMenuSession(null);
+            onRequestRefreshRef.current();
+          }
           return;
         }
-        toast.show("已打开 VS Code 原生删除确认；请在电脑端确认，列表会自动更新", {
-          variant: "info",
-        });
+        if (res.deleted) {
+          toast.show("已删除对话", { variant: "info" });
+          setActionMenuSession(null);
+          onRequestRefreshRef.current();
+        } else if (res.requestAccepted && res.requiresHostConfirmation) {
+          toast.show("请在电脑端 VS Code 完成删除确认", { variant: "info" });
+          setActionMenuSession(null);
+        } else {
+          toast.error("无法确认删除结果，请刷新列表后检查");
+          setActionMenuSession(null);
+          onRequestRefreshRef.current();
+        }
+      } catch (err) {
+        if (!requestGuard.isMounted()) return;
+        toast.error(
+          `删除结果未确认，请先刷新列表核实，暂勿重复删除。${err instanceof Error ? err.message : ""}`,
+        );
         setActionMenuSession(null);
+        onRequestRefreshRef.current();
       } finally {
+        deleteSessionInFlightRef.current = false;
         if (requestGuard.isMounted()) setActionMenuBusy(false);
       }
     },
@@ -1883,17 +1959,15 @@ export function ChatList({
                     {actionMenuSession.title}
                   </Text>
                   <Text style={styles.actionSheetMeta} numberOfLines={2}>
-                    #{shortIdFromUri(actionMenuSession.resource)}
-                    {" · "}
                     {actionMenuSession.folderName || actionMenuSession.folder || "无工作区"}
                   </Text>
                 </View>
                 <View style={styles.deleteWarning}>
                   <Icon name="AlertTriangle" size={18} color={theme.colors.statusDanger} />
                   <View style={{ flex: 1, gap: 3 }}>
-                    <Text style={styles.deleteWarningTitle}>这会删除整个 VS Code 对话记录</Text>
+                    <Text style={styles.deleteWarningTitle}>永久删除此对话？</Text>
                     <Text style={styles.deleteWarningBody}>
-                      Paseo 会先请求 VS Code 原生删除命令；由于 AHP 1.2 不提供静默删除，最终确认仍会显示在电脑端。
+                      所有聊天记录将被删除，无法撤销。关联的隔离工作区也可能被 VS Code 清理，请先检查其中的修改。
                       {actionMenuSession.active
                         ? " 当前对话正在运行，请先停止当前轮次。"
                         : ""}
@@ -1928,7 +2002,7 @@ export function ChatList({
                       color={theme.colors.accentForeground}
                     />
                     <Text style={styles.deleteBtnText}>
-                      {actionMenuBusy ? "正在请求…" : "在 VS Code 中删除…"}
+                      {actionMenuBusy ? "正在删除…" : "确认删除"}
                     </Text>
                   </Pressable>
                 </View>
@@ -2010,16 +2084,17 @@ export function ChatList({
                     {actionMenuSession.title}
                   </Text>
                   <Text style={styles.actionSheetMeta} numberOfLines={2}>
-                    #{shortIdFromUri(actionMenuSession.resource)}
-                    {" · "}
                     {actionMenuSession.folderName || actionMenuSession.folder || "无工作区"}
-                    {actionMenuSession.model ? ` · ${actionMenuSession.model}` : ""}
+                    {actionMenuSession.model
+                      ? ` · ${actionMenuSession.modelSource === "stored" ? "上次所选 " : ""}${formatModelAndThinkingDisplay(formatModelIdentityForDisplay(actionMenuSession.model), null, actionMenuSession.provider)}`
+                      : ""}
                   </Text>
                 </View>
 
                 <View style={styles.actionGrid}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={actionMenuIsUnread ? "标为已读" : "标为未读"}
                     testID="vsc-session-action-read"
                     style={styles.actionTile}
                     disabled={actionMenuBusy}
@@ -2036,13 +2111,14 @@ export function ChatList({
                         color={theme.colors.foreground}
                       />
                     </View>
-                    <Text style={styles.actionTileText}>
+                    <Text style={styles.actionTileText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
                       {actionMenuIsUnread ? "标为已读" : "标为未读"}
                     </Text>
                   </Pressable>
 
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={actionMenuIsPinned ? "取消星标" : "加入星标"}
                     testID="vsc-session-action-star"
                     style={styles.actionTile}
                     disabled={actionMenuBusy || pinInFlightBySession[actionMenuSession.resource]}
@@ -2059,13 +2135,14 @@ export function ChatList({
                         color={theme.colors.accent}
                       />
                     </View>
-                    <Text style={styles.actionTileText}>
+                    <Text style={styles.actionTileText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
                       {actionMenuIsPinned ? "取消星标" : "加入星标"}
                     </Text>
                   </Pressable>
 
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel="重命名"
                     testID="vsc-session-action-rename"
                     style={styles.actionTile}
                     onPress={() => {
@@ -2077,7 +2154,9 @@ export function ChatList({
                     <View style={styles.actionTileIcon}>
                       <Icon name="Pencil" size={18} color={theme.colors.foreground} />
                     </View>
-                    <Text style={styles.actionTileText}>重命名</Text>
+                    <Text style={styles.actionTileText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
+                      重命名
+                    </Text>
                   </Pressable>
                 </View>
 
@@ -2144,7 +2223,7 @@ export function ChatList({
                       <Text style={styles.actionGroupHint}>
                         {actionMenuSession.active
                           ? "运行中不可删除；先停止当前轮次"
-                          : "会在电脑端 VS Code 打开最终确认"}
+                          : "永久删除，操作前会再次确认"}
                       </Text>
                     </View>
                     <Icon name="ChevronRight" size={15} color={theme.colors.statusDanger} />
@@ -2460,6 +2539,7 @@ export function ChatList({
             <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
             <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
           </Pressable>
+          {renderLaunchVscodeButton()}
         </View>
       ) : null}
 
@@ -2500,6 +2580,7 @@ export function ChatList({
               <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
               <Text style={styles.secondaryBtnText}>{state.reconnecting ? "立即重连" : "重新连接"}</Text>
             </Pressable>
+            {renderLaunchVscodeButton()}
           </View>
         </ScrollView>
       ) : subError && state.sessions.length === 0 ? null : filteredSessions.length === 0 ? (

@@ -416,26 +416,31 @@ export function extractTurnUsage(rawUsage) {
     ? meta.turnTokenTotals
     : (Array.isArray(rawUsage.turnTokenTotals) ? rawUsage.turnTokenTotals : null);
   let modelCallCount = modelCall ? 1 : null;
+  const models = [];
+  const seenModels = new Set();
   if (rawTotals && rawTotals.length > 0) {
     let sumIn = 0;
     let sumOut = 0;
     let sumCache = 0;
     let any = false;
-    let validCalls = 0;
+    modelCallCount = null;
     for (const row of rawTotals) {
       if (!row || typeof row !== 'object') continue;
-      let validRow = false;
-      if (typeof row.inputTokens === 'number' && Number.isFinite(row.inputTokens)) { sumIn += row.inputTokens; any = true; validRow = true; }
-      if (typeof row.outputTokens === 'number' && Number.isFinite(row.outputTokens)) { sumOut += row.outputTokens; any = true; validRow = true; }
+      if (typeof row.inputTokens === 'number' && Number.isFinite(row.inputTokens)) { sumIn += row.inputTokens; any = true; }
+      if (typeof row.outputTokens === 'number' && Number.isFinite(row.outputTokens)) { sumOut += row.outputTokens; any = true; }
       const cTok = typeof row.cachedTokens === 'number' ? row.cachedTokens : row.cacheReadTokens;
-      if (typeof cTok === 'number' && Number.isFinite(cTok)) { sumCache += cTok; any = true; validRow = true; }
-      if (validRow) validCalls += 1;
+      if (typeof cTok === 'number' && Number.isFinite(cTok)) { sumCache += cTok; any = true; }
+      const id = typeof row.model === 'string' ? row.model.trim() : '';
+      const key = id.toLowerCase().replace(/^customendpoint\//, '');
+      if (id && !seenModels.has(key) && models.length < 32) {
+        seenModels.add(key);
+        models.push(id);
+      }
     }
     if (any) {
       inputTokens = sumIn;
       outputTokens = sumOut;
       cacheReadTokens = sumCache;
-      modelCallCount = validCalls;
     }
   }
 
@@ -479,6 +484,7 @@ export function extractTurnUsage(rawUsage) {
     cost,
     durationMs,
     modelCallCount,
+    ...(models.length > 0 ? { models } : {}),
   };
 }
 
@@ -528,6 +534,26 @@ export function extractTurnThinkingInfo(turn) {
     cfg['vscode.modelConfiguration.autoTier.source'];
   const thinkingSource = rawSource === 'default' ? 'default' : 'explicit';
   return { thinking: tier, thinkingSource };
+}
+
+export function resolveTurnSelection(turn) {
+  const requestedModel = typeof turn?.requestedModel === 'string' && turn.requestedModel.trim()
+    ? turn.requestedModel.trim()
+    : null;
+  const actualModel = typeof turn?.model === 'string' && turn.model.trim()
+    ? turn.model.trim()
+    : null;
+  const model = requestedModel || actualModel;
+  const requestedThinking = typeof turn?.requestedThinking === 'string' && turn.requestedThinking.trim()
+    ? turn.requestedThinking.trim()
+    : null;
+  const canUseHostThinking = !requestedModel ||
+    (actualModel && requestedModel.toLowerCase() === actualModel.toLowerCase());
+  const thinking = requestedThinking || (canUseHostThinking ? turn?.thinking || null : null);
+  const thinkingSource = requestedThinking
+    ? turn.requestedThinkingSource || 'host_unexposed'
+    : thinking ? turn.thinkingSource || 'host_unexposed' : 'host_unexposed';
+  return { model, thinking, thinkingSource };
 }
 
 export function normalizeAhpTurn(turn, { active = false } = {}) {
@@ -719,6 +745,12 @@ export function normalizeAhpTurn(turn, { active = false } = {}) {
     userText: String(turn.message?.text || '').replace(/\r\n/g, '\n'),
     model: usage?.model || turn.usage?.model || turn.message?.model?.id || null,
     requestedModel,
+    ...(requestedModel && thinkingInfo.thinking
+      ? {
+          requestedThinking: thinkingInfo.thinking,
+          requestedThinkingSource: thinkingInfo.thinkingSource,
+        }
+      : {}),
     thinking: thinkingInfo.thinking,
     thinkingSource: thinkingInfo.thinkingSource,
     usage,

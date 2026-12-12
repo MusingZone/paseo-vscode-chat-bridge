@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const CLIENT_NAME = 'vscode-chat-bridge';
-export const CLIENT_VERSION = '0.8.0';
+export const CLIENT_VERSION = '0.8.1';
 
 export const ROOT_CHANNEL = 'ahp-root://';
 export const DEFAULT_MODEL_ID = process.env.VSC_DEFAULT_MODEL?.trim() || 'mai-code-2';
@@ -339,6 +339,29 @@ function isPidAlive(pid) {
   }
 }
 
+function createEndpointPresenceCheck() {
+  let windowsPipes;
+  return (entry) => {
+    const endpoint = entry.endpoint;
+    if (endpoint.type !== 'socket') return true;
+    const pipe = /^\\\\[.?]\\pipe\\(.+)$/i.exec(endpoint.path);
+    if (pipe && process.platform === 'win32') {
+      if (windowsPipes === undefined) {
+        try {
+          windowsPipes = new Set(fs.readdirSync('\\\\.\\pipe\\').map((name) => name.toLowerCase()));
+        } catch (error) {
+          const code = String(error?.code || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
+          console.warn(`[vscode-chat-bridge] Cannot enumerate agent-host pipes (${code}); using process checks only.`);
+          windowsPipes = null;
+        }
+      }
+      return windowsPipes ? windowsPipes.has(pipe[1].toLowerCase()) : true;
+    }
+    if (process.platform === 'win32' || pipe) return true;
+    return fs.existsSync(endpoint.path);
+  };
+}
+
 function isValidEndpointEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
   if (entry.schemaVersion !== ENDPOINT_REGISTRY_SCHEMA_VERSION) return false;
@@ -373,7 +396,12 @@ export function redactEndpoint(entry) {
  * Discover live agent-host endpoints from the shared local registry.
  * Never logs or writes `connectionToken`.
  */
-export function discoverEndpoints({ entriesDir = defaultEndpointsDir(), legacyMetadataPath, checkPid = isPidAlive } = {}) {
+export function discoverEndpoints({
+  entriesDir = defaultEndpointsDir(),
+  legacyMetadataPath,
+  checkPid = isPidAlive,
+  checkEndpoint = createEndpointPresenceCheck(),
+} = {}) {
   const byIdentity = new Map();
 
   // 1. Per-instance entry files (canonical v2 registry)
@@ -391,6 +419,7 @@ export function discoverEndpoints({ entriesDir = defaultEndpointsDir(), legacyMe
         const entry = JSON.parse(raw);
         if (!isValidEndpointEntry(entry)) continue;
         if (checkPid && !checkPid(entry.pid)) continue;
+        if (checkEndpoint && !checkEndpoint(entry)) continue;
         const key = `${entry.type}\0${entry.pid}\0${entry.instanceId}`;
         byIdentity.set(key, entry);
       } catch {
@@ -409,6 +438,7 @@ export function discoverEndpoints({ entriesDir = defaultEndpointsDir(), legacyMe
         for (const entry of arr) {
           if (!isValidEndpointEntry(entry)) continue;
           if (checkPid && !checkPid(entry.pid)) continue;
+          if (checkEndpoint && !checkEndpoint(entry)) continue;
           const key = `${entry.type}\0${entry.pid}\0${entry.instanceId}`;
           if (!byIdentity.has(key)) byIdentity.set(key, entry);
         }
@@ -927,16 +957,28 @@ export class AhpClient {
     });
   }
 
-  async listSessions() {
+  async listSessions({ strict = false } = {}) {
     const items = [];
+    const seenCursors = new Set();
     let cursor;
     do {
       const res = await this.request('listSessions', {
         channel: ROOT_CHANNEL,
         ...(cursor ? { cursor } : {}),
       });
+      if (strict && (
+        !Array.isArray(res?.items) ||
+        res.items.some((item) => typeof item?.resource !== 'string' || !item.resource) ||
+        (res.nextCursor != null && typeof res.nextCursor !== 'string') ||
+        (res.nextCursor && seenCursors.has(res.nextCursor))
+      )) {
+        throw new BridgeError('Invalid or incomplete session list response from VS Code.', {
+          code: 'INVALID_SESSION_LIST',
+        });
+      }
       if (Array.isArray(res?.items)) items.push(...res.items);
       cursor = res?.nextCursor;
+      if (strict && cursor) seenCursors.add(cursor);
     } while (cursor);
     items.sort((a, b) => Date.parse(b.modifiedAt || 0) - Date.parse(a.modifiedAt || 0));
     return items;
@@ -950,12 +992,13 @@ export class AhpClient {
     this.notify('unsubscribe', { channel });
   }
 
-  async createSession({ channel, provider = 'copilotcli', workingDirectories }) {
+  async createSession({ channel, provider = 'copilotcli', workingDirectories, config }) {
     const hasDirs = Array.isArray(workingDirectories) && workingDirectories.length > 0;
     return this.request('createSession', {
       channel,
       provider,
       ...(hasDirs ? { workingDirectories } : {}),
+      ...(config && typeof config === 'object' ? { config } : {}),
     });
   }
 
@@ -1037,6 +1080,63 @@ export function extractModelThinkingLevels(model) {
   const selected = extractModelThinkingSpec(model);
   if (!selected) return [];
   return selected.spec.enum.filter((x) => typeof x === 'string' && x.trim().length > 0);
+}
+
+export function extractModelThinkingPresentation(model) {
+  const selected = extractModelThinkingSpec(model);
+  if (!selected) return { kind: 'reasoning', labels: {} };
+  const labelList = Array.isArray(selected.spec.enumLabels)
+    ? selected.spec.enumLabels
+    : Array.isArray(selected.spec.enumItemLabels)
+      ? selected.spec.enumItemLabels
+      : [];
+  const labels = Object.fromEntries(
+    selected.spec.enum.flatMap((value, index) => {
+      const label = labelList[index];
+      return typeof value === 'string' &&
+        value.trim() &&
+        typeof label === 'string' &&
+        label.trim()
+        ? [[value, label.trim()]]
+        : [];
+    }),
+  );
+  return {
+    kind: selected.key === 'autoTier' ||
+      (selected.key === 'tier' && (
+        model?.configSchema?.properties?.autoTier ||
+        model?._meta?.['vscode.chat.autoTiers']
+      ))
+      ? 'routing'
+      : 'reasoning',
+    labels,
+  };
+}
+
+export function indexStandaloneRoutingTierParents(models) {
+  const normalizeName = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const tiers = models.flatMap((model) => {
+    if (model?._meta?.byokModelIdentifier) return [];
+    const presentation = extractModelThinkingPresentation(model);
+    const name = normalizeName(model?.name);
+    if (presentation.kind !== 'routing' || !name) return [];
+    return extractModelThinkingLevels(model).flatMap((tier) => {
+      const label = normalizeName(presentation.labels[tier]);
+      return label ? [{ id: tier.toLowerCase(), routerId: model.id, name, label }] : [];
+    });
+  });
+  const parents = new Map();
+  for (const model of models) {
+    if (model?._meta?.byokModelIdentifier) continue;
+    const name = normalizeName(model?.name);
+    const tier = tiers.find((candidate) =>
+      candidate.id === String(model?.id || '').toLowerCase() &&
+      name.startsWith(`${candidate.name} `) &&
+      name.endsWith(` ${candidate.label}`)
+    );
+    if (tier) parents.set(model.id.toLowerCase(), tier.routerId);
+  }
+  return parents;
 }
 
 /**

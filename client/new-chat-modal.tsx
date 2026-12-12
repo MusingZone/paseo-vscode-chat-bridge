@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AppState,
@@ -27,7 +27,8 @@ import {
 } from "../shared/contracts";
 import { isPolicyBlockedModelId } from "../shared/formatters";
 import { resolveRecommendedWorkspaceFolder } from "../shared/workspaces";
-import { resolveNewChatModelAndThinking } from "./composer-model-policy";
+import { rememberedModelThinking, resolveNewChatModelAndThinking } from "./composer-model-policy";
+import { buildModelPickerGroups, modelThinkingLabel } from "./model-picker";
 import {
   areComposeDraftContentsEquivalent,
   bumpComposeDraftEditEpoch,
@@ -178,6 +179,7 @@ export function NewChatComposer({
   onRegisterBackHandler,
 }: NewChatModalProps) {
   const toast = useToast();
+  const queryClient = useQueryClient();
   const scrollViewRef = useRef<ScrollView>(null);
   const promptInputRef = useRef<ImeSafeTextInputHandle>(null);
   const outputScrollFreeze = useOutputTextScrollFreeze();
@@ -1073,21 +1075,31 @@ export function NewChatComposer({
     });
 
     if (resolved.model) {
+      const remembered = resolved.source === "draft"
+        ? { found: false, thinking: null }
+        : rememberedModelThinking(resolved.model, data.thinkingByModel);
+      const resolvedThinking = remembered.found ? remembered.thinking : resolved.thinking;
+      if (remembered.found) userTouchedThinkingRef.current = true;
       if (resolved.model.id !== modelId) {
         nextModelId = resolved.model.id;
         setModelId(resolved.model.id);
       }
-      if (resolved.thinking !== thinking) {
-        nextThinking = resolved.thinking;
-        setThinking(resolved.thinking);
+      if (resolvedThinking !== thinking) {
+        nextThinking = resolvedThinking;
+        setThinking(resolvedThinking);
       }
       if (resolved.fellBackFrom) {
         const reason =
-          resolved.fellBackReason === "blocked" ? "已被屏蔽规则拦截" : "当前在 VS Code 中不可用";
+          resolved.fellBackReason === "blocked"
+            ? "已被屏蔽规则拦截"
+            : resolved.fellBackReason === "hidden"
+              ? "已在 VS Code 中隐藏"
+              : "当前在 VS Code 中不可用";
         setModelFallbackNotice(
           `原默认/草稿模型「${resolved.fellBackFrom}」${reason}，已自动回退为 ${resolved.model.id}。`,
         );
       } else if (
+        !remembered.found &&
         resolved.thinkingStatus === "configured_tier_dropped" &&
         resolved.fellBackThinkingFrom
       ) {
@@ -1140,13 +1152,11 @@ export function NewChatComposer({
 
   const filteredFolders = useMemo(() => allMatchingFolders.slice(0, 12), [allMatchingFolders]);
 
-  const filteredModels = useMemo(() => {
-    const q = modelQuery.trim().toLowerCase();
-    if (!q) return eligibleModels;
-    return eligibleModels.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
-    );
-  }, [eligibleModels, modelQuery]);
+  const modelGroups = useMemo(
+    () => buildModelPickerGroups(eligibleModels, optionsQuery.data?.recentModels ?? [], modelQuery),
+    [eligibleModels, optionsQuery.data?.recentModels, modelQuery],
+  );
+  const filteredModels = useMemo(() => modelGroups.flatMap((group) => group.models), [modelGroups]);
 
   // High-1: Always use live React state/ref (`liveActiveFieldsRef.current`) as the single
   // source of truth so auto-filled defaults or cleared `""` fields in `memoryComposeDraft`
@@ -1338,6 +1348,11 @@ export function NewChatComposer({
         attachments: payload.attachments,
       }),
     onSuccess: (res, payload) => {
+      void queryClient.invalidateQueries({ queryKey: ["vsc-compose-options"] });
+      const showCreateResult = (message: string) => toast.show(
+        res.modelPreferencesWarning ? `${message}。${res.modelPreferencesWarning}` : message,
+        { variant: res.modelPreferencesWarning ? "warning" : "success" },
+      );
       const { sentDraftEpoch, sentRawPrompt } = payload.token.snapshot;
       const isSameOpenSession = requestGuard.isScopeCurrent(payload.token);
       const createdInfo: CreatedChatInfo = {
@@ -1366,9 +1381,8 @@ export function NewChatComposer({
       if (draftUnchanged) {
         if (isSameOpenSession) {
           resetAllFieldsAndClearDraft();
-          toast.show(
+          showCreateResult(
             res.deduplicated ? `已创建（去重保护）：${res.title}` : `已创建对话：${res.title}`,
-            { variant: "success" },
           );
           onOpenChange(false);
           onCreated(createdInfo);
@@ -1380,9 +1394,8 @@ export function NewChatComposer({
         clearActiveComposeDraftStorage();
         notifyComposeDraftExternalClear({ clearedEpoch: sentDraftEpoch });
         if (requestGuard.isMounted()) {
-          toast.show(
+          showCreateResult(
             res.deduplicated ? `已创建（去重保护）：${res.title}` : `已创建对话：${res.title}`,
-            { variant: "success" },
           );
         }
         return;
@@ -1397,11 +1410,10 @@ export function NewChatComposer({
         setRequestId(createClientRequestId("new"));
       }
       if (requestGuard.isMounted()) {
-        toast.show(
+        showCreateResult(
           res.deduplicated
             ? `前一条新建已创建（去重保护）：${res.title}，当前新草稿已保留（可直接关闭或继续编辑）`
             : `前一条新建已创建：${res.title}，当前新草稿已保留（可直接关闭或继续编辑）`,
-          { variant: "success" },
         );
       }
     },
@@ -1441,19 +1453,12 @@ export function NewChatComposer({
     bumpComposeDraftEditEpoch();
     setModelFallbackNotice(null);
     let nextThinking: string | null = null;
-    if (model.thinkingLevels.length > 0) {
-      if (userTouchedThinkingRef.current && thinking && model.thinkingLevels.includes(thinking)) {
-        nextThinking = thinking;
-      } else if (
-        !userTouchedThinkingRef.current &&
-        model.isDefault &&
-        optionsQuery.data?.defaultModelConfigured
-      ) {
-        const defaultThink = optionsQuery.data?.defaultThinking?.toLowerCase() ?? null;
-        if (defaultThink && model.thinkingLevels.includes(defaultThink)) {
-          nextThinking = defaultThink;
-        }
-      }
+    if (model.id.toLowerCase() === modelId.toLowerCase()) {
+      nextThinking = thinking;
+    } else {
+      const remembered = rememberedModelThinking(model, optionsQuery.data?.thinkingByModel);
+      nextThinking = remembered.found ? remembered.thinking : null;
+      userTouchedThinkingRef.current = remembered.found;
     }
     liveActiveFieldsRef.current = {
       ...liveActiveFieldsRef.current,
@@ -2079,7 +2084,10 @@ export function NewChatComposer({
         windowHeight: safeWindowHeight,
         keyboardActive: isPickerKeyboardActive,
         compact,
-        itemCount: filteredModels.length,
+        itemCount:
+          filteredModels.length +
+          (newChatCompactChrome ? 0 : modelGroups.length) +
+          (optionsQuery.data?.modelPreferencesWarning ? 1 : 0),
         rowHeight: modelPickerRowHeight,
         chromeHeight: computeNewChatPickerChromeHeight({
           showThinkingNote: showThinkingNoteInPicker,
@@ -2101,6 +2109,8 @@ export function NewChatComposer({
       keyboardVisible,
       compact,
       filteredModels.length,
+      modelGroups.length,
+      optionsQuery.data?.modelPreferencesWarning,
       modelPickerRowHeight,
       newChatCompactChrome,
       showThinkingNoteInPicker,
@@ -2108,7 +2118,9 @@ export function NewChatComposer({
     ],
   );
   const isModelListScrollable =
-    filteredModels.length * modelPickerRowHeight > modelPickerMetrics.listHeight;
+    (filteredModels.length + (newChatCompactChrome ? 0 : modelGroups.length) +
+      (optionsQuery.data?.modelPreferencesWarning ? 1 : 0)) *
+      modelPickerRowHeight > modelPickerMetrics.listHeight;
 
   if (!open) return null;
 
@@ -2493,9 +2505,9 @@ export function NewChatComposer({
                   {selectedModel && selectedModel.thinkingLevels.length === 0
                     ? " · Host 未暴露可调思考档位（按模型默认）"
                     : thinking && selectedModel?.thinkingLevels.includes(thinking)
-                      ? ` · thinking: ${thinking}`
+                      ? ` · thinking: ${modelThinkingLabel(selectedModel, thinking)}`
                       : selectedModel?.defaultThinking
-                        ? ` · 模型默认档位 (${selectedModel.defaultThinking})`
+                        ? ` · 模型默认档位 (${modelThinkingLabel(selectedModel, selectedModel.defaultThinking)})`
                         : " · 模型默认档位"}
                 </Text>
               </View>
@@ -2847,6 +2859,7 @@ export function NewChatComposer({
                     setFocusedFieldId(null);
                   }
                   if (keyboardVisible) Keyboard.dismiss();
+                  void optionsQuery.refetch();
                   overlay.open("modelPicker");
                 }}
               >
@@ -2877,7 +2890,9 @@ export function NewChatComposer({
             {/* Thinking level selector (unavailable note renders in viewport overlay sheet via info icon) */}
             {selectedModel && selectedModel.thinkingLevels.length > 0 ? (
               <View style={styles.section} testID="vsc-new-thinking-section">
-                <Text style={styles.label}>思考强度（Thinking Level）</Text>
+                <Text style={styles.label}>
+                  {selectedModel.thinkingKind === "routing" ? "路由档位" : "思考强度（Thinking Level）"}
+                </Text>
                 <View style={styles.chipRow}>
                   <Pressable
                     accessibilityRole="button"
@@ -2900,7 +2915,7 @@ export function NewChatComposer({
                   >
                     <Text style={[styles.chipText, thinking === null ? styles.chipTextActive : null]}>
                       {selectedModel.defaultThinking
-                        ? `模型默认 (${selectedModel.defaultThinking})`
+                        ? `模型默认 (${modelThinkingLabel(selectedModel, selectedModel.defaultThinking)})`
                         : "模型默认"}
                     </Text>
                   </Pressable>
@@ -2928,7 +2943,7 @@ export function NewChatComposer({
                         }}
                       >
                         <Text style={[styles.chipText, active ? styles.chipTextActive : null]}>
-                          {lvl}
+                          {modelThinkingLabel(selectedModel, lvl)}
                         </Text>
                       </Pressable>
                     );
@@ -3092,53 +3107,83 @@ export function NewChatComposer({
               keyboardDismissMode="on-drag"
             >
               <View style={styles.pickerList}>
+                {optionsQuery.data?.modelPreferencesWarning && !newChatCompactChrome ? (
+                  <Text
+                    style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
+                    testID="vsc-new-model-preferences-warning"
+                  >
+                    {optionsQuery.data.modelPreferencesWarning}
+                  </Text>
+                ) : null}
                 {filteredModels.length === 0 ? (
                   <View
                     style={[styles.pickerRow, newChatCompactChrome ? { paddingVertical: 6 } : null]}
                     testID="vsc-new-model-empty"
                   >
-                    <Text style={styles.hint}>无匹配模型，请清除关键词重试。</Text>
+                    <Text style={styles.hint}>
+                      {modelQuery.trim() ? "无匹配模型，请清除关键词重试。" : "VS Code 中没有可见的可用模型。"}
+                    </Text>
                   </View>
                 ) : (
-                  filteredModels.map((m) => {
-                    const selected = m.id === modelId;
-                    return (
-                      <Pressable
-                        key={m.id}
-                        testID={`vsc-new-model-opt-${m.id}`}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        style={[
-                          styles.pickerRow,
-                          {
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                          },
-                          newChatCompactChrome ? { paddingVertical: 6 } : null,
-                          selected ? styles.pickerRowSelected : null,
-                        ]}
-                        onPress={() => handleSelectModel(m)}
-                      >
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <Text style={styles.pickerRowTitle} numberOfLines={1}>
-                            {m.id}
-                            {m.isDefault ? " ★默认" : ""}
-                          </Text>
-                          <Text style={styles.hint} numberOfLines={1}>
-                            {m.name}
-                            {m.policyState === "enabled" ? " · 已启用" : ""}
-                            {m.thinkingLevels.length > 0
-                              ? ` · thinking: ${m.thinkingLevels.join("/")}`
-                              : ""}
-                          </Text>
-                        </View>
-                        {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
-                      </Pressable>
-                    );
-                  })
+                  modelGroups.map((group) => (
+                    <View key={group.label}>
+                      {!newChatCompactChrome ? (
+                        <Text
+                          style={[styles.hint, { paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, fontWeight: "700" }]}
+                          testID={`vsc-new-model-group-${group.label}`}
+                        >
+                          {group.label}
+                        </Text>
+                      ) : null}
+                      {group.models.map((m, index) => {
+                        const selected = m.id === modelId;
+                        return (
+                          <Pressable
+                            key={m.id}
+                            testID={`vsc-new-model-opt-${m.id}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            style={[
+                              styles.pickerRow,
+                              {
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              },
+                              newChatCompactChrome ? { paddingVertical: 6 } : null,
+                              selected ? styles.pickerRowSelected : null,
+                            ]}
+                            onPress={() => handleSelectModel(m)}
+                          >
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text style={styles.pickerRowTitle} numberOfLines={1}>
+                                {m.name}
+                                {m.isDefault ? " ★默认" : ""}
+                              </Text>
+                              <Text style={styles.hint} numberOfLines={1}>
+                                {newChatCompactChrome && index === 0 ? `${group.label} · ` : ""}
+                                {m.id}
+                                {m.thinkingLevels.length > 0
+                                  ? ` · ${m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join("/")}`
+                                  : ""}
+                              </Text>
+                            </View>
+                            {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))
                 )}
+                {optionsQuery.data?.modelPreferencesWarning && newChatCompactChrome ? (
+                  <Text
+                    style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
+                    testID="vsc-new-model-preferences-warning"
+                  >
+                    {optionsQuery.data.modelPreferencesWarning}
+                  </Text>
+                ) : null}
               </View>
             </ScrollView>
           </View>

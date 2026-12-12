@@ -584,36 +584,131 @@ export function formatModelIdentityForDisplay(raw: string): string {
   return slash >= 0 ? withoutPrefix.slice(slash + 1) : withoutPrefix;
 }
 
+export function isCopilotFusionModel(model: string, advertised?: boolean): boolean {
+  return advertised ?? /^(?:auto|fusion(?:-high|-max)?)$/i.test(model.trim());
+}
+
+function formatFusionSelection(
+  model: string,
+  thinking: string | null | undefined,
+  advertisedLabel?: string,
+): string {
+  const tier = (thinking || "").trim().toLowerCase();
+  const modelId = model.trim().toLowerCase();
+  const label = advertisedLabel?.trim() || (tier === "balance" || tier === "standard"
+    ? "Standard"
+    : tier === "fusion-high" || tier === "high" || (!tier && modelId.endsWith("-high"))
+      ? "High"
+      : tier === "fusion-max" || tier === "max" || (!tier && modelId.endsWith("-max"))
+        ? "Max"
+        : tier);
+  return label ? `Fusion ${label}` : "Fusion";
+}
+
 export function formatModelAndThinkingDisplay(
   model: string | null | undefined,
   thinking: string | null | undefined,
+  provider?: string,
+  opts: { thinkingLabel?: string; fusionRouter?: boolean } = {},
 ): string {
   const safeModel = typeof model === "string" ? model.trim() : "";
   const safeThinking = typeof thinking === "string" ? thinking.trim() : "";
   if (!safeModel) return "";
+  if (provider?.toLowerCase() === "copilotcli" && isCopilotFusionModel(safeModel, opts.fusionRouter)) {
+    return formatFusionSelection(safeModel, safeThinking, opts.thinkingLabel);
+  }
   return safeThinking ? `${safeModel} · ${safeThinking}` : safeModel;
 }
 
 export function formatTurnIdentityWithThinking(
   turn: Pick<
     Turn,
-    "model" | "thinking" | "requestedThinking" | "usage"
+    "model" | "requestedModel" | "thinking" | "requestedThinking" | "usage"
   >,
+  provider?: string,
+  opts: { includeActualModel?: boolean; thinkingLabel?: string; fusionRouter?: boolean } = {},
 ): string {
   const model = turn.usage?.model?.trim() || turn.model?.trim() || "";
-  const tier = turn.thinking?.trim() || turn.requestedThinking?.trim() || "";
+  const requested = turn.requestedModel?.trim() || "";
+  const tier = turn.requestedThinking?.trim() || turn.thinking?.trim() || "";
+  if (provider?.toLowerCase() === "copilotcli" && requested && isCopilotFusionModel(requested, opts.fusionRouter)) {
+    const selection = formatFusionSelection(requested, tier, opts.thinkingLabel);
+    return opts.includeActualModel !== false && model && !isCopilotFusionModel(model)
+      ? `${selection} → ${formatModelIdentityForDisplay(model)}`
+      : selection;
+  }
   if (!model) return "";
   const identity = formatModelIdentityForDisplay(model);
-  return tier ? `${identity} (${tier})` : identity;
+  const sameModel = !requested || canonicalizeModelIdentity(requested) === canonicalizeModelIdentity(model);
+  return tier && sameModel ? `${identity} (${tier})` : identity;
+}
+
+export interface CopilotTurnPromotion {
+  badge: string;
+  details: string[];
+}
+
+export function resolveCopilotTurnPromotion(
+  turn: Pick<Turn, "startedAt" | "completedAt" | "requestedModel" | "model" | "usage">,
+  provider: string,
+  opts: { fusionRouter?: boolean } = {},
+): CopilotTurnPromotion | null {
+  const started = turn.startedAt ? Date.parse(turn.startedAt) : NaN;
+  const completed = turn.completedAt ? Date.parse(turn.completedAt) : started;
+  // The published offers were verified on this date; their start dates are unspecified.
+  const verifiedFrom = Date.UTC(2026, 11, 9);
+  if (
+    provider.toLowerCase() !== "copilotcli" ||
+    !Number.isFinite(started) ||
+    !Number.isFinite(completed) ||
+    started < verifiedFrom ||
+    !turn.usage ||
+    typeof turn.usage.credits !== "number" ||
+    !Number.isFinite(turn.usage.credits) ||
+    turn.usage.credits < 0
+  ) return null;
+
+  const requested = turn.requestedModel?.trim().toLowerCase() || "";
+  const actual = turn.usage.model?.trim().toLowerCase() || "";
+  if (!requested || !actual || requested.startsWith("customendpoint/") || actual.startsWith("customendpoint/")) {
+    return null;
+  }
+  const routed = isCopilotFusionModel(requested, opts.fusionRouter);
+  const fusion = routed && completed < Date.UTC(2027, 0, 1);
+  const directOrFusion = requested === actual || routed;
+  const mai = directOrFusion &&
+    (actual === "mai-code-2" || actual === "mai-code-2-flash") &&
+    completed < Date.UTC(2027, 4, 17);
+  const gemini = directOrFusion && actual === "gemini-3.8-flash" &&
+    completed < Date.UTC(2027, 0, 1);
+  if (!fusion && !mai && !gemini) return null;
+
+  const details: string[] = [];
+  if (fusion) {
+    details.push("Fusion 模型费用限时 7 折，适用于付费 Copilot 计划，至 2026-12-31。");
+  }
+  if (mai) {
+    details.push("MAI Code 2 / Flash 限时价为 2027-05-17 起公布价格的 5 折。");
+  }
+  if (gemini) {
+    details.push("Gemini 3.8 Flash 使用 GitHub 公布的限时价格，至 2026-12-31。");
+  }
+  details.push(
+    fusion && (mai || gemini)
+      ? "是否适用或叠加以 GitHub 实际计量为准；所示 credits 不再另行折算。"
+      : "是否适用以 GitHub 实际计量为准；所示 credits 不再另行折算。",
+  );
+  return { badge: fusion && !mai && !gemini ? "7折活动" : "限时优惠", details };
 }
 
 export function resolveTurnModelMismatch(
   turn: Pick<Turn, "model" | "requestedModel" | "usage">,
+  opts: { fusionRouter?: boolean } = {},
 ): TurnModelMismatch | null {
   const requested = turn.requestedModel?.trim() ?? "";
   const actual = turn.usage?.model?.trim() || turn.model?.trim() || "";
   if (!requested || !actual) return null;
-  if (/^auto$/i.test(requested) || /fusion$/i.test(requested)) return null;
+  if (isCopilotFusionModel(requested, opts.fusionRouter)) return null;
   if (canonicalizeModelIdentity(requested) === canonicalizeModelIdentity(actual)) {
     return null;
   }

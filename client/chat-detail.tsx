@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -77,6 +77,7 @@ import {
   isPolicyBlockedModelId,
   isUncertainFollowUpSendError,
   partitionSessionChats,
+  resolveCopilotTurnPromotion,
   resolveTurnModelMismatch,
   resolveTurnThinkingMismatch,
   setBoundedMapEntry,
@@ -149,9 +150,11 @@ import {
 } from "./chat-list-sync";
 import { useBridgeTranslation } from "./i18n";
 import {
+  rememberedModelThinking,
   requiresLowRiskActionConfirmation,
   resolveFollowUpModelAndThinking,
 } from "./composer-model-policy";
+import { advertisedFusionStatus, advertisedRoutingTierLabel, buildModelPickerGroups, modelThinkingLabel } from "./model-picker";
 import {
   DismissBackdrop,
   OverlayDismissRegion,
@@ -165,7 +168,7 @@ import {
   computeTopDrawerMaxHeight,
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
-import { ImeSafeTextInput } from "./ime-text-input";
+import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
 import { useInlineActionConfirmation } from "./inline-action-confirmation";
 import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
 import { FilePreviewModal } from "./file-preview-modal";
@@ -687,7 +690,9 @@ function areTurnUsageEqual(a: TurnUsage | null | undefined, b: TurnUsage | null 
     a.credits === b.credits &&
     a.sessionCredits === b.sessionCredits &&
     a.cost === b.cost &&
-    a.durationMs === b.durationMs
+    a.durationMs === b.durationMs &&
+    (a.modelCallCount ?? null) === (b.modelCallCount ?? null) &&
+    areStringArraysEqual(a.models, b.models)
   );
 }
 
@@ -1062,6 +1067,9 @@ interface TurnCardProps {
   turn: Turn;
   idx: number;
   turnNumber: number;
+  provider: string;
+  routingTierLabel?: string;
+  fusionRouter?: boolean;
   viewMode: MarkdownDisplayMode;
   toolsOpen: boolean;
   promptExpanded: boolean;
@@ -1085,6 +1093,9 @@ const TurnCard = memo(function TurnCard({
   turn,
   idx,
   turnNumber,
+  provider,
+  routingTierLabel,
+  fusionRouter,
   viewMode,
   toolsOpen,
   promptExpanded,
@@ -1157,27 +1168,50 @@ const TurnCard = memo(function TurnCard({
           : "";
 
   const turnThinkingDetail = formatTurnThinkingDetail(turn);
+  const promotion = resolveCopilotTurnPromotion(turn, provider, { fusionRouter });
+  const turnIdentityLine = formatTurnIdentityWithThinking(turn, provider, {
+    includeActualModel: false,
+    thinkingLabel: routingTierLabel,
+    fusionRouter,
+  });
+  const fullTurnIdentity = formatTurnIdentityWithThinking(turn, provider, { thinkingLabel: routingTierLabel, fusionRouter });
+  const routedModelDetail =
+    turnIdentityLine !== fullTurnIdentity
+      ? `实际模型 ${formatModelIdentityForDisplay(turn.usage?.model || turn.model || "")}`
+      : "";
+  const usageModels = turn.usage?.models ?? [];
+  const multiModelDetail = usageModels.length > 1
+    ? `本轮涉及 ${usageModels.map(formatModelIdentityForDisplay).join("、")}；${
+        typeof turn.usage?.credits === "number"
+          ? "credits 为整轮合计，无法按模型拆分。"
+          : "未提供按模型拆分的 credits。"
+      }`
+    : "";
   const usageDetailLine = [
+    routedModelDetail,
     turnThinkingDetail,
     formatTurnUsageLine(turn.usage, {
       includeDuration: false,
     }),
   ].filter(Boolean).join(" · ");
-  const creditLine =
+  const creditValue =
     formatCredits(turn.usage?.credits) ||
     (typeof turn.usage?.cost === "number" && turn.usage.cost > 0
       ? `${turn.usage.cost}x`
       : "");
+  const creditLine =
+    creditValue && usageModels.length > 1 && typeof turn.usage?.credits === "number"
+      ? `总 ${creditValue}`
+      : creditValue;
   const completedClock = turn.state === "running" || !turn.completedAt
     ? ""
     : formatClockHm(turn.completedAt);
-  const turnIdentityLine = formatTurnIdentityWithThinking(turn);
   const turnFooterLine = [turnIdentityLine, creditLine, completedClock]
     .filter(Boolean)
     .join(" · ");
-  const modelMismatch = resolveTurnModelMismatch(turn);
+  const modelMismatch = resolveTurnModelMismatch(turn, { fusionRouter });
   const thinkingMismatch = resolveTurnThinkingMismatch(turn);
-  const hasUsageDetails = Boolean(usageDetailLine);
+  const hasUsageDetails = Boolean(usageDetailLine || multiModelDetail || promotion);
   const showUsageDetails = hasUsageDetails && (usageDetailsHovered || usageDetailsPinned);
 
   return (
@@ -1238,7 +1272,7 @@ const TurnCard = memo(function TurnCard({
         </View>
         {turn.model ? (
           <SelectableOutputText
-            text={formatTurnIdentityWithThinking(turn)}
+            text={formatTurnIdentityWithThinking(turn, provider, { thinkingLabel: routingTierLabel, fusionRouter })}
             testID={`vsc-turn-model-${idx}`}
             selectionColor={theme.colors.accent}
             onSelectionActiveChange={onSelectionActiveChange}
@@ -2050,7 +2084,7 @@ const TurnCard = memo(function TurnCard({
               {hasUsageDetails ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="查看本轮档位、Token 与调用详情"
+                  accessibilityLabel={promotion ? "查看本轮用量和优惠说明" : "查看本轮档位、Token 与调用详情"}
                   accessibilityState={{ expanded: showUsageDetails }}
                   accessibilityHint="桌面悬停查看；手机点按固定或收起"
                   testID={`vsc-turn-usage-details-trigger-${idx}`}
@@ -2064,22 +2098,32 @@ const TurnCard = memo(function TurnCard({
                     minWidth: 24,
                     minHeight: 24,
                     borderRadius: 12,
+                    paddingHorizontal: promotion ? 5 : 0,
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <Icon
-                    name="Info"
-                    size={13}
-                    color={
-                      showUsageDetails
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted
-                    }
-                  />
+                  {promotion ? (
+                    <Text
+                      testID={`vsc-turn-promotion-${idx}`}
+                      style={{ color: theme.colors.accent, fontSize: 11 }}
+                    >
+                      {promotion.badge}
+                    </Text>
+                  ) : (
+                    <Icon
+                      name="Info"
+                      size={13}
+                      color={
+                        showUsageDetails
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                  )}
                 </Pressable>
               ) : null}
-              {showUsageDetails && usageDetailLine ? (
+              {showUsageDetails ? (
                 <View
                   testID={`vsc-turn-usage-details-${idx}`}
                   style={{
@@ -2095,18 +2139,31 @@ const TurnCard = memo(function TurnCard({
                     backgroundColor: theme.colors.surface2,
                     paddingHorizontal: 10,
                     paddingVertical: 8,
+                    gap: 5,
                   }}
                 >
-                  <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontFamily: MONO_FONT,
-                      fontSize: 11,
-                      lineHeight: 17,
-                    }}
-                  >
-                    {usageDetailLine}
-                  </Text>
+                  {usageDetailLine ? (
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontFamily: MONO_FONT,
+                        fontSize: 11,
+                        lineHeight: 17,
+                      }}
+                    >
+                      {usageDetailLine}
+                    </Text>
+                  ) : null}
+                  {multiModelDetail ? (
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 17 }}>
+                      {multiModelDetail}
+                    </Text>
+                  ) : null}
+                  {promotion ? (
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 17 }}>
+                      {promotion.details.join("\n")}
+                    </Text>
+                  ) : null}
                 </View>
               ) : null}
             </View>
@@ -2165,6 +2222,7 @@ export function ChatDetail({
   onRegisterBackHandler,
 }: ChatDetailProps) {
   const toast = useToast();
+  const queryClient = useQueryClient();
   const { containerRef, onContainerLayout, onInputFocus, keyboardVerticalOffset, keyboardVisible } =
     useMeasuredKeyboardOffset(compact);
 
@@ -2637,6 +2695,8 @@ export function ChatDetail({
   const [modelSearchFocused, setModelSearchFocused] = useState(false);
   const inputFocusedRef = useRef(false);
   const answerInputFocusedRef = useRef(false);
+  const focusedAnswerInputRef = useRef<ImeSafeTextInputHandle | null>(null);
+  const answerRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelSearchFocusedRef = useRef(false);
   const keyboardVisibleRef = useRef(keyboardVisible);
   const modelPickerKeyboardDismissedRef = useRef(false);
@@ -2866,6 +2926,7 @@ export function ChatDetail({
     if (wasVisible && !keyboardVisible) {
       inputFocusedRef.current = false;
       answerInputFocusedRef.current = false;
+      focusedAnswerInputRef.current = null;
       modelSearchFocusedRef.current = false;
       setInputFocused(false);
       setAnswerInputFocused(false);
@@ -2886,6 +2947,7 @@ export function ChatDetail({
       composerRevealTimerRef.current = null;
       if (
         !nearBottomRef.current ||
+        answerInputFocusedRef.current ||
         textSelectingRef.current ||
         isScrollInteractionActiveNow()
       ) {
@@ -3489,6 +3551,7 @@ export function ChatDetail({
     setDuplicateExecutionWarning(null);
     inputFocusedRef.current = false;
     answerInputFocusedRef.current = false;
+    focusedAnswerInputRef.current = null;
     modelSearchFocusedRef.current = false;
     setInputFocused(false);
     setAnswerInputFocused(false);
@@ -3615,6 +3678,7 @@ export function ChatDetail({
     setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
     answerInputFocusedRef.current = false;
+    focusedAnswerInputRef.current = null;
     modelSearchFocusedRef.current = false;
     setAnswerInputFocused(false);
     setModelSearchFocused(false);
@@ -4042,11 +4106,11 @@ export function ChatDetail({
     });
   }, [sessionUri, cancelDraftLoadRetryTimer, requestGuard]);
 
-  // Fetch eligible models when composer is open (cached across opens)
+  // Routing tier labels come from the host, including on an unopened composer.
   const composeOptionsQuery = useQuery({
     queryKey: ["vsc-compose-options"],
     queryFn: () => fetchComposeOptions({}),
-    enabled: composerOpen || Boolean(editingPending),
+    enabled: composerOpen || Boolean(editingPending) || detail?.provider?.toLowerCase() === "copilotcli",
     staleTime: 30_000,
     retry: false,
   });
@@ -4071,13 +4135,11 @@ export function ChatDetail({
     }
   }, [blockedModels, followUpModel]);
 
-  const filteredModels = useMemo(() => {
-    const q = modelQuery.trim().toLowerCase();
-    if (!q) return eligibleModels;
-    return eligibleModels.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
-    );
-  }, [eligibleModels, modelQuery]);
+  const modelGroups = useMemo(
+    () => buildModelPickerGroups(eligibleModels, composeOptionsQuery.data?.recentModels ?? [], modelQuery),
+    [eligibleModels, composeOptionsQuery.data?.recentModels, modelQuery],
+  );
+  const filteredModels = useMemo(() => modelGroups.flatMap((group) => group.models), [modelGroups]);
 
   const applyDetailSnapshot = useCallback(
     (
@@ -4601,6 +4663,11 @@ export function ChatDetail({
   useEffect(() => {
     if (!hasInputNeeded) {
       answerInputFocusedRef.current = false;
+      focusedAnswerInputRef.current = null;
+      if (answerRevealTimerRef.current) {
+        clearTimeout(answerRevealTimerRef.current);
+        answerRevealTimerRef.current = null;
+      }
       setAnswerInputFocused(false);
       if (innerInputSelectingRef.current) {
         innerInputSelectingRef.current = false;
@@ -4612,20 +4679,6 @@ export function ChatDetail({
       }
     }
   }, [hasInputNeeded, recomputeTextSelectingRef]);
-
-  const handleAnswerInputFocus = useCallback(() => {
-    // Mark answer input focused BEFORE dismissing overlays so transferring focus
-    // from modelPicker search directly to an answer input never dismisses the keyboard.
-    answerInputFocusedRef.current = true;
-    setAnswerInputFocused(true);
-    dismissFloatingOverlays();
-    onInputFocus();
-  }, [dismissFloatingOverlays, onInputFocus]);
-
-  const handleAnswerInputBlur = useCallback(() => {
-    answerInputFocusedRef.current = false;
-    setAnswerInputFocused(false);
-  }, []);
 
   // If the pending message being edited was consumed by the running turn
   // (removed from detail.pendingMessages by a snapshot), transition smoothly
@@ -4641,7 +4694,9 @@ export function ChatDetail({
     const data = composeOptionsQuery.data;
     if (data?.connected && data.models.length > 0) {
       return resolveFollowUpModelAndThinking({
-        draftModel: followUpModel,
+        draftModel: followUpModelExplicit || editingPending || activePreservedEditId
+          ? followUpModel
+          : null,
         draftThinking: followUpThinkingExplicit || editingPending ? followUpThinking : null,
         userTouchedThinking: followUpThinkingExplicit,
         editingPending: Boolean(editingPending),
@@ -4661,9 +4716,11 @@ export function ChatDetail({
     composeOptionsQuery.data,
     blockedModels,
     followUpModel,
+    followUpModelExplicit,
     followUpThinking,
     followUpThinkingExplicit,
     editingPending,
+    activePreservedEditId,
     detail?.model,
     detail?.thinking,
     detail?.thinkingSource,
@@ -4700,7 +4757,9 @@ export function ChatDetail({
       const reason =
         resolvedFollowUp.fellBackReason === "blocked"
           ? "已被屏蔽规则拦截"
-          : "当前在 VS Code 中不可用";
+          : resolvedFollowUp.fellBackReason === "hidden"
+            ? "已在 VS Code 中隐藏"
+            : "当前在 VS Code 中不可用";
       return `原模型「${resolvedFollowUp.fellBackFrom}」${reason}，已回退为 ${resolvedFollowUp.model.id}。`;
     }
     if (resolvedFollowUp.thinkingStatus === "tier_unsupported" && resolvedFollowUp.fellBackThinkingFrom) {
@@ -4845,7 +4904,9 @@ export function ChatDetail({
       return {
         sessionUri,
         prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : (latest?.prompt ?? followUpPrompt),
-        model: overrides && "model" in overrides ? (overrides.model ?? null) : (latest?.model ?? followUpModel),
+        model: overrides && "model" in overrides
+          ? (overrides.model ?? null)
+          : (latest?.model ?? (followUpModelExplicit ? followUpModel : null)),
         thinking: nextThinking,
         ...(nextThinkingExplicit ? { thinkingExplicit: true } : {}),
         mode: overrides && "mode" in overrides ? overrides.mode : latest?.mode,
@@ -4861,6 +4922,7 @@ export function ChatDetail({
       sessionUri,
       followUpPrompt,
       followUpModel,
+      followUpModelExplicit,
       followUpThinking,
       followUpThinkingExplicit,
       sourcePending,
@@ -6087,6 +6149,7 @@ export function ChatDetail({
       });
     },
     onSuccess: (res, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ["vsc-compose-options"] });
       const sameSession = requestGuard.matchesScope(variables.token, isSameSessionScope);
       const isSameTargetChat = requestGuard.matchesScope(variables.token, sameChatDetailScope);
       if (isSameTargetChat) {
@@ -6173,12 +6236,18 @@ export function ChatDetail({
       const label = res.deduplicated
         ? "已提交（去重保护）"
         : res.mode === "steering"
-          ? `已插入当前轮（${res.model}）`
+          ? "已插队"
           : res.mode === "queued"
-            ? `已加入发送队列（${res.model}）`
-            : `已发送到 ${res.model}`;
+            ? "已排队"
+            : "已发送";
       if (requestGuard.isMounted()) {
-        toast.show(label, { variant: "success" });
+        toast.show(
+          res.modelPreferencesWarning ? `${label}。${res.modelPreferencesWarning}` : label,
+          {
+            variant: res.modelPreferencesWarning ? "warning" : "success",
+            ...(res.modelPreferencesWarning ? {} : { durationMs: 1600 }),
+          },
+        );
       }
 
       reconcileReplacedOriginAfterAcceptedSend({
@@ -6867,6 +6936,7 @@ export function ChatDetail({
   const scheduleRafScrollToEnd = useCallback(() => {
     if (
       textSelectingRef.current ||
+      answerInputFocusedRef.current ||
       isScrollInteractionActiveNow() ||
       !nearBottomRef.current
     ) {
@@ -6919,6 +6989,7 @@ export function ChatDetail({
       }
       if (
         textSelectingRef.current ||
+        answerInputFocusedRef.current ||
         isScrollInteractionActiveNow() ||
         !nearBottomRef.current
       ) {
@@ -7615,6 +7686,7 @@ export function ChatDetail({
     flushPendingChatDraft();
     inputFocusedRef.current = false;
     answerInputFocusedRef.current = false;
+    focusedAnswerInputRef.current = null;
     modelSearchFocusedRef.current = false;
     setInputFocused(false);
     setAnswerInputFocused(false);
@@ -8387,6 +8459,97 @@ export function ChatDetail({
     }
   }, []);
 
+  const scheduleAnswerReveal = useCallback((delayMs = 80) => {
+    if (Platform.OS === "web") return;
+    if (answerRevealTimerRef.current) clearTimeout(answerRevealTimerRef.current);
+    answerRevealTimerRef.current = setTimeout(() => {
+      answerRevealTimerRef.current = null;
+      const input = focusedAnswerInputRef.current;
+      const scroll = scrollRef.current;
+      const viewport = scroll?.getNativeScrollRef?.();
+      if (!input?.measureInWindow || !scroll || !viewport || !answerInputFocusedRef.current ||
+          textSelectingRef.current || isScrollInteractionActiveNow()) return;
+      viewport.measureInWindow((_x, viewportTop, _width, viewportHeight) => {
+        input.measureInWindow?.((_ix, inputTop, _iw, inputHeight) => {
+          if (focusedAnswerInputRef.current !== input || !answerInputFocusedRef.current ||
+              textSelectingRef.current || isScrollInteractionActiveNow() ||
+              viewportHeight <= 0 || inputHeight <= 0) return;
+          const margin = 12;
+          const availableHeight = Math.max(0, viewportHeight - margin * 2);
+          const visibleTop = viewportTop + margin;
+          const visibleBottom = viewportTop + viewportHeight - margin;
+          const inputBottom = inputTop + inputHeight;
+          const delta = inputHeight > availableHeight
+            ? inputBottom - visibleBottom
+            : inputTop < visibleTop
+              ? inputTop - visibleTop
+              : inputBottom > visibleBottom
+                ? inputBottom - visibleBottom
+                : 0;
+          if (Math.abs(delta) < 1) return;
+          const maxY = lastMeasuredHeightRef.current > 0
+            ? Math.max(0, lastMeasuredHeightRef.current - viewportHeight)
+            : Number.POSITIVE_INFINITY;
+          const targetY = Math.min(maxY, Math.max(0, lastScrollYRef.current + delta));
+          if (Math.abs(targetY - lastScrollYRef.current) < 1) return;
+          const nowMs = Date.now();
+          restoredProgrammaticEchoRef.current = enqueuePendingRestoreEcho(
+            restoredProgrammaticEchoRef.current,
+            {
+              expectedY: targetY,
+              preDispatchY: lastObservedScrollYRef.current,
+              prependDeltaH: 0,
+              expiresAtMs: nowMs + 300,
+            },
+            nowMs,
+          );
+          pendingScrollModeRef.current = "none";
+          pendingBottomAckRef.current = null;
+          lastObservedScrollYRef.current = targetY;
+          lastScrollYRef.current = targetY;
+          scrollAnchorYRef.current = targetY;
+          scrollDirectionRef.current = null;
+          headerToggleCooldownUntilRef.current = nowMs + 250;
+          scroll.scrollTo({ y: targetY, animated: false });
+        });
+      });
+    }, delayMs);
+  }, [isScrollInteractionActiveNow]);
+
+  const handleAnswerInputFocus = useCallback((input: ImeSafeTextInputHandle | null) => {
+    answerInputFocusedRef.current = true;
+    focusedAnswerInputRef.current = input;
+    setAnswerInputFocused(true);
+    cancelQueuedRafScroll();
+    pendingScrollModeRef.current = "none";
+    dismissFloatingOverlays();
+    onInputFocus();
+    scheduleAnswerReveal();
+  }, [cancelQueuedRafScroll, dismissFloatingOverlays, onInputFocus, scheduleAnswerReveal]);
+
+  const handleAnswerInputBlur = useCallback((input: ImeSafeTextInputHandle | null) => {
+    if (input && focusedAnswerInputRef.current && input !== focusedAnswerInputRef.current) return;
+    answerInputFocusedRef.current = false;
+    focusedAnswerInputRef.current = null;
+    if (answerRevealTimerRef.current) {
+      clearTimeout(answerRevealTimerRef.current);
+      answerRevealTimerRef.current = null;
+    }
+    setAnswerInputFocused(false);
+  }, []);
+
+  const handleAnswerInputLayoutChange = useCallback((input: ImeSafeTextInputHandle | null) => {
+    if (input && input === focusedAnswerInputRef.current) scheduleAnswerReveal();
+  }, [scheduleAnswerReveal]);
+
+  useEffect(() => {
+    if (answerInputFocused && isKeyboardActive) scheduleAnswerReveal();
+  }, [answerInputFocused, isKeyboardActive, scheduleAnswerReveal]);
+
+  useEffect(() => () => {
+    if (answerRevealTimerRef.current) clearTimeout(answerRevealTimerRef.current);
+  }, []);
+
   const handleScrollLayout = useCallback(
     (e: { nativeEvent?: { layout?: { height?: number } } }) => {
       const h = e?.nativeEvent?.layout?.height;
@@ -8397,6 +8560,7 @@ export function ChatDetail({
             (scrollRestoreRef.current.phase === "restoring_bottom" &&
               scrollRestoreRef.current.restored)) &&
           nearBottomRef.current &&
+          !answerInputFocusedRef.current &&
           prevLayoutH > 0 &&
           h < prevLayoutH - 1 &&
           !isScrollInteractionActiveNow() &&
@@ -8425,12 +8589,14 @@ export function ChatDetail({
           pendingScrollModeRef.current = "follow";
           scheduleRafScrollToEnd();
         }
+        if (answerInputFocusedRef.current) scheduleAnswerReveal();
       }
     },
     [
       ensureShortContentExpanded,
       isScrollInteractionActiveNow,
       runScrollRestoreStep,
+      scheduleAnswerReveal,
       scheduleRafScrollToEnd,
     ],
   );
@@ -8440,6 +8606,7 @@ export function ChatDetail({
       if (height <= 0) return;
       const prevHeight = lastMeasuredHeightRef.current;
       lastMeasuredHeightRef.current = height;
+      if (answerInputFocusedRef.current) scheduleAnswerReveal();
       ensureShortContentExpanded();
       const baseline = expandedHistoryBaselineRef.current;
       const curDetailForBaseline = streamStateRef.current.detail;
@@ -8579,6 +8746,7 @@ export function ChatDetail({
       armExpandedLayoutFallback,
       cancelExpandedLayoutFallback,
       isScrollInteractionActiveNow,
+      scheduleAnswerReveal,
       scheduleRafScrollToEnd,
       ensureShortContentExpanded,
       runScrollRestoreStep,
@@ -11396,7 +11564,10 @@ export function ChatDetail({
         windowHeight: safeWindowHeight,
         keyboardActive: isKeyboardActive,
         compact,
-        itemCount: filteredModels.length,
+        itemCount:
+          filteredModels.length +
+          (followUpCompactChrome ? 0 : modelGroups.length) +
+          (composeOptionsQuery.data?.modelPreferencesWarning ? 1 : 0),
         rowHeight: followUpRowHeight,
         chromeHeight: computeFollowUpPickerChromeHeight({
           thinkingLevelsCount: followUpThinkingCount,
@@ -11420,6 +11591,8 @@ export function ChatDetail({
       keyboardVisible,
       compact,
       filteredModels.length,
+      modelGroups.length,
+      composeOptionsQuery.data?.modelPreferencesWarning,
       followUpRowHeight,
       followUpThinkingCount,
       followUpCompactChrome,
@@ -11429,7 +11602,9 @@ export function ChatDetail({
     ],
   );
   const isFollowUpListScrollable =
-    filteredModels.length * followUpRowHeight > followupModelMetrics.listHeight;
+    (filteredModels.length + (followUpCompactChrome ? 0 : modelGroups.length) +
+      (composeOptionsQuery.data?.modelPreferencesWarning ? 1 : 0)) *
+      followUpRowHeight > followupModelMetrics.listHeight;
   const stagesDrawerMaxHeight = useMemo(
     () =>
       computeTopDrawerMaxHeight({
@@ -11999,6 +12174,15 @@ export function ChatDetail({
                       text={formatModelAndThinkingDisplay(
                         detail.model,
                         detail.thinking,
+                        detail.provider,
+                        {
+                          fusionRouter: advertisedFusionStatus(composeOptionsQuery.data?.models, detail.model),
+                          thinkingLabel: advertisedRoutingTierLabel(
+                            composeOptionsQuery.data?.models,
+                            detail.model,
+                            detail.thinking,
+                          ),
+                        },
                       )}
                       testID="vsc-detail-model"
                       selectionColor={theme.colors.accent}
@@ -12933,6 +13117,13 @@ export function ChatDetail({
                       turn={turn}
                       idx={idx}
                       turnNumber={turnNumber}
+                      provider={detail.provider}
+                      fusionRouter={advertisedFusionStatus(composeOptionsQuery.data?.models, turn.requestedModel)}
+                      routingTierLabel={advertisedRoutingTierLabel(
+                        composeOptionsQuery.data?.models,
+                        turn.requestedModel,
+                        turn.requestedThinking || turn.thinking,
+                      )}
                       viewMode={viewMode}
                       toolsOpen={Boolean(expandedTools[turn.id])}
                       promptExpanded={Boolean(expandedPrompts[turn.id])}
@@ -13140,6 +13331,7 @@ export function ChatDetail({
                   onOutputSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                   onInputFocus={handleAnswerInputFocus}
                   onInputBlur={handleAnswerInputBlur}
+                  onInputLayoutChange={handleAnswerInputLayoutChange}
                   onOpenFileLink={handleOpenFileLink}
                   onResolved={handleInputResolved}
                 />
@@ -13482,6 +13674,7 @@ export function ChatDetail({
                                 setFollowUpThinking(pm.thinking ?? null);
                                 setFollowUpThinkingExplicit(pmThinkingExplicit);
                                 setFollowUpResetRev((n) => n + 1);
+                                setPendingListExpanded(false);
                                 setComposerOpen(true);
                                 setSendError(null);
                               }}
@@ -14047,8 +14240,12 @@ export function ChatDetail({
           </View>
 
         {detail ? (
+          <>
           <View
-            style={styles.footerBar}
+            style={[
+              styles.footerBar,
+              answerInputFocused && isKeyboardActive ? { display: "none" } : null,
+            ]}
             testID="vsc-followup-bar"
           >
             {duplicateExecutionWarning ? (
@@ -14444,12 +14641,14 @@ export function ChatDetail({
                       if (isKeyboardActive) {
                         inputFocusedRef.current = false;
                         answerInputFocusedRef.current = false;
+                        focusedAnswerInputRef.current = null;
                         modelSearchFocusedRef.current = false;
                         setInputFocused(false);
                         setAnswerInputFocused(false);
                         setModelSearchFocused(false);
                         Keyboard.dismiss();
                       }
+                      void composeOptionsQuery.refetch();
                       overlay.open("modelPicker");
                     }}
                   >
@@ -14464,7 +14663,7 @@ export function ChatDetail({
                     >
                       {selectedModelObj?.name || effectiveFollowUpModelId || "默认模型"}
                       {followUpThinking && selectedModelObj?.thinkingLevels.includes(followUpThinking)
-                        ? ` · ${followUpThinking}`
+                        ? ` · ${modelThinkingLabel(selectedModelObj, followUpThinking)}`
                         : ""}
                     </Text>
                     <View style={{ flexShrink: 0 }}>
@@ -15223,6 +15422,20 @@ export function ChatDetail({
               </View>
             )}
           </View>
+          {answerInputFocused && isKeyboardActive ? (
+            <View style={{ alignItems: "flex-end", paddingHorizontal: 10 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="收起键盘"
+                testID="vsc-answer-dismiss-keyboard"
+                style={[styles.btn, { minHeight: MIN_TOUCH_TARGET }]}
+                onPress={handleDismissKeyboard}
+              >
+                <Text style={styles.btnText}>收起键盘</Text>
+              </Pressable>
+            </View>
+          ) : null}
+          </>
         ) : null}
           </>
         )}
@@ -15329,6 +15542,7 @@ export function ChatDetail({
                     <>
                       <Pressable
                         accessibilityRole="button"
+                        accessibilityState={{ selected: !followUpThinking }}
                         testID="vsc-followup-think-default"
                         style={[
                           styles.thinkingChip,
@@ -15385,7 +15599,7 @@ export function ChatDetail({
                           }}
                         >
                           {selectedModelObj.defaultThinking
-                            ? `默认档 (${selectedModelObj.defaultThinking})`
+                            ? `默认档 (${modelThinkingLabel(selectedModelObj, selectedModelObj.defaultThinking)})`
                             : "默认档"}
                         </Text>
                       </Pressable>
@@ -15395,6 +15609,7 @@ export function ChatDetail({
                           <Pressable
                             key={lvl}
                             accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
                             testID={`vsc-followup-think-${lvl}`}
                             style={[styles.thinkingChip, active ? styles.thinkingChipActive : null]}
                             onPress={() => {
@@ -15450,7 +15665,7 @@ export function ChatDetail({
                                   : theme.colors.foreground,
                               }}
                             >
-                              {lvl}
+                              {modelThinkingLabel(selectedModelObj, lvl)}
                             </Text>
                           </Pressable>
                         );
@@ -15502,123 +15717,162 @@ export function ChatDetail({
                   maxHeight: followupModelMetrics.maxListHeight,
                 }}
               >
+                {composeOptionsQuery.data?.modelPreferencesWarning && !followUpCompactChrome ? (
+                  <Text
+                    style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
+                    testID="vsc-followup-model-preferences-warning"
+                  >
+                    {composeOptionsQuery.data.modelPreferencesWarning}
+                  </Text>
+                ) : null}
                 {filteredModels.length === 0 ? (
                   <View
                     style={[styles.modelItem, followUpCompactChrome ? { paddingVertical: 5 } : null]}
                     testID="vsc-followup-model-empty"
                   >
-                    <Text style={styles.metaText}>无匹配模型，请清除搜索词重试。</Text>
+                    <Text style={styles.metaText}>
+                      {modelQuery.trim() ? "无匹配模型，请清除搜索词重试。" : "VS Code 中没有可见的可用模型。"}
+                    </Text>
                   </View>
                 ) : (
-                  filteredModels.map((m) => {
-                    const active = m.id.toLowerCase() === (effectiveFollowUpModelId || "").toLowerCase();
-                    return (
-                      <Pressable
-                        key={m.id}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: active }}
-                        testID={`vsc-followup-model-opt-${m.id}`}
-                        style={[
-                          styles.modelItem,
-                          {
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                          },
-                          followUpCompactChrome ? { paddingVertical: 5 } : null,
-                          active ? { backgroundColor: theme.colors.surface2 } : null,
-                        ]}
-                        onPress={() => {
-                          userTouchedFollowUpRef.current = true;
-                          let nextThink: string | null = null;
-                          let nextThinkingExplicit = false;
-                          if (m.thinkingLevels.length > 0) {
-                            if (followUpThinkingExplicit) {
-                              if (followUpThinking === null) {
-                                nextThink = null;
-                                nextThinkingExplicit = true;
-                              } else if (m.thinkingLevels.includes(followUpThinking)) {
-                                nextThink = followUpThinking;
-                                nextThinkingExplicit = true;
+                  modelGroups.map((group) => (
+                    <View key={group.label}>
+                      {!followUpCompactChrome ? (
+                        <Text
+                          style={[styles.metaText, { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 2, fontWeight: "700" }]}
+                          testID={`vsc-followup-model-group-${group.label}`}
+                        >
+                          {group.label}
+                        </Text>
+                      ) : null}
+                      {group.models.map((m, index) => {
+                        const active = m.id.toLowerCase() === (effectiveFollowUpModelId || "").toLowerCase();
+                        return (
+                          <Pressable
+                            key={m.id}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            testID={`vsc-followup-model-opt-${m.id}`}
+                            style={[
+                              styles.modelItem,
+                              {
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              },
+                              followUpCompactChrome ? { paddingVertical: 5 } : null,
+                              active ? { backgroundColor: theme.colors.surface2 } : null,
+                            ]}
+                            onPress={() => {
+                              userTouchedFollowUpRef.current = true;
+                              let nextThink: string | null = null;
+                              let nextThinkingExplicit = false;
+                              if (m.thinkingLevels.length > 0) {
+                                const sameCurrent = m.id.toLowerCase() ===
+                                  (effectiveFollowUpModelId || "").toLowerCase();
+                                if (sameCurrent && followUpThinkingExplicit) {
+                                  nextThink = followUpThinking;
+                                  nextThinkingExplicit = true;
+                                } else if (
+                                  detail?.model &&
+                                  m.id.toLowerCase() === detail.model.toLowerCase() &&
+                                  detail.thinking &&
+                                  detail.thinkingSource !== "host_unexposed" &&
+                                  m.thinkingLevels.includes(detail.thinking)
+                                ) {
+                                  nextThink = detail.thinking;
+                                  nextThinkingExplicit = false;
+                                } else if (!sameCurrent) {
+                                  const remembered = rememberedModelThinking(
+                                    m,
+                                    composeOptionsQuery.data?.thinkingByModel,
+                                  );
+                                  if (remembered.found) {
+                                    nextThink = remembered.thinking;
+                                    nextThinkingExplicit = true;
+                                  }
+                                }
                               }
-                            } else if (
-                              detail?.model &&
-                              m.id.toLowerCase() === detail.model.toLowerCase() &&
-                              detail.thinking &&
-                              detail.thinkingSource !== "host_unexposed" &&
-                              m.thinkingLevels.includes(detail.thinking)
-                            ) {
-                              nextThink = detail.thinking;
-                              nextThinkingExplicit = false;
-                            }
-                          }
-                          const draftThinking = nextThinkingExplicit ? nextThink : null;
-                          userTouchedThinkingRef.current = nextThinkingExplicit;
-                          setFollowUpModel(m.id);
-                          setFollowUpModelExplicit(true);
-                          setFollowUpThinking(nextThink);
-                          setFollowUpThinkingExplicit(nextThinkingExplicit);
-                          rotateSendRequestIdForTarget(sendTargetKey);
-                          closeModelPicker();
-                          if (editingPending) {
-                            schedulePendingEditAutoSave(
-                              editingPending,
-                              followUpPrompt,
-                              m.id,
-                              draftThinking,
-                              nextThinkingExplicit,
-                            );
-                          } else if (activePreservedEditId) {
-                            bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
-                            const latest = getMemoryChatDraft(sessionUri);
-                            const nextPreserved = preservedEdits.map((pe) => {
-                              if (pe.id !== activePreservedEditId) return pe;
-                              const updated: PreservedQueueEdit = {
-                                ...pe,
-                                model: m.id,
-                                thinking: draftThinking,
-                                savedAt: new Date().toISOString(),
-                              };
-                              if (nextThinkingExplicit) {
-                                updated.thinkingExplicit = true;
+                              const draftThinking = nextThinkingExplicit ? nextThink : null;
+                              userTouchedThinkingRef.current = nextThinkingExplicit;
+                              setFollowUpModel(m.id);
+                              setFollowUpModelExplicit(true);
+                              setFollowUpThinking(nextThink);
+                              setFollowUpThinkingExplicit(nextThinkingExplicit);
+                              rotateSendRequestIdForTarget(sendTargetKey);
+                              closeModelPicker();
+                              if (editingPending) {
+                                schedulePendingEditAutoSave(
+                                  editingPending,
+                                  followUpPrompt,
+                                  m.id,
+                                  draftThinking,
+                                  nextThinkingExplicit,
+                                );
+                              } else if (activePreservedEditId) {
+                                bumpChatPreservedEditEpoch(sessionUri, activePreservedEditId);
+                                const latest = getMemoryChatDraft(sessionUri);
+                                const nextPreserved = preservedEdits.map((pe) => {
+                                  if (pe.id !== activePreservedEditId) return pe;
+                                  const updated: PreservedQueueEdit = {
+                                    ...pe,
+                                    model: m.id,
+                                    thinking: draftThinking,
+                                    savedAt: new Date().toISOString(),
+                                  };
+                                  if (nextThinkingExplicit) {
+                                    updated.thinkingExplicit = true;
+                                  } else {
+                                    delete updated.thinkingExplicit;
+                                  }
+                                  return updated;
+                                });
+                                setPreservedEdits(nextPreserved);
+                                scheduleChatDraftSave(
+                                  sessionUri,
+                                  buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
+                                );
                               } else {
-                                delete updated.thinkingExplicit;
+                                bumpChatPromptDraftEpoch(sessionUri);
+                                scheduleChatDraftSave(
+                                  sessionUri,
+                                  buildChatDraft({
+                                    model: m.id,
+                                    thinking: draftThinking,
+                                    thinkingExplicit: nextThinkingExplicit,
+                                  }),
+                                );
                               }
-                              return updated;
-                            });
-                            setPreservedEdits(nextPreserved);
-                            scheduleChatDraftSave(
-                              sessionUri,
-                              buildChatDraft({ prompt: latest?.prompt ?? "", preservedEdits: nextPreserved }),
-                            );
-                          } else {
-                            bumpChatPromptDraftEpoch(sessionUri);
-                            scheduleChatDraftSave(
-                              sessionUri,
-                              buildChatDraft({
-                                model: m.id,
-                                thinking: draftThinking,
-                                thinkingExplicit: nextThinkingExplicit,
-                              }),
-                            );
-                          }
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <Text style={styles.btnText} numberOfLines={1}>
-                            {m.name} {m.isDefault ? "· 默认" : ""}
-                          </Text>
-                          <Text style={styles.idChipText} numberOfLines={1}>
-                            {m.id}
-                            {m.thinkingLevels.length > 0 ? ` · ${m.thinkingLevels.join("/")}` : ""}
-                          </Text>
-                        </View>
-                        {active ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
-                      </Pressable>
-                    );
-                  })
+                            }}
+                          >
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text style={styles.btnText} numberOfLines={1}>
+                                {m.name} {m.isDefault ? "· 默认" : ""}
+                              </Text>
+                              <Text style={styles.idChipText} numberOfLines={1}>
+                                {followUpCompactChrome && index === 0 ? `${group.label} · ` : ""}
+                                {m.id}
+                                {m.thinkingLevels.length > 0
+                                  ? ` · ${m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join("/")}`
+                                  : ""}
+                              </Text>
+                            </View>
+                            {active ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))
                 )}
+                {composeOptionsQuery.data?.modelPreferencesWarning && followUpCompactChrome ? (
+                  <Text
+                    style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
+                    testID="vsc-followup-model-preferences-warning"
+                  >
+                    {composeOptionsQuery.data.modelPreferencesWarning}
+                  </Text>
+                ) : null}
               </ScrollView>
             </View>
           </AnimatedCollapsiblePanel>

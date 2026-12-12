@@ -3,6 +3,24 @@
 All notable changes to **VS Code Chat Bridge** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.1] - 2026-12-12
+
+### Changed
+- **Model selection:** Read VS Code's model visibility and saved chat configuration without writing its databases; group visible models by recent use, host category, and custom provider. Remember each model's accepted tier while preserving existing conversations and restored drafts. Interleave bridge usage with models from recently active VS Code chats and fall back to the older untimestamped native list; chat activity is only an approximation of model-use time. Fold matching standalone Copilot routing-tier entries into a visible router's tier selector and recency ranking without migrating existing selections or CLI model IDs.
+- **Conditional promotion details:** The turn footer opens compact descriptions of published Fusion, MAI Code 2/Flash, and Gemini 3.8 Flash offers when model, provider, usage, and verified dates support them. The badge does not assert account eligibility or stacking and never applies another discount to host-reported credits.
+- **Compact feedback:** Editing a queued message collapses its list, and successful sends use a shorter notification. Fusion keeps its selected route and credits on the footer; the concrete routed model is in the details.
+
+### Fixed
+- **Reliable confirmed session deletion:** Supersedes the v0.8.0 companion handoff below: AHP 1.2 exposes `disposeSession`, so confirmed deletion no longer depends on the Agents companion or a desktop dialog. The bridge checks the exact session and its chats, refuses active or unverified state, and verifies the host list; uncertain outcomes require inspection before retry. The host may also clean an associated isolated worktree. The check and delete are not atomic. Long-press tiles now keep their labels on one line.
+- **Fusion follow-up inheritance:** Keep the requested model and tier separate from actual routed usage across snapshots, streaming, resync, queue, steer, and follow-up sends. Newer native VS Code selections no longer lose to a stale bridge cache; existing explicit drafts remain intact.
+- **Steering model safety:** Steer injects into the current turn and cannot change its model or tier. A mismatched or unconfirmed running selection is rejected before dispatch, with the draft preserved; a queued next turn may select a different model. AHP does not provide an atomic check-and-dispatch, so an intervening host turn change can still race the check.
+- **Restored provenance and mixed-model credits:** Reconcile rewritten historical turn IDs only against a complete, unambiguous chat snapshot with matching prompt hash and time. A multi-model turn labels reported credits as a turn total, not a single model's charge; missing credits remain unknown. Chat-list fallback model labels are explicitly marked as the last stored selection.
+- **Question-answer keyboard visibility:** Temporarily hide, but do not unmount, the follow-up composer while answering on a soft keyboard; measure and reveal the focused answer after keyboard, layout, and multiline changes, without scrolling during text selection or a user gesture.
+- **Safe VS Code UI state reads:** Read model preferences and native pins from temporary SQLite snapshots, including WAL, instead of locking the live rollback-journal database. Busy or failed model reads retain last known preferences with a warning.
+- **Reconnect and workspace isolation:** Skip missing named pipes even if a stale endpoint PID appears alive, restore the Windows phone-side VS Code launch action, and create folder chats with `isolation: folder` instead of an implicit worktree. Visible standalone router tiers remain selectable when their parent is hidden.
+
 ## [0.8.0] - 2026-12-11
 
 ### Added
@@ -167,7 +185,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.6.0...v0.6.1

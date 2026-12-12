@@ -41,17 +41,18 @@ const STUBS = new Map([
     `
       import React, { useImperativeHandle } from "react";
       const make = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
+      const measure = (testID, cb) => {
+        const h = globalThis.__VSC_TEST_HARNESS__ || {};
+        if (typeof h.onMeasureInWindow === "function") {
+          const rect = h.onMeasureInWindow({ testID }, cb);
+          if (rect && typeof cb === "function") {
+            cb(rect.x ?? 0, rect.y ?? 0, rect.width ?? 390, rect.height ?? 740);
+          }
+        }
+      };
       export const View = React.forwardRef((props, ref) => {
         useImperativeHandle(ref, () => ({
-          measureInWindow(cb) {
-            const h = globalThis.__VSC_TEST_HARNESS__ || {};
-            if (typeof h.onMeasureInWindow === "function") {
-              const rect = h.onMeasureInWindow({ testID: props.testID }, cb);
-              if (rect && typeof cb === "function") {
-                cb(rect.x ?? 0, rect.y ?? 0, rect.width ?? 390, rect.height ?? 740);
-              }
-            }
-          },
+          measureInWindow(cb) { measure(props.testID, cb); },
         }), [props.testID]);
         return React.createElement("View", props, props.children);
       });
@@ -96,6 +97,9 @@ const STUBS = new Map([
           const h = globalThis.__VSC_TEST_HARNESS__ || {};
           if (h.disableScrollRef) return {};
           return {
+            getNativeScrollRef() {
+              return { measureInWindow(cb) { measure(props.testID, cb); } };
+            },
             scrollToEnd(opts) {
               const cur = globalThis.__VSC_TEST_HARNESS__ || {};
               if (cur.onScrollToEnd) cur.onScrollToEnd({ testID: props.testID, opts });
@@ -110,6 +114,7 @@ const STUBS = new Map([
       });
       export const TextInput = React.forwardRef((props, ref) => {
         useImperativeHandle(ref, () => ({
+          measureInWindow(cb) { measure(props.testID, cb); },
           focus() {
             const h = globalThis.__VSC_TEST_HARNESS__ || {};
             if (typeof h.onInputFocus === "function") h.onInputFocus({ testID: props.testID });

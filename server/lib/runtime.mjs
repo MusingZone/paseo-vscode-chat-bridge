@@ -353,6 +353,20 @@ export function rememberSentTurnSelection(record) {
   return { ...normalized };
 }
 
+export function forgetSentTurnSelection(record) {
+  if (!record?.sessionUri || (!record.turnId && !record.pendingId)) return false;
+  const cache = loadSentTurnSelections();
+  const key = record.turnId
+    ? `turn\0${record.sessionUri}\0${record.turnId}`
+    : `pending\0${record.sessionUri}\0${record.chatUri || ''}\0${record.pendingId}`;
+  const found = cache.get(key);
+  if (!found || found.recordedAt !== record.recordedAt ||
+      (record.chatUri && found.chatUri && record.chatUri !== found.chatUri)) return false;
+  cache.delete(key);
+  persistSentTurnSelections(cache);
+  return true;
+}
+
 export function resolveSentTurnSelection(input) {
   if (!input || typeof input !== 'object') return null;
   const cache = loadSentTurnSelections();
@@ -365,6 +379,7 @@ export function resolveSentTurnSelection(input) {
     : `pending\0${sessionUri}\0${chatUri}\0${pendingId}`;
   const found = cache.get(key);
   if (found) {
+    if (chatUri && found.chatUri && chatUri !== found.chatUri) return null;
     if (turnId && !found.boundToHostTurn) {
       found.boundToHostTurn = true;
       persistSentTurnSelections(cache);
@@ -377,6 +392,7 @@ export function resolveSentTurnSelection(input) {
     typeof input.turnStartedAt === 'string' && input.turnStartedAt.trim()
       ? Date.parse(input.turnStartedAt)
       : Number.NaN;
+  const referenceMs = Number.isFinite(startedMs) ? startedMs : Date.now();
   const promptText = typeof input.userText === 'string' ? input.userText.replace(/\r\n/g, '\n') : '';
   const promptHash = promptText
     ? crypto.createHash('sha256').update(promptText, 'utf8').digest('hex')
@@ -385,43 +401,79 @@ export function resolveSentTurnSelection(input) {
     Boolean(entry.turnId) &&
     entry.boundToHostTurn !== true &&
     entry.sessionUri === sessionUri &&
-    (!chatUri || !entry.chatUri || entry.chatUri === chatUri)
+    (!chatUri || !entry.chatUri || entry.chatUri === chatUri) &&
+    Number.isFinite(Date.parse(entry.recordedAt)) &&
+    Math.abs(referenceMs - Date.parse(entry.recordedAt)) <= 120_000
   );
   if (candidates.length === 0) return null;
 
-  const byDistance = (a, b) => {
-    const aMs = Date.parse(a.recordedAt);
-    const bMs = Date.parse(b.recordedAt);
-    if (Number.isFinite(startedMs)) {
-      const aDistance = Number.isFinite(aMs) ? Math.abs(startedMs - aMs) : Number.POSITIVE_INFINITY;
-      const bDistance = Number.isFinite(bMs) ? Math.abs(startedMs - bMs) : Number.POSITIVE_INFINITY;
-      if (aDistance !== bDistance) return aDistance - bDistance;
-    }
-    return bMs - aMs;
-  };
   if (promptHash) {
-    const hashMatches = candidates
-      .filter((entry) => entry.promptHash === promptHash)
-      .sort(byDistance);
-    if (hashMatches[0]) {
+    const hashMatches = candidates.filter((entry) => entry.promptHash === promptHash);
+    if (hashMatches.length === 1) {
       return publicSentTurnSelection(
         bindSentTurnSelectionToHostTurn(cache, hashMatches[0], turnId),
       );
     }
+    if (hashMatches.length > 1) return null;
   }
-  if (!Number.isFinite(startedMs)) return null;
-  const timeMatches = candidates
-    .filter((entry) => {
-      if (promptHash && entry.promptHash) return false;
-      const recordedMs = Date.parse(entry.recordedAt);
-      return Number.isFinite(recordedMs) && Math.abs(startedMs - recordedMs) <= 120_000;
-    })
-    .sort(byDistance);
-  return timeMatches[0]
+  const timeMatches = candidates.filter((entry) => !promptHash || !entry.promptHash);
+  return timeMatches.length === 1
     ? publicSentTurnSelection(
         bindSentTurnSelectionToHostTurn(cache, timeMatches[0], turnId),
       )
     : null;
+}
+
+export function reconcileSentTurnSelectionsForSnapshot({ sessionUri, chatUri, chatState, maxTurns }) {
+  if (!sessionUri || !chatState || !Array.isArray(chatState.turns)) return;
+  const rawTurns = chatState.turns;
+  const activeTurn = chatState.activeTurn || null;
+  const offset = chatState.turnOffset ?? chatState.turnsOffset;
+  const total = chatState.totalTurns ?? chatState.totalTurnCount ?? chatState.turnCount;
+  if (typeof offset === 'number' && offset > 0) return;
+  if (typeof total === 'number') {
+    if (total > rawTurns.length + (activeTurn ? 1 : 0)) return;
+  } else if (!Number.isInteger(maxTurns) || maxTurns <= 0 || rawTurns.length >= maxTurns) {
+    return;
+  }
+
+  const turns = [...rawTurns, ...(activeTurn ? [activeTurn] : [])]
+    .map((turn) => {
+      const id = typeof turn?.id === 'string' ? turn.id.trim() : '';
+      const text = typeof turn?.message?.text === 'string'
+        ? turn.message.text.replace(/\r\n/g, '\n')
+        : '';
+      const startedMs = Date.parse(turn?.startedAt || '');
+      return id && text && Number.isFinite(startedMs)
+        ? { id, startedMs, promptHash: crypto.createHash('sha256').update(text, 'utf8').digest('hex') }
+        : null;
+    })
+    .filter(Boolean);
+  const snapshotIds = new Set(
+    [...rawTurns, ...(activeTurn ? [activeTurn] : [])]
+      .map((turn) => turn?.id)
+      .filter((id) => typeof id === 'string' && id),
+  );
+  const cache = loadSentTurnSelections();
+  const records = [...cache.values()].filter((entry) =>
+    entry.sessionUri === sessionUri &&
+    (!chatUri || !entry.chatUri || entry.chatUri === chatUri) &&
+    Boolean(entry.turnId && entry.promptHash) &&
+    Number.isFinite(Date.parse(entry.recordedAt))
+  );
+  const matches = (entry, turn) =>
+    entry.promptHash === turn.promptHash &&
+    Math.abs(Date.parse(entry.recordedAt) - turn.startedMs) <= 120_000;
+
+  for (const entry of records) {
+    if (!entry.boundToHostTurn || snapshotIds.has(entry.turnId)) continue;
+    const candidates = turns.filter((turn) => matches(entry, turn));
+    if (candidates.length !== 1) continue;
+    const target = candidates[0];
+    if (records.filter((record) => matches(record, target)).length !== 1) continue;
+    if (cache.has(`turn\0${sessionUri}\0${target.id}`)) continue;
+    bindSentTurnSelectionToHostTurn(cache, entry, target.id);
+  }
 }
 
 export function promoteSentPendingSelection(input) {
@@ -609,6 +661,7 @@ function cloneUiStateRecord(state) {
     version: 1,
     lastComposerSelection: state.lastComposerSelection ? { ...state.lastComposerSelection } : null,
     thinkingByModel: { ...state.thinkingByModel },
+    recentModels: [...state.recentModels],
     readingPositions: Object.fromEntries(
       Object.entries(state.readingPositions).map(([k, v]) => [k, { ...v }]),
     ),
@@ -967,6 +1020,7 @@ function normalizeUiStateRecord(raw) {
     version: 1,
     lastComposerSelection: null,
     thinkingByModel: {},
+    recentModels: [],
     readingPositions: {},
     acknowledgedFailures: {},
     readStateOverrides: {},
@@ -976,6 +1030,17 @@ function normalizeUiStateRecord(raw) {
   };
   if (!isPlainObject(raw)) return base;
   base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
+  if (Array.isArray(raw.recentModels)) {
+    const seen = new Set();
+    for (const rawModel of raw.recentModels) {
+      const model = typeof rawModel === 'string' ? rawModel.trim() : '';
+      const key = model.toLowerCase();
+      if (!model || model.length > 256 || seen.has(key)) continue;
+      seen.add(key);
+      base.recentModels.push(model);
+      if (base.recentModels.length >= MAX_UI_STATE_THINKING_MODELS) break;
+    }
+  }
   if (isPlainObject(raw.thinkingByModel)) {
     const entries = Object.entries(raw.thinkingByModel).filter(
       ([k]) => Boolean(k) && k.length <= 256 && !FORBIDDEN_OBJECT_KEYS.has(k),
@@ -1163,6 +1228,7 @@ export function updateUiState(patch) {
     version: 1,
     lastComposerSelection: current.lastComposerSelection,
     thinkingByModel: { ...current.thinkingByModel },
+    recentModels: [...current.recentModels],
     readingPositions: { ...current.readingPositions },
     acknowledgedFailures: { ...(current.acknowledgedFailures || {}) },
     readStateOverrides: { ...(current.readStateOverrides || {}) },
@@ -1171,6 +1237,16 @@ export function updateUiState(patch) {
     inputPushDeliveries: { ...(current.inputPushDeliveries || {}) },
   };
   if (isPlainObject(patch)) {
+    if (typeof patch.recentModel === 'string') {
+      const model = patch.recentModel.trim();
+      if (model && model.length <= 256) {
+        const key = model.toLowerCase();
+        next.recentModels = [
+          model,
+          ...next.recentModels.filter((existing) => existing.toLowerCase() !== key),
+        ].slice(0, MAX_UI_STATE_THINKING_MODELS);
+      }
+    }
     if (patch.lastComposerSelection !== undefined) {
       const normSel =
         patch.lastComposerSelection === null

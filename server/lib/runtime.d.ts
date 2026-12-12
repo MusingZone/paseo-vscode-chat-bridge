@@ -199,6 +199,7 @@ export interface UiStateRecord {
   version: 1;
   lastComposerSelection: ComposerSelectionPreferenceRecord | null;
   thinkingByModel: Record<string, string | null>;
+  recentModels: string[];
   readingPositions: Record<string, ReadingPositionRecord>;
   acknowledgedFailures?: Record<string, AcknowledgedFailureRecord>;
   readStateOverrides?: Record<string, ReadStateOverrideRecord>;
@@ -210,6 +211,7 @@ export interface UiStateRecord {
 export interface UiStatePatch {
   lastComposerSelection?: ComposerSelectionPreferenceRecord | null;
   thinkingForModel?: { model: string; thinking: string | null };
+  recentModel?: string;
   readingPosition?: { key: string; position: ReadingPositionRecord | null };
   acknowledgedFailure?: {
     sessionUri: string;
@@ -267,6 +269,7 @@ export function getSentTurnSelectionsPath(): string;
 export function rememberSentTurnSelection(
   record: Omit<SentTurnSelectionRecord, 'recordedAt'>,
 ): SentTurnSelectionRecord | null;
+export function forgetSentTurnSelection(record: SentTurnSelectionRecord): boolean;
 export function resolveSentTurnSelection(input: {
   sessionUri: string;
   chatUri?: string | null;
@@ -275,6 +278,12 @@ export function resolveSentTurnSelection(input: {
   turnStartedAt?: string | null;
   userText?: string | null;
 }): SentTurnSelectionRecord | null;
+export function reconcileSentTurnSelectionsForSnapshot(input: {
+  sessionUri: string;
+  chatUri?: string | null;
+  chatState: unknown;
+  maxTurns: number;
+}): void;
 export function promoteSentPendingSelection(input: {
   sessionUri: string;
   chatUri: string | null;

@@ -24,6 +24,7 @@ import {
 } from "../shared/contracts";
 import { findHostDefaultEligibleModel, isPolicyBlockedModelId } from "../shared/formatters";
 import { useBridgeTranslation } from "./i18n";
+import { isVisibleStandaloneTierDuplicate, modelThinkingLabel } from "./model-picker";
 
 const AUTO_MODEL_VALUE = "__auto__";
 const NATIVE_THINKING_VALUE = "__native__";
@@ -119,6 +120,11 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     return all.filter((m) => !isPolicyBlockedModelId(m.id, activeBlockedRules, m.name));
   }, [snapshot?.models, activeBlockedRules]);
 
+  const visibleEligibleModels = useMemo(
+    () => eligibleModels.filter((model) => !model.hiddenInVscode),
+    [eligibleModels],
+  );
+
   const liveAutoDefaultModel = useMemo(() => {
     const serverDefaultId =
       snapshot?.automaticDefaultModel?.trim().toLowerCase() ||
@@ -126,15 +132,17 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       snapshot?.hostDefaultModel?.trim().toLowerCase() ||
       "";
     if (serverDefaultId) {
-      const matched = eligibleModels.find((m) => m.id.toLowerCase() === serverDefaultId);
+      const matched = visibleEligibleModels.find((m) => m.id.toLowerCase() === serverDefaultId);
       if (matched) return matched;
     }
-    return findHostDefaultEligibleModel(eligibleModels, activeBlockedRules);
+    const hostDefaultId = snapshot?.hostDefaultModel?.trim().toLowerCase();
+    const hostDefault = visibleEligibleModels.find((m) => m.id.toLowerCase() === hostDefaultId);
+    return hostDefault ?? findHostDefaultEligibleModel(visibleEligibleModels, activeBlockedRules);
   }, [
     snapshot?.automaticDefaultModel,
     snapshot?.defaultModelEnvOverride,
     snapshot?.hostDefaultModel,
-    eligibleModels,
+    visibleEligibleModels,
     activeBlockedRules,
   ]);
 
@@ -173,6 +181,10 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     const seen = new Set<string>([AUTO_MODEL_VALUE]);
     for (const m of eligibleModels) {
       const key = m.id.toLowerCase();
+      if (
+        (m.hiddenInVscode || isVisibleStandaloneTierDuplicate(m, eligibleModels)) &&
+        key !== selectedModelVal.toLowerCase()
+      ) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       const label = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id;
@@ -188,22 +200,29 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
   }, [eligibleModels, liveAutoDefaultModel, selectedModelVal, t]);
 
   const thinkingOptions = useMemo(() => {
+    const automaticModelId = snapshot?.automaticDefaultModel?.trim().toLowerCase();
+    const automaticModelMatches = !automaticModelId ||
+      automaticModelId === effectiveSelectedModelObj?.id.toLowerCase();
     const nativeTier =
-      selectedModelVal === AUTO_MODEL_VALUE
+      selectedModelVal === AUTO_MODEL_VALUE && automaticModelMatches
         ? (snapshot?.automaticDefaultThinking ??
            snapshot?.effectiveDefaultThinking ??
            effectiveSelectedModelObj?.defaultThinking ??
            null)
         : (effectiveSelectedModelObj?.defaultThinking ?? null);
     const nativeLabel = nativeTier
-      ? t("settings.defaultThinkingNativeWithValue", { tier: nativeTier })
+      ? t("settings.defaultThinkingNativeWithValue", {
+          tier: effectiveSelectedModelObj
+            ? modelThinkingLabel(effectiveSelectedModelObj, nativeTier)
+            : nativeTier,
+        })
       : t("settings.defaultThinkingNativePlain");
     const opts: Array<{ label: string; value: string }> = [
       { label: nativeLabel, value: NATIVE_THINKING_VALUE },
     ];
     const levels = effectiveSelectedModelObj?.thinkingLevels ?? [];
     for (const lvl of levels) {
-      opts.push({ label: lvl, value: lvl });
+      opts.push({ label: effectiveSelectedModelObj ? modelThinkingLabel(effectiveSelectedModelObj, lvl) : lvl, value: lvl });
     }
     if (
       selectedThinkingVal !== NATIVE_THINKING_VALUE &&
@@ -217,6 +236,7 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     effectiveSelectedModelObj,
     selectedModelVal,
     selectedThinkingVal,
+    snapshot?.automaticDefaultModel,
     snapshot?.automaticDefaultThinking,
     snapshot?.effectiveDefaultThinking,
     t,
@@ -376,6 +396,9 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
         : t("settings.pushStatusAuto");
 
   const defaultModelHintParts = [t("settings.defaultModelHint")];
+  if (snapshot?.modelPreferencesWarning) {
+    defaultModelHintParts.push(snapshot.modelPreferencesWarning);
+  }
   if (snapshot?.defaultModelEnvOverride && selectedModelVal === AUTO_MODEL_VALUE) {
     defaultModelHintParts.push(
       t("settings.defaultModelEnvHint", { model: snapshot.defaultModelEnvOverride }),

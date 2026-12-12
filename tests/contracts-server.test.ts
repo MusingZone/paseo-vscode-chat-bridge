@@ -21,7 +21,7 @@ import {
   SessionStatus,
 } from "#bridge/protocol";
 import { extractTurnThinkingInfo, normalizeAhpTurn } from "#bridge/format";
-import { serializeSessionSummary } from "#bridge/commands";
+import { enrichSessionSummaryModels, serializeSessionSummary } from "#bridge/commands";
 import {
   beginInFlightReadMutation,
   clearInFlightReadMutationsForTests,
@@ -29,12 +29,14 @@ import {
   getChatDraftsPath,
   getDelegatedLaunchers,
   getDelegatedRunsDir,
+  getSentTurnSelectionsPath,
   getStateDir,
   getUiStatePath,
   locatePushHelper,
   readConfig,
   readUiState,
   readUiStateWithStatus,
+  reconcileSentTurnSelectionsForSnapshot,
   rememberSentTurnSelection,
   requestVscodeAgentSessionDelete,
   resolveSentTurnSelection,
@@ -53,11 +55,14 @@ import {
   resolveEffectiveSessionReadState,
   sanitizeSessionUriParam as sharedSanitizeSessionUriParam,
 } from "../shared/formatters";
+import { ModelOptionSchema } from "../shared/contracts";
 import {
   clearSessionIdentityAliasCache,
   clearTranscriptTelemetryCache,
   getInFlightTranscriptScanCount,
   lookupSessionIdentityAliasesSync,
+  readVscodeAgentPinnedSessionsReadOnly,
+  readVscodeModelPreferencesReadOnly,
   scanSdkTranscriptTelemetryIncremental,
 } from "#bridge/store";
 import {
@@ -76,6 +81,7 @@ import {
   handleAnswerInput,
   handleConfirmTool,
   handleCreateChat,
+  handleDeleteSession,
   handleEditPendingMessage,
   handleGetAgyRunProgress,
   handleGetBridgeSettings,
@@ -94,12 +100,15 @@ import {
   handleSendFollowUp,
   handleSetSessionRead,
   mapNormalizedToolCall,
+  mapEligibleModels,
   mapSessionDetail,
   mapSessionSummary,
   mapSessionSummariesWithClaims,
+  recentPrimarySessionModels,
   reconcileListWeakAgyMatches,
   resolveSentTurnRequestedModel,
   resolveSentTurnRequestedThinking,
+  resolveVscodeModelPickerPreferences,
   runOneShotWatchdogCheck,
 } from "../server/bridge-handlers";
 import {
@@ -358,6 +367,46 @@ function sampleDetail(): SessionDetail {
   };
 }
 
+test("session list fills missing model from the primary chat without overriding live metadata", async () => {
+  const first = serializeSessionSummary({
+    resource: "ahp-session:/one",
+    defaultChat: "ahp-chat:/main-one",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+  });
+  const second = serializeSessionSummary({
+    resource: "ahp-session:/two",
+    defaultChat: "ahp-chat:/main-two",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    _meta: { "vscode.promptCache": { modelId: "auto" } },
+  });
+  const third = serializeSessionSummary({
+    resource: "ahp-session:/three",
+    defaultChat: "ahp-chat:/main-three",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+  });
+  const rows = new Map([
+    ["ahp-session:/one", [
+      { chatUri: "ahp-chat:/child", chatOrder: 1, parentChat: "ahp-chat:/main-one", modelId: "other-model" },
+      { chatUri: "ahp-chat:/main-one", chatOrder: 0, parentChat: null, modelId: ["customendpoint", "vendor/model"].join("/") },
+    ]],
+    ["ahp-session:/two", [
+      { chatUri: "ahp-chat:/main-two", chatOrder: 0, parentChat: null, modelId: "stale-model" },
+    ]],
+    ["ahp-session:/three", [
+      { chatUri: "ahp-chat:/child-only", chatOrder: 1, parentChat: "ahp-chat:/main-three", modelId: "other-model" },
+    ]],
+  ]);
+  const result = await enrichSessionSummaryModels([first, second, third], { rowsBySession: rows });
+  assert.equal(result[0].model, ["customendpoint", "vendor/model"].join("/"));
+  assert.equal(result[0].modelSource, "stored");
+  assert.equal(result[1].model, "auto");
+  assert.equal(result[1].modelSource, undefined);
+  assert.equal(result[2].model, null);
+});
+
 test("sent turn model/tier provenance survives plugin state reload", () => {
   const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-sent-tier-"));
@@ -415,6 +464,59 @@ test("sent turn model/tier provenance survives plugin state reload", () => {
       "a correlated selection must bind once and never leak to a later turn",
     );
 
+    const restoredSession = "ahp-session:/tier-restored";
+    const restoredChat = "ahp-chat:/tier-restored";
+    rememberSentTurnSelection({
+      sessionUri: restoredSession,
+      chatUri: restoredChat,
+      turnId: "before-restart",
+      model: "mai-code-2",
+      thinking: "max",
+      thinkingExplicit: true,
+      promptText: "switch to MAI",
+    });
+    resolveSentTurnSelection({ sessionUri: restoredSession, chatUri: restoredChat, turnId: "before-restart" });
+    const restoredTurn = {
+      id: "after-restart",
+      startedAt: new Date().toISOString(),
+      message: { text: "switch to MAI" },
+    };
+    reconcileSentTurnSelectionsForSnapshot({
+      sessionUri: restoredSession,
+      chatUri: restoredChat,
+      chatState: { turns: [restoredTurn] },
+      maxTurns: 1,
+    });
+    assert.equal(
+      resolveSentTurnSelection({ sessionUri: restoredSession, chatUri: restoredChat, turnId: restoredTurn.id }),
+      null,
+      "a partial snapshot must not rebind an already-confirmed selection",
+    );
+    reconcileSentTurnSelectionsForSnapshot({
+      sessionUri: restoredSession,
+      chatUri: restoredChat,
+      chatState: {
+        turns: [restoredTurn, { ...restoredTurn, id: "repeated-prompt" }],
+      },
+      maxTurns: 10,
+    });
+    assert.equal(
+      resolveSentTurnSelection({ sessionUri: restoredSession, chatUri: restoredChat, turnId: restoredTurn.id }),
+      null,
+      "identical prompts within the correlation window are ambiguous",
+    );
+    reconcileSentTurnSelectionsForSnapshot({
+      sessionUri: restoredSession,
+      chatUri: restoredChat,
+      chatState: { turns: [restoredTurn] },
+      maxTurns: 10,
+    });
+    assert.equal(
+      resolveSentTurnSelection({ sessionUri: restoredSession, chatUri: restoredChat, turnId: restoredTurn.id })?.model,
+      "mai-code-2",
+      "a complete unambiguous restored snapshot must preserve the original selection",
+    );
+
     const legacy = rememberSentTurnSelection({
       sessionUri: "ahp-session:/tier-remapped-legacy",
       chatUri: "ahp-chat:/tier-remapped-legacy",
@@ -435,6 +537,39 @@ test("sent turn model/tier provenance survives plugin state reload", () => {
       "high",
       "older records without prompt hashes must still use bounded time correlation",
     );
+
+    const ambiguousSession = "ahp-session:/tier-ambiguous";
+    const ambiguousChat = "ahp-chat:/tier-ambiguous";
+    for (const [turnId, model] of [["first", "auto"], ["second", "mai-code-2"]]) {
+      rememberSentTurnSelection({
+        sessionUri: ambiguousSession,
+        chatUri: ambiguousChat,
+        turnId,
+        model,
+        thinking: "max",
+        thinkingExplicit: true,
+        promptText: "repeat the same prompt",
+      });
+    }
+    assert.equal(resolveSentTurnSelection({
+      sessionUri: ambiguousSession,
+      chatUri: ambiguousChat,
+      turnId: "host-remapped",
+      turnStartedAt: new Date().toISOString(),
+      userText: "repeat the same prompt",
+    }), null, "ambiguous repeated prompts must not bind to a guessed selection");
+    assert.equal(resolveSentTurnSelection({
+      sessionUri: ambiguousSession,
+      chatUri: "ahp-chat:/different-peer",
+      turnId: "first",
+    }), null, "a matching turn ID must not cross chat boundaries");
+    assert.equal(resolveSentTurnSelection({
+      sessionUri: ambiguousSession,
+      chatUri: ambiguousChat,
+      turnId: "old-host-turn",
+      turnStartedAt: new Date(Date.now() - 600_000).toISOString(),
+      userText: "repeat the same prompt",
+    }), null, "an old identical prompt must not acquire a recent selection");
   } finally {
     clearSentTurnSelectionCacheForTests();
     if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
@@ -505,6 +640,29 @@ test("terminal authoritative resync preserves richer cancelled, completed, and f
     });
     assert.equal(missing.turns.length, 1, `${state} turn must survive a stale empty resync`);
     assert.deepEqual(missing.turns[0].assistantParts, previous.turns[0].assistantParts);
+
+    const routed: SessionDetail = {
+      ...previous,
+      turns: [{
+        ...previous.turns[0],
+        model: "gpt-5.1",
+        requestedModel: "auto",
+        requestedThinking: "fusion-max",
+        thinking: "fusion-max",
+      }],
+    };
+    const hostRewritten = mergeAuthoritativeResyncDetail(routed, {
+      ...routed,
+      turns: [{
+        ...routed.turns[0],
+        requestedModel: "gpt-5.1",
+        requestedThinking: "high",
+        thinking: "high",
+      }],
+    });
+    assert.equal(hostRewritten.model, "auto");
+    assert.equal(hostRewritten.thinking, "fusion-max");
+    assert.equal(hostRewritten.turns[0].model, "gpt-5.1");
   }
 
   const running = {
@@ -780,6 +938,157 @@ test("VS Code delete transport only reports a native confirmation request", asyn
     );
   } finally {
     restore();
+  }
+});
+
+test("session delete uses exact AHP disposal and verifies the host outcome", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-delete-session-"));
+  const entriesDir = path.join(tmp, "entries");
+  fs.mkdirSync(entriesDir);
+  const pipePath = process.platform === "win32"
+    ? `\\\\.\\pipe\\vsc-delete-session-${crypto.randomUUID()}`
+    : path.join(tmp, "delete.sock");
+  const token = "test-delete-token";
+  const target = "ahp-session:/delete-target";
+  const other = "ahp-session:/delete-other";
+  const chat = "ahp-chat:/delete-target-main";
+  const idleSummary = {
+    resource: target,
+    title: "Delete target",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    chats: [{ resource: chat, status: SessionStatus.Idle }],
+  };
+  let sessions = [idleSummary, { ...idleSummary, resource: other, title: "Keep" }];
+  let liveChats: Array<{ resource: string; status?: number }> = [
+    { resource: chat, status: SessionStatus.Idle },
+  ];
+  let mode: "success" | "stale" | "error" | "hold" | "malformed" = "success";
+  let listRequests = 0;
+  let negotiatedVersion = "1.2.0";
+  let snapshotResource = target;
+  const disposeChannels: string[] = [];
+  let releaseDispose: (() => void) | undefined;
+  let notifyDispose: (() => void) | undefined;
+  const enteredDispose = new Promise<void>((resolve) => { notifyDispose = resolve; });
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: { channel?: string } };
+      const reply = (result: unknown) => api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+      if (msg.method === "initialize") {
+        reply({ protocolVersion: negotiatedVersion, serverSeq: 1, snapshots: [] });
+      } else if (msg.method === "listSessions") {
+        listRequests += 1;
+        reply(mode === "malformed" && listRequests === 2 ? {} : { items: sessions });
+      } else if (msg.method === "subscribe") {
+        reply({ snapshot: { resource: snapshotResource, state: { status: SessionStatus.Idle, chats: liveChats } } });
+      } else if (msg.method === "disposeSession") {
+        disposeChannels.push(String(msg.params?.channel));
+        if (mode === "error") {
+          api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "provider failure" } }));
+        } else if (mode === "hold") {
+          releaseDispose = () => {
+            sessions = sessions.filter((session) => session.resource !== target);
+            reply(null);
+          };
+          notifyDispose?.();
+        } else {
+          if (mode === "success") sessions = sessions.filter((session) => session.resource !== target);
+          reply(null);
+        }
+      }
+    };
+  });
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  fs.writeFileSync(path.join(entriesDir, "endpoint.json"), JSON.stringify({
+    schemaVersion: 2,
+    type: "editor",
+    pid: process.pid,
+    instanceId: "delete-test",
+    protocolVersion: "1.2.0",
+    connectionToken: token,
+    endpoint: { type: "socket", path: pipePath },
+  }));
+  const endpointOptions = { entriesDir, legacyMetadataPath: path.join(tmp, "none.json") };
+  const remove = (sessionUri = target) => handleDeleteSession({ sessionUri }, endpointOptions);
+  try {
+    const invalid = await remove("ahp-chat:/delete-target-main");
+    assert.equal(invalid.ok, false, "a child-chat URI must never delete its parent");
+    assert.equal(disposeChannels.length, 0);
+
+    liveChats = [{ resource: chat, status: SessionStatus.InProgress | SessionStatus.IsArchived }];
+    const active = await remove();
+    assert.equal(active.ok, false);
+    assert.match(active.error || "", /running session/i);
+    assert.equal(disposeChannels.length, 0, "an active archived peer chat must also block deletion");
+
+    liveChats = [{ resource: chat }];
+    const unknown = await remove();
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error || "", /verify/i);
+    assert.equal(disposeChannels.length, 0);
+
+    liveChats = [{ resource: chat, status: 0 }];
+    const unknownBits = await remove();
+    assert.equal(unknownBits.ok, false);
+    assert.match(unknownBits.error || "", /verify/i);
+    assert.equal(disposeChannels.length, 0);
+
+    liveChats = [{ resource: chat, status: SessionStatus.Idle }];
+    snapshotResource = other;
+    const wrongSnapshot = await remove();
+    assert.equal(wrongSnapshot.ok, false);
+    assert.match(wrongSnapshot.error || "", /verify/i);
+    assert.equal(disposeChannels.length, 0);
+    snapshotResource = target;
+    negotiatedVersion = "1.0.0";
+    const olderProtocol = await remove();
+    assert.equal(olderProtocol.ok, false);
+    assert.match(olderProtocol.error || "", /only verified.*1.2/i);
+    assert.equal(disposeChannels.length, 0);
+    negotiatedVersion = "1.3.0";
+    const drift = await remove();
+    assert.equal(drift.ok, false);
+    assert.match(drift.error || "", /Refused write command/i);
+    assert.equal(disposeChannels.length, 0);
+    negotiatedVersion = "1.2.0";
+
+    mode = "stale";
+    const stillListed = await remove();
+    assert.equal(stillListed.ok, false);
+    assert.equal(stillListed.uncertain, true);
+    assert.equal(stillListed.deleted, false);
+    assert.match(stillListed.error || "", /still listed/i);
+
+    mode = "error";
+    const failed = await remove();
+    assert.equal(failed.ok, false);
+    assert.equal(failed.uncertain, true);
+    assert.match(failed.error || "", /provider failure/i);
+
+    mode = "malformed";
+    listRequests = 0;
+    const invalidList = await remove();
+    assert.equal(invalidList.ok, false);
+    assert.equal(invalidList.uncertain, true);
+    assert.match(invalidList.error || "", /invalid or incomplete session list/i);
+
+    mode = "hold";
+    const first = remove();
+    await enteredDispose;
+    const duplicate = await remove();
+    assert.equal(duplicate.ok, false);
+    assert.match(duplicate.error || "", /already being deleted/i);
+    releaseDispose?.();
+    const result = await first;
+    assert.equal(result.ok, true);
+    assert.equal(result.deleted, true);
+    assert.equal(result.requiresHostConfirmation, false);
+    assert.deepEqual(disposeChannels, [target, target, target, target]);
+    assert.deepEqual(sessions.map((session) => session.resource), [other]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1515,6 +1824,8 @@ test("server handlers handle disconnected host, compose options filtering, creat
       assert.equal(r1.deduplicated, false);
       assert.equal(r2.deduplicated, true);
       assert.equal(r1.resource, r2.resource);
+      assert.deepEqual(readUiState().recentModels, ["claude-opus-4.6"]);
+      assert.equal(readUiState().thinkingByModel["claude-opus-4.6"], "high");
 
       // Follow-up refused while turn is running
       await assert.rejects(
@@ -2976,7 +3287,12 @@ test("server RPCs support default model, steer/queue/edit/remove, active-client 
                   state: {
                     status: SessionStatus.InProgress,
                     turns: [],
-                    activeTurn: { id: "t-1", startedAt: new Date().toISOString(), message: { text: "go" }, responseParts: [] },
+                    activeTurn: {
+                      id: "t-1",
+                      startedAt: new Date().toISOString(),
+                      message: { text: "go", model: { id: DEFAULT_MODEL_ID } },
+                      responseParts: [],
+                    },
                     steeringMessage: steeringMsg,
                     queuedMessages: [...pendingQueued],
                   },
@@ -3138,6 +3454,27 @@ test("server RPCs support default model, steer/queue/edit/remove, active-client 
     });
     assert.equal(safeChatClear.saved, true);
     assert.equal((await handleGetChatDraft({ sessionUri: "ahp-session:/r2-1" })).draft, null);
+
+    fs.writeFileSync(getUiStatePath(), "{corrupt model preferences", "utf8");
+    const previousWarn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+      const before = dispatched.length;
+      const accepted = await handleSendFollowUp({
+        requestId: "r2-queue-preference-failure",
+        sessionUri: "ahp-session:/r2-1",
+        prompt: "仍然只提交一次",
+        mode: "queue",
+      });
+      assert.equal(accepted.mode, "queued");
+      assert.match(accepted.modelPreferencesWarning || "", /已提交/);
+      assert.equal(dispatched.length, before + 1);
+      assert.ok(warnings.length > 0);
+      assert.equal(fs.readFileSync(getUiStatePath(), "utf8"), "{corrupt model preferences");
+    } finally {
+      console.warn = previousWarn;
+    }
   } finally {
     clearHealthMonitorState();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -7643,6 +7980,7 @@ test("Paseo 0.18+ server notification routing attaches pluginData to direct push
       },
     } as never);
     assert.ok(registered017.length > 0);
+    assert.ok(registered017.includes("vsc.vscode.launch"));
     cleanup017();
 
     // 3. contributeServer on Paseo 0.18+ binds server.notifications.send; default config does NOT call it (0 duplicate phone pushes)
@@ -15767,6 +16105,7 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
     // Host finishes recording `capturedPendingId`; now deduplicated retry reconciles WITHOUT re-dispatching the message AND removes `q-orig-srv-1`!
     acceptedPending.push({ id: capturedPendingId, kind: "queued", text: "edited queued prompt" });
     nextDispatchBehavior = "normal_ack";
+    const recentBeforeReconciliation = readUiState().recentModels;
     const reconciledReplace = await handleSendFollowUp(
       {
         requestId: "req-replace-uncertain-4",
@@ -15779,6 +16118,11 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
     );
     assert.equal(reconciledReplace.deduplicated, true);
     assert.equal(reconciledReplace.reconciled, true);
+    assert.equal(reconciledReplace.model, DEFAULT_MODEL_ID);
+    assert.equal(reconciledReplace.thinking, "max");
+    assert.equal(reconciledReplace.modelPreferencesWarning, null);
+    assert.deepEqual(readUiState().recentModels, recentBeforeReconciliation);
+    assert.equal(readUiState().thinkingByModel[DEFAULT_MODEL_ID], "max");
     assert.equal(reconciledReplace.replacedPending?.removed, true);
     assert.equal(reconciledReplace.replacedPending?.status, "removed");
     assert.equal(
@@ -15799,6 +16143,44 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
       ((detailWithReplacedReceipt.sendReceipt as Record<string, unknown>)?.replacedPending as Record<string, unknown>)?.status,
       "removed",
     );
+
+    nextDispatchBehavior = "drop_without_recording";
+    let unknownPendingId = "";
+    await assert.rejects(
+      () => handleSendFollowUp({
+        requestId: "req-queue-unknown-5",
+        sessionUri,
+        chatUri,
+        prompt: "pending without recoverable selection",
+        mode: "queue",
+      }, { entriesDir }),
+      (err: unknown) => {
+        if (!(err instanceof BridgeError) || err.code !== "SEND_ACCEPTANCE_UNCERTAIN") return false;
+        unknownPendingId = String((err.details as Record<string, unknown>)?.pendingId || "");
+        return true;
+      },
+    );
+    assert.ok(unknownPendingId);
+    const selectionPath = getSentTurnSelectionsPath();
+    const selections = JSON.parse(fs.readFileSync(selectionPath, "utf8")) as {
+      entries: Array<{ pendingId?: string }>;
+    };
+    selections.entries = selections.entries.filter((entry) => entry.pendingId !== unknownPendingId);
+    fs.writeFileSync(selectionPath, JSON.stringify(selections));
+    clearSentTurnSelectionCacheForTests();
+    acceptedPending.push({ id: unknownPendingId, kind: "queued", text: "pending without recoverable selection" });
+    const recentBeforeUnknown = readUiState().recentModels;
+    const unknownSelection = await handleSendFollowUp({
+      requestId: "req-queue-unknown-5",
+      sessionUri,
+      chatUri,
+      prompt: "pending without recoverable selection",
+      mode: "queue",
+    }, { entriesDir });
+    assert.equal(unknownSelection.model, "");
+    assert.equal(unknownSelection.thinking, null);
+    assert.match(unknownSelection.modelPreferencesWarning || "", /未能确认模型/);
+    assert.deepEqual(readUiState().recentModels, recentBeforeUnknown);
   } finally {
     cancelTurnWatchdog(sessionUri);
     clearServerDedupeState();
@@ -16239,7 +16621,13 @@ test("ConvIdVerify2ServerScopedSendAndPhase: scoped sendDedupe/sendReceipt rejec
     await assert.rejects(
       () =>
         handleSendFollowUp(
-          { requestId: "v2-req-rejected", sessionUri: session1, chatUri: chatA, prompt: "Rejected test" },
+          {
+            requestId: "v2-req-rejected",
+            sessionUri: session1,
+            chatUri: chatA,
+            clientTurnId: "rejected-turn-id",
+            prompt: "Rejected test",
+          },
           { entriesDir },
         ),
       (err: unknown) => {
@@ -16249,6 +16637,11 @@ test("ConvIdVerify2ServerScopedSendAndPhase: scoped sendDedupe/sendReceipt rejec
     );
     assert.equal(isUncertainFollowUpSendError(rejErr), false);
     assert.equal(isUncertainFollowUpSendError(new Error((rejErr as Error).message)), false);
+    assert.equal(resolveSentTurnSelection({
+      sessionUri: session1,
+      chatUri: chatA,
+      turnId: "rejected-turn-id",
+    }), null, "rejected sends must not leave a selection that can contaminate a retry");
 
     // 2f. Post-dispatch socket drop -> SEND_ACCEPTANCE_UNCERTAIN (MUST be uncertain!)
     nextPhaseFault = "drop_after_dispatch_no_record";
@@ -18355,6 +18748,261 @@ test("Finding #1 & #3 regression: vsc.chat.watch live snapshot, streaming update
   }
 });
 
+test("Model picker reads VS Code visibility, routing labels, BYOK identities, and preferences read-only", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-model-picker-"));
+  const globalDb = path.join(tmp, "global.vscdb");
+  const agentDb = path.join(tmp, "agents.vscdb");
+  const writeDb = (dbPath: string, rows: Record<string, unknown>) => {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
+      const insert = db.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)");
+      for (const [key, value] of Object.entries(rows)) insert.run(key, JSON.stringify(value));
+    } finally {
+      db.close();
+    }
+  };
+  const syntheticByokIdentifier = ["customendpoint", "vendor/byok"].join("/");
+  const visibility = [
+    "agent-host-copilotcli:hidden",
+    "agent-host-copilotcli:custom-host-id",
+    syntheticByokIdentifier,
+  ];
+  writeDb(globalDb, {
+    chatModelVisibility: { hiddenModels: visibility },
+    chatModelRecentlyUsed: [
+      "agent-host-copilotcli:desktop",
+      "agent-host-copilotcli:auto",
+      syntheticByokIdentifier,
+    ],
+    "chat.modelConfiguration.panel.agent-host-copilotcli": {
+      "agent-host-copilotcli:auto": { tier: "fusion-high" },
+      "agent-host-copilotcli:desktop": {},
+      [syntheticByokIdentifier]: { thinkingLevel: "medium" },
+    },
+  });
+  writeDb(agentDb, {
+    chatModelRecentlyUsed: ["agent-host-copilotcli:agents", "agent-host-copilotcli:auto"],
+    "chat.modelConfiguration.panel.agent-host-copilotcli": {
+      "agent-host-copilotcli:agents": { reasoningEffort: "high" },
+      "agent-host-copilotcli:desktop": { thinkingLevel: "high" },
+    },
+  });
+
+  const models = [
+    {
+      id: "auto",
+      name: "Copilot Fusion",
+      configSchema: { properties: {
+        tier: { enum: ["balance", "fusion-high", "fusion-max"], enumLabels: ["Standard", "High", "Max"] },
+        autoTier: { enum: ["balance", "fusion-high", "fusion-max"] },
+      } },
+    },
+    { id: "fusion-high", name: "Copilot Fusion High", _meta: { category: "powerful" } },
+    { id: "fusion-max", name: "Copilot Fusion Max", _meta: { category: "powerful" } },
+    { id: "balance", name: "Independent Balance" },
+    { id: "desktop", name: "Desktop" },
+    { id: "phone", name: "Phone" },
+    { id: "agents", name: "Agents", configSchema: { properties: {
+      thinkingLevel: { enum: ["high"] },
+    } } },
+    { id: "hidden", name: "Hidden" },
+    { id: "custom-host-id", name: "BYOK", _meta: { byokModelIdentifier: syntheticByokIdentifier } },
+  ];
+
+  try {
+    const native = readVscodeModelPreferencesReadOnly({ dbPaths: [globalDb, agentDb] });
+    assert.equal(native.warning, null);
+    assert.deepEqual(native.hiddenModelIds, visibility);
+    assert.equal(native.thinkingByIdentifier["agent-host-copilotcli:auto"], "fusion-high");
+    assert.equal(native.thinkingByIdentifier["agent-host-copilotcli:desktop"], null);
+    const mapped = mapEligibleModels(models, "auto", [], {
+      provider: "copilotcli",
+      hiddenModelIds: native.hiddenModelIds,
+    });
+    assert.equal(mapped.find((model) => model.id === "auto")?.thinkingKind, "routing");
+    assert.equal(mapped.find((model) => model.id === "auto")?.thinkingLabels?.["fusion-high"], "High");
+    assert.equal(mapped.find((model) => model.id === "fusion-high")?.group, "Copilot · 强大");
+    const standaloneHigh = mapped.find((model) => model.id === "fusion-high");
+    assert.ok(standaloneHigh);
+    assert.equal(ModelOptionSchema.parse(standaloneHigh).standaloneRoutingTierOf, "auto");
+    assert.equal(mapped.find((model) => model.id === "fusion-max")?.standaloneRoutingTierOf, "auto");
+    assert.equal(mapped.find((model) => model.id === "balance")?.standaloneRoutingTierOf, undefined);
+    assert.equal(
+      mapEligibleModels([models[0], {
+        id: "fusion-high",
+        name: "Copilot Fusion High",
+        _meta: { byokModelIdentifier: syntheticByokIdentifier },
+      }], "auto")[1].standaloneRoutingTierOf,
+      undefined,
+      "a custom provider must not be hidden just because its ID and name match a routing tier",
+    );
+    assert.equal(
+      mapEligibleModels(models, "auto", [], { provider: "other-provider" })
+        .find((model) => model.id === "fusion-high")?.standaloneRoutingTierOf,
+      undefined,
+    );
+    assert.equal(
+      mapEligibleModels(models.filter((model) => model.id !== "auto"), null)
+        .find((model) => model.id === "fusion-high")?.standaloneRoutingTierOf,
+      undefined,
+    );
+    const anotherRouter = mapEligibleModels([
+      {
+        id: "router",
+        name: "Another Router",
+        configSchema: { properties: {
+          tier: { enum: ["route-choice"], enumLabels: ["High"] },
+          autoTier: { enum: ["route-choice"] },
+        } },
+      },
+      { id: "route-choice", name: "Another Router High" },
+    ], "router");
+    assert.equal(anotherRouter[1].standaloneRoutingTierOf, "router");
+    assert.equal(mapped.find((model) => model.id === "hidden")?.hiddenInVscode, true);
+    assert.equal(mapped.find((model) => model.id === "custom-host-id")?.hiddenInVscode, true);
+    assert.equal(mapped.find((model) => model.id === "custom-host-id")?.isByok, true);
+    assert.equal(mapped.find((model) => model.id === "custom-host-id")?.group, "自定义 · vendor");
+
+    const recentSessions = recentPrimarySessionModels([
+      { resource: "old", provider: "copilotcli", modifiedAt: "2026-01-01T00:00:00Z" },
+      { resource: "new", provider: "copilotcli", modifiedAt: "2026-01-03T00:00:00Z" },
+      { resource: "other", provider: "different", modifiedAt: "2026-01-04T00:00:00Z" },
+      { resource: "invalid", provider: "copilotcli", modifiedAt: "invalid" },
+    ], new Map([
+      ["old", [{ chatOrder: 0, parentChat: null, modelId: "desktop" }]],
+      ["new", [
+        { chatOrder: 1, parentChat: "parent", modelId: "phone" },
+        { chatOrder: 0, parentChat: null, modelId: "agents" },
+      ]],
+      ["other", [{ chatOrder: 0, parentChat: null, modelId: "phone" }]],
+      ["invalid", [{ chatOrder: 0, parentChat: null, modelId: "phone" }]],
+    ]), "copilotcli");
+    assert.deepEqual(recentSessions, ["agents", "desktop"]);
+    const merged = resolveVscodeModelPickerPreferences(models, "copilotcli", native, {
+      recentModels: ["phone", "auto"],
+      thinkingByModel: { auto: "fusion-max", "custom-host-id": null },
+    }, recentSessions);
+    assert.deepEqual(merged.recentModels, ["phone", "agents", "auto", "desktop", "custom-host-id"]);
+    assert.equal(merged.thinkingByModel.auto, "fusion-max");
+    assert.equal(merged.thinkingByModel["custom-host-id"], null);
+    assert.equal(merged.thinkingByModel.agents, "high");
+    assert.equal(merged.thinkingByModel.desktop, null);
+    const staleLocalTier = resolveVscodeModelPickerPreferences(models, "copilotcli", native, {
+      recentModels: [],
+      thinkingByModel: { auto: "retired-tier" },
+    });
+    assert.equal(staleLocalTier.thinkingByModel.auto, "fusion-high");
+
+    const db = new DatabaseSync(globalDb);
+    try {
+      const before = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get("chatModelVisibility");
+      assert.equal(before?.value, JSON.stringify({ hiddenModels: visibility }));
+      db.prepare("UPDATE ItemTable SET value = ? WHERE key = ?").run(
+        JSON.stringify({ hiddenModels: ["agent-host-copilotcli:custom-host-id"] }),
+        "chatModelVisibility",
+      );
+    } finally {
+      db.close();
+    }
+    const updatedNative = readVscodeModelPreferencesReadOnly({ dbPaths: [globalDb, agentDb] });
+    assert.deepEqual(updatedNative.hiddenModelIds, ["agent-host-copilotcli:custom-host-id"]);
+    assert.equal(
+      mapEligibleModels(models, "auto", [], { hiddenModelIds: updatedNative.hiddenModelIds })
+        .find((model) => model.id === "custom-host-id")?.hiddenInVscode,
+      false,
+      "BYOK visibility follows its source identity, not a stale agent-host alias",
+    );
+    const broken = new DatabaseSync(globalDb);
+    try {
+      broken.prepare("UPDATE ItemTable SET value = ? WHERE key = ?").run("{bad", "chatModelVisibility");
+    } finally {
+      broken.close();
+    }
+    assert.match(readVscodeModelPreferencesReadOnly({ dbPaths: [globalDb] }).warning || "", /无法读取/);
+    assert.match(
+      readVscodeModelPreferencesReadOnly({ dbPaths: [path.join(tmp, "missing.vscdb")] }).warning || "",
+      /无法读取/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("VS Code state snapshots avoid live SQLite locks and preserve committed preferences", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-state-snapshot-test-"));
+  const previousTemp = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  process.env.TEMP = tmp;
+  process.env.TMP = tmp;
+  process.env.TMPDIR = tmp;
+  const dbPath = path.join(tmp, "state.vscdb");
+  const db = new DatabaseSync(dbPath);
+  const put = (key: string, value: unknown) =>
+    db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)").run(key, JSON.stringify(value));
+  try {
+    db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
+    put("chatModelVisibility", { hiddenModels: ["hidden-before"] });
+    put("sessionsListControl.pinnedSessions", ["ahp-session:/pinned-before"]);
+    clearSessionIdentityAliasCache();
+
+    db.exec("BEGIN EXCLUSIVE");
+    assert.equal(fs.existsSync(`${dbPath}-journal`), false);
+    const first = readVscodeModelPreferencesReadOnly({ dbPaths: [dbPath] });
+    assert.equal(first.warning, null);
+    assert.deepEqual(first.hiddenModelIds, ["hidden-before"]);
+    assert.ok(readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [dbPath] }).has("ahp-session:/pinned-before"));
+    db.exec("ROLLBACK");
+
+    db.exec("BEGIN EXCLUSIVE");
+    put("chatModelVisibility", { hiddenModels: ["hidden-after"] });
+    put("sessionsListControl.pinnedSessions", ["ahp-session:/pinned-after"]);
+    assert.equal(fs.existsSync(`${dbPath}-journal`), true);
+    const busy = readVscodeModelPreferencesReadOnly({ dbPaths: [dbPath] });
+    assert.deepEqual(busy.hiddenModelIds, ["hidden-before"]);
+    assert.match(busy.warning || "", /正在更新/);
+    fs.utimesSync(dbPath, new Date(), new Date(Date.now() + 2_000));
+    assert.ok(readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [dbPath] }).has("ahp-session:/pinned-before"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    db.exec("COMMIT");
+
+    const committed = readVscodeModelPreferencesReadOnly({ dbPaths: [dbPath] });
+    assert.equal(committed.warning, null);
+    assert.deepEqual(committed.hiddenModelIds, ["hidden-after"]);
+    assert.ok(readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [dbPath] }).has("ahp-session:/pinned-after"));
+    db.prepare("UPDATE ItemTable SET value = ? WHERE key = ?").run("{bad", "chatModelVisibility");
+    const corrupt = readVscodeModelPreferencesReadOnly({ dbPaths: [dbPath] });
+    assert.match(corrupt.warning || "", /无法读取/);
+    assert.deepEqual(corrupt.hiddenModelIds, ["hidden-after"]);
+
+    const walPath = path.join(tmp, "wal.vscdb");
+    const walDb = new DatabaseSync(walPath);
+    try {
+      walDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
+      const insert = walDb.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)");
+      insert.run("chatModelVisibility", JSON.stringify({ hiddenModels: ["hidden-wal"] }));
+      insert.run("sessionsListControl.pinnedSessions", JSON.stringify(["ahp-session:/pinned-wal"]));
+      assert.ok(fs.existsSync(`${walPath}-wal`));
+      const walModels = readVscodeModelPreferencesReadOnly({ dbPaths: [walPath] });
+      assert.equal(walModels.warning, null);
+      assert.deepEqual(walModels.hiddenModelIds, ["hidden-wal"]);
+      assert.ok(readVscodeAgentPinnedSessionsReadOnly({ dbPaths: [walPath] }).has("ahp-session:/pinned-wal"));
+    } finally {
+      walDb.close();
+    }
+    assert.deepEqual(fs.readdirSync(tmp).filter((name) => name.startsWith("vsc-bridge-state-")), []);
+  } finally {
+    db.close();
+    clearSessionIdentityAliasCache();
+    for (const [key, value] of Object.entries(previousTemp)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("Server model defaults, per-turn reasoning tier extraction, follow-up inheritance, and Settings RPC validation", async () => {
   // 1. Dynamic eligible host-default resolution (never hardcodes/guesses IDs; respects blockedModels)
   const catalog = [
@@ -18442,16 +19090,32 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-model-settings-"));
   const epDir = path.join(tmp, "entries");
   const stateDir = path.join(tmp, "state");
+  const preferenceDb = path.join(tmp, "ui.vscdb");
   fs.mkdirSync(epDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(preferenceDb);
+  try {
+    db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
+    db.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run(
+      "chatModelVisibility",
+      JSON.stringify({ hiddenModels: ["agent-host-copilotcli:gpt-4.1"] }),
+    );
+  } finally {
+    db.close();
+  }
 
   const prevEp = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
   const prevState = process.env.VSC_BRIDGE_STATE_DIR;
   const prevDefaultEnv = process.env.VSC_DEFAULT_MODEL;
   const prevBlockedEnv = process.env.VSC_BLOCKED_MODELS;
   const prevPushEnv = process.env.VSC_PUSH_SCRIPT;
+  const prevUiDb = process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB;
+  const prevUiDbs = process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS;
   process.env.VSC_BRIDGE_ENDPOINTS_DIR = epDir;
   process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB = preferenceDb;
+  delete process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS;
   delete process.env.VSC_DEFAULT_MODEL;
   delete process.env.VSC_BLOCKED_MODELS;
   delete process.env.VSC_PUSH_SCRIPT;
@@ -18482,6 +19146,18 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
   );
 
   const dispatchedActions: Array<{ channel: string; action: Record<string, unknown> }> = [];
+  let fusionRunning = false;
+  let fusionTurn = {
+    id: "t-fusion-1",
+    state: "complete",
+    startedAt: "2026-12-11T09:00:00Z",
+    message: {
+      text: "previous Fusion turn",
+      model: { id: "auto", config: { tier: "fusion-max" } },
+    },
+    usage: { model: "gpt-5.1", inputTokens: 100, outputTokens: 20 },
+    parts: [{ kind: "markdown", content: "ok" }],
+  };
   const server = createMockAhpServer(token, (api) => {
     let connectedClientId = "";
     api.onText = (text) => {
@@ -18531,6 +19207,14 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
               status: SessionStatus.Idle,
               modifiedAt: "2026-12-01T09:40:00Z",
             },
+            {
+              resource: "ahp-session:/chat-fusion",
+              defaultChat: "ahp-chat:/c-fusion",
+              provider: "copilotcli",
+              title: "Fusion Session",
+              status: SessionStatus.Idle,
+              modifiedAt: "2026-12-11T09:00:00Z",
+            },
           ],
         });
       } else if (msg.method === "subscribe") {
@@ -18578,6 +19262,20 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
                     parts: [{ kind: "markdown", content: "ok" }],
                   },
                 ],
+              },
+            },
+          });
+        } else if (ch === "ahp-session:/chat-fusion") {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "Fusion Session", defaultChat: "ahp-chat:/c-fusion", status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-fusion", status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle }] } } });
+        } else if (ch === "ahp-chat:/c-fusion") {
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: {
+                status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                turns: fusionRunning ? [] : [fusionTurn],
+                activeTurn: fusionRunning ? { ...fusionTurn, state: "inProgress" } : undefined,
               },
             },
           });
@@ -18682,6 +19380,8 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
       "max",
       "server-side follow-up inheritance must survive host turn-id rewrites",
     );
+    assert.equal(readUiState().recentModels[0], "gpt-5.1");
+    assert.equal(readUiState().thinkingByModel["gpt-5.1"], "max");
 
     // 3b-live. Live vsc.chat.watch subscription snapshots MUST preserve per-conversation thinking & thinkingSource (Audit Finding #1)
     const watchEvents: ChatWatchEvent[] = [];
@@ -18764,6 +19464,163 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(sentRetired.model, "mai-code-2");
     assert.equal(sentRetired.thinking, "max");
 
+    // Fusion's requested identity and tier must survive routed usage in every path.
+    const configWithBlockedAuto = readConfig();
+    writeConfig({ ...configWithBlockedAuto, blockedModels: ["blocked-model-x", "^router-x"] });
+    const fusionDetail = await handleGetSessionDetail({ sessionUri: "ahp-session:/chat-fusion" });
+    assert.equal(fusionDetail.detail.model, "auto");
+    assert.equal(fusionDetail.detail.thinking, "fusion-max");
+    assert.equal(fusionDetail.detail.turns[0]?.model, "gpt-5.1");
+    assert.equal(fusionDetail.detail.turns[0]?.usage?.model, "gpt-5.1");
+
+    const fusionEvents: ChatWatchEvent[] = [];
+    const fusionAbort = new AbortController();
+    const fusionWatch = handleChatWatch(
+      { sessionUri: "ahp-session:/chat-fusion", maxTurns: 5, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: fusionAbort.signal,
+        push: async (ev) => { fusionEvents.push(ChatWatchEventSchema.parse(ev)); },
+      },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      const snapshot = fusionEvents.find((event) => event.type === "snapshot");
+      assert.ok(snapshot && snapshot.type === "snapshot");
+      assert.equal(snapshot.detail.model, "auto");
+      assert.equal(snapshot.detail.thinking, "fusion-max");
+      assert.equal(snapshot.detail.turns[0]?.usage?.model, "gpt-5.1");
+    } finally {
+      fusionAbort.abort();
+      await fusionWatch.catch(() => {});
+    }
+
+    const started = applyAhpActionToDetail(fusionDetail.detail, {
+      channel: "ahp-chat:/c-fusion",
+      action: {
+        type: ActionType.ChatTurnStarted,
+        turnId: "t-fusion-live",
+        message: { text: "next", model: { id: "auto", config: { tier: "fusion-high" } } },
+      },
+    });
+    const withUsage = applyAhpActionToDetail(started.detail, {
+      channel: "ahp-chat:/c-fusion",
+      action: {
+        type: ActionType.ChatUsage,
+        turnId: "t-fusion-live",
+        usage: { model: "gpt-5.1", inputTokens: 25, outputTokens: 5 },
+      },
+    });
+    assert.equal(withUsage.detail.model, "auto");
+    assert.equal(withUsage.detail.thinking, "fusion-high");
+    assert.equal(withUsage.detail.turns.at(-1)?.usage?.model, "gpt-5.1");
+    const resynced = mergeAuthoritativeResyncDetail(withUsage.detail, {
+      ...withUsage.detail,
+      model: "gpt-5.1",
+      thinking: "high",
+    });
+    assert.equal(resynced.model, "auto");
+    assert.equal(resynced.thinking, "fusion-high");
+    const rewrittenAction = {
+      channel: "ahp-chat:/c-fusion",
+      action: {
+        type: ActionType.ChatTurnStarted,
+        turnId: "t-fusion-rewritten",
+        message: { text: "host rewrite", model: { id: "gpt-5.1", config: { tier: "high" } } },
+      },
+    };
+    const beforeProvenance = applyAhpActionToDetail(fusionDetail.detail, rewrittenAction);
+    rememberSentTurnSelection({
+      sessionUri: "ahp-session:/chat-fusion",
+      chatUri: "ahp-chat:/c-fusion",
+      turnId: "t-fusion-rewritten",
+      model: "auto",
+      thinking: null,
+      thinkingExplicit: false,
+    });
+    const corrected = applyAhpActionToDetail(beforeProvenance.detail, rewrittenAction);
+    assert.equal(corrected.detail.model, "auto");
+    assert.equal(corrected.detail.thinking, null);
+    const correctedUsage = applyAhpActionToDetail(corrected.detail, {
+      channel: "ahp-chat:/c-fusion",
+      action: {
+        type: ActionType.ChatUsage,
+        turnId: "t-fusion-rewritten",
+        usage: { model: "gpt-5.1", inputTokens: 10 },
+      },
+    });
+    assert.equal(correctedUsage.detail.model, "auto");
+    assert.equal(correctedUsage.detail.thinking, null);
+
+    const fusionFollowUp = await handleSendFollowUp({
+      requestId: "fusion-followup-inherit",
+      sessionUri: "ahp-session:/chat-fusion",
+      prompt: "continue Fusion",
+    });
+    assert.equal(fusionFollowUp.model, "auto");
+    assert.equal(fusionFollowUp.thinking, "fusion-max");
+    assert.deepEqual(
+      (dispatchedActions.at(-1)?.action.message as { model?: unknown })?.model,
+      { id: "auto", config: { tier: "fusion-max" } },
+    );
+
+    fusionRunning = true;
+    for (const mode of ["queue", "steer"] as const) {
+      const sent = await handleSendFollowUp({
+        requestId: `fusion-${mode}-inherit`,
+        sessionUri: "ahp-session:/chat-fusion",
+        prompt: `Fusion ${mode}`,
+        mode,
+      });
+      assert.equal(sent.model, "auto");
+      assert.equal(sent.thinking, "fusion-max");
+      assert.equal(sent.mode, mode === "queue" ? "queued" : "steering");
+    }
+    fusionRunning = false;
+
+    // A newer native VS Code turn wins over an older bridge model selection.
+    await handleSendFollowUp({
+      requestId: "fusion-explicit-before-native",
+      sessionUri: "ahp-session:/chat-fusion",
+      prompt: "earlier choice",
+      model: "auto",
+      thinking: "fusion-max",
+    });
+    fusionTurn = {
+      ...fusionTurn,
+      id: "t-native-later",
+      message: { text: "native choice", model: { id: "gpt-5.1", config: { tier: "high" } } },
+    };
+    const nativeFollowUp = await handleSendFollowUp({
+      requestId: "native-newer-choice",
+      sessionUri: "ahp-session:/chat-fusion",
+      prompt: "continue the native choice",
+    });
+    assert.equal(nativeFollowUp.model, "gpt-5.1");
+    assert.equal(nativeFollowUp.thinking, "high");
+
+    // A recorded router selection must not inherit another model's host tier.
+    rememberSentTurnSelection({
+      sessionUri: "ahp-session:/chat-fusion",
+      chatUri: "ahp-chat:/c-fusion",
+      turnId: "t-native-later",
+      model: "auto",
+      thinking: null,
+      thinkingExplicit: false,
+    });
+    const unexposedFusion = await handleGetSessionDetail({ sessionUri: "ahp-session:/chat-fusion" });
+    assert.equal(unexposedFusion.detail.model, "auto");
+    assert.equal(unexposedFusion.detail.thinking, null);
+    assert.equal(unexposedFusion.detail.thinkingSource, "host_unexposed");
+    const unexposedFollowUp = await handleSendFollowUp({
+      requestId: "fusion-do-not-mix-tier",
+      sessionUri: "ahp-session:/chat-fusion",
+      prompt: "continue without inventing a tier",
+    });
+    assert.equal(unexposedFollowUp.model, "auto");
+    assert.equal(unexposedFollowUp.thinking, null);
+    writeConfig(configWithBlockedAuto);
+
     // 3e-auto-tier. Saving Auto defaultModel (null) + explicit defaultThinking ("high") persists & applies cleanly (Audit Finding #4)
     const savedAutoTier = await handleSaveBridgeSettings({
       defaultModel: null,
@@ -18788,6 +19645,8 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(gotSettings.automaticDefaultModel, "mai-code-2");
     assert.equal(gotSettings.automaticDefaultThinking, "max");
     assert.equal(gotSettings.pushStatus, "custom");
+    assert.equal(gotSettings.models.find((model) => model.id === "gpt-4.1")?.hiddenInVscode, true);
+    assert.equal(gotSettings.modelPreferencesWarning, null);
 
     const blockedRes = await handleSaveBridgeSettings({ defaultModel: "blocked-model-x" });
     assert.equal(blockedRes.saved, false);
@@ -18811,6 +19670,7 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(savedRes.settings?.defaultModel, "gpt-5.1");
     assert.equal(savedRes.settings?.defaultThinking, null);
     assert.equal(savedRes.settings?.pushStatus, "custom");
+    assert.equal(savedRes.settings?.models.find((model) => model.id === "gpt-4.1")?.hiddenInVscode, true);
 
     // Verify unrelated pushScript in config.json was preserved untouched!
     const onDisk = readConfig();
@@ -18870,6 +19730,14 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(draftLoaded.draft?.preservedEdits?.[0]?.thinkingExplicit, true);
     assert.equal(draftLoaded.draft?.conflictSnapshots?.[0]?.thinking, null);
     assert.equal(draftLoaded.draft?.conflictSnapshots?.[0]?.thinkingExplicit, true);
+
+    const corruptDb = new DatabaseSync(preferenceDb);
+    try {
+      corruptDb.prepare("UPDATE ItemTable SET value = ? WHERE key = ?").run("{bad", "chatModelVisibility");
+    } finally {
+      corruptDb.close();
+    }
+    assert.match((await handleGetBridgeSettings({})).modelPreferencesWarning || "", /无法读取/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
@@ -18882,6 +19750,10 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     else process.env.VSC_BLOCKED_MODELS = prevBlockedEnv;
     if (prevPushEnv === undefined) delete process.env.VSC_PUSH_SCRIPT;
     else process.env.VSC_PUSH_SCRIPT = prevPushEnv;
+    if (prevUiDb === undefined) delete process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB;
+    else process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB = prevUiDb;
+    if (prevUiDbs === undefined) delete process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS;
+    else process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS = prevUiDbs;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -24273,6 +25145,7 @@ test("resolveSessionPinState keeps local overrides authoritative and imports VS 
     version: 1,
     lastComposerSelection: null,
     thinkingByModel: {},
+    recentModels: [],
     readingPositions: {},
     pinStateOverrides: {},
   };

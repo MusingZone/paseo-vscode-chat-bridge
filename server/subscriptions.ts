@@ -1,8 +1,10 @@
 import type { SubscriptionEvent, SubscriptionInput } from "@getpaseo/plugin";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
+  applySentTurnSelectionProvenance,
   collectPendingInputs,
   connectWithVersionCheck,
+  enrichSessionSummaryModels,
   extractBackgroundWork,
   extractPendingMessages,
   fetchBridgeSessions,
@@ -15,7 +17,6 @@ import {
   extractExplicitLaunchAgyRunIdsFromText,
   extractExplicitLaunchAgyRunIdsFromValue,
   extractStringOrMarkdown,
-  extractTurnThinkingInfo,
   extractTurnUsage,
   fullFolderForSession,
   isAgyCapableToolName,
@@ -23,6 +24,7 @@ import {
   isDedicatedAgyLaunchToolName,
   normalizeAhpTurn,
   orderSessionsForList,
+  resolveTurnSelection,
 } from "#bridge/format";
 import {
   ActionType,
@@ -38,6 +40,7 @@ import {
   isHermeticTestRuntime,
   promoteSentPendingSelection,
   readUiState,
+  reconcileSentTurnSelectionsForSnapshot,
   reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
   resolveStoredSessionPinState,
@@ -70,12 +73,11 @@ import {
   describeInputNeeded,
   isHostUnavailableError,
   mapChatSummary,
+  mapNormalizedTurn,
   mapNormalizedToolCall,
   mapSessionDetail,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
-  resolveSentTurnRequestedModel,
-  resolveSentTurnRequestedThinking,
   safeErrorMessage,
 } from "./bridge-handlers";
 import {
@@ -399,6 +401,7 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.workspaceless ? "1" : "0",
         s.modifiedAt ?? "",
         s.model ?? "",
+        s.modelSource ?? "",
         s.chatCount,
         s.health?.state ?? "",
         s.health?.label ?? "",
@@ -837,6 +840,23 @@ function mergeTerminalTurn(previous: Turn, incoming: Turn): Turn {
   if (!isTerminalTurnState(previous.state)) return incoming;
   if (incoming.id !== previous.id) return incoming;
   const incomingTerminal = isTerminalTurnState(incoming.state);
+  const requestedModel = previous.requestedModel ?? incoming.requestedModel;
+  const matchesRequested = (model: string | null | undefined) =>
+    !requestedModel || !model || requestedModel.toLowerCase() === model.toLowerCase();
+  const usePreviousThinking = matchesRequested(previous.requestedModel ?? previous.model);
+  const useIncomingThinking = matchesRequested(incoming.requestedModel ?? incoming.model);
+  const requestedThinking =
+    (useIncomingThinking ? incoming.requestedThinking : null) ??
+    (usePreviousThinking ? previous.requestedThinking : null);
+  const requestedThinkingSource = useIncomingThinking && incoming.requestedThinking
+    ? incoming.requestedThinkingSource
+    : usePreviousThinking ? previous.requestedThinkingSource : undefined;
+  const thinking =
+    (useIncomingThinking ? incoming.thinking : null) ??
+    (usePreviousThinking ? previous.thinking : null);
+  const thinkingSource = useIncomingThinking && incoming.thinking
+    ? incoming.thinkingSource
+    : usePreviousThinking ? previous.thinkingSource : undefined;
   return {
     ...previous,
     ...incoming,
@@ -844,17 +864,11 @@ function mergeTerminalTurn(previous: Turn, incoming: Turn): Turn {
     completedAt: incoming.completedAt ?? previous.completedAt,
     userText: incoming.userText || previous.userText,
     model: incoming.model ?? previous.model,
-    requestedModel: incoming.requestedModel ?? previous.requestedModel,
-    requestedThinking: incoming.requestedThinking ?? previous.requestedThinking,
-    requestedThinkingSource:
-      incoming.requestedThinkingSource ?? previous.requestedThinkingSource,
-    thinking: incoming.thinking ?? previous.thinking,
-    thinkingSource:
-      incoming.thinking && incoming.thinkingSource
-        ? incoming.thinkingSource
-        : previous.thinking
-          ? previous.thinkingSource
-          : incoming.thinkingSource,
+    requestedModel,
+    requestedThinking,
+    requestedThinkingSource,
+    thinking,
+    thinkingSource,
     usage: incoming.usage ?? previous.usage,
     toolCalls: mergeTerminalToolCalls(previous.toolCalls, incoming.toolCalls),
     assistantParts: mergeTerminalTextParts(
@@ -898,25 +912,20 @@ export function mergeAuthoritativeResyncDetail(
   }
   mergedTurns.sort((a, b) => a.turnNumber - b.turnNumber);
 
-  const latestWithModel = [...mergedTurns]
+  const latestSelection = [...mergedTurns]
     .reverse()
-    .find((turn) => Boolean(turn.model || turn.requestedModel));
+    .map(resolveTurnSelection)
+    .find((selection) => selection.model);
   return {
     ...incoming,
     turns: mergedTurns,
     totalTurns: Math.max(incoming.totalTurns, previous.totalTurns, mergedTurns.length),
     turnOffset: Math.min(incoming.turnOffset, previous.turnOffset),
-    model: latestWithModel?.model ?? incoming.model ?? previous.model,
-    thinking:
-      latestWithModel?.thinking ??
-      latestWithModel?.requestedThinking ??
-      incoming.thinking ??
-      previous.thinking,
-    thinkingSource: latestWithModel?.thinking
-      ? latestWithModel.thinkingSource
-      : latestWithModel?.requestedThinkingSource ??
-        incoming.thinkingSource ??
-        previous.thinkingSource,
+    model: latestSelection?.model ?? incoming.model ?? previous.model,
+    thinking: latestSelection ? latestSelection.thinking : incoming.thinking ?? previous.thinking,
+    thinkingSource: latestSelection
+      ? latestSelection.thinkingSource
+      : incoming.thinkingSource ?? previous.thinkingSource,
   };
 }
 
@@ -1543,8 +1552,6 @@ export function applyAhpActionToDetail(
     case ActionType.ChatTurnStarted: {
       const message = action.message as { text?: string; model?: { id?: string; config?: Record<string, unknown> } } | undefined;
       const modelId = message?.model?.id || next.model;
-      const turnThinking = extractTurnThinkingInfo({ message });
-      if (modelId) next.model = modelId;
       const queuedMessageId = typeof action.queuedMessageId === "string" ? action.queuedMessageId : null;
       if (queuedMessageId && turnId) {
         promoteSentPendingSelection({
@@ -1554,31 +1561,22 @@ export function applyAhpActionToDetail(
           pendingId: queuedMessageId,
         });
       }
-      const requestedModel = resolveSentTurnRequestedModel(
+      const startedAt = typeof action.startedAt === "string" ? action.startedAt : nowIso;
+      const normalized = normalizeAhpTurn({
+        id: turnId,
+        startedAt,
+        message,
+      }, { active: true });
+      normalized.model = normalized.model || modelId;
+      const selectedTurn = applySentTurnSelectionProvenance(
         current.resource,
-        turnId,
-        modelId,
-        {
-          chatUri: channel ?? current.chatUri,
-          turnStartedAt:
-            typeof action.startedAt === "string" ? action.startedAt : nowIso,
-          userText: String(message?.text || ""),
-        },
+        normalized,
+        channel ?? current.chatUri,
       );
-      const requestedThinking = resolveSentTurnRequestedThinking(
-        current.resource,
-        turnId,
-        {
-          chatUri: channel ?? current.chatUri,
-          turnStartedAt:
-            typeof action.startedAt === "string" ? action.startedAt : nowIso,
-          userText: String(message?.text || ""),
-        },
-      );
-      next.thinking = turnThinking.thinking ?? requestedThinking.requestedThinking ?? null;
-      next.thinkingSource = turnThinking.thinking
-        ? turnThinking.thinkingSource
-        : requestedThinking.requestedThinkingSource ?? "host_unexposed";
+      const selection = resolveTurnSelection(selectedTurn);
+      if (selection.model) next.model = selection.model;
+      next.thinking = selection.thinking;
+      next.thinkingSource = selection.thinkingSource;
       if (queuedMessageId && next.pendingMessages && next.pendingMessages.length > 0) {
         next.pendingMessages = next.pendingMessages.filter((x) => x.id !== queuedMessageId);
       }
@@ -1591,13 +1589,14 @@ export function applyAhpActionToDetail(
           {
             id: turnId || `live-${Date.now()}`,
             turnNumber: nextTurnNumber,
-            startedAt: typeof action.startedAt === "string" ? action.startedAt : nowIso,
+            startedAt,
             userText: String(message?.text || "").replace(/\r\n/g, "\n"),
             model: modelId,
-            requestedModel,
-            ...requestedThinking,
-            thinking: turnThinking.thinking,
-            thinkingSource: turnThinking.thinkingSource,
+            requestedModel: selectedTurn.requestedModel,
+            requestedThinking: selectedTurn.requestedThinking,
+            requestedThinkingSource: selectedTurn.requestedThinkingSource,
+            thinking: selectedTurn.thinking,
+            thinkingSource: selectedTurn.thinkingSource,
             usage: null,
             toolCalls: [],
             assistantParts: [],
@@ -1608,18 +1607,22 @@ export function applyAhpActionToDetail(
           },
         ];
       } else if (
-        (!existing.requestedModel && requestedModel) ||
-        (!existing.requestedThinking && requestedThinking.requestedThinking)
+        (selectedTurn.requestedModel && existing.requestedModel !== selectedTurn.requestedModel) ||
+        (selectedTurn.requestedThinking && existing.requestedThinking !== selectedTurn.requestedThinking)
       ) {
-        next.turns = current.turns.map((turn) =>
-          turn.id === existing.id
-            ? {
-                ...turn,
-                requestedModel: requestedModel ?? turn.requestedModel,
-                ...requestedThinking,
-              }
-            : turn,
-        );
+        next.turns = current.turns.map((turn) => {
+          if (turn.id !== existing.id) return turn;
+          const sameModel = !turn.requestedModel || !selectedTurn.requestedModel ||
+            turn.requestedModel.toLowerCase() === selectedTurn.requestedModel.toLowerCase();
+          return {
+            ...turn,
+            requestedModel: selectedTurn.requestedModel ?? turn.requestedModel,
+            requestedThinking: selectedTurn.requestedThinking ?? (sameModel ? turn.requestedThinking : null),
+            requestedThinkingSource: selectedTurn.requestedThinkingSource ?? (sameModel ? turn.requestedThinkingSource : undefined),
+            thinking: sameModel ? turn.thinking ?? selectedTurn.thinking : selectedTurn.thinking,
+            thinkingSource: sameModel ? turn.thinkingSource ?? selectedTurn.thinkingSource : selectedTurn.thinkingSource,
+          };
+        });
       }
       next.activity = "正在思考…";
       setDetailStatus(next, preservedStatusFlags(next.status) | SessionStatus.InProgress, channel);
@@ -1693,10 +1696,18 @@ export function applyAhpActionToDetail(
         return { detail: current, outcome: { changed: false, immediate: false, needsResync: false } };
       }
       const turn = cloneMutableRunningTurn(next, turnId);
-      turn.usage = parsedUsage;
+      turn.usage = {
+        ...parsedUsage,
+        ...(!parsedUsage.models && turn.usage?.models ? { models: turn.usage.models } : {}),
+      };
       if (parsedUsage.model) {
         turn.model = parsedUsage.model;
-        next.model = parsedUsage.model;
+        if (next.turns[next.turns.length - 1]?.id === turn.id) {
+          const selection = resolveTurnSelection(turn);
+          next.model = selection.model;
+          next.thinking = selection.thinking;
+          next.thinkingSource = selection.thinkingSource;
+        }
       }
       next.sessionUsage = computeSessionUsage(next.turns);
       next.modifiedAt = nowIso;
@@ -2544,10 +2555,15 @@ export async function handleSessionsWatch(
         );
         const nowMs = nowFn();
         const agyRuns = options?.inputAttentionOnly ? [] : scanRecentAgyRuns(nowMs);
+        const serialized = ordered.map((s, i) =>
+          serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
+        );
+        const withModels = options?.inputAttentionOnly
+          ? serialized
+          : await enrichSessionSummaryModels(serialized);
+        if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
         const baseMapped = mapSessionSummariesWithClaims(
-          ordered.map((s, i) =>
-            serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
-          ),
+          withModels,
           agyRuns,
           nowMs,
           { authoritativeHost: true },
@@ -2937,6 +2953,12 @@ async function buildDetailSnapshotOnClient(
       const backgroundWork = extractBackgroundWork(chatState as Record<string, unknown>);
       if (chatState.modifiedAt) detail.modifiedAt = chatState.modifiedAt;
       const allRawTurns = Array.isArray(chatState.turns) ? chatState.turns : [];
+      reconcileSentTurnSelectionsForSnapshot({
+        sessionUri: summary.resource,
+        chatUri: targetChat,
+        chatState,
+        maxTurns,
+      });
       const rawTurns = allRawTurns.slice(-maxTurns);
       const normalized = rawTurns.map((t) => normalizeAhpTurn(t, { active: false }));
       if (chatState.activeTurn) {
@@ -2961,40 +2983,9 @@ async function buildDetailSnapshotOnClient(
       const turnOffset =
         hostOffset !== null ? Math.max(0, hostOffset) : Math.max(0, totalTurns - normalized.length);
 
-      const mappedTurns: Turn[] = normalized.map((t, idx) => ({
-        id: t.id,
-        turnNumber: turnOffset + idx + 1,
-        startedAt: t.startedAt ?? null,
-        completedAt: t.completedAt ?? null,
-        userText: t.userText || "",
-        model: t.model ?? null,
-        requestedModel: resolveSentTurnRequestedModel(
-          detail.resource,
-          t.id,
-          t.requestedModel ?? null,
-          {
-            chatUri: detail.chatUri,
-            turnStartedAt: t.startedAt,
-            userText: t.userText,
-          },
-        ),
-        ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
-          chatUri: detail.chatUri,
-          turnStartedAt: t.startedAt,
-          userText: t.userText,
-        }),
-        thinking: t.thinking ?? null,
-        thinkingSource: t.thinkingSource ?? "host_unexposed",
-        usage: t.usage ?? null,
-        toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
-        assistantParts: t.assistantParts || [],
-        reasoningParts: t.reasoningParts && t.reasoningParts.length > 0 ? t.reasoningParts : undefined,
-        agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
-        finalAssistantText: t.finalAssistantText || "",
-        inputRequests: t.inputRequests || [],
-        errors: t.errors || [],
-        state: t.state || "complete",
-      }));
+      const mappedTurns = normalized.map((turn, idx) =>
+        mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
+      );
 
       detail = {
         ...detail,
@@ -3006,12 +2997,11 @@ async function buildDetailSnapshotOnClient(
         sessionUsage: computeSessionUsage(mappedTurns),
       };
       for (let i = detail.turns.length - 1; i >= 0; i -= 1) {
-        if (detail.turns[i].model) {
-          detail.model = detail.turns[i].model;
-          detail.thinking = detail.turns[i].thinking ?? detail.turns[i].requestedThinking ?? null;
-          detail.thinkingSource = detail.turns[i].thinking
-            ? detail.turns[i].thinkingSource ?? "host_unexposed"
-            : detail.turns[i].requestedThinkingSource ?? "host_unexposed";
+        const selection = resolveTurnSelection(detail.turns[i]);
+        if (selection.model) {
+          detail.model = selection.model;
+          detail.thinking = selection.thinking;
+          detail.thinkingSource = selection.thinkingSource;
           break;
         }
       }
@@ -3042,39 +3032,9 @@ async function buildDetailSnapshotOnClient(
                 ? Math.max(transcript.totalTurns, transcript.turns.length)
                 : transcript.turns.length;
             const turnOffset = Math.max(0, totalTurns - transcript.turns.length);
-            const fallbackTurns: Turn[] = transcript.turns.map((t, idx) => ({
-              id: t.id,
-              turnNumber: turnOffset + idx + 1,
-              startedAt: t.startedAt ?? null,
-              completedAt: t.completedAt ?? null,
-              userText: t.userText || "",
-              model: t.model ?? null,
-              requestedModel: resolveSentTurnRequestedModel(
-                detail.resource,
-                t.id,
-                t.requestedModel ?? null,
-                {
-                  chatUri: detail.chatUri,
-                  turnStartedAt: t.startedAt,
-                  userText: t.userText,
-                },
-              ),
-              ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
-                chatUri: detail.chatUri,
-                turnStartedAt: t.startedAt,
-                userText: t.userText,
-              }),
-              thinking: t.thinking ?? null,
-              thinkingSource: t.thinkingSource ?? "host_unexposed",
-              usage: null,
-              toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
-              assistantParts: t.assistantParts || [],
-              agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
-              finalAssistantText: t.finalAssistantText || "",
-              inputRequests: t.inputRequests || [],
-              errors: t.errors || [],
-              state: t.state || "complete",
-            }));
+            const fallbackTurns = transcript.turns.map((turn, idx) =>
+              mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
+            );
             detail = {
               ...detail,
               source: "events.jsonl",
@@ -3083,12 +3043,11 @@ async function buildDetailSnapshotOnClient(
               turns: fallbackTurns,
             };
             for (let i = fallbackTurns.length - 1; i >= 0; i -= 1) {
-              if (fallbackTurns[i].model) {
-                detail.model = fallbackTurns[i].model;
-                detail.thinking = fallbackTurns[i].thinking ?? fallbackTurns[i].requestedThinking ?? null;
-                detail.thinkingSource = fallbackTurns[i].thinking
-                  ? fallbackTurns[i].thinkingSource ?? "host_unexposed"
-                  : fallbackTurns[i].requestedThinkingSource ?? "host_unexposed";
+              const selection = resolveTurnSelection(fallbackTurns[i]);
+              if (selection.model) {
+                detail.model = selection.model;
+                detail.thinking = selection.thinking;
+                detail.thinkingSource = selection.thinkingSource;
                 break;
               }
             }

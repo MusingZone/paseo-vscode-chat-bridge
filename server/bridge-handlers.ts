@@ -1,5 +1,6 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
+  applySentTurnSelectionProvenance,
   answerBridgeInput,
   confirmBridgeToolCall,
   connectWithVersionCheck,
@@ -21,7 +22,7 @@ import {
   type InputNeededRecord,
   type SerializedSessionSummary,
 } from "#bridge/commands";
-import { extractStringOrMarkdown } from "#bridge/format";
+import { extractStringOrMarkdown, resolveTurnSelection, type NormalizedTurn } from "#bridge/format";
 import { inspectWorkspaceFolder } from "./workspace-paths";
 import { resolveAttachmentsForSend } from "./attachments";
 import {
@@ -31,7 +32,9 @@ import {
   DEFAULT_THINKING_LEVEL,
   extractModelDefaultThinking,
   extractModelThinkingLevels,
+  extractModelThinkingPresentation,
   findHostDefaultEligibleModel,
+  indexStandaloneRoutingTierParents,
   isModelEligible,
   normalizeDirKey,
   pathBasenameCrossPlatform,
@@ -40,6 +43,7 @@ import {
   vscodeUriToFsPath,
   type AhpChatSummary,
   type AhpModelEntry,
+  type AhpSessionSummary,
 } from "#bridge/protocol";
 import {
   clearSentTurnSelectionCacheForTests,
@@ -66,6 +70,12 @@ import {
   type StoredChatDraftEntry,
   type StoredComposeDraftEntry,
 } from "#bridge/runtime";
+import {
+  lookupBatchSessionChatsReadOnly,
+  readVscodeModelPreferencesReadOnly,
+  type ChatDbRow,
+  type VscodeModelPreferences,
+} from "#bridge/store";
 import {
   answerInputRpc,
   confirmToolRpc,
@@ -755,6 +765,7 @@ function buildBaseSessionSummary(
     chatCount: s.chatCount,
     chats,
     model: s.model ?? null,
+    ...(s.modelSource ? { modelSource: s.modelSource } : {}),
     external: s.external,
     createdAt: s.createdAt ?? null,
     modifiedAt,
@@ -918,6 +929,37 @@ export function mapNormalizedToolCall(tc: {
   };
 }
 
+export function mapNormalizedTurn(
+  sessionUri: string,
+  chatUri: string | null,
+  rawTurn: NormalizedTurn,
+  turnNumber: number,
+): Turn {
+  const t = applySentTurnSelectionProvenance(sessionUri, rawTurn, chatUri);
+  return {
+    id: t.id,
+    turnNumber,
+    startedAt: t.startedAt ?? null,
+    completedAt: t.completedAt ?? null,
+    userText: t.userText || "",
+    model: t.model ?? null,
+    requestedModel: t.requestedModel ?? null,
+    requestedThinking: t.requestedThinking ?? null,
+    requestedThinkingSource: t.requestedThinkingSource,
+    thinking: t.thinking ?? null,
+    thinkingSource: t.thinkingSource ?? "host_unexposed",
+    usage: t.usage ?? null,
+    toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
+    assistantParts: t.assistantParts || [],
+    reasoningParts: t.reasoningParts && t.reasoningParts.length > 0 ? t.reasoningParts : undefined,
+    agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
+    finalAssistantText: t.finalAssistantText || "",
+    inputRequests: t.inputRequests || [],
+    errors: t.errors || [],
+    state: t.state || "complete",
+  };
+}
+
 export function mapSessionDetail(
   detail: BridgeSessionDetail,
   activity: string | null = null,
@@ -942,40 +984,13 @@ export function mapSessionDetail(
       ? Math.max(0, detail.turnOffset)
       : Math.max(0, totalTurns - rawTurns.length);
 
-  const mappedTurns: Turn[] = rawTurns.map((t, idx) => ({
-    id: t.id,
-    turnNumber: turnOffset + idx + 1,
-    startedAt: t.startedAt ?? null,
-    completedAt: t.completedAt ?? null,
-    userText: t.userText || "",
-    model: t.model ?? null,
-    requestedModel: resolveSentTurnRequestedModel(
-      detail.resource,
-      t.id,
-      t.requestedModel ?? null,
-      {
-        chatUri: detail.chatUri,
-        turnStartedAt: t.startedAt,
-        userText: t.userText,
-      },
-    ),
-    ...resolveSentTurnRequestedThinking(detail.resource, t.id, {
-      chatUri: detail.chatUri,
-      turnStartedAt: t.startedAt,
-      userText: t.userText,
-    }),
-    thinking: t.thinking ?? null,
-    thinkingSource: t.thinkingSource ?? "host_unexposed",
-    usage: t.usage ?? null,
-    toolCalls: (t.toolCalls || []).map(mapNormalizedToolCall),
-    assistantParts: t.assistantParts || [],
-    reasoningParts: t.reasoningParts && t.reasoningParts.length > 0 ? t.reasoningParts : undefined,
-    agyRunIds: t.agyRunIds && t.agyRunIds.length > 0 ? t.agyRunIds : undefined,
-    finalAssistantText: t.finalAssistantText || "",
-    inputRequests: t.inputRequests || [],
-    errors: t.errors || [],
-    state: t.state || "complete",
-  }));
+  const mappedTurns = rawTurns.map((turn, idx) =>
+    mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
+  );
+  const lastTurnSelection = [...mappedTurns]
+    .reverse()
+    .map(resolveTurnSelection)
+    .find((selection) => selection.model);
 
   const mappedChats = (detail.chats || []).map((c) => mapChatSummary(c, defaultChat));
   const uiState = readUiState();
@@ -1018,9 +1033,11 @@ export function mapSessionDetail(
     folder,
     folderName,
     workspaceless: detail.workspaceless,
-    model: detail.model ?? null,
-    thinking: detail.thinking ?? null,
-    thinkingSource: detail.thinkingSource ?? "host_unexposed",
+    model: lastTurnSelection?.model ?? detail.model ?? null,
+    thinking: lastTurnSelection ? lastTurnSelection.thinking : detail.thinking ?? null,
+    thinkingSource: lastTurnSelection
+      ? lastTurnSelection.thinkingSource
+      : detail.thinkingSource ?? "host_unexposed",
     modifiedAt: detail.modifiedAt ?? null,
     sessionModifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
     createdAt: detail.createdAt ?? null,
@@ -1060,18 +1077,152 @@ export function mapEligibleModels(
   models: AhpModelEntry[],
   defaultModel: string | null,
   blockedModels: readonly string[] = [],
+  options: { provider?: string; hiddenModelIds?: readonly string[] } = {},
 ): ModelOption[] {
   const defaultLower = defaultModel ? defaultModel.toLowerCase() : null;
-  return models
-    .filter((m) => isModelEligible(m, blockedModels))
-    .map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-      policyState: m.policyState ?? null,
-      thinkingLevels: extractModelThinkingLevels(m),
-      defaultThinking: extractModelDefaultThinking(m),
-      isDefault: Boolean(defaultLower && m.id.toLowerCase() === defaultLower),
-    }));
+  const provider = options.provider || "copilotcli";
+  const hidden = new Set(options.hiddenModelIds ?? []);
+  const eligible = models.filter((m) => isModelEligible(m, blockedModels));
+  const routingTierParents = provider === "copilotcli"
+    ? indexStandaloneRoutingTierParents(eligible)
+    : new Map<string, string>();
+  return eligible
+    .map((m) => {
+      const presentation = extractModelThinkingPresentation(m);
+      const byok = typeof m._meta?.byokModelIdentifier === "string"
+        ? m._meta.byokModelIdentifier
+        : "";
+      const standaloneTier = routingTierParents.get(m.id.toLowerCase());
+      const byokParts = byok.split("/").filter(Boolean);
+      const byokGroup = byokParts.length > 2
+        ? byokParts.slice(1, -1).join(" / ")
+        : byokParts[0] || "";
+      const category = m._meta?.category;
+      const copilotGroup =
+        category === "powerful" ? "Copilot · 强大"
+          : category === "versatile" ? "Copilot · 通用"
+            : category === "lightweight" ? "Copilot · 轻量"
+              : "Copilot";
+      return {
+        id: m.id,
+        name: m.name || m.id,
+        policyState: m.policyState ?? null,
+        thinkingLevels: extractModelThinkingLevels(m),
+        defaultThinking: extractModelDefaultThinking(m),
+        isDefault: Boolean(defaultLower && m.id.toLowerCase() === defaultLower),
+        // VS Code manages Agent Host BYOK visibility using the source identity.
+        hiddenInVscode: byok
+          ? hidden.has(byok)
+          : hidden.has(`agent-host-${provider}:${m.id}`),
+        isByok: Boolean(byok),
+        standaloneRoutingTierOf: standaloneTier,
+        group: presentation.kind === "routing"
+          ? "自动路由"
+          : byokGroup
+            ? `自定义 · ${byokGroup}`
+            : provider === "copilotcli"
+              ? copilotGroup
+              : provider,
+        thinkingKind: presentation.kind,
+        thinkingLabels: presentation.labels,
+      };
+    });
+}
+
+export function resolveVscodeModelPickerPreferences(
+  models: readonly AhpModelEntry[],
+  provider: string,
+  native: VscodeModelPreferences,
+  local: { recentModels: readonly string[]; thinkingByModel: Record<string, string | null> },
+  sessionRecentModels: readonly string[] = [],
+): { recentModels: string[]; thinkingByModel: Record<string, string | null> } {
+  const identities = new Map<string, string>();
+  for (const model of models) {
+    identities.set(`agent-host-${provider}:${model.id}`, model.id);
+    const byok = model._meta?.byokModelIdentifier;
+    if (typeof byok === "string" && byok) identities.set(byok, model.id);
+  }
+  const knownIds = new Map(models.map((model) => [model.id.toLowerCase(), model.id]));
+  const allowedTiers = new Map(
+    models.map((model) => [model.id, extractModelThinkingLevels(model)] as const),
+  );
+  const recentModels: string[] = [];
+  const seen = new Set<string>();
+  const addRecent = (model: string | undefined) => {
+    if (!model) return;
+    const actual = knownIds.get(model.toLowerCase());
+    if (!actual || seen.has(actual.toLowerCase())) return;
+    seen.add(actual.toLowerCase());
+    recentModels.push(actual);
+  };
+  const localRecent = local.recentModels
+    .map((id) => knownIds.get(id.toLowerCase()))
+    .filter((id): id is string => Boolean(id));
+  const vscodeRecent: string[] = [];
+  const vscodeSeen = new Set<string>();
+  for (const id of [
+    ...sessionRecentModels.map((model) => knownIds.get(model.toLowerCase())),
+    ...native.recentModelIds.map((identity) => identities.get(identity)),
+  ]) {
+    if (!id || vscodeSeen.has(id.toLowerCase())) continue;
+    vscodeSeen.add(id.toLowerCase());
+    vscodeRecent.push(id);
+  }
+  for (let index = 0; index < Math.max(localRecent.length, vscodeRecent.length); index += 1) {
+    addRecent(localRecent[index]);
+    addRecent(vscodeRecent[index]);
+  }
+
+  const thinkingByModel: Record<string, string | null> = {};
+  const setValidThinking = (id: string, tier: string | null) => {
+    if (tier !== null && !allowedTiers.get(id)?.includes(tier.toLowerCase())) return;
+    Object.defineProperty(thinkingByModel, id, {
+      value: tier, enumerable: true, configurable: true, writable: true,
+    });
+  };
+  for (const [identity, tier] of Object.entries(native.thinkingByIdentifier)) {
+    const id = identities.get(identity);
+    if (id) setValidThinking(id, tier);
+  }
+  for (const [id, tier] of Object.entries(local.thinkingByModel)) {
+    const actual = knownIds.get(id.toLowerCase());
+    if (actual) setValidThinking(actual, tier);
+  }
+  return { recentModels, thinkingByModel };
+}
+
+export function recentPrimarySessionModels(
+  sessions: readonly AhpSessionSummary[],
+  rowsBySession: ReadonlyMap<string, readonly Pick<ChatDbRow, "chatOrder" | "parentChat" | "modelId">[]>,
+  provider: string,
+): string[] {
+  return sessions
+    .filter((session) =>
+      (!session.provider || session.provider === provider) &&
+      Number.isFinite(Date.parse(session.modifiedAt || "")),
+    )
+    .slice()
+    .sort((a, b) => Date.parse(b.modifiedAt || "") - Date.parse(a.modifiedAt || ""))
+    .map((session) =>
+      rowsBySession.get(session.resource)?.find((row) => row.chatOrder === 0 && !row.parentChat)?.modelId,
+    )
+    .filter((model): model is string => typeof model === "string" && model.length > 0);
+}
+
+function rememberUsedModel(model: string | null, thinking: string | null, thinkingExplicit: boolean): string | null {
+  if (!model?.trim()) return "消息已提交，但未能确认模型，未更新最近使用记录。";
+  try {
+    updateUiState({
+      recentModel: model,
+      ...(thinking !== null || thinkingExplicit
+        ? { thinkingForModel: { model, thinking } }
+        : {}),
+    });
+    return null;
+  } catch (error) {
+    console.warn("[vscode-chat-bridge] Failed to save model preferences:", error);
+    return "消息已提交，但最近使用的模型或档位未能保存。";
+  }
 }
 
 export function isHostUnavailableError(err: unknown): boolean {
@@ -1564,9 +1715,15 @@ export async function handleGetComposeOptions(
   endpointOptions?: Record<string, unknown>,
 ): Promise<RpcOutput<typeof getComposeOptionsRpc>> {
   const cfg = readConfig();
-  const uiState = readUiState();
+  const uiStateResult = readUiStateWithStatus();
+  const uiState = uiStateResult.state;
   const blockedModels = getBlockedModels(cfg);
   const provider = input.provider || cfg.provider || "copilotcli";
+  const nativePreferences = readVscodeModelPreferencesReadOnly({ provider });
+  const modelPreferencesWarning = [
+    nativePreferences.warning,
+    uiStateResult.ok ? null : "本地模型使用记录无法读取。",
+  ].filter(Boolean).join(" ") || null;
   const envDefaultModel = process.env.VSC_DEFAULT_MODEL?.trim() || null;
   const configuredDefaultModel =
     (typeof cfg.defaultModel === "string" && cfg.defaultModel.trim()) || envDefaultModel || null;
@@ -1600,6 +1757,8 @@ export async function handleGetComposeOptions(
           blockedModels,
           lastComposerSelection: uiState.lastComposerSelection,
           thinkingByModel: uiState.thinkingByModel,
+          recentModels: uiState.recentModels,
+          modelPreferencesWarning,
           recommendedFolder:
             inferred?.isWorktree ? inferred.primaryPath : inferred?.path ?? input.workspaceHint ?? null,
           models: [],
@@ -1621,7 +1780,19 @@ export async function handleGetComposeOptions(
         (productDefaultModel ? DEFAULT_THINKING_LEVEL : null);
       const effectiveDefaultModel =
         configuredDefaultModel ?? productDefaultModel ?? recommendedDefaultModel ?? DEFAULT_MODEL_ID;
-      const models = mapEligibleModels(rawModels, effectiveDefaultModel, blockedModels);
+      const models = mapEligibleModels(rawModels, effectiveDefaultModel, blockedModels, {
+        provider,
+        hiddenModelIds: nativePreferences.hiddenModelIds,
+      });
+      const sessions = await ctx.client.listSessions();
+      const sessionChats = await lookupBatchSessionChatsReadOnly(sessions.map((session) => session.resource));
+      const modelPreferences = resolveVscodeModelPickerPreferences(
+        rawModels.filter((model) => isModelEligible(model, blockedModels)),
+        provider,
+        nativePreferences,
+        uiState,
+        recentPrimarySessionModels(sessions, sessionChats, provider),
+      );
       const defaultModelEntry =
         models.find((m) => m.id.toLowerCase() === effectiveDefaultModel.toLowerCase()) ?? null;
       const defaultThinking =
@@ -1633,7 +1804,6 @@ export async function handleGetComposeOptions(
       const droppedDefaultThinking =
         effectiveDefaultThinking && !defaultThinking ? effectiveDefaultThinking : null;
 
-      const sessions = await ctx.client.listSessions();
       const seen = new Map<string, FolderOption>();
       const addFolder = (fsPath: string, modifiedAt: string | null, sessionCount: number) => {
         const inspected = inspectWorkspaceFolder(fsPath);
@@ -1700,7 +1870,9 @@ export async function handleGetComposeOptions(
         confirmationPolicy: "high_risk_only",
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
-        thinkingByModel: uiState.thinkingByModel,
+        thinkingByModel: modelPreferences.thinkingByModel,
+        recentModels: modelPreferences.recentModels,
+        modelPreferencesWarning,
         recommendedFolder:
           (recommendedInspected
             ? recommendedInspected.isWorktree
@@ -1730,6 +1902,8 @@ export async function handleGetComposeOptions(
         blockedModels,
         lastComposerSelection: uiState.lastComposerSelection,
         thinkingByModel: uiState.thinkingByModel,
+        recentModels: uiState.recentModels,
+        modelPreferencesWarning,
         recommendedFolder:
           inferred?.isWorktree ? inferred.primaryPath : inferred?.path ?? input.workspaceHint ?? null,
         models: [],
@@ -1794,6 +1968,11 @@ export async function handleCreateChat(
       attachments: resolvedAttachments.images,
       endpointOptions,
     });
+    const modelPreferencesWarning = rememberUsedModel(
+      created.modelId,
+      created.thinking,
+      input.thinkingExplicit === true,
+    );
     armPhoneWatchdog(created.resource, created.chatUri, endpointOptions);
     return {
       title: created.title,
@@ -1806,6 +1985,7 @@ export async function handleCreateChat(
       workspaceless: created.workspaceless,
       folder: created.folder,
       deduplicated: false,
+      modelPreferencesWarning,
     };
   })();
 
@@ -1959,6 +2139,16 @@ export async function handleSendFollowUp(
           : undefined;
         if (matchedTurn || matchedPending) {
           const resolvedChat = probe.detail.chatUri || probeChat || "";
+          const recordedSelection = resolveSentTurnSelection({
+            sessionUri: probe.detail.resource,
+            chatUri: resolvedChat,
+            ...(matchedTurn ? { turnId: matchedTurn.id } : { pendingId: matchedPending!.id }),
+          });
+          const reconciledModel =
+            recordedSelection?.model || matchedPending?.model || matchedTurn?.requestedModel || "";
+          const reconciledThinking = recordedSelection
+            ? recordedSelection.thinking
+            : matchedPending?.thinking ?? matchedTurn?.requestedThinking ?? null;
           const pendingReplacement = existing.uncertain.replacePending ?? input.replacePending;
           const replacedPending = pendingReplacement
             ? await executeReplacePending(
@@ -1975,10 +2165,16 @@ export async function handleSendFollowUp(
             pendingId: matchedPending ? matchedPending.id : null,
             mode: matchedTurn ? "turn" : matchedPending!.kind,
             title: probe.detail.title || "",
-            model: probe.detail.model || input.model || DEFAULT_MODEL_ID,
-            thinking: input.thinking ?? null,
+            model: reconciledModel,
+            thinking: reconciledThinking,
             deduplicated: true,
             reconciled: true,
+            modelPreferencesWarning: rememberUsedModel(
+              reconciledModel || null,
+              reconciledThinking,
+              recordedSelection?.thinkingExplicit ??
+                (matchedTurn?.requestedThinkingSource === "explicit"),
+            ),
             ...(replacedPending ? { replacedPending } : {}),
           };
           if (matchedPending) {
@@ -2044,6 +2240,11 @@ export async function handleSendFollowUp(
       pendingId: effectivePendingId,
       endpointOptions,
     });
+    const modelPreferencesWarning = rememberUsedModel(
+      sent.model,
+      sent.thinking,
+      input.thinkingExplicit === true,
+    );
     sentIsDefaultChat = sent.isDefaultChat;
     if ((sent.mode === "queued" || sent.mode === "steering") && sent.pendingId) {
       emitPendingMessageChange({
@@ -2084,6 +2285,7 @@ export async function handleSendFollowUp(
       model: sent.model,
       thinking: sent.thinking,
       deduplicated: false,
+      modelPreferencesWarning,
       ...(sent.reconciled ? { reconciled: true } : {}),
       ...(replacedPending ? { replacedPending } : {}),
     };
@@ -3434,6 +3636,8 @@ export async function handleDeleteSession(
     return {
       ok: false,
       resource: input.sessionUri.trim(),
+      deleted: false,
+      uncertain: err instanceof BridgeError && err.code === "SESSION_DELETE_UNCONFIRMED",
       requestAccepted: false,
       requiresHostConfirmation: false,
       error: safeErrorMessage(err),
@@ -3501,7 +3705,11 @@ function buildSettingsSnapshot(params: {
     DEFAULT_MODEL_ID;
   const effectiveDefaultModel =
     configuredDefaultModel || automaticDefaultModel;
-  const models = connected ? mapEligibleModels(rawModels, effectiveDefaultModel, effectiveBlocked) : [];
+  const nativePreferences = connected ? readVscodeModelPreferencesReadOnly({ provider }) : null;
+  const models = connected ? mapEligibleModels(rawModels, effectiveDefaultModel, effectiveBlocked, {
+    provider,
+    hiddenModelIds: nativePreferences?.hiddenModelIds,
+  }) : [];
   const configuredDefaultThinking =
     typeof cfg.defaultThinking === "string" && cfg.defaultThinking.trim()
       ? cfg.defaultThinking.trim().toLowerCase()
@@ -3550,6 +3758,7 @@ function buildSettingsSnapshot(params: {
     notifyOnComplete: cfg.notifyOnComplete === true,
     enablePaseoDesktopNotifications: cfg.enablePaseoDesktopNotifications === true,
     pushStatus: classifyPushStatus(cfg),
+    modelPreferencesWarning: nativePreferences?.warning ?? null,
     models,
   };
 }

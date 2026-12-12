@@ -811,6 +811,7 @@ function main() {
       path.join(previewPaths.compiledDir, "tests", "markdown.test.js"),
       path.join(previewPaths.compiledDir, "tests", "contracts-server.test.js"),
       path.join(previewPaths.compiledDir, "tests", "components.test.js"),
+      path.join(previewPaths.compiledDir, "tests", "vscode-launch.test.js"),
     ];
     let testArgs;
     try {

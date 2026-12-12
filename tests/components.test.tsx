@@ -157,10 +157,12 @@ import { deriveSubmissionIds, hashPendingMessageText, MAX_SESSION_URI_CHARS, san
 import { buildPaseoNativeNotificationInput, cancelTurnWatchdog, clearHealthMonitorState } from "../server/health-monitor";
 import {
   clearComposerPreferenceMemoryForTests,
+  rememberedModelThinking,
   requiresLowRiskActionConfirmation,
   resolveFollowUpModelAndThinking,
   resolveNewChatModelAndThinking,
 } from "../client/composer-model-policy";
+import { advertisedFusionStatus, buildModelPickerGroups } from "../client/model-picker";
 import {
   applyLatePersistedReadingPosition,
   buildReadingPositionSnapshot,
@@ -195,6 +197,7 @@ import type {
   ChatDraft,
   ChatWatchEvent,
   ComposeDraft,
+  ModelOption,
   SessionDetail,
   SessionSummary,
   SessionsWatchEvent,
@@ -598,6 +601,173 @@ test("ChatDetail exposes requested-vs-actual model mismatches instead of silentl
     assert.match(text, /模型未按选择执行/);
     assert.match(text, /model-pro/);
     assert.match(text, /mai-code-2/);
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
+test("Fusion follow-up inherits its routing tier and explains promotions without discounting credits twice", async () => {
+  const sessionUri = "ahp-session:/fusion-inheritance-ui";
+  const chatUri = "ahp-chat:/fusion-inheritance-ui";
+  const models: ModelOption[] = [
+    { id: "auto", name: "Copilot Fusion", policyState: "enabled", isDefault: false, thinkingLevels: ["balance", "fusion-high", "fusion-max", "route-opaque"], thinkingKind: "routing", thinkingLabels: { balance: "Standard", "fusion-high": "High", "fusion-max": "Max", "route-opaque": "Max" } },
+    { id: "route-opaque", name: "Copilot Fusion Max", policyState: "enabled", isDefault: false, thinkingLevels: [], standaloneRoutingTierOf: "auto" },
+    { id: "gpt-5.1", name: "GPT 5.1", policyState: "enabled", isDefault: true, thinkingLevels: ["high"] },
+  ];
+  const usage = {
+    model: "gpt-5.1", inputTokens: 100, outputTokens: 20, cacheReadTokens: 50,
+    credits: 1.5, sessionCredits: 1.5, cost: null, durationMs: 1000,
+  };
+  const detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    chatUri,
+    defaultChat: chatUri,
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    statusKey: "idle",
+    statusLabel: "idle",
+    model: "auto",
+    thinking: "fusion-max",
+    thinkingSource: "explicit",
+    inputNeeded: [],
+    pendingMessages: [],
+    turns: [{
+      ...SAMPLE_DETAIL.turns[0],
+      id: "fusion-ui-turn",
+      startedAt: "2026-12-11T12:00:00Z",
+      completedAt: "2026-12-11T12:01:00Z",
+      state: "complete",
+      model: "gpt-5.1",
+      requestedModel: "auto",
+      requestedThinking: "fusion-max",
+      requestedThinkingSource: "explicit",
+      thinking: "fusion-max",
+      thinkingSource: "explicit",
+      usage,
+      toolCalls: [],
+      inputRequests: [],
+      assistantParts: ["done"],
+      finalAssistantText: "done",
+    }],
+  };
+  const calls: Array<Record<string, unknown>> = [];
+  let pushSnapshot: ((next: SessionDetail) => void) | null = null;
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    rpc: async (method, input) => {
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true, hostError: null, provider: "copilotcli", defaultModel: "gpt-5.1",
+          defaultThinking: null, blockedModels: [], models, folders: [],
+        };
+      }
+      if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0 };
+      if (method === "vsc.chat-draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
+      if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1 }, readingPosition: null };
+      if (method === "vsc.chat.send") {
+        calls.push(input as Record<string, unknown>);
+        return { resource: sessionUri, chatUri, model: "auto", thinking: "fusion-max", mode: "turn", deduplicated: false };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        pushSnapshot = (next) => onEvent({
+          type: "snapshot", detail: next, fallback: false, versionWarning: null,
+          updatedAt: "2026-12-11T12:01:00Z",
+        });
+        pushSnapshot(detail);
+      }
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-detail-model" })), /Fusion Max/);
+    const compactFooter = collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" }));
+    assert.match(compactFooter, /Fusion Max · 1\.5 credits/);
+    assert.doesNotMatch(compactFooter, /gpt-5\.1/);
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-promotion-0" })), /7折活动/);
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-trigger-0" }).props.onPress(); });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" })),
+      /付费 Copilot.*实际计量.*不再另行折算/s,
+    );
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" })),
+      /实际模型 gpt-5\.1/,
+    );
+
+    const opaqueTier = {
+      ...detail,
+      thinking: "route-opaque",
+      turns: [{ ...detail.turns[0], requestedThinking: "route-opaque", thinking: "route-opaque" }],
+    };
+    await act(async () => { pushSnapshot?.(opaqueTier); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-detail-model" })), /Fusion Max/);
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" })), /Fusion Max/);
+
+    const standaloneTier = {
+      ...detail,
+      model: "route-opaque",
+      thinking: null,
+      turns: [{ ...detail.turns[0], requestedModel: "route-opaque", requestedThinking: null, thinking: null }],
+    };
+    await act(async () => { pushSnapshot?.(standaloneTier); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-detail-model" })), /Fusion Max/);
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" })), /Fusion Max/);
+    assert.equal(view.renderer.root.findAllByProps({ testID: "vsc-turn-model-mismatch-0" }).length, 0);
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-promotion-0" })), /7折活动/);
+
+    const mixed = {
+      ...detail,
+      turns: [{
+        ...detail.turns[0],
+        id: "mixed-model-turn",
+        model: "test-gateway/custom-model",
+        requestedModel: ["customendpoint", "test-gateway/custom-model"].join("/"),
+        requestedThinking: null,
+        thinking: null,
+        usage: { ...usage, model: "test-gateway/custom-model", models: ["test-gateway/custom-model", "claude-opus-4.6"] },
+      }],
+    };
+    await act(async () => { pushSnapshot?.(mixed); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-identity-0" })),
+      /custom-model · 总 1\.5 credits/,
+    );
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-trigger-0" }).props.onPress(); });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" })),
+      /custom-model、claude-opus-4\.6；credits 为整轮合计/,
+    );
+    await act(async () => { pushSnapshot?.(detail); await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" })), /Copilot Fusion/);
+    const nativeDetail = { ...detail, model: "gpt-5.1", thinking: "high", turns: [{ ...detail.turns[0], id: "native-next", requestedModel: "gpt-5.1", requestedThinking: "high", thinking: "high" }] };
+    await act(async () => { pushSnapshot?.(nativeDetail); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" })), /GPT 5\.1/);
+    await act(async () => { pushSnapshot?.(detail); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    assert.match(collectNodeText(view.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" })), /Copilot Fusion/);
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress(); });
+    assert.equal(view.renderer.root.findByProps({ testID: "vsc-followup-think-fusion-max" }).props.accessibilityState.selected, true);
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-followup-model-close" }).props.onPress(); });
+    act(() => { findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("Continue"); });
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress(); });
+    await act(async () => {
+      view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    assert.equal(calls[0]?.model, "auto");
+    assert.equal(calls[0]?.thinking, "fusion-max");
+    assert.equal(calls[0]?.thinkingExplicit, true);
   } finally {
     act(() => view.renderer.unmount());
   }
@@ -1735,6 +1905,72 @@ test("interactive phone answering (ask_user multi-choice + freeform) and tool co
   });
 });
 
+test("disconnected chat list launches VS Code once and exposes the action with cached chats", async () => {
+  resetChatListCacheForTests();
+  let emit!: (event: unknown) => void;
+  let completeLaunch!: (value: unknown) => void;
+  let launchCount = 0;
+  const toasts: Array<{ level: string; msg: string }> = [];
+  const launch = new Promise((resolve) => { completeLaunch = resolve; });
+  setHarness({
+    rpc: async (method) => {
+      assert.equal(method, "vsc.vscode.launch");
+      launchCount += 1;
+      return launch;
+    },
+    onToast: (event) => toasts.push(event),
+    subscribe: (method, _input, onEvent) => {
+      assert.equal(method, "vsc.sessions.watch");
+      emit = onEvent;
+      onEvent({ type: "disconnected", reason: "VS Code is not running", updatedAt: new Date().toISOString() });
+      return () => {};
+    },
+  });
+  const { renderer } = renderWithQuery(
+    <ChatList
+      theme={LIGHT_THEME}
+      compact
+      selectedSessionUri={null}
+      refreshNonce={0}
+      onRequestRefresh={() => {}}
+      onSelectSession={() => {}}
+      onOpenNewChat={() => {}}
+    />,
+  );
+  const button = renderer.root.findByProps({ testID: "vsc-launch-vscode" });
+  await act(async () => {
+    button.props.onPress();
+    button.props.onPress();
+  });
+  assert.equal(launchCount, 1);
+  assert.equal(renderer.root.findByProps({ testID: "vsc-launch-vscode" }).props.disabled, true);
+  await act(async () => {
+    completeLaunch({ status: "requested", method: "exe", message: "正在启动" });
+    await launch;
+  });
+  assert.ok(toasts.some((toast) => toast.msg === "正在启动"));
+
+  act(() => {
+    emit({
+      type: "snapshot",
+      sessions: SAMPLE_SESSIONS,
+      totalCount: SAMPLE_SESSIONS.length,
+      codeVersion: null,
+      protocolVersion: "1.2.0",
+      fallback: false,
+      versionWarning: null,
+      updatedAt: new Date().toISOString(),
+    });
+    emit({ type: "disconnected", reason: "lost", updatedAt: new Date().toISOString() });
+  });
+  assert.ok(
+    renderer.root.findByProps({ testID: "vsc-list-disconnected-banner" })
+      .findByProps({ testID: "vsc-launch-vscode" }),
+  );
+  act(() => renderer.unmount());
+  resetChatListCacheForTests();
+});
+
 test("full-screen New Chat composer prevents accidental loss, persists draft, supports workspaceless, and keeps every TextInput IME-safe", async () => {
   const createdPayloads: Array<Record<string, unknown>> = [];
   const diskState: { draft: ComposeDraft | null } = { draft: null };
@@ -2802,6 +3038,7 @@ test("Round-2 Phone UX: Steer/Queue + pending edit/rm, question descriptions, pe
   act(() => {
     renderer.root.findByProps({ testID: "vsc-pending-edit-q-existing-1" }).props.onPress();
   });
+  assert.equal(collectNodeText(renderer.root.findByProps({ testID: "vsc-pending-toggle-label" })), "展开");
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("已编辑排队内容");
   });
@@ -2812,6 +3049,7 @@ test("Round-2 Phone UX: Steer/Queue + pending edit/rm, question descriptions, pe
   assert.equal(rpcCalls.filter((c) => c.method === "vsc.pending.edit").length, 0, "must NEVER dispatch non-atomic vsc.pending.edit");
   assert.ok(renderer.root.findByProps({ testID: "vsc-pending-still-queued-notice" }), "must clearly explain original queued item is unchanged");
 
+  expandPendingQueueIfCollapsed(renderer.root);
   act(() => {
     renderer.root.findByProps({ testID: "vsc-pending-remove-q-existing-1" }).props.onPress();
   });
@@ -2904,6 +3142,302 @@ test("Round-2 Phone UX: Steer/Queue + pending edit/rm, question descriptions, pe
   act(() => {
     remounted.renderer.unmount();
   });
+});
+
+test("Model picker groups visible models and remembers each model's accepted tier without overriding conversations", async () => {
+  const models: ModelOption[] = [
+    { id: "alpha", name: "Alpha", policyState: "enabled", isDefault: true, thinkingLevels: ["low", "high", "max"], defaultThinking: "low", group: "Copilot" },
+    { id: "auto", name: "Copilot Fusion", policyState: "enabled", isDefault: false, thinkingLevels: ["balance", "fusion-high", "fusion-max"], thinkingKind: "routing", thinkingLabels: { balance: "Standard", "fusion-high": "High", "fusion-max": "Max" }, group: "自动路由" },
+    { id: "fusion-high", name: "Copilot Fusion High", policyState: "enabled", isDefault: false, thinkingLevels: [], group: "Copilot", standaloneRoutingTierOf: "auto" },
+    { id: "fusion-max", name: "Copilot Fusion Max", policyState: "enabled", isDefault: false, thinkingLevels: [], group: "Copilot", standaloneRoutingTierOf: "auto" },
+    { id: "beta", name: "Beta", policyState: "enabled", isDefault: false, thinkingLevels: ["high", "max"], group: "自定义 · vendor" },
+    { id: "hidden", name: "Hidden", policyState: "enabled", isDefault: false, thinkingLevels: ["high", "max"], group: "Copilot", hiddenInVscode: true },
+  ];
+  const recentModels = ["beta", "auto", "hidden"];
+  assert.equal(advertisedFusionStatus(models, "fusion-max"), true);
+  assert.equal(advertisedFusionStatus(models, "beta"), false);
+  assert.equal(advertisedFusionStatus(undefined, "auto"), undefined);
+  assert.equal(advertisedFusionStatus([{ ...models[1], isByok: true }], "auto"), false);
+  const groups = buildModelPickerGroups(models, recentModels, "");
+  assert.deepEqual(groups[0].models.map((model) => model.id), ["beta", "auto"]);
+  assert.deepEqual(groups.flatMap((group) => group.models).map((model) => model.id), [
+    "beta", "auto", "alpha",
+  ]);
+  assert.deepEqual(
+    buildModelPickerGroups(models, recentModels, "FUSION").flatMap((group) => group.models).map((model) => model.id),
+    ["auto"],
+  );
+  assert.deepEqual(
+    buildModelPickerGroups(models, ["fusion-max", "beta", "auto"], "").at(0)?.models.map((model) => model.id),
+    ["auto", "beta"],
+  );
+  assert.deepEqual(
+    buildModelPickerGroups(models, recentModels, "FUSION HIGH").flatMap((group) => group.models).map((model) => model.id),
+    ["auto"],
+  );
+  const hiddenRouter = models.map((model) =>
+    model.id === "auto" ? { ...model, hiddenInVscode: true } : model,
+  );
+  assert.deepEqual(
+    buildModelPickerGroups(hiddenRouter, ["fusion-max"], "").flatMap((group) => group.models).map((model) => model.id),
+    ["fusion-max", "alpha", "fusion-high", "beta"],
+    "visible standalone tiers remain selectable and retain their own recency when the router is hidden",
+  );
+  assert.deepEqual(rememberedModelThinking(models[4], { beta: "obsolete" }), { found: false, thinking: null });
+  assert.deepEqual(rememberedModelThinking(models[4], { beta: null }), { found: true, thinking: null });
+  assert.equal(resolveNewChatModelAndThinking({
+    models, draftModel: "hidden", draftThinking: "max", defaultModel: "alpha",
+  }).model?.id, "hidden");
+  assert.equal(resolveNewChatModelAndThinking({
+    models, draftModel: "fusion-high", defaultModel: "alpha",
+  }).model?.id, "fusion-high");
+  const hiddenDefault = resolveNewChatModelAndThinking({
+    models, defaultModel: "hidden", defaultModelConfigured: true, recommendedDefaultModel: "alpha",
+  });
+  assert.equal(hiddenDefault.model?.id, "alpha");
+  assert.equal(hiddenDefault.fellBackReason, "hidden");
+  const inherited = resolveFollowUpModelAndThinking({
+    models, chatModel: "hidden", chatThinking: "max", chatThinkingSource: "explicit",
+  });
+  assert.equal(inherited.model?.id, "hidden");
+  assert.equal(inherited.thinking, "max");
+  assert.equal(resolveFollowUpModelAndThinking({
+    models, chatModel: "fusion-max", chatThinkingSource: "host_unexposed",
+  }).model?.id, "fusion-max");
+
+  const thinkingByModel: Record<string, string | null> = { alpha: "high", auto: "fusion-max", beta: "max" };
+  const options = {
+    connected: true,
+    hostError: null,
+    defaultModel: "alpha",
+    defaultModelConfigured: true,
+    defaultThinking: "max",
+    recentModels,
+    thinkingByModel,
+    models,
+    folders: [],
+  };
+  const calls: Array<{ method: string; input: Record<string, unknown> }> = [];
+  const notices: Array<{ level: string; msg: string; opts?: { variant?: string } }> = [];
+  const sessionUri = "ahp-session:/model-picker-ui";
+  const chatUri = "ahp-chat:/model-picker-ui";
+  const settingsSnapshot = {
+    connected: true,
+    hostError: null,
+    provider: "copilotcli",
+    defaultModel: "alpha",
+    defaultModelEnvOverride: null,
+    effectiveDefaultModel: "alpha",
+    automaticDefaultModel: "hidden",
+    automaticDefaultThinking: "max",
+    hostDefaultModel: "alpha",
+    defaultThinking: "high",
+    blockedModels: [],
+    effectiveBlockedModels: [],
+    blockedModelsEnvOverride: false,
+    notifyOnStall: true,
+    enablePaseoDesktopNotifications: false,
+    pushStatus: "off" as const,
+    modelPreferencesWarning: null as string | null,
+    models,
+  };
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    onToast: (notice) => notices.push(notice),
+    rpc: async (method, input) => {
+      if (method === "vsc.compose.options") return options;
+      if (method === "vsc.settings.get") return settingsSnapshot;
+      if (method === "vsc.draft.get" || method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0 };
+      if (method === "vsc.draft.save" || method === "vsc.chat-draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
+      if (method === "vsc.chat.create" || method === "vsc.chat.send") {
+        calls.push({ method, input: input as Record<string, unknown> });
+        return {
+          resource: sessionUri, chatUri, title: "Test", model: "auto",
+          modelId: "auto", thinking: "fusion-max", folder: "", workspaceless: true,
+          mode: "turn", deduplicated: false,
+          modelPreferencesWarning: "消息已提交，但最近使用的模型或档位未能保存。",
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL, resource: sessionUri, chatUri, defaultChat: chatUri,
+            statusKey: "idle", statusLabel: "idle", model: "fusion-high",
+            thinking: null, thinkingSource: "host_unexposed", inputNeeded: [],
+            pendingMessages: [], turns: [],
+          },
+          fallback: false, versionWarning: null, updatedAt: "2026-12-01T00:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const created = renderWithQuery(
+    React.createElement(NewChatComposer, {
+      open: true, theme: DARK_THEME, compact: true, onOpenChange: () => {}, onCreated: () => {},
+    }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    assert.equal(created.renderer.root.findByProps({ testID: "vsc-thinking-high" }).props.accessibilityState.selected, true);
+    act(() => { created.renderer.root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress(); });
+    assert.equal(created.renderer.root.findAllByProps({ testID: "vsc-new-model-opt-hidden" }).length, 0);
+    assert.equal(created.renderer.root.findAllByProps({ testID: "vsc-new-model-opt-fusion-high" }).length, 0);
+    assert.equal(created.renderer.root.findAllByProps({ testID: "vsc-new-model-opt-fusion-max" }).length, 0);
+    const listed = created.renderer.root.findAllByType("Pressable" as never)
+      .filter((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("vsc-new-model-opt-"))
+      .map((node) => node.props.testID);
+    assert.deepEqual(listed.slice(0, 2), ["vsc-new-model-opt-beta", "vsc-new-model-opt-auto"]);
+    act(() => { created.renderer.root.findByProps({ testID: "vsc-new-model-opt-auto" }).props.onPress(); });
+    assert.match(collectNodeText(created.renderer.root.findByProps({ testID: "vsc-thinking-balance" })), /Standard/);
+    assert.match(collectNodeText(created.renderer.root.findByProps({ testID: "vsc-thinking-fusion-high" })), /High/);
+    assert.equal(created.renderer.root.findByProps({ testID: "vsc-thinking-fusion-max" }).props.accessibilityState.selected, true);
+    assert.match(collectNodeText(created.renderer.root.findByProps({ testID: "vsc-thinking-fusion-max" })), /Max/);
+    act(() => { findNativeInput(created.renderer.root, "vsc-new-prompt-input").props.onChangeText("Test routing"); });
+    act(() => { created.renderer.root.findByProps({ testID: "vsc-new-next-confirm" }).props.onPress(); });
+    await act(async () => {
+      created.renderer.root.findByProps({ testID: "vsc-new-submit" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    assert.equal(calls[0].input.model, "auto");
+    assert.equal(calls[0].input.thinking, "fusion-max");
+    assert.equal(calls[0].input.thinkingExplicit, true);
+    assert.ok(notices.some((notice) => notice.opts?.variant === "warning" && notice.msg.includes("已提交")));
+  } finally {
+    act(() => { created.renderer.unmount(); });
+  }
+
+  const detail = renderWithQuery(
+    React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    assert.match(collectNodeText(detail.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" })), /Copilot Fusion High/);
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress(); });
+    assert.equal(detail.renderer.root.findAllByProps({ testID: "vsc-followup-model-opt-hidden" }).length, 0);
+    assert.equal(detail.renderer.root.findAllByProps({ testID: "vsc-followup-model-opt-fusion-high" }).length, 0);
+    assert.equal(detail.renderer.root.findAllByProps({ testID: "vsc-followup-model-opt-fusion-max" }).length, 0);
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-followup-model-opt-auto" }).props.onPress(); });
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress(); });
+    assert.match(collectNodeText(detail.renderer.root.findByProps({ testID: "vsc-followup-think-balance" })), /Standard/);
+    assert.match(collectNodeText(detail.renderer.root.findByProps({ testID: "vsc-followup-think-fusion-high" })), /High/);
+    assert.match(collectNodeText(detail.renderer.root.findByProps({ testID: "vsc-followup-think-fusion-max" })), /Max/);
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-followup-model-close" }).props.onPress(); });
+    act(() => { findNativeInput(detail.renderer.root, "vsc-followup-input").props.onChangeText("Follow up"); });
+    act(() => { detail.renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress(); });
+    await act(async () => {
+      detail.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    assert.equal(calls[1].input.model, "auto");
+    assert.equal(calls[1].input.thinking, "fusion-max");
+    assert.equal(calls[1].input.thinkingExplicit, true);
+  } finally {
+    act(() => { detail.renderer.unmount(); });
+  }
+
+  const settings = renderWithQuery(
+    React.createElement(VscodeBridgeSettingsScreen, {
+      theme: DARK_THEME,
+      host: { id: "srv-1", label: "PC" },
+      layout: { compact: false, platform: "web" },
+    }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    const modelSelect = settings.renderer.root.findByProps({ testID: "vsc-settings-default-model" });
+    const choices = modelSelect.props.options as Array<{ label: string; value: string }>;
+    assert.ok(choices.some((choice) => choice.value === "auto"));
+    assert.ok(!choices.some((choice) => ["fusion-high", "fusion-max", "hidden"].includes(choice.value)));
+    assert.match(choices.find((choice) => choice.value === "__auto__")?.label || "", /alpha/);
+    act(() => { modelSelect.props.onValueChange("__auto__"); });
+    const fallbackTier = settings.renderer.root.findByProps({ testID: "vsc-settings-default-thinking" })
+      .props.options[0].label as string;
+    assert.match(fallbackTier, /low/);
+    assert.doesNotMatch(fallbackTier, /max/);
+    act(() => { settings.renderer.root.findByProps({ testID: "vsc-settings-default-model" }).props.onValueChange("auto"); });
+    const tiers = settings.renderer.root.findByProps({ testID: "vsc-settings-default-thinking" })
+      .props.options as Array<{ label: string; value: string }>;
+    assert.deepEqual(tiers.slice(1).map(({ label }) => label), ["Standard", "High", "Max"]);
+  } finally {
+    act(() => { settings.renderer.unmount(); });
+  }
+
+  settingsSnapshot.models = hiddenRouter;
+  const hiddenRouterSettings = renderWithQuery(
+    React.createElement(VscodeBridgeSettingsScreen, {
+      theme: DARK_THEME,
+      host: { id: "srv-1", label: "PC" },
+      layout: { compact: false, platform: "web" },
+    }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    const choices = hiddenRouterSettings.renderer.root.findByProps({ testID: "vsc-settings-default-model" })
+      .props.options as Array<{ value: string }>;
+    assert.ok(choices.some((choice) => choice.value === "fusion-high"));
+    assert.ok(choices.some((choice) => choice.value === "fusion-max"));
+    assert.ok(!choices.some((choice) => choice.value === "auto"));
+  } finally {
+    act(() => { hiddenRouterSettings.renderer.unmount(); });
+    settingsSnapshot.models = models;
+  }
+
+  settingsSnapshot.defaultThinking = "";
+  settingsSnapshot.modelPreferencesWarning = "无法读取 VS Code 模型可见性。";
+  for (const previousModel of ["fusion-high", "hidden"]) {
+    settingsSnapshot.defaultModel = previousModel;
+    settingsSnapshot.effectiveDefaultModel = previousModel;
+    const legacySettings = renderWithQuery(
+      React.createElement(VscodeBridgeSettingsScreen, {
+        theme: DARK_THEME,
+        host: { id: "srv-1", label: "PC" },
+        layout: { compact: false, platform: "web" },
+      }),
+    );
+    try {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+      const modelSelect = legacySettings.renderer.root.findByProps({ testID: "vsc-settings-default-model" });
+      assert.equal(modelSelect.props.value, previousModel);
+      assert.match(String(modelSelect.props.hint), /无法读取 VS Code 模型可见性/);
+      assert.ok((modelSelect.props.options as Array<{ value: string }>).some((choice) => choice.value === previousModel));
+      act(() => { modelSelect.props.onValueChange("alpha"); });
+      assert.ok(!(legacySettings.renderer.root.findByProps({ testID: "vsc-settings-default-model" })
+        .props.options as Array<{ value: string }>).some((choice) => choice.value === previousModel));
+    } finally {
+      act(() => { legacySettings.renderer.unmount(); });
+    }
+  }
+
+  thinkingByModel.alpha = null;
+  const withModelDefault = renderWithQuery(
+    React.createElement(NewChatComposer, {
+      open: true, theme: DARK_THEME, compact: true, onOpenChange: () => {}, onCreated: () => {},
+    }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 35)); });
+    assert.equal(withModelDefault.renderer.root.findByProps({ testID: "vsc-thinking-default" }).props.accessibilityState.selected, true);
+    act(() => { findNativeInput(withModelDefault.renderer.root, "vsc-new-prompt-input").props.onChangeText("Use model default"); });
+    act(() => { withModelDefault.renderer.root.findByProps({ testID: "vsc-new-next-confirm" }).props.onPress(); });
+    await act(async () => {
+      withModelDefault.renderer.root.findByProps({ testID: "vsc-new-submit" }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+    assert.equal(calls[2].input.model, "alpha");
+    assert.equal(calls[2].input.thinking, null);
+    assert.equal(calls[2].input.thinkingExplicit, true);
+  } finally {
+    act(() => { withModelDefault.renderer.unmount(); });
+  }
 });
 
 test("model/thinking hydration, truthful DeepSeek notice, and propagation work across New Chat and follow-up/steer/queue/edit", async () => {
@@ -10271,15 +10805,12 @@ test("Mobile UI Fix #3: pending queue defaults to compact 1-line summary bar, ex
   assert.match(summaryTexts5, /排队 5 条/);
   assert.match(summaryTexts5, /含插队/);
 
-  // Editing p1 -> type draft -> collapse summary bar -> draft & editingPending MUST NOT be lost!
+  // Editing p1 collapses the list without losing the draft or edit state.
   act(() => {
     renderer.root.findByProps({ testID: "vsc-pending-edit-p1" }).props.onPress();
   });
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("折叠队列也不能丢失的编辑草稿");
-  });
-  act(() => {
-    renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress();
   });
   assert.equal(renderer.root.findAllByProps({ testID: "vsc-pending-list-scroll" }).length, 0);
   assert.ok(renderer.root.findByProps({ testID: "vsc-pending-save-edit" }), "editingPending mode must persist across collapse");
@@ -12073,6 +12604,7 @@ test("Batch-2 C: Pending queue stable-ID reconciliation (5->3 convergence, ident
   assert.match(String(renderer.root.findByProps({ testID: "vsc-pending-count-badge" }).props.children.join("")), /排队 2 条/);
 
   // Manual collapse works immediately
+  expandPendingQueueIfCollapsed(renderer.root);
   act(() => {
     renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress();
   });
@@ -14591,6 +15123,91 @@ test("Rework2-T3: Empty-queue in-flight never shows '0 条', streaming ChatDelta
   });
 });
 
+test("answer focus reveals the field, leaves the composer mounted, and respects selection", async () => {
+  clearAllMemoryChatDrafts();
+  const emitKb = (globalThis as Record<string, unknown>).__VSC_EMIT_KEYBOARD__ as (t: string, ev?: unknown) => void;
+  const resetKb = (globalThis as Record<string, unknown>).__VSC_RESET_KEYBOARD__ as () => void;
+  resetKb();
+  const sessionUri = "ahp-session:/answer-visible";
+  const chatUri = "ahp-chat:/answer-visible";
+  const scrollCalls: number[] = [];
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    onMeasureInWindow: ({ testID }) => {
+      if (testID === "vsc-detail-scroll") return { x: 0, y: 120, width: 390, height: 300 };
+      if (testID === "vsc-q-text-q1") return { x: 20, y: 390, width: 350, height: 84 };
+      return null;
+    },
+    onScrollTo: ({ testID, opts }) => {
+      if (testID === "vsc-detail-scroll" && typeof opts?.y === "number") scrollCalls.push(opts.y);
+    },
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0 };
+      if (method === "vsc.chat-draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
+      if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1 }, readingPosition: null };
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") onEvent({
+        type: "snapshot",
+        detail: {
+          ...SAMPLE_DETAIL,
+          resource: sessionUri,
+          chatUri,
+          defaultChat: chatUri,
+          statusKey: "input",
+          status: SessionStatus.InputNeeded,
+          inputNeeded: [{
+            id: "answer-request", kind: "chatInput", chatUri, requestId: "answer-request",
+            label: "回答", questions: [{ id: "q1", kind: "text", message: "请输入", required: true }],
+          }],
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-11T12:00:00Z",
+      });
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    act(() => { view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    const composer = findNativeInput(view.renderer.root, "vsc-followup-input");
+    act(() => { composer.props.onChangeText("保留的追问草稿"); });
+    const answer = findNativeInput(view.renderer.root, "vsc-q-text-q1");
+    await act(async () => {
+      answer.props.onFocus?.({});
+      emitKb("keyboardDidShow", { endCoordinates: { height: 300 } });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    assert.ok(scrollCalls.some((y) => y > 0), "the covered answer is brought into the visible viewport");
+    assert.equal(flattenStyle(view.renderer.root.findByProps({ testID: "vsc-followup-bar" }).props.style).display, "none");
+    assert.equal(findNativeInput(view.renderer.root, "vsc-followup-input"), composer, "composer stays mounted");
+    const beforeSelection = scrollCalls.length;
+    await act(async () => {
+      answer.props.onChangeText("回答内容");
+      answer.props.onSelectionChange?.({ nativeEvent: { selection: { start: 0, end: 2 } } });
+      view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.onLayout?.({
+        nativeEvent: { layout: { height: 300 } },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    assert.equal(scrollCalls.length, beforeSelection, "text selection must not trigger automatic scrolling");
+    act(() => {
+      answer.props.onSelectionChange?.({ nativeEvent: { selection: { start: 2, end: 2 } } });
+      view.renderer.root.findByProps({ testID: "vsc-answer-dismiss-keyboard" }).props.onPress();
+    });
+    assert.notEqual(flattenStyle(view.renderer.root.findByProps({ testID: "vsc-followup-bar" }).props.style).display, "none");
+    assert.equal(findNativeInput(view.renderer.root, "vsc-followup-input"), composer);
+  } finally {
+    act(() => { view.renderer.unmount(); resetKb(); });
+  }
+});
+
 test("Rework2-T4: ChatInputCard syncs focus off on footer dismiss & keyboardDidHide, preserves focus on Q1->Q2 out-of-order blur, and wires confirmCancelInput to exclusive overlay + BackHandler", async () => {
   clearAllMemoryChatDrafts();
   resetShellNavigationStateForTests();
@@ -16062,8 +16679,7 @@ test("Rework3-T6 (Low-2, Low-3, Low-4): fallback exits pending-edit losslessly, 
   act(() => { v2.renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress(); });
   act(() => { v2.renderer.root.findByProps({ testID: "vsc-pending-edit-q-edit" }).props.onPress(); });
   act(() => { findNativeInput(v2.renderer.root, "vsc-followup-input").props.onChangeText("修改后的排队文本"); });
-  // Collapse summary bar to confirm "编辑中" badge is visible before fallback
-  act(() => { v2.renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress(); });
+  // The automatically collapsed summary shows "编辑中" before fallback.
   assert.ok(collectNodeText(v2.renderer.root.findByProps({ testID: "vsc-pending-summary-bar" })).includes("编辑中"));
   // Now degrade to fallback: true
   await act(async () => {
@@ -16568,6 +17184,7 @@ test("Rework3-T8 (Proactive Shell foreground race, keyboard-layout compact->wide
   act(() => { findNativeInput(cv.renderer.root, "vsc-followup-input").props.onChangeText("第一次改写"); });
   act(() => { cv.renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress(); });
   // Immediately start Conversion #2 on same q-conv (enqueues save2Def behind in-flight save1Def)
+  expandPendingQueueIfCollapsed(cv.renderer.root);
   act(() => { cv.renderer.root.findByProps({ testID: "vsc-pending-edit-q-conv" }).props.onPress(); });
   act(() => { findNativeInput(cv.renderer.root, "vsc-followup-input").props.onChangeText("第二次改写"); });
   act(() => { cv.renderer.root.findByProps({ testID: "vsc-pending-save-edit" }).props.onPress(); });
@@ -17650,6 +18267,7 @@ test("Rework4-T5 (Low-1 B6 manual remove vs SEND_FAILED + Low-2 B8 peer chat res
     act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("即将移除项"); });
     await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
     // Now click remove on q-b9 and confirm (wait a tick so removePendingMutation.mutationFn starts in-flight)
+    expandPendingQueueIfCollapsed(v.renderer.root);
     act(() => { v.renderer.root.findByProps({ testID: "vsc-pending-remove-q-b9" }).props.onPress(); });
     confirmStarted = true;
     await act(async () => {
@@ -27695,8 +28313,8 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     });
     await act(async () => {
       view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForTestNode(view.renderer, "vsc-open-followup");
     assert.equal(rpcSendCalls.length, 2, "Peer B send must execute");
     const reqB1 = String(rpcSendCalls[1].requestId);
     assert.notEqual(reqB1, reqA1, "Peer B MUST NOT reuse Peer A's requestId");
@@ -27772,8 +28390,8 @@ test("ConvIdVerify2PeerChatEndToEnd: real ChatDetail -> real handleSendFollowUp 
     // Confirm sending Peer B still dispatches cleanly to chatB with its own distinct requestId
     await act(async () => {
       view.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress();
-      await new Promise((r) => setTimeout(r, 80));
     });
+    await waitForTestNode(view.renderer, "vsc-open-followup");
     assert.equal(dispatchesByChat[chatB].length, 2, "Peer B send dispatches cleanly after late Peer A response");
     assert.notEqual(String(rpcSendCalls[3].requestId), String(rpcSendCalls[2].requestId));
 
@@ -30111,6 +30729,7 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
           defaultModel: "model-01",
           defaultThinking: "medium",
           models: manyModels,
+          modelPreferencesWarning: "模型偏好读取失败",
           folders: [{ path: "C:\\work\\alpha", name: "alpha" }],
         };
       }
@@ -30167,6 +30786,8 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
     const scrollStyle = flattenStyle(ncView.renderer.root.findByProps({ testID: "vsc-new-model-scroll" }).props.style);
     assert.equal(Number(sheetStyle.maxHeight), 171, "320x568 keyboard-open sheet fits strictly inside 179px body");
     assert.equal(Number(scrollStyle.height), 107, "compactChrome leaves 107px (>= 2 full model rows) inside 171px sheet");
+    const newListText = collectNodeText(ncView.renderer.root.findByProps({ testID: "vsc-new-model-scroll" }));
+    assert.ok(newListText.indexOf("Compact Test Model 1") < newListText.indexOf("模型偏好读取失败"));
 
     // Closing picker restores footer bar cleanly
     act(() => {
@@ -30194,6 +30815,7 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
           defaultModel: "model-01",
           defaultThinking: "medium",
           models: manyModels,
+          modelPreferencesWarning: "模型偏好读取失败",
           folders: [],
         };
       }
@@ -30263,6 +30885,8 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
       Number(fuScrollStyle.height) >= 60,
       `320x568 keyboard-open follow-up model list MUST stay >= 60px (got ${fuScrollStyle.height})`,
     );
+    const followUpListText = collectNodeText(cdView.renderer.root.findByProps({ testID: "vsc-followup-model-scroll" }));
+    assert.ok(followUpListText.indexOf("Compact Test Model 1") < followUpListText.indexOf("模型偏好读取失败"));
 
     // Extreme landscape keyboard (150px) hides thinking chips temporarily so model list stays >= 70px
     act(() => {
@@ -34434,6 +35058,13 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-archive" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-rename" }));
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-action-delete" }));
+    for (const id of ["read", "star", "rename"]) {
+      const tile = shell.renderer.root.findByProps({ testID: `vsc-session-action-${id}` });
+      const label = tile.findAllByType("Text" as never).find((text) => text.props.numberOfLines === 1);
+      assert.ok(label, `${id} must have a single-line text label`);
+      assert.ok(tile.props.accessibilityLabel, `${id} must retain the full accessible label`);
+      assert.ok(Number(flattenStyle(tile.props.style).minHeight) >= 44);
+    }
     assert.equal(
       shell.renderer.root.findAllByProps({ testID: "vsc-session-action-open" }).length,
       0,
@@ -34463,8 +35094,8 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-session-delete-confirm" }));
     assert.match(
       collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-session-delete-confirm" })),
-      /电脑端/,
-      "delete must explain that VS Code owns the final native confirmation",
+      /无法撤销.*隔离工作区/,
+      "delete must warn about permanent history and associated worktree cleanup",
     );
     act(() => {
       shell.renderer.root.findByProps({ testID: "vsc-session-delete-cancel" }).props.onPress();
@@ -34552,6 +35183,114 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
       shell.renderer.unmount();
     });
   }
+});
+
+test("ChatList delete requires confirmation, deduplicates taps, and reports the verified outcome", async () => {
+  const cases = [
+    {
+      name: "deleted",
+      result: { ok: true, deleted: true, requestAccepted: true, requiresHostConfirmation: false },
+      expected: /已删除对话/,
+      refreshes: 1,
+    },
+    {
+      name: "uncertain",
+      result: { ok: false, deleted: false, uncertain: true, error: "connection lost" },
+      expected: /结果未确认.*暂勿重复删除/,
+      refreshes: 1,
+    },
+    {
+      name: "legacy host confirmation",
+      result: { ok: true, requestAccepted: true, requiresHostConfirmation: true },
+      expected: /电脑端 VS Code 完成删除确认/,
+      refreshes: 0,
+    },
+    {
+      name: "RPC rejection",
+      result: null,
+      expected: /结果未确认.*暂勿重复删除/,
+      refreshes: 1,
+    },
+  ];
+
+  for (const [index, scenario] of cases.entries()) {
+    resetChatListCacheForTests();
+    const calls: unknown[] = [];
+    const notices: string[] = [];
+    let refreshes = 0;
+    let resolveDelete!: (result: unknown) => void;
+    let rejectDelete!: (error: Error) => void;
+    const pending = new Promise((resolve, reject) => {
+      resolveDelete = resolve;
+      rejectDelete = reject;
+    });
+    setHarness({
+      windowWidth: index % 2 === 0 ? 320 : 390,
+      windowHeight: 800,
+      onToast: (notice) => notices.push(notice.msg),
+      rpc: async (method, input) => {
+        if (method === "vsc.session.delete") {
+          calls.push(input);
+          return pending;
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.sessions.watch") {
+          onEvent({
+            type: "snapshot",
+            codeVersion: "1.147.0",
+            protocolVersion: "1.2.0",
+            fallback: false,
+            versionWarning: null,
+            totalCount: 1,
+            sessions: [SAMPLE_SESSIONS[1]],
+            updatedAt: "2026-12-01T12:00:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const view = renderWithQuery(
+      React.createElement(ChatList, {
+        theme: index % 2 === 0 ? DARK_THEME : LIGHT_THEME,
+        compact: true,
+        selectedSessionUri: null,
+        refreshNonce: 0,
+        onRequestRefresh: () => { refreshes += 1; },
+        onSelectSession: () => {},
+        onOpenNewChat: () => {},
+      }),
+    );
+    try {
+      act(() => {
+        view.renderer.root.findByProps({ testID: "vsc-session-row-2222bbbb" }).props.onLongPress();
+      });
+      assert.equal(calls.length, 0, `${scenario.name}: long press must not delete`);
+      act(() => {
+        view.renderer.root.findByProps({ testID: "vsc-session-action-delete" }).props.onPress();
+      });
+      assert.equal(calls.length, 0, `${scenario.name}: opening confirmation must not delete`);
+      await act(async () => {
+        const confirm = view.renderer.root.findByProps({ testID: "vsc-session-delete-yes" });
+        confirm.props.onPress();
+        confirm.props.onPress();
+        await Promise.resolve();
+      });
+      assert.equal(calls.length, 1, `${scenario.name}: rapid taps must dispatch once`);
+      assert.equal((calls[0] as { sessionUri: string }).sessionUri, SAMPLE_SESSIONS[1].resource);
+      await act(async () => {
+        if (scenario.result) resolveDelete(scenario.result);
+        else rejectDelete(new Error("connection interrupted"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      assert.ok(notices.some((notice) => scenario.expected.test(notice)), scenario.name);
+      assert.equal(refreshes, scenario.refreshes, scenario.name);
+    } finally {
+      act(() => { view.renderer.unmount(); });
+    }
+  }
+  resetChatListCacheForTests();
 });
 
 test("ChatList swipe intent is horizontal, threshold-gated, and maps read/pin gestures", () => {

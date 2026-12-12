@@ -29,6 +29,7 @@ import {
 } from "./server/bridge-handlers";
 import { handleFilePreview } from "./server/file-preview";
 import { listAttachments, selectAttachment } from "./server/attachments";
+import { handleLaunchVscode } from "./server/vscode-launch";
 import {
   clearHealthMonitorState,
   setPaseoPluginNotificationSender,
@@ -78,6 +79,7 @@ import {
   setSessionReadRpc,
   stopChatRpc,
 } from "./shared/contracts";
+import { launchVscodeRpc } from "./shared/vscode-launch-contract";
 
 interface PluginServerContext018 extends PluginServerContext {
   readonly notifications?: {
@@ -143,6 +145,8 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listSessionsRpc, (input) =>
     instrumentRpc("sessions.list", () => handleListSessions(input)));
+  server.handle(launchVscodeRpc, () =>
+    instrumentRpc("vscode.launch", () => handleLaunchVscode()));
   server.handle(getSessionDetailRpc, (input) =>
     instrumentRpc("session.detail", () => handleGetSessionDetail(input)));
   server.handle(getAgyRunProgressRpc, (input) =>

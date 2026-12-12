@@ -175,6 +175,7 @@ export const SessionSummarySchema = z.object({
   chatCount: z.number(),
   chats: z.array(ChatSummarySchema),
   model: z.string().nullable(),
+  modelSource: z.literal("stored").optional(),
   external: z.boolean(),
   createdAt: z.string().nullable(),
   modifiedAt: z.string().nullable(),
@@ -209,6 +210,7 @@ export const TurnUsageSchema = z.object({
   cost: z.number().nullable(),
   durationMs: z.number().nullable(),
   modelCallCount: z.number().int().positive().nullable().optional(),
+  models: z.array(z.string()).max(32).optional(),
 });
 export type TurnUsage = z.infer<typeof TurnUsageSchema>;
 
@@ -391,6 +393,12 @@ export const ModelOptionSchema = z.object({
   thinkingLevels: z.array(z.string()),
   defaultThinking: z.string().nullable().optional(),
   isDefault: z.boolean(),
+  hiddenInVscode: z.boolean().optional(),
+  isByok: z.boolean().optional(),
+  standaloneRoutingTierOf: z.string().optional(),
+  group: z.string().optional(),
+  thinkingKind: z.enum(["reasoning", "routing"]).optional(),
+  thinkingLabels: z.record(z.string(), z.string()).optional(),
 });
 export type ModelOption = z.infer<typeof ModelOptionSchema>;
 
@@ -712,6 +720,7 @@ export const UiStateSchema = z.object({
   version: z.literal(1),
   lastComposerSelection: ComposerSelectionPreferenceSchema.nullable(),
   thinkingByModel: z.record(z.string(), z.string().nullable()),
+  recentModels: z.array(z.string()).optional(),
   readingPositions: z.record(z.string(), ReadingPositionSchema),
   acknowledgedFailures: z.record(z.string(), AcknowledgedFailureSchema).optional(),
   readStateOverrides: z.record(z.string(), ReadStateOverrideSchema).optional(),
@@ -740,6 +749,8 @@ export const getComposeOptionsRpc = defineRpc({
     blockedModels: z.array(z.string()).optional(),
     lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
     thinkingByModel: z.record(z.string(), z.string().nullable()).optional(),
+    recentModels: z.array(z.string()).optional(),
+    modelPreferencesWarning: z.string().nullable().optional(),
     recommendedFolder: z.string().nullable().optional(),
     models: z.array(ModelOptionSchema),
     folders: z.array(FolderOptionSchema),
@@ -772,6 +783,7 @@ export const createChatRpc = defineRpc({
     workspaceless: z.boolean(),
     folder: z.string(),
     deduplicated: z.boolean(),
+    modelPreferencesWarning: z.string().nullable().optional(),
   }),
 });
 
@@ -807,6 +819,7 @@ export const sendFollowUpRpc = defineRpc({
     model: z.string(),
     thinking: z.string().nullable(),
     deduplicated: z.boolean(),
+    modelPreferencesWarning: z.string().nullable().optional(),
     reconciled: z.boolean().optional(),
     replacedPending: z
       .object({
@@ -1145,6 +1158,8 @@ export const deleteSessionRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     resource: z.string(),
+    deleted: z.boolean().optional(),
+    uncertain: z.boolean().optional(),
     requestAccepted: z.boolean(),
     requiresHostConfirmation: z.boolean(),
     error: z.string().nullable().optional(),
@@ -1248,6 +1263,7 @@ export const BridgeSettingsSnapshotSchema = z.object({
   notifyOnComplete: z.boolean().optional(),
   enablePaseoDesktopNotifications: z.boolean(),
   pushStatus: BridgeSettingsPushStatusSchema,
+  modelPreferencesWarning: z.string().nullable().optional(),
   models: z.array(ModelOptionSchema),
 });
 export type BridgeSettingsSnapshot = z.infer<typeof BridgeSettingsSnapshotSchema>;

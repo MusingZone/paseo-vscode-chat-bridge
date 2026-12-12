@@ -1,6 +1,7 @@
 /**
- * Strictly read-only reader for VS Code's `agent-host.db` and Copilot SDK
- * `events.jsonl` transcripts. Never writes, creates, or locks VS Code files.
+ * Read-only reader for VS Code's `agent-host.db` and Copilot SDK transcripts.
+ * VS Code UI state is read from private snapshots to avoid locking its live
+ * rollback-journal database.
  *
  * Uses built-in `node:sqlite` (`{ readOnly: true }`) when available, falling
  * back to spawning `python` directly with `sqlite3` `mode=ro`.
@@ -448,6 +449,23 @@ export function defaultVscodeUiStateDbPaths() {
   return [path.join(userDir, 'globalStorage', 'state.vscdb')];
 }
 
+export function defaultVscodeModelPreferenceDbPaths() {
+  if (
+    process.env.VSC_BRIDGE_VSCODE_UI_STATE_DB?.trim() ||
+    process.env.VSC_BRIDGE_VSCODE_UI_STATE_DBS?.trim()
+  ) {
+    return defaultVscodeUiStateDbPaths();
+  }
+  if (isHermeticTestRuntime()) return [];
+  const userData = defaultUserDataDir();
+  if (!userData) return [];
+  const userDir = path.join(userData, 'User');
+  return [
+    path.join(userDir, 'globalStorage', 'state.vscdb'),
+    path.join(userDir, 'profiles', 'builtin', 'agents', 'globalStorage', 'state.vscdb'),
+  ];
+}
+
 export function defaultCopilotSessionStateDir() {
   if (process.env.VSC_BRIDGE_COPILOT_STATE_DIR) {
     return process.env.VSC_BRIDGE_COPILOT_STATE_DIR;
@@ -477,8 +495,10 @@ let sessionChatsBatchCache = {
 };
 let vscodePinnedSessionsCache = {
   signature: '',
+  pathsKey: '',
   pinned: new Set(),
 };
+const vscodeModelPreferencesCache = new Map();
 const MAX_TRANSCRIPT_TELEMETRY_CURSORS = 256;
 const TRANSCRIPT_SCAN_CHUNK_BYTES = 256 * 1024;
 const transcriptTelemetryCursorCache = new Map();
@@ -520,6 +540,188 @@ function getSyncSqliteModule() {
   return cachedSyncSqlite;
 }
 
+function vscodeStateFileSignature(file) {
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) throw new Error('VS Code state path is not a file');
+    return `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function vscodeStateSnapshotSignature(dbPath) {
+  return {
+    main: vscodeStateFileSignature(dbPath),
+    wal: vscodeStateFileSignature(`${dbPath}-wal`),
+    journal: vscodeStateFileSignature(`${dbPath}-journal`),
+  };
+}
+
+function withVscodeStateSnapshot(sqlite, dbPath, read) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-bridge-state-'));
+  const snapshot = path.join(tmpDir, 'state.vscdb');
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const before = vscodeStateSnapshotSignature(dbPath);
+      if (!before.main) throw Object.assign(new Error('VS Code state database is missing'), { code: 'ENOENT' });
+      if (before.journal) continue;
+      try {
+        fs.copyFileSync(dbPath, snapshot);
+        if (before.wal) fs.copyFileSync(`${dbPath}-wal`, `${snapshot}-wal`);
+        else fs.rmSync(`${snapshot}-wal`, { force: true });
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        throw error;
+      }
+      const after = vscodeStateSnapshotSignature(dbPath);
+      if (after.journal || JSON.stringify(before) !== JSON.stringify(after)) continue;
+      const db = new sqlite.DatabaseSync(snapshot);
+      try {
+        return read(db);
+      } finally {
+        db.close();
+      }
+    }
+    throw Object.assign(new Error('VS Code state database is being updated'), { code: 'SQLITE_BUSY' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function readVscodeModelPreferencesReadOnly({
+  dbPaths = defaultVscodeModelPreferenceDbPaths(),
+  provider = 'copilotcli',
+} = {}) {
+  const result = {
+    hiddenModelIds: [],
+    recentModelIds: [],
+    thinkingByIdentifier: {},
+    warning: null,
+  };
+  const candidates = Array.from(new Set(
+    Array.isArray(dbPaths)
+      ? dbPaths.filter((item) => typeof item === 'string' && item.trim()).map((item) => path.resolve(item))
+      : [],
+  ));
+  const cacheKey = JSON.stringify([provider, candidates]);
+  const sqlite = getSyncSqliteModule();
+  if (!sqlite?.DatabaseSync || candidates.length === 0) {
+    result.warning = '无法读取 VS Code 模型可见性和最近使用记录。';
+    return result;
+  }
+
+  const recentSeen = new Set();
+  let visibilityRead = false;
+  let partialPreferences = false;
+  let visibilityFailure = null;
+  for (let index = 0; index < candidates.length; index += 1) {
+    const dbPath = candidates[index];
+    if (!computeSqliteDbSignature(dbPath)) {
+      if (index === 0) break;
+      continue;
+    }
+    try {
+      withVscodeStateSnapshot(sqlite, dbPath, (db) => {
+        const stmt = db.prepare('SELECT value FROM ItemTable WHERE key = ?');
+        const readJson = (key) => {
+          const row = stmt.get(key);
+          if (row?.value === undefined || row?.value === null) return undefined;
+          const text = typeof row.value === 'string'
+            ? row.value
+            : Buffer.from(row.value).toString('utf8');
+          if (text.length > 2 * 1024 * 1024) throw new Error('Model preference value is too large');
+          return JSON.parse(text);
+        };
+        if (index === 0) {
+          const visibility = readJson('chatModelVisibility');
+          if (
+            visibility !== undefined &&
+            (!visibility || typeof visibility !== 'object' ||
+              !Array.isArray(visibility.hiddenModels))
+          ) {
+            throw new Error('Invalid VS Code model visibility');
+          }
+          result.hiddenModelIds = (visibility?.hiddenModels || [])
+            .filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 1024)
+            .slice(0, 10000);
+        }
+        try {
+          const recent = readJson('chatModelRecentlyUsed');
+          if (recent !== undefined && !Array.isArray(recent)) {
+            throw new Error('Invalid VS Code recent models');
+          }
+          for (const id of recent || []) {
+            if (typeof id !== 'string' || !id || id.length > 1024 || recentSeen.has(id)) continue;
+            recentSeen.add(id);
+            result.recentModelIds.push(id);
+            if (result.recentModelIds.length >= 1000) break;
+          }
+          const configurations = readJson(`chat.modelConfiguration.panel.agent-host-${provider}`);
+          if (
+            configurations !== undefined &&
+            (!configurations || typeof configurations !== 'object' || Array.isArray(configurations))
+          ) {
+            throw new Error('Invalid VS Code model configuration');
+          }
+          for (const [id, config] of Object.entries(configurations || {})) {
+            if (!id || id.length > 1024 || !config || typeof config !== 'object' || Array.isArray(config)) continue;
+            const value = config.thinkingLevel ?? config.reasoningEffort ?? config.tier ?? config.autoTier;
+            if (value !== undefined && (typeof value !== 'string' || !value.trim() || value.length > 64)) {
+              partialPreferences = true;
+              continue;
+            }
+            if (!Object.hasOwn(result.thinkingByIdentifier, id)) {
+              Object.defineProperty(result.thinkingByIdentifier, id, {
+                value: value === undefined ? null : value.trim().toLowerCase(),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+        } catch {
+          partialPreferences = true;
+        }
+      });
+      if (index === 0) visibilityRead = true;
+    } catch (error) {
+      if (index === 0) {
+        visibilityFailure = error;
+        break;
+      }
+      partialPreferences = true;
+    }
+  }
+  if (!visibilityRead) {
+    const previous = vscodeModelPreferencesCache.get(cacheKey);
+    if (previous) {
+      return {
+        hiddenModelIds: [...previous.hiddenModelIds],
+        recentModelIds: [...previous.recentModelIds],
+        thinkingByIdentifier: { ...previous.thinkingByIdentifier },
+        warning: visibilityFailure?.code === 'SQLITE_BUSY'
+          ? 'VS Code 正在更新模型设置，暂时使用上次读取的记录。'
+          : '无法读取 VS Code 模型设置，暂时使用上次读取的记录。',
+      };
+    }
+    result.warning = '无法读取 VS Code 模型可见性，当前显示所有可用模型。';
+  } else if (partialPreferences) {
+    result.warning = 'VS Code 最近使用或模型档位记录未能完整读取。';
+  } else {
+    if (!vscodeModelPreferencesCache.has(cacheKey) && vscodeModelPreferencesCache.size >= 16) {
+      vscodeModelPreferencesCache.delete(vscodeModelPreferencesCache.keys().next().value);
+    }
+    vscodeModelPreferencesCache.set(cacheKey, {
+      hiddenModelIds: [...result.hiddenModelIds],
+      recentModelIds: [...result.recentModelIds],
+      thinkingByIdentifier: { ...result.thinkingByIdentifier },
+    });
+  }
+  return result;
+}
+
 function computeSqliteDbSignature(dbPath) {
   try {
     const st = fs.statSync(dbPath);
@@ -555,8 +757,10 @@ export function clearSessionIdentityAliasCache() {
   };
   vscodePinnedSessionsCache = {
     signature: '',
+    pathsKey: '',
     pinned: new Set(),
   };
+  vscodeModelPreferencesCache.clear();
 }
 
 export function readVscodeAgentPinnedSessionsReadOnly({
@@ -570,17 +774,18 @@ export function readVscodeAgentPinnedSessionsReadOnly({
   const signature = candidates
     .map((dbPath) => `${dbPath}:${computeSqliteDbSignature(dbPath) || 'missing'}`)
     .join('|');
+  const pathsKey = JSON.stringify(candidates);
   if (signature === vscodePinnedSessionsCache.signature) {
     return new Set(vscodePinnedSessionsCache.pinned);
   }
   const sqlite = getSyncSqliteModule();
   const pinned = new Set();
+  let readFailed = !sqlite?.DatabaseSync;
   if (sqlite?.DatabaseSync) {
     for (const dbPath of candidates) {
       if (!computeSqliteDbSignature(dbPath)) continue;
       try {
-        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-        try {
+        withVscodeStateSnapshot(sqlite, dbPath, (db) => {
           const addPinnedResource = (rawResource) => {
             if (typeof rawResource !== 'string' || !rawResource || rawResource.length > 512) {
               return;
@@ -636,15 +841,23 @@ export function readVscodeAgentPinnedSessionsReadOnly({
               }
             }
           }
-        } finally {
-          db.close();
-        }
-      } catch {
-        // Pinning is UI storage owned by VS Code and is therefore best-effort.
+        });
+      } catch (error) {
+        readFailed = true;
+        const code = String(error?.code || 'invalid_state').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
+        console.warn(`[vscode-chat-bridge] VS Code pinned sessions unavailable (${code}); retaining last known state when available.`);
       }
     }
   }
-  vscodePinnedSessionsCache = { signature, pinned };
+  if (readFailed) {
+    if (!sqlite?.DatabaseSync) {
+      console.warn('[vscode-chat-bridge] SQLite is unavailable; VS Code pinned sessions cannot be read.');
+    }
+    return pathsKey === vscodePinnedSessionsCache.pathsKey
+      ? new Set(vscodePinnedSessionsCache.pinned)
+      : pinned;
+  }
+  vscodePinnedSessionsCache = { signature, pathsKey, pinned };
   return new Set(pinned);
 }
 

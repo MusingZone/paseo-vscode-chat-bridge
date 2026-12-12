@@ -144,6 +144,7 @@ function rnStyleToCss(rawStyle, isText = false) {
     css["flex-direction"] = s.flexDirection || "column";
     css["box-sizing"] = "border-box";
     css["min-width"] = "0";
+    css.position = "relative";
   }
 
   // Initialize border defaults to 0 before applying single-side React Native borders
@@ -899,7 +900,7 @@ async function flush() {
   }
 }
 
-async function renderScene({ shellProps, rpcHandler, subscribeHandler, tall = 860, scrollOffsetY = 0 }) {
+async function renderScene({ shellProps, rpcHandler, subscribeHandler, tall = 860, scrollOffsetY = 0, dismissInputPrompt = false }) {
   resetShellNavigationStateForTests();
   clearMemoryComposeDraft();
   clearAllMemoryChatDrafts();
@@ -956,6 +957,15 @@ async function renderScene({ shellProps, rpcHandler, subscribeHandler, tall = 86
     );
   });
   await flush();
+  if (dismissInputPrompt) {
+    const dismiss = renderer.root.findAll(
+      (node) => node.props.testID === "vsc-shell-dismiss-needs-input" && typeof node.props.onPress === "function",
+    )[0];
+    if (dismiss) {
+      await act(async () => dismiss.props.onPress());
+      await flush();
+    }
+  }
 
   const json = renderer.toJSON();
   await act(async () => {
@@ -1096,6 +1106,7 @@ const scenes = [
     outName: "chat-list.png",
     tall: UNIFORM_HEIGHT,
     scrollOffsetY: 0,
+    dismissInputPrompt: true,
     shellProps: { forceListNavigation: true, initialNavigationKey: "shot-list" },
     rpcHandler: makeRpc(),
   },
@@ -1133,6 +1144,7 @@ const scenes = [
     outName: "new-chat.png",
     tall: UNIFORM_HEIGHT,
     scrollOffsetY: 0,
+    dismissInputPrompt: true,
     shellProps: { openComposeOnMount: true, initialNavigationKey: "shot-new" },
     rpcHandler: makeRpc({
       "vsc.draft.get": async () => ({

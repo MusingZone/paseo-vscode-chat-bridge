@@ -20,7 +20,7 @@ import {
   sliceGraphemes,
   truncateGraphemes,
 } from "../shared/formatters";
-import { ImeSafeTextInput } from "./ime-text-input";
+import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
 import { MarkdownView } from "./markdown-view";
 import {
   OutputTextLayoutBoundary,
@@ -51,8 +51,9 @@ export interface InputRequestPanelProps {
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
   onOutputSelectionActiveChange?: (active: boolean) => void;
-  onInputFocus?: () => void;
-  onInputBlur?: () => void;
+  onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
+  onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
+  onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
@@ -127,8 +128,9 @@ interface ChatInputCardProps {
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
   onOutputSelectionActiveChange?: (active: boolean) => void;
-  onInputFocus?: () => void;
-  onInputBlur?: () => void;
+  onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
+  onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
+  onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
@@ -149,6 +151,7 @@ const ChatInputCard = memo(function ChatInputCard({
   onOutputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
+  onInputLayoutChange,
   onOpenFileLink,
   onResolved,
 }: ChatInputCardProps) {
@@ -199,8 +202,11 @@ const ChatInputCard = memo(function ChatInputCard({
   const decisionRequestIdsRef = useRef(new Map<string, string>());
   const userTouchedRef = useRef(false);
   const focusedFieldIdRef = useRef<string | null>(null);
+  const inputRefs = useRef(new Map<string, ImeSafeTextInputHandle>());
+  const focusedInputRef = useRef<ImeSafeTextInputHandle | null>(null);
   const onInputFocusRef = useRef(onInputFocus);
   const onInputBlurRef = useRef(onInputBlur);
+  const onInputLayoutChangeRef = useRef(onInputLayoutChange);
   const onInputSelectionActiveChangeRef = useRef(onInputSelectionActiveChange);
   const onOutputSelectionActiveChangeRef = useRef(onOutputSelectionActiveChange);
   const onDismissFloatingOverlaysRef = useRef(onDismissFloatingOverlays);
@@ -212,6 +218,7 @@ const ChatInputCard = memo(function ChatInputCard({
     draftsRef.current = drafts;
     onInputFocusRef.current = onInputFocus;
     onInputBlurRef.current = onInputBlur;
+    onInputLayoutChangeRef.current = onInputLayoutChange;
     onInputSelectionActiveChangeRef.current = onInputSelectionActiveChange;
     onOutputSelectionActiveChangeRef.current = onOutputSelectionActiveChange;
     onDismissFloatingOverlaysRef.current = onDismissFloatingOverlays;
@@ -222,6 +229,7 @@ const ChatInputCard = memo(function ChatInputCard({
     drafts,
     onInputFocus,
     onInputBlur,
+    onInputLayoutChange,
     onInputSelectionActiveChange,
     onOutputSelectionActiveChange,
     onDismissFloatingOverlays,
@@ -239,7 +247,8 @@ const ChatInputCard = memo(function ChatInputCard({
     return () => {
       if (focusedFieldIdRef.current !== null) {
         focusedFieldIdRef.current = null;
-        onInputBlurRef.current?.();
+        onInputBlurRef.current?.(focusedInputRef.current);
+        focusedInputRef.current = null;
       }
       onInputSelectionActiveChangeRef.current?.(false);
       onOutputSelectionActiveChangeRef.current?.(false);
@@ -252,6 +261,7 @@ const ChatInputCard = memo(function ChatInputCard({
   useEffect(() => {
     if (isAnswerInputFocused === false && focusedFieldIdRef.current !== null) {
       focusedFieldIdRef.current = null;
+      focusedInputRef.current = null;
       setFocusedFieldId(null);
     }
   }, [isAnswerInputFocused]);
@@ -266,7 +276,8 @@ const ChatInputCard = memo(function ChatInputCard({
       if (focusedFieldIdRef.current !== null) {
         focusedFieldIdRef.current = null;
         setFocusedFieldId(null);
-        onInputBlurRef.current?.();
+        onInputBlurRef.current?.(focusedInputRef.current);
+        focusedInputRef.current = null;
       }
     };
     const subs = [
@@ -282,8 +293,9 @@ const ChatInputCard = memo(function ChatInputCard({
 
   const handleFieldFocus = useCallback((fieldId: string) => {
     focusedFieldIdRef.current = fieldId;
+    focusedInputRef.current = inputRefs.current.get(fieldId) ?? null;
     setFocusedFieldId(fieldId);
-    onInputFocusRef.current?.();
+    onInputFocusRef.current?.(focusedInputRef.current);
   }, []);
 
   const handleFieldBlur = useCallback((fieldId: string) => {
@@ -291,13 +303,15 @@ const ChatInputCard = memo(function ChatInputCard({
     if (focusedFieldIdRef.current !== fieldId) return;
     focusedFieldIdRef.current = null;
     setFocusedFieldId(null);
-    onInputBlurRef.current?.();
+    onInputBlurRef.current?.(focusedInputRef.current);
+    focusedInputRef.current = null;
   }, []);
 
   const handleDismissCardKeyboard = useCallback(() => {
     focusedFieldIdRef.current = null;
     setFocusedFieldId(null);
-    onInputBlurRef.current?.();
+    onInputBlurRef.current?.(focusedInputRef.current);
+    focusedInputRef.current = null;
     Keyboard.dismiss();
   }, []);
 
@@ -431,7 +445,8 @@ const ChatInputCard = memo(function ChatInputCard({
     if (focusedFieldIdRef.current !== null) {
       focusedFieldIdRef.current = null;
       setFocusedFieldId(null);
-      onInputBlurRef.current?.();
+      onInputBlurRef.current?.(focusedInputRef.current);
+      focusedInputRef.current = null;
     }
     decisionRequestIdsRef.current.clear();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1093,6 +1108,11 @@ const ChatInputCard = memo(function ChatInputCard({
                 })}
                 {allowFreeform ? (
                   <ImeSafeTextInput
+                    ref={(input) => {
+                      const id = `single:${q.id}`;
+                      if (input) inputRefs.current.set(id, input);
+                      else inputRefs.current.delete(id);
+                    }}
                     accessibilityLabel={`${q.message} 自定义输入`}
                     testID={`vsc-q-freeform-${q.id}`}
                     style={styles.input}
@@ -1167,6 +1187,11 @@ const ChatInputCard = memo(function ChatInputCard({
                 })}
                 {allowFreeform ? (
                   <ImeSafeTextInput
+                    ref={(input) => {
+                      const id = `multi:${q.id}`;
+                      if (input) inputRefs.current.set(id, input);
+                      else inputRefs.current.delete(id);
+                    }}
                     accessibilityLabel={`${q.message} 自定义补充`}
                     testID={`vsc-q-freeform-${q.id}`}
                     style={styles.input}
@@ -1213,6 +1238,11 @@ const ChatInputCard = memo(function ChatInputCard({
               </View>
             ) : (
               <ImeSafeTextInput
+                ref={(input) => {
+                  const id = `text:${q.id}`;
+                  if (input) inputRefs.current.set(id, input);
+                  else inputRefs.current.delete(id);
+                }}
                 accessibilityLabel={q.message}
                 testID={`vsc-q-text-${q.id}`}
                 style={q.kind === "text" ? styles.textarea : styles.input}
@@ -1229,6 +1259,16 @@ const ChatInputCard = memo(function ChatInputCard({
                 resetRevision={inputResetRev}
                 onFocus={() => handleFieldFocus(`text:${q.id}`)}
                 onBlur={() => handleFieldBlur(`text:${q.id}`)}
+                onAutoGrowMetricsChange={() => {
+                  if (focusedFieldIdRef.current === `text:${q.id}`) {
+                    onInputLayoutChangeRef.current?.(focusedInputRef.current);
+                  }
+                }}
+                onCaretEdgeChange={() => {
+                  if (focusedFieldIdRef.current === `text:${q.id}`) {
+                    onInputLayoutChangeRef.current?.(focusedInputRef.current);
+                  }
+                }}
                 onSelectionActiveChange={onInputSelectionActiveChange}
                 onChangeText={(text) => updateDraft(q.id, (prev) => ({ ...prev, text }))}
               />
@@ -1979,6 +2019,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
   onOutputSelectionActiveChange,
   onInputFocus,
   onInputBlur,
+  onInputLayoutChange,
   onOpenFileLink,
   onResolved,
 }: InputRequestPanelProps) {
@@ -2068,6 +2109,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               onOutputSelectionActiveChange={onOutputSelectionActiveChange}
               onInputFocus={onInputFocus}
               onInputBlur={onInputBlur}
+              onInputLayoutChange={onInputLayoutChange}
               onOpenFileLink={onOpenFileLink}
               onResolved={onResolved}
             />

@@ -1,6 +1,12 @@
 import type { AhpChatSummary, AhpClient, AhpModelEntry, AhpSessionSummary, EndpointEntry, ProtocolVersionCheck } from './protocol.js';
 import type { NormalizedTurn, TurnThinkingSource } from './format.js';
 
+export function applySentTurnSelectionProvenance(
+  sessionUri: string,
+  turn: NormalizedTurn,
+  chatUri?: string | null,
+): NormalizedTurn;
+
 export interface BridgeConnectionContext {
   codeVersion: { version: string; commit: string; arch: string } | null;
   endpoint: EndpointEntry;
@@ -29,10 +35,24 @@ export interface SerializedSessionSummary {
   chatCount: number;
   chats: AhpChatSummary[];
   model: string | null;
+  modelSource?: 'stored';
   external: boolean;
   createdAt?: string;
   modifiedAt?: string;
 }
+
+export function enrichSessionSummaryModels(
+  sessions: SerializedSessionSummary[],
+  opts?: {
+    dbPath?: string;
+    rowsBySession?: ReadonlyMap<string, readonly {
+      chatUri: string;
+      chatOrder: number | null;
+      parentChat: string | null;
+      modelId: string | null;
+    }[]>;
+  },
+): Promise<SerializedSessionSummary[]>;
 
 export interface BridgeSessionListResult {
   codeVersion: string | null;
@@ -448,6 +468,7 @@ export interface SetBridgeSessionArchivedResult {
 export interface DeleteBridgeSessionResult {
   ok: boolean;
   resource: string;
+  deleted: boolean;
   requestAccepted: boolean;
   requiresHostConfirmation: boolean;
 }

@@ -463,6 +463,7 @@ test('discoverEndpoints filters dead PIDs, merges legacy, redacts tokens, and re
     const found = discoverEndpoints({
       entriesDir,
       checkPid: (pid) => pid === process.pid,
+      checkEndpoint: () => true,
     });
     assert.equal(found.length, 1);
     assert.equal(found[0].instanceId, 'inst-live');
@@ -471,6 +472,47 @@ test('discoverEndpoints filters dead PIDs, merges legacy, redacts tokens, and re
     assert.equal(redacted.connectionToken, '<redacted>');
     assert.ok(!JSON.stringify(redacted).includes(secretToken));
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('discoverEndpoints ignores missing sockets even when their PIDs remain alive', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vsc-test-live-pipe-'));
+  const livePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\vsc-bridge-live-${crypto.randomUUID()}`
+    : path.join(tmp, 'live.sock');
+  const stalePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\vsc-bridge-missing-${crypto.randomUUID()}`
+    : path.join(tmp, 'missing.sock');
+  let connections = 0;
+  const server = net.createServer(() => { connections += 1; });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(livePath, resolve);
+    });
+    const entriesDir = path.join(tmp, 'entries');
+    fs.mkdirSync(entriesDir);
+    const entry = (instanceId, socketPath) => ({
+      schemaVersion: 2,
+      type: 'editor',
+      pid: process.pid,
+      instanceId,
+      protocolVersion: '1.2.0',
+      connectionToken: 'test-token',
+      endpoint: { type: 'socket', path: socketPath },
+    });
+    fs.writeFileSync(path.join(entriesDir, 'stale.json'), JSON.stringify(entry('a-stale', stalePath)));
+    fs.writeFileSync(path.join(entriesDir, 'live.json'), JSON.stringify(entry('b-live', livePath)));
+    fs.writeFileSync(path.join(tmp, 'metadata.json'), JSON.stringify([entry('c-stale-legacy', stalePath)]));
+
+    const found = discoverEndpoints({ entriesDir });
+    assert.deepEqual(found.map((item) => item.instanceId), ['b-live']);
+    assert.equal(requireEndpoint({ entriesDir }).instanceId, 'b-live');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(connections, 0, 'discovery must not consume a named-pipe connection');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -578,20 +620,39 @@ test('CLI refuses `new` on nonexistent folder and refuses `new`/`send` on unknow
     // 2. Unknown protocol version 1.9.0 -> `new` refused
     const existingDir = path.join(tmp, 'existing-dir');
     fs.mkdirSync(existingDir);
-    fs.writeFileSync(path.join(entriesDir, 'future.json'), JSON.stringify({
-      schemaVersion: 2,
-      type: 'editor',
-      pid: process.pid,
-      instanceId: 'future-1',
-      protocolVersion: '1.9.0',
-      connectionToken: 'tok',
-      endpoint: { type: 'socket', path: '\\\\.\\pipe\\none' },
-    }));
+    const futurePipePath = process.platform === 'win32'
+      ? `\\\\.\\pipe\\vsc-bridge-future-${crypto.randomUUID()}`
+      : path.join(tmp, 'future.sock');
+    let futureConnections = 0;
+    const futureServer = net.createServer((socket) => {
+      futureConnections += 1;
+      socket.destroy();
+    });
+    await new Promise((resolve) => futureServer.listen(futurePipePath, resolve));
+    try {
+      fs.writeFileSync(path.join(entriesDir, 'future.json'), JSON.stringify({
+        schemaVersion: 2,
+        type: 'editor',
+        pid: process.pid,
+        instanceId: 'future-1',
+        protocolVersion: '1.9.0',
+        connectionToken: 'tok',
+        endpoint: { type: 'socket', path: futurePipePath },
+      }));
 
-    const io2 = captureIo();
-    const rc2 = await runCli(['new', '--cwd', existingDir, '--prompt', 'hi', '--model', 'claude-haiku-4.5'], io2);
-    assert.equal(rc2, 1);
-    assert.match(io2.getErr(), /Refused write command.*1\.9\.0/);
+      const io2 = captureIo();
+      const rc2 = await runCli(['new', '--cwd', existingDir, '--prompt', 'hi', '--model', 'claude-haiku-4.5'], io2);
+      assert.equal(rc2, 1);
+      assert.match(io2.getErr(), /Refused write command.*1\.9\.0/);
+
+      const ioSend = captureIo();
+      const rcSend = await runCli(['send', 'aaaa1111', '--prompt', 'hi', '--model', 'claude-haiku-4.5'], ioSend);
+      assert.equal(rcSend, 1);
+      assert.match(ioSend.getErr(), /Refused write command.*1\.9\.0/);
+      assert.equal(futureConnections, 0, 'version checks must reject writes before connecting');
+    } finally {
+      await new Promise((resolve) => futureServer.close(resolve));
+    }
 
     // 3. `send` refused while a turn is active on a mock AHP 1.2.0 server
     const pipePath = process.platform === 'win32'
@@ -1211,6 +1272,7 @@ test('CLI supports workspaceless `vsc new`, `vsc answer`, and `vsc approve`/`vsc
     assert.equal(newJson.folder, '(workspaceless)');
     assert.equal(createSessionCalls.length, 1);
     assert.equal('workingDirectories' in createSessionCalls[0], false);
+    assert.equal('config' in createSessionCalls[0], false);
 
     // 2. Implicit linked-worktree paths resolve to the primary checkout, but an
     // explicit opt-in preserves the worktree.
@@ -1236,6 +1298,7 @@ test('CLI supports workspaceless `vsc new`, `vsc answer`, and `vsc approve`/`vsc
       createSessionCalls[1].workingDirectories,
       [fsPathToVscodeUri(primary)],
     );
+    assert.deepEqual(createSessionCalls[1].config, { isolation: 'folder' });
 
     const ioExplicit = captureIo();
     const rcExplicit = await runCli([
@@ -1445,7 +1508,21 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
   assert.equal(uByok.outputTokens, 900);
   assert.equal(uByok.cacheReadTokens, 4000);
   assert.equal(uByok.durationMs, 1850);
-  assert.equal(uByok.modelCallCount, 2);
+  assert.equal(uByok.modelCallCount, null, 'per-model token totals are not a model-call count');
+
+  const mixedUsage = extractTurnUsage({
+    model: 'test-gateway/custom-model',
+    _meta: {
+      copilotUsage: { totalNanoAiu: 1_500_000_000 },
+      turnTokenTotals: [
+        { model: 'test-gateway/custom-model', inputTokens: 300, outputTokens: 50 },
+        { model: 'claude-opus-4.6', inputTokens: 200, outputTokens: 40 },
+      ],
+    },
+  });
+  assert.deepEqual(mixedUsage.models, ['test-gateway/custom-model', 'claude-opus-4.6']);
+  assert.equal(mixedUsage.credits, 1.5);
+  assert.equal(mixedUsage.modelCallCount, null);
 
   // Turn error & failed toolCall extraction
   const errTurn = normalizeAhpTurn({
@@ -1537,6 +1614,8 @@ test('CLI supports `vsc send --steer/--queue`, `vsc queue ls/edit/rm`, and DEFAU
   const dispatched = [];
   const pendingQueued = [];
   let steeringMsg = null;
+  let activeModel = { id: DEFAULT_MODEL_ID };
+  let activeUsage = null;
 
   const server = createMockWsServer({
     expectedToken: token,
@@ -1561,6 +1640,9 @@ test('CLI supports `vsc send --steer/--queue`, `vsc queue ls/edit/rm`, and DEFAU
                     models: [
                       { id: DEFAULT_MODEL_ID, name: 'DeepSeek Chat', policyState: 'enabled' },
                       { id: 'claude-opus-4.6', name: 'Claude Opus 4.6', policyState: 'enabled', configSchema: { properties: { thinkingLevel: { enum: ['low', 'high'] } } } },
+                      { id: 'auto', name: 'Copilot Fusion', policyState: 'enabled', configSchema: { properties: { tier: { enum: ['balance', 'route-opaque'], enumLabels: ['Standard', 'Max'] }, autoTier: { enum: ['balance', 'route-opaque'] } } } },
+                      { id: 'route-opaque', name: 'Copilot Fusion Max', policyState: 'enabled' },
+                      { id: 'confusion', name: 'Confusion', policyState: 'enabled' },
                     ],
                   }],
                 },
@@ -1614,7 +1696,12 @@ test('CLI supports `vsc send --steer/--queue`, `vsc queue ls/edit/rm`, and DEFAU
                   state: {
                     status: SessionStatus.InProgress,
                     turns: [],
-                    activeTurn: { id: 't-run', message: { text: 'running' }, responseParts: [] },
+                    activeTurn: {
+                      id: 't-run',
+                      message: { text: 'running', model: activeModel },
+                      usage: activeUsage,
+                      responseParts: [],
+                    },
                     steeringMessage: steeringMsg,
                     queuedMessages: [...pendingQueued],
                   },
@@ -1676,12 +1763,28 @@ test('CLI supports `vsc send --steer/--queue`, `vsc queue ls/edit/rm`, and DEFAU
     assert.equal(steerOut.model, DEFAULT_MODEL_ID);
     assert.equal(steerOut.thinking, null);
 
-    // 2. Queue while running
+    // Steering cannot switch the model of an already-running turn.
+    const beforeRejectedSteer = dispatched.length;
+    const ioOtherModel = captureIo();
+    const rcOtherModel = await runCli([
+      'send', '88880001', '--prompt', 'switch model', '--steer',
+      '--model', 'claude-opus-4.6', '--thinking', 'high',
+    ], ioOtherModel);
+    assert.notEqual(rcOtherModel, 0);
+    assert.match(ioOtherModel.getErr(), /插队只能使用当前轮的模型和档位/);
+    assert.equal(dispatched.length, beforeRejectedSteer);
+
+    // 2. A queued next turn may select a different model and tier.
     const ioQueue = captureIo();
-    const rcQueue = await runCli(['send', '88880001', '--prompt', '下一轮请补测试', '--queue', '--json'], ioQueue);
+    const rcQueue = await runCli([
+      'send', '88880001', '--prompt', '下一轮请补测试', '--queue', '--json',
+      '--model', 'claude-opus-4.6', '--thinking', 'high',
+    ], ioQueue);
     assert.equal(rcQueue, 0, ioQueue.getErr());
     const queueOut = JSON.parse(ioQueue.getOut());
     assert.equal(queueOut.mode, 'queued');
+    assert.equal(queueOut.model, 'claude-opus-4.6');
+    assert.equal(queueOut.thinking, 'high');
     const qId = queueOut.pendingId;
     assert.ok(qId);
 
@@ -1710,6 +1813,79 @@ test('CLI supports `vsc send --steer/--queue`, `vsc queue ls/edit/rm`, and DEFAU
     const rcBadThink = await runCli(['send', '88880001', '--prompt', 'test', '--queue', '--thinking', 'high'], ioBadThink);
     assert.notEqual(rcBadThink, 0);
     assert.match(ioBadThink.getErr(), /has no thinking levels/i);
+
+    activeModel = { id: 'claude-opus-4.6', config: { thinkingLevel: 'high' } };
+    const beforeTierMismatch = dispatched.length;
+    const ioOtherTier = captureIo();
+    const rcOtherTier = await runCli([
+      'send', '88880001', '--prompt', 'switch tier', '--steer',
+      '--model', 'claude-opus-4.6', '--thinking', 'low',
+    ], ioOtherTier);
+    assert.notEqual(rcOtherTier, 0);
+    assert.match(ioOtherTier.getErr(), /插队只能使用当前轮的模型和档位/);
+    assert.equal(dispatched.length, beforeTierMismatch);
+
+    activeModel = { id: 'auto', config: { tier: 'route-opaque' } };
+    activeUsage = { model: 'claude-opus-4.6', inputTokens: 10, outputTokens: 1 };
+    const ioRouter = captureIo();
+    const rcRouter = await runCli([
+      'send', '88880001', '--prompt', 'keep routing', '--steer', '--json',
+      '--model', 'auto', '--thinking', 'route-opaque',
+    ], ioRouter);
+    assert.equal(rcRouter, 0, ioRouter.getErr());
+    assert.equal(JSON.parse(ioRouter.getOut()).model, 'auto');
+
+    const beforeRouterTierMismatch = dispatched.length;
+    const ioRouterTier = captureIo();
+    const rcRouterTier = await runCli([
+      'send', '88880001', '--prompt', 'change routing tier', '--steer',
+      '--model', 'auto', '--thinking', 'balance',
+    ], ioRouterTier);
+    assert.notEqual(rcRouterTier, 0);
+    assert.match(ioRouterTier.getErr(), /插队只能使用当前轮的模型和档位/);
+    assert.equal(dispatched.length, beforeRouterTierMismatch);
+
+    activeModel = { id: 'route-opaque' };
+    const ioStandaloneRouter = captureIo();
+    const rcStandaloneRouter = await runCli([
+      'send', '88880001', '--prompt', 'keep standalone routing', '--steer', '--json',
+      '--model', 'route-opaque',
+    ], ioStandaloneRouter);
+    assert.equal(rcStandaloneRouter, 0, ioStandaloneRouter.getErr());
+
+    activeModel = { id: 'confusion' };
+    const beforeFalseRouter = dispatched.length;
+    const ioFalseRouter = captureIo();
+    const rcFalseRouter = await runCli([
+      'send', '88880001', '--prompt', 'do not assume routing', '--steer',
+      '--model', 'confusion',
+    ], ioFalseRouter);
+    assert.notEqual(rcFalseRouter, 0);
+    assert.match(ioFalseRouter.getErr(), /实际模型与所选模型不一致/);
+    assert.equal(dispatched.length, beforeFalseRouter);
+
+    activeModel = { id: 'claude-opus-4.6', config: { thinkingLevel: 'high' } };
+    activeUsage = { model: DEFAULT_MODEL_ID, inputTokens: 10, outputTokens: 1 };
+    const beforeUnconfirmed = dispatched.length;
+    const ioUnconfirmed = captureIo();
+    const rcUnconfirmed = await runCli([
+      'send', '88880001', '--prompt', 'continue actual model', '--steer',
+      '--model', DEFAULT_MODEL_ID,
+    ], ioUnconfirmed);
+    assert.notEqual(rcUnconfirmed, 0);
+    assert.match(ioUnconfirmed.getErr(), /实际模型与所选模型不一致/);
+    assert.equal(dispatched.length, beforeUnconfirmed);
+
+    activeModel = null;
+    activeUsage = { model: DEFAULT_MODEL_ID, inputTokens: 10, outputTokens: 1 };
+    const ioMissingSelection = captureIo();
+    const rcMissingSelection = await runCli([
+      'send', '88880001', '--prompt', 'unknown router', '--steer',
+      '--model', DEFAULT_MODEL_ID,
+    ], ioMissingSelection);
+    assert.notEqual(rcMissingSelection, 0);
+    assert.match(ioMissingSelection.getErr(), /无法确认当前轮选择的模型/);
+    assert.equal(dispatched.length, beforeUnconfirmed);
   } finally {
     await new Promise((r) => server.close(r));
     if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;

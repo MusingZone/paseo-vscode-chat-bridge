@@ -39,6 +39,17 @@ export interface TranscriptTelemetrySnapshot {
 
 export function defaultAgentHostDbPath(): string | null;
 export function defaultVscodeUiStateDbPaths(): string[];
+export function defaultVscodeModelPreferenceDbPaths(): string[];
+export interface VscodeModelPreferences {
+  hiddenModelIds: string[];
+  recentModelIds: string[];
+  thinkingByIdentifier: Record<string, string | null>;
+  warning: string | null;
+}
+export function readVscodeModelPreferencesReadOnly(opts?: {
+  dbPaths?: readonly string[];
+  provider?: string;
+}): VscodeModelPreferences;
 export function defaultCopilotSessionStateDir(): string | null;
 export function readVscodeAgentPinnedSessionsReadOnly(opts?: {
   dbPaths?: readonly string[];

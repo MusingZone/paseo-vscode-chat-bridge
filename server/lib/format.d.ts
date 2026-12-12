@@ -26,6 +26,7 @@ export interface NormalizedTurnUsage {
   cost: number | null;
   durationMs: number | null;
   modelCallCount?: number | null;
+  models?: string[];
 }
 
 export type TurnThinkingSource = 'explicit' | 'default' | 'host_unexposed';
@@ -80,6 +81,7 @@ export function extractExplicitLaunchAgyRunIdsFromValue(raw: unknown): string[];
 export function extractAgyRunIdsFromText(text: string, opts?: ExtractAgyRunIdsOptions): string[];
 export function extractAgyRunIdsFromValue(raw: unknown, opts?: ExtractAgyRunIdsOptions): string[];
 export function extractTurnThinkingInfo(turn: Record<string, unknown> | null | undefined): TurnThinkingInfo;
+export function resolveTurnSelection(turn: Partial<NormalizedTurn> | null | undefined): TurnThinkingInfo & { model: string | null };
 export function normalizeAhpTurn(turn: Record<string, unknown>, opts?: { active?: boolean }): NormalizedTurn;
 export function extractTurnUsage(rawUsage: unknown): NormalizedTurnUsage | null;
 export function extractStringOrMarkdown(val: unknown): string;
