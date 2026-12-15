@@ -407,8 +407,14 @@ export function extractTurnUsage(rawUsage) {
     : (rawUsage.copilotUsage && typeof rawUsage.copilotUsage === 'object' ? rawUsage.copilotUsage : null);
   const modelCall = meta['vscode.modelCall'] && typeof meta['vscode.modelCall'] === 'object' ? meta['vscode.modelCall'] : null;
 
-  let inputTokens = typeof rawUsage.inputTokens === 'number' && Number.isFinite(rawUsage.inputTokens) ? rawUsage.inputTokens : null;
-  let outputTokens = typeof rawUsage.outputTokens === 'number' && Number.isFinite(rawUsage.outputTokens) ? rawUsage.outputTokens : null;
+  const directInputTokens = typeof rawUsage.inputTokens === 'number' && Number.isFinite(rawUsage.inputTokens)
+    ? rawUsage.inputTokens
+    : null;
+  const directOutputTokens = typeof rawUsage.outputTokens === 'number' && Number.isFinite(rawUsage.outputTokens)
+    ? rawUsage.outputTokens
+    : null;
+  let inputTokens = directInputTokens;
+  let outputTokens = directOutputTokens;
   let cacheReadTokens = typeof rawUsage.cacheReadTokens === 'number' && Number.isFinite(rawUsage.cacheReadTokens) ? rawUsage.cacheReadTokens : null;
 
   // Prefer turnTokenTotals when available (sums all model calls across multi-tool turns)
@@ -458,6 +464,25 @@ export function extractTurnUsage(rawUsage) {
   const durationMs = typeof modelCall?.durationMs === 'number' && Number.isFinite(modelCall.durationMs)
     ? modelCall.durationMs
     : (typeof rawUsage.durationMs === 'number' && Number.isFinite(rawUsage.durationMs) ? rawUsage.durationMs : null);
+  const modelCallOutputTokens =
+    typeof modelCall?.outputTokens === 'number' && Number.isFinite(modelCall.outputTokens)
+      ? modelCall.outputTokens
+      : null;
+  const canVerifyOutputRate =
+    modelCallOutputTokens !== null &&
+    modelCallOutputTokens > 0 &&
+    typeof modelCall?.durationMs === 'number' &&
+    Number.isFinite(modelCall.durationMs) &&
+    modelCall.durationMs > 0;
+  const candidateOutputTokensPerSecond = canVerifyOutputRate
+    ? (modelCallOutputTokens * 1000) / modelCall.durationMs
+    : null;
+  const outputTokensPerSecond =
+    candidateOutputTokensPerSecond !== null &&
+    Number.isFinite(candidateOutputTokensPerSecond) &&
+    candidateOutputTokensPerSecond > 0
+      ? candidateOutputTokensPerSecond
+      : null;
   const model = typeof rawUsage.model === 'string' && rawUsage.model.trim()
     ? rawUsage.model.trim()
     : (typeof modelCall?.model === 'string' && modelCall.model.trim() ? modelCall.model.trim() : null);
@@ -483,6 +508,7 @@ export function extractTurnUsage(rawUsage) {
     sessionCredits,
     cost,
     durationMs,
+    ...(outputTokensPerSecond !== null ? { outputTokensPerSecond } : {}),
     modelCallCount,
     ...(models.length > 0 ? { models } : {}),
   };

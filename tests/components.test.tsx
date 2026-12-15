@@ -107,7 +107,12 @@ import {
   type ImeSafeTextInputHandle,
 } from "../client/ime-text-input";
 import { InputRequestPanel } from "../client/input-request-panel";
-import { FilePreviewModal } from "../client/file-preview-modal";
+import {
+  FilePreviewModal,
+  prepareHtmlForPcFrame,
+  runtimeHtmlFrameComponent,
+  selectPcHtmlInitialMode,
+} from "../client/file-preview-modal";
 import { AttachmentPicker } from "../client/attachment-picker";
 import {
   computeFocusedInputRevealScrollY,
@@ -601,6 +606,256 @@ test("ChatDetail exposes requested-vs-actual model mismatches instead of silentl
     assert.match(text, /模型未按选择执行/);
     assert.match(text, /model-pro/);
     assert.match(text, /mai-code-2/);
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
+test("ChatDetail shows truthful timing and latest-call throughput across output, tools, input, reconnect, and completion", async () => {
+  const sessionUri = "ahp-session:/live-runtime";
+  const chatUri = "ahp-chat:/live-runtime";
+  const startedAt = new Date(Date.now() - 1000).toISOString();
+  const usage = {
+    model: "mai-code-2",
+    inputTokens: 100,
+    outputTokens: 65,
+    cacheReadTokens: 20,
+    credits: 1,
+    sessionCredits: 1,
+    cost: null,
+    durationMs: 1000,
+    outputTokensPerSecond: 65,
+  };
+  const runningDetail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    chatUri,
+    defaultChat: chatUri,
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    statusLabel: "running",
+    inputNeeded: [],
+    pendingMessages: [],
+    backgroundWork: [],
+    activity: "正在思考…",
+    turns: [{
+      ...SAMPLE_DETAIL.turns[0],
+      id: "runtime-turn",
+      startedAt,
+      completedAt: null,
+      state: "running",
+      model: "mai-code-2",
+      usage,
+      toolCalls: [],
+      assistantParts: ["流式文本"],
+      finalAssistantText: "流式文本",
+    }],
+    chats: [{
+      resource: chatUri,
+      title: "默认对话",
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      isDefault: true,
+      modifiedAt: startedAt,
+    }],
+  };
+  let push: ((event: ChatWatchEvent) => void) | null = null;
+  const emit = (event: ChatWatchEvent) => {
+    if (!push) throw new Error("chat watch did not subscribe");
+    push(event);
+  };
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true, hostError: null, provider: "copilotcli",
+          defaultModel: "mai-code-2", defaultThinking: null, blockedModels: [],
+          models: [], folders: [],
+        };
+      }
+      if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0 };
+      if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1 }, readingPosition: null };
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        push = (event) => onEvent(event);
+        push({
+          type: "snapshot",
+          detail: runningDetail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: startedAt,
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri }),
+  );
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+    const firstRuntime = collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" }),
+    );
+    assert.match(firstRuntime, /^Working \d+s · 最近调用 65 tk\/s$/);
+    assert.doesNotMatch(
+      firstRuntime,
+      /^Working \d+s · 65 tk\/s$/,
+      "the latest completed call is never presented as a streaming-token measurement",
+    );
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1100)); });
+    const tickedRuntime = collectNodeText(
+      view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" }),
+    );
+    assert.notEqual(tickedRuntime, firstRuntime, "the live timer must advance without another stream event");
+
+    await act(async () => {
+      emit({
+        type: "disconnected",
+        reason: "test reconnect",
+        reconnecting: true,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" })),
+      /^实时进度已暂停 \d+s$/,
+      "disconnect must freeze live status and remove a potentially stale token rate",
+    );
+    await act(async () => {
+      emit({
+        type: "snapshot",
+        detail: runningDetail,
+        fallback: true,
+        versionWarning: "test fallback",
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" })),
+      /^实时进度已暂停 \d+s$/,
+      "read-only historical fallback must not masquerade as live generation",
+    );
+    await act(async () => {
+      emit({
+        type: "snapshot",
+        detail: runningDetail,
+        fallback: false,
+        versionWarning: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" })),
+      /^Working \d+s · 最近调用 65 tk\/s$/,
+      "reconnect keeps the authoritative start and truthfully labels the restored rate as the latest completed call",
+    );
+
+    const toolTurn = {
+      ...runningDetail.turns[0],
+      toolCalls: [{
+        id: "runtime-tool",
+        name: "powershell",
+        displayName: "PowerShell",
+        arg: "echo test",
+        status: "running",
+      }],
+    };
+    await act(async () => {
+      emit({
+        type: "snapshot",
+        detail: { ...runningDetail, activity: "调用工具：PowerShell", turns: [toolTurn] },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" })),
+      /^工具运行中 \d+s · 调用工具：PowerShell$/,
+    );
+
+    const inputNeeded: SessionDetail["inputNeeded"][number] = {
+      id: "runtime-question",
+      kind: "chatInput",
+      chatUri,
+      label: "等待回答",
+      turnId: "runtime-turn",
+      requestId: "runtime-request",
+      questions: [{ id: "q1", kind: "text", message: "继续吗？" }],
+    };
+    await act(async () => {
+      emit({
+        type: "snapshot",
+        detail: {
+          ...runningDetail,
+          status: SessionStatus.InputNeeded,
+          statusKey: "input",
+          statusLabel: "needs input",
+          inputNeeded: [inputNeeded],
+          activity: "等待回答",
+          turns: [toolTurn],
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-turn-runtime-0" })),
+      /^等待输入 · 等待回答$/,
+    );
+
+    await act(async () => {
+      emit({
+        type: "snapshot",
+        detail: {
+          ...runningDetail,
+          status: SessionStatus.Idle,
+          statusKey: "idle",
+          statusLabel: "idle",
+          activity: null,
+          inputNeeded: [],
+          turns: [{
+            ...toolTurn,
+            state: "complete",
+            completedAt: new Date().toISOString(),
+            toolCalls: [],
+          }],
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-turn-runtime-0" }).length,
+      0,
+      "completion/history must not keep a live timer or Working badge",
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-turn-usage-details-trigger-0" })
+        .props.onPress();
+    });
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-turn-usage-details-0" }),
+      ),
+      /65 tk\/s/,
+      "completed and historical turns retain only the host-verified rate, without a live timer",
+    );
   } finally {
     act(() => view.renderer.unmount());
   }
@@ -32129,6 +32384,108 @@ test("AuditUX-20261201: Bottom safe-area clearance, SE picker budget, follow-up 
     }
   } finally {
     (Platform as { OS: string }).OS = prevOs;
+  }
+});
+
+test("PC file HTML reader feature-detects HtmlFrame, falls back to reading mode, and injects a mobile viewport/table guard", () => {
+  const frame = () => null;
+  assert.equal(runtimeHtmlFrameComponent({ HtmlFrame: frame }), frame);
+  const memoLikeFrame = { $$typeof: Symbol("react.memo"), type: frame };
+  assert.equal(runtimeHtmlFrameComponent({ HtmlFrame: memoLikeFrame }), memoLikeFrame);
+  assert.equal(runtimeHtmlFrameComponent({}), null);
+  assert.equal(selectPcHtmlInitialMode(true), "raw");
+  assert.equal(selectPcHtmlInitialMode(false), "read");
+
+  const prepared = prepareHtmlForPcFrame("<html><head><style>table{width:1200px}</style></head><body><table><tr><td>x</td></tr></table></body></html>");
+  assert.match(prepared, /name="viewport"/);
+  assert.match(prepared, /data-pc-files-frame="1"/);
+  assert.ok(prepared.startsWith('<meta http-equiv="Content-Security-Policy"'));
+  assert.match(prepared, /script-src 'none'/);
+  assert.match(prepared, /overflow-x:auto/);
+  assert.match(prepared, /html\{color-scheme:light;background-color:#fff;color:#000\}/);
+  assert.ok(prepared.indexOf('data-pc-files-defaults="1"') < prepared.indexOf("table{width:1200px}"),
+    "document styles must follow and override preview defaults");
+  const darkDocument = prepareHtmlForPcFrame('<html><head><style>html{background:#121212;color:white}</style></head><body>Dark</body></html>');
+  assert.ok(darkDocument.indexOf('data-pc-files-defaults="1"') < darkDocument.indexOf("background:#121212"));
+  const headlessDocument = prepareHtmlForPcFrame("<!doctype html><html><body>Document</body></html>");
+  assert.equal((headlessDocument.match(/<!doctype html>/gi) ?? []).length, 1);
+  assert.match(headlessDocument, /<html><head>.*<\/head><body>Document/s);
+  assert.equal(
+    prepareHtmlForPcFrame('<html><head><meta name="viewport" content="width=device-width"></head><body>x</body></html>')
+      .match(/name=["']viewport["']/g)?.length,
+    1,
+    "existing viewport must not be duplicated",
+  );
+});
+
+test("PC HTML preview keeps mode choices hidden until requested and preserves the chosen mode across versions", async () => {
+  const path = "C:\\reports\\report_v2.html";
+  const versions = [2, 3].map((n) => ({
+    path: `C:\\reports\\report_v${n}.html`,
+    name: `report_v${n}.html`,
+    versionLabel: `v${n}`,
+    extension: "html",
+    sizeBytes: 40,
+    modifiedAt: "2026-12-15T00:00:00Z",
+    sensitive: false,
+  }));
+  setHarness({
+    onToast: () => {},
+    rpc: async (_name, input) => ({
+      ok: true, kind: "html", resolvedPath: (input as { path: string }).path, displayPath: (input as { path: string }).path,
+      relativePath: null, fileName: "report.html", extension: "html", mimeType: "text/html",
+      sizeBytes: 40, modifiedAt: null, encoding: "utf-8", totalLines: 1, startLine: 1, endLine: 1,
+      highlightStartLine: null, highlightEndLine: null, truncated: false,
+      content: "<html><head></head><body>Report</body></html>", imageDataUrl: null,
+      scope: "external", error: null, errorCode: null,
+    }),
+  });
+  const modal = renderWithQuery(React.createElement(FilePreviewModal, {
+    open: true, onClose: () => {}, sessionUri: "", theme: DARK_THEME, compact: true,
+    target: { raw: path, path, displayLabel: "report_v2.html", lineStart: null, lineEnd: null,
+      isAbsolute: true, isFileUrl: false, isHomeRelative: false, sourceType: "link" },
+    pcFile: { path, name: "report_v2.html", foldedName: "report.html", extension: "html",
+      sizeBytes: 40, modifiedAt: "2026-12-15T00:00:00Z", sensitive: false,
+      source: "session_output", sessionUri: null, sessionTitle: null, versions },
+  }));
+  try {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    assert.equal(modal.renderer.root.findAllByProps({ testID: "vsc-pc-file-mode-control" }).length, 0);
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }));
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-fullscreen" }).props.onPress());
+    assert.equal(modal.renderer.root.findAllByProps({ testID: "vsc-file-preview-titlebar" }).length, 0);
+    assert.equal(modal.renderer.root.findAllByProps({ testID: "vsc-file-preview-header" }).length, 0);
+    assert.equal(modal.renderer.root.findAllByProps({ testID: "vsc-pc-file-footer" }).length, 0);
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }));
+    const exit = modal.renderer.root.findByProps({ testID: "vsc-pc-file-exit-fullscreen" });
+    assert.equal(flattenStyle(exit.props.style).position, "absolute", "exit remains outside the scrolling content");
+    const immersiveContent = flattenStyle(modal.renderer.root.findByProps({ testID: "vsc-file-preview-scroll" }).props.contentContainerStyle);
+    assert.ok(Number(immersiveContent.paddingTop ?? immersiveContent.padding) <= 12, "immersive mode must not reserve a row for the exit");
+    assert.equal(flattenStyle(exit.props.style).minWidth, 44);
+    assert.equal(flattenStyle(exit.props.style).minHeight, 44);
+    act(() => exit.props.onPress());
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-titlebar" }));
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-footer" }));
+    act(() => modal.renderer.root.findByType("HtmlFrame" as never).props.onError({ type: "script", message: "Page script error" }));
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }), "nonfatal frame errors must not switch modes");
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress());
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-raw" }).props.accessibilityState.selected);
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-source" }).props.onPress());
+    assert.equal(modal.renderer.root.findAllByProps({ testID: "vsc-pc-file-mode-control" }).length, 0);
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-source" }));
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-version-v3" }).props.onPress());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-source" }));
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress());
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-source" }).props.accessibilityState.selected);
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-read" }).props.onPress());
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-html" }));
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress());
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-raw" }).props.onPress());
+    act(() => modal.renderer.root.findByType("HtmlFrame" as never).props.onError({ type: "load", message: "Load failed" }));
+    assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-html" }), "load errors fall back to reading");
+  } finally {
+    act(() => modal.renderer.unmount());
   }
 });
 

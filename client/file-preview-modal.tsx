@@ -1,10 +1,21 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import * as PaseoClientUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import {
   filePreviewRpc,
+  previewPcFileRpc,
+  type PcFileItem,
   type FilePreviewDirectoryEntry,
   type FilePreviewResult,
 } from "../shared/contracts";
@@ -16,6 +27,7 @@ import {
 } from "../shared/file-links";
 import { formatFileSizeShort } from "../shared/formatters";
 import { htmlToSafeMarkdown } from "../shared/html-preview";
+import { useBridgeTranslation } from "./i18n";
 import { MarkdownView } from "./markdown-view";
 import {
   OutputTextLayoutBoundary,
@@ -38,10 +50,71 @@ export interface FilePreviewModalProps {
   theme: PluginTheme;
   compact: boolean;
   onInsertToComposer?: (snippet: string) => void;
+  pcFile?: PcFileItem | null;
+  pinnedPcPaths?: readonly string[];
+  onTogglePcPin?: (path: string, pinned: boolean) => void;
+  onOpenSourceChat?: (sessionUri: string) => void;
 }
 
 const DEFAULT_WINDOW_LINES = 120;
 const DEFAULT_WINDOW_BYTES = 32 * 1024;
+const PC_HTML_FRAME_CSP = { resourceDomains: [], connectDomains: [] };
+const PC_HTML_DOCUMENT_CSP =
+  `<meta http-equiv="Content-Security-Policy" content="script-src 'none'; base-uri 'none'; form-action 'none'">`;
+
+type HtmlFrameComponent = ComponentType<{
+  html: string;
+  csp?: { resourceDomains: string[]; connectDomains: string[] };
+  autoHeight?: { min: number; max: number } | false;
+  height?: number;
+  fill?: boolean;
+  scrollEnabled?: boolean;
+  onError?: (error: unknown) => void;
+}>;
+
+export function runtimeHtmlFrameComponent(
+  moduleValue: Record<string, unknown> = PaseoClientUi as unknown as Record<string, unknown>,
+): HtmlFrameComponent | null {
+  const candidate = moduleValue.HtmlFrame;
+  if (typeof candidate === "function") return candidate as HtmlFrameComponent;
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    (typeof (candidate as { render?: unknown }).render === "function" ||
+      "$$typeof" in candidate)
+  ) {
+    return candidate as HtmlFrameComponent;
+  }
+  return null;
+}
+
+export function selectPcHtmlInitialMode(
+  hasHtmlFrame: boolean,
+): "raw" | "read" {
+  return hasHtmlFrame ? "raw" : "read";
+}
+
+export function prepareHtmlForPcFrame(html: string): string {
+  const viewport = /<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*>/i.test(html)
+    ? ""
+    : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">';
+  const documentDefaults =
+    '<style data-pc-files-defaults="1">html{color-scheme:light;background-color:#fff;color:#000}</style>';
+  const css =
+    '<style data-pc-files-frame="1">html,body{max-width:100%;box-sizing:border-box}img,video,canvas{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto}pre{max-width:100%;overflow-x:auto}body{overflow-wrap:anywhere}</style>';
+  const addition = `${viewport}${css}`;
+  if (/<head\b[^>]*>/i.test(html)) {
+    const withDefaults = html.replace(/<head\b[^>]*>/i, (head) => `${head}${documentDefaults}`);
+    const prepared = /<\/head>/i.test(withDefaults)
+      ? withDefaults.replace(/<\/head>/i, `${addition}</head>`)
+      : withDefaults.replace(/<head\b[^>]*>/i, (head) => `${head}${addition}`);
+    return `${PC_HTML_DOCUMENT_CSP}${prepared}`;
+  }
+  if (/<html\b[^>]*>/i.test(html)) {
+    return `${PC_HTML_DOCUMENT_CSP}${html.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${documentDefaults}${addition}</head>`)}`;
+  }
+  return `${PC_HTML_DOCUMENT_CSP}<!doctype html><html><head>${documentDefaults}${addition}</head><body>${html}</body></html>`;
+}
 
 interface PreviewNavFrame {
   rawPath: string;
@@ -61,17 +134,31 @@ export function FilePreviewModal({
   theme,
   compact,
   onInsertToComposer,
+  pcFile = null,
+  pinnedPcPaths = [],
+  onTogglePcPin,
+  onOpenSourceChat,
 }: FilePreviewModalProps) {
   const toast = useToast();
+  const { t } = useBridgeTranslation();
   const fetchPreview = useRpc(filePreviewRpc);
+  const fetchPcPreview = useRpc(previewPcFileRpc);
   const fetchPreviewRef = useRef(fetchPreview);
+  const fetchPcPreviewRef = useRef(fetchPcPreview);
   useLayoutEffect(() => {
     fetchPreviewRef.current = fetchPreview;
-  }, [fetchPreview]);
+    fetchPcPreviewRef.current = fetchPcPreview;
+  }, [fetchPreview, fetchPcPreview]);
 
   const [navStack, setNavStack] = useState<PreviewNavFrame[]>([]);
   const [windowStartLine, setWindowStartLine] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
+  const HtmlFrame = useMemo(() => runtimeHtmlFrameComponent(), []);
+  const [pcHtmlMode, setPcHtmlMode] = useState<"raw" | "read">(
+    selectPcHtmlInitialMode(HtmlFrame !== null),
+  );
+  const [pcModeMenuOpen, setPcModeMenuOpen] = useState(false);
+  const [confirmSensitive, setConfirmSensitive] = useState(false);
   const [readerMode, setReaderMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
@@ -103,11 +190,16 @@ export function FilePreviewModal({
       setLoading(false);
       setRpcError(null);
       setReaderMode(false);
+      setConfirmSensitive(false);
+      setPcModeMenuOpen(false);
       return;
     }
     setData(null);
     setRpcError(null);
     setReaderMode(false);
+    setConfirmSensitive(false);
+    setPcModeMenuOpen(false);
+    setPcHtmlMode(selectPcHtmlInitialMode(HtmlFrame !== null));
     setNavStack([
       {
         rawPath: target.raw || target.path,
@@ -127,6 +219,8 @@ export function FilePreviewModal({
     target?.lineStart,
     target?.lineEnd,
     target?.displayLabel,
+    pcFile?.path,
+    HtmlFrame,
     resetOutputScrollFreeze,
   ]);
 
@@ -137,25 +231,34 @@ export function FilePreviewModal({
       setData(null);
       setLoading(true);
       setRpcError(null);
-      void fetchPreviewRef.current({
-        sessionUri,
-        chatUri,
-        rawPath: frame.rawPath,
-        lineStart: frame.lineStart,
-        lineEnd: frame.lineEnd,
-        windowStartLine: explicitStartLine,
-        maxLines: DEFAULT_WINDOW_LINES,
-        maxBytes: DEFAULT_WINDOW_BYTES,
-        workspaceHint: workspaceFolder,
-        allowExternalAbsolute: true,
-      })
+      const request = pcFile
+        ? fetchPcPreviewRef.current({
+            path: frame.rawPath,
+            confirmSensitive,
+            windowStartLine: explicitStartLine,
+            maxLines: 2000,
+            maxBytes: 1_048_576,
+          })
+        : fetchPreviewRef.current({
+            sessionUri,
+            chatUri,
+            rawPath: frame.rawPath,
+            lineStart: frame.lineStart,
+            lineEnd: frame.lineEnd,
+            windowStartLine: explicitStartLine,
+            maxLines: DEFAULT_WINDOW_LINES,
+            maxBytes: DEFAULT_WINDOW_BYTES,
+            workspaceHint: workspaceFolder,
+            allowExternalAbsolute: true,
+          });
+      void request
         .then((res) => {
           if (requestSeqRef.current !== seq) return;
           setData(res);
           setLoading(false);
           if (res.kind !== "markdown" && res.kind !== "html") {
             setViewMode("source");
-          } else if (explicitStartLine === null) {
+          } else if (!pcFile && explicitStartLine === null) {
             setViewMode("preview");
           }
         })
@@ -166,7 +269,7 @@ export function FilePreviewModal({
           setLoading(false);
         });
     },
-    [sessionUri, chatUri, workspaceFolder],
+    [sessionUri, chatUri, workspaceFolder, pcFile, confirmSensitive],
   );
 
   useEffect(() => {
@@ -270,6 +373,27 @@ export function FilePreviewModal({
     if (data.kind === "html") return htmlToSafeMarkdown(data.content);
     return "";
   }, [data?.kind, data?.content]);
+  const preparedPcHtml = useMemo(
+    () => (pcFile && data?.kind === "html" && data.content ? prepareHtmlForPcFrame(data.content) : ""),
+    [pcFile, data?.kind, data?.content],
+  );
+  const activePcPath = data?.resolvedPath ?? activeFrame?.rawPath ?? pcFile?.path ?? "";
+  const activePcPinned = useMemo(() => {
+    const comparable = activePcPath.replaceAll("\\", "/").toLowerCase();
+    return pinnedPcPaths.some((p) => p.replaceAll("\\", "/").toLowerCase() === comparable);
+  }, [activePcPath, pinnedPcPaths]);
+  const handleSelectPcVersion = useCallback((versionPath: string) => {
+    setWindowStartLine(null);
+    setConfirmSensitive(false);
+    setNavStack([
+      {
+        rawPath: versionPath,
+        displayLabel: fileBasenameCrossPlatform(versionPath),
+        lineStart: null,
+        lineEnd: null,
+      },
+    ]);
+  }, []);
 
   const styles = useMemo(
     () => ({
@@ -448,6 +572,60 @@ export function FilePreviewModal({
         alignItems: "center" as const,
         gap: 10,
       },
+      readerFooter: {
+        minHeight: 48,
+        paddingHorizontal: compact ? 12 : 16,
+        paddingVertical: 7,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        gap: 3,
+      },
+      readerFooterPath: {
+        color: theme.colors.foregroundMuted,
+        fontFamily: MONO_FONT,
+        fontSize: 10.5,
+      },
+      versionRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        alignItems: "center" as const,
+        gap: 6,
+      },
+      versionPill: {
+        minHeight: 34,
+        paddingHorizontal: 11,
+        paddingVertical: 5,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      modeTrigger: {
+        minHeight: MIN_TOUCH_TARGET,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 3,
+      },
+      modeMenu: {
+        alignSelf: "flex-start" as const,
+        minWidth: 150,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        overflow: "hidden" as const,
+      },
+      modeOption: {
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 12,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 12,
+      },
     }),
     [theme, compact],
   );
@@ -456,6 +634,7 @@ export function FilePreviewModal({
   const canLoadNext = Boolean(
     data?.ok && data.endLine && data.totalLines && data.endLine < data.totalLines,
   );
+  const pcImmersive = Boolean(pcFile && readerMode);
 
   if (!open) return null;
 
@@ -464,11 +643,59 @@ export function FilePreviewModal({
   // scroll and collapses the sheet; plugins cannot configure its snaps or gestures.
   return (
     <View style={styles.overlay} accessibilityViewIsModal testID="vsc-file-preview-overlay">
-      <View style={styles.titleBar} testID="vsc-file-preview-titlebar">
+      {!pcImmersive ? <View style={styles.titleBar} testID="vsc-file-preview-titlebar">
         <Icon name={data?.kind === "directory" ? "Folder" : "FileText"} size={18} color={theme.colors.accent} />
         <Text style={styles.titleText} numberOfLines={1} accessibilityRole="header">
           {lineBadge ? `${title} (${lineBadge})` : title}
         </Text>
+        {pcFile ? (
+          <>
+            {data?.ok && data.kind !== "directory" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("files.enterFullscreen")}
+                testID="vsc-pc-file-fullscreen"
+                style={styles.closeBtn}
+                onPress={() => {
+                  setPcModeMenuOpen(false);
+                  setReaderMode(true);
+                }}
+              >
+                <Icon name="Maximize2" size={18} color={theme.colors.foreground} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="刷新文件"
+              testID="vsc-pc-file-refresh"
+              hitSlop={8}
+              style={styles.closeBtn}
+              onPress={() => {
+                setConfirmSensitive(false);
+                if (activeFrame) loadPreview(activeFrame, windowStartLine);
+              }}
+            >
+              <Icon name="RefreshCw" size={18} color={theme.colors.foreground} />
+            </Pressable>
+            {onTogglePcPin ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={activePcPinned ? "取消置顶文件" : "置顶文件"}
+                accessibilityState={{ selected: activePcPinned }}
+                testID="vsc-pc-file-pin"
+                hitSlop={8}
+                style={styles.closeBtn}
+                onPress={() => onTogglePcPin(activePcPath, !activePcPinned)}
+              >
+                <Icon
+                  name={activePcPinned ? "Star" : "StarOff"}
+                  size={18}
+                  color={activePcPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            ) : null}
+          </>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="关闭预览"
@@ -479,7 +706,7 @@ export function FilePreviewModal({
         >
           <Icon name="X" size={20} color={theme.colors.foreground} />
         </Pressable>
-      </View>
+      </View> : null}
       <View style={styles.body}>
         {!readerMode ? (
         <View style={styles.metaBox} testID="vsc-file-preview-header">
@@ -504,6 +731,38 @@ export function FilePreviewModal({
               testID="vsc-file-preview-path"
             />
           </View>
+
+          {pcFile?.versions && pcFile.versions.length > 1 ? (
+            <View style={styles.versionRow} testID="vsc-pc-file-versions">
+              {pcFile.versions.map((version) => {
+                const selected =
+                  version.path.replaceAll("\\", "/").toLowerCase() ===
+                  activePcPath.replaceAll("\\", "/").toLowerCase();
+                return (
+                  <Pressable
+                    key={version.path}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    testID={`vsc-pc-file-version-${version.versionLabel}`}
+                    style={[
+                      styles.versionPill,
+                      selected ? { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface2 } : null,
+                    ]}
+                    onPress={() => handleSelectPcVersion(version.path)}
+                  >
+                    <Text
+                      style={[
+                        styles.actionBtnText,
+                        selected ? { color: theme.colors.accent } : null,
+                      ]}
+                    >
+                      {version.versionLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
 
           <View style={styles.badgeRow}>
             {host?.label ? (
@@ -535,8 +794,56 @@ export function FilePreviewModal({
                 <Text style={[styles.badgeText, { color: theme.colors.accent }]}>定位 {lineBadge}</Text>
               </View>
             ) : null}
+            {pcFile && data?.ok && data.kind === "html" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("files.previewMode")}
+                accessibilityState={{ expanded: pcModeMenuOpen }}
+                testID="vsc-pc-file-mode-trigger"
+                style={styles.modeTrigger}
+                onPress={() => setPcModeMenuOpen((value) => !value)}
+              >
+                <Text style={styles.badgeText}>
+                  {viewMode === "source" ? t("files.modeSource") : pcHtmlMode === "raw" ? t("files.modeOriginal") : t("files.modeReading")}
+                </Text>
+                <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
           </View>
 
+          {pcFile && data?.ok && data.kind === "html" && pcModeMenuOpen ? (
+            <View style={styles.modeMenu} testID="vsc-pc-file-mode-control">
+              {([
+                ...(HtmlFrame ? [{ key: "raw" as const, label: t("files.modeOriginal") }] : []),
+                { key: "read" as const, label: t("files.modeReading") },
+                { key: "source" as const, label: t("files.modeSource") },
+              ]).map(({ key, label }) => {
+                const selected = key === "source" ? viewMode === "source" : viewMode === "preview" && pcHtmlMode === key;
+                return (
+                  <Pressable
+                    key={key}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    testID={`vsc-pc-file-mode-${key}`}
+                    style={styles.modeOption}
+                    onPress={() => {
+                      if (key === "source") setViewMode("source");
+                      else {
+                        setViewMode("preview");
+                        setPcHtmlMode(key);
+                      }
+                      setPcModeMenuOpen(false);
+                    }}
+                  >
+                    <Text style={styles.actionBtnText}>{label}</Text>
+                    {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {!pcFile ? (
           <View style={styles.actionRow}>
             {data?.ok && (data.kind === "markdown" || data.kind === "html") ? (
               <Pressable
@@ -619,6 +926,7 @@ export function FilePreviewModal({
             ) : null}
 
           </View>
+          ) : null}
         </View>
         ) : null}
 
@@ -634,13 +942,15 @@ export function FilePreviewModal({
           onMomentumScrollBegin={outputScrollFreeze.onMomentumScrollBegin}
           onMomentumScrollEnd={outputScrollFreeze.onMomentumScrollEnd}
           contentContainerStyle={
-            readerMode
+            pcImmersive
+              ? { flexGrow: 1, padding: compact ? 12 : 16 }
+              : readerMode
               ? { flexGrow: 1, padding: compact ? 14 : 28, paddingTop: compact ? 64 : 72 }
               : styles.scrollContent
           }
           testID="vsc-file-preview-scroll"
         >
-          {readerMode ? (
+          {readerMode && !pcFile ? (
             <Pressable
               accessibilityRole="button"
               testID="vsc-file-preview-exit-fullscreen"
@@ -650,14 +960,13 @@ export function FilePreviewModal({
                 right: 10,
                 zIndex: 10,
                 minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: 12,
-                borderRadius: 10,
+                borderRadius: MIN_TOUCH_TARGET / 2,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
                 backgroundColor: theme.colors.surface1,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 6,
+                justifyContent: "center",
               }}
               onPress={() => setReaderMode(false)}
             >
@@ -688,7 +997,30 @@ export function FilePreviewModal({
                 </Pressable>
               ) : null}
             </View>
-          ) : !data ? null : !data.ok || data.kind === "binary" || data.kind === "too_large" ? (
+          ) : !data ? null : data.requiresSensitiveConfirmation ? (
+            <View style={[styles.stateBox, { borderColor: theme.colors.statusWarning }]}
+              testID="vsc-pc-file-sensitive-confirm">
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Icon name="ShieldAlert" size={18} color={theme.colors.statusWarning} />
+                <Text style={styles.stateTitle}>可能包含凭据或密钥</Text>
+              </View>
+              <Text style={styles.stateBody}>
+                该文件路径被识别为凭据/密钥类。仅当你确认时才会读取并显示内容；文件内容不会写入日志。
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="确认显示敏感文件内容"
+                testID="vsc-pc-file-sensitive-confirm-action"
+                style={[styles.actionBtn, { borderColor: theme.colors.statusWarning }]}
+                onPress={() => setConfirmSensitive(true)}
+              >
+                <Icon name="Eye" size={14} color={theme.colors.statusWarning} />
+                <Text style={[styles.actionBtnText, { color: theme.colors.statusWarning }]}>
+                  确认显示
+                </Text>
+              </Pressable>
+            </View>
+          ) : !data.ok || data.kind === "binary" || data.kind === "too_large" ? (
             <View
               style={[
                 styles.stateBox,
@@ -772,6 +1104,28 @@ export function FilePreviewModal({
                   resizeMode="contain"
                 />
               </ScrollView>
+            </View>
+          ) : pcFile &&
+            data.kind === "html" &&
+            viewMode === "preview" &&
+            pcHtmlMode === "raw" &&
+            HtmlFrame ? (
+            <View style={{ minHeight: 520, gap: 8, backgroundColor: "#fff" }} testID="vsc-pc-file-html-frame">
+              <HtmlFrame
+                html={preparedPcHtml}
+                csp={PC_HTML_FRAME_CSP}
+                autoHeight={{ min: 80, max: 1400 }}
+                height={620}
+                scrollEnabled
+                onError={(err) => {
+                  const event = err && typeof err === "object" ? err as { type?: unknown; message?: unknown } : null;
+                  const message = typeof event?.message === "string" ? event.message : err instanceof Error ? err.message : String(err);
+                  toast.error(t("files.originalError", { message }));
+                  if (event?.type !== "script" && event?.type !== "csp" && event?.type !== "message") {
+                    setPcHtmlMode("read");
+                  }
+                }}
+              />
             </View>
           ) : (data.kind === "markdown" || data.kind === "html") && viewMode === "preview" ? (
             <View
@@ -926,7 +1280,67 @@ export function FilePreviewModal({
           )}
         </ScrollView>
         </OutputTextLayoutBoundary>
+        {pcImmersive ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("files.exitFullscreen")}
+            testID="vsc-pc-file-exit-fullscreen"
+            style={{
+              position: "absolute",
+              top: 10,
+              right: 10,
+              zIndex: 10,
+              elevation: 10,
+              minWidth: MIN_TOUCH_TARGET,
+              minHeight: MIN_TOUCH_TARGET,
+              paddingHorizontal: 12,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+            }}
+            onPress={() => setReaderMode(false)}
+          >
+            <Icon name="Minimize2" size={15} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
       </View>
+      {pcFile && !pcImmersive ? (
+        <View style={styles.readerFooter} testID="vsc-pc-file-footer">
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {typeof data?.sizeBytes === "number" ? formatFileSizeShort(data.sizeBytes) : "—"}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>·</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {data?.modifiedAt ? data.modifiedAt.replace("T", " ").slice(0, 16) : "—"}
+            </Text>
+            {pcFile.sessionUri && pcFile.sessionTitle && onOpenSourceChat ? (
+              <>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>·</Text>
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel={`打开来源对话 ${pcFile.sessionTitle}`}
+                  onPress={() => onOpenSourceChat(pcFile.sessionUri!)}
+                >
+                  <Text
+                    style={{ color: theme.colors.accent, fontSize: 11 }}
+                    numberOfLines={1}
+                  >
+                    {pcFile.sessionTitle}
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
+          </View>
+          <Text style={styles.readerFooterPath} numberOfLines={2}>
+            {activePcPath}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }

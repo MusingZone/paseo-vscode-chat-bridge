@@ -28,6 +28,12 @@ import {
   handleStopChat,
 } from "./server/bridge-handlers";
 import { handleFilePreview } from "./server/file-preview";
+import {
+  handleListPcDirectory,
+  handleListPcFiles,
+  handlePreviewPcFile,
+  handleResolvePcPath,
+} from "./server/pc-files";
 import { listAttachments, selectAttachment } from "./server/attachments";
 import { handleLaunchVscode } from "./server/vscode-launch";
 import {
@@ -54,6 +60,10 @@ import {
   deleteSessionRpc,
   editPendingMessageRpc,
   filePreviewRpc,
+  listPcDirectoryRpc,
+  listPcFilesRpc,
+  previewPcFileRpc,
+  resolvePcPathRpc,
   getAgyRunProgressRpc,
   getBridgeSettingsRpc,
   getChatDraftRpc,
@@ -197,6 +207,14 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("settings.save", () => handleSaveBridgeSettings(input)));
   server.handle(filePreviewRpc, (input) =>
     instrumentRpc("file.preview", () => handleFilePreview(input)));
+  server.handle(listPcFilesRpc, (input) =>
+    instrumentRpc("pc_files.list", () => handleListPcFiles(input)));
+  server.handle(resolvePcPathRpc, (input) =>
+    instrumentRpc("pc_files.resolve", () => handleResolvePcPath(input)));
+  server.handle(listPcDirectoryRpc, (input) =>
+    instrumentRpc("pc_files.list_directory", () => handleListPcDirectory(input)));
+  server.handle(previewPcFileRpc, (input) =>
+    instrumentRpc("pc_files.preview", () => handlePreviewPcFile(input)));
   server.handle(listAttachmentsRpc, (input) =>
     instrumentRpc("attachments.list", () => listAttachments(input)));
   server.handle(selectAttachmentRpc, (input) =>

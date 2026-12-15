@@ -182,6 +182,11 @@ export interface InputPushDeliveryRecord {
   updatedAt: string;
 }
 
+export interface PcFileStateRecord {
+  path: string;
+  updatedAt: string;
+}
+
 export interface SentTurnSelectionRecord {
   sessionUri: string;
   chatUri?: string;
@@ -206,6 +211,8 @@ export interface UiStateRecord {
   pinStateOverrides?: Record<string, PinStateOverrideRecord>;
   sessionAliases?: Record<string, SessionAliasStoredRecord>;
   inputPushDeliveries?: Record<string, InputPushDeliveryRecord>;
+  pcPinnedFiles?: PcFileStateRecord[];
+  pcRecentlyOpenedFiles?: PcFileStateRecord[];
 }
 
 export interface UiStatePatch {
@@ -233,6 +240,13 @@ export interface UiStatePatch {
   inputPushDelivery?: {
     key: string;
     record: InputPushDeliveryRecord;
+  };
+  pcPinnedFile?: {
+    path: string;
+    pinned: boolean;
+  };
+  pcRecentlyOpenedFile?: {
+    path: string;
   };
 }
 
@@ -265,6 +279,13 @@ export function getStateDir(): string;
 export function getDraftPath(): string;
 export function getChatDraftsPath(): string;
 export function getUiStatePath(): string;
+export function readLastLs(): Array<{
+  resource: string;
+  title?: string;
+  modifiedAt?: string;
+  defaultChat?: string | null;
+  workingDirectories?: string[];
+}>;
 export function getSentTurnSelectionsPath(): string;
 export function rememberSentTurnSelection(
   record: Omit<SentTurnSelectionRecord, 'recordedAt'>,

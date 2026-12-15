@@ -25,6 +25,7 @@ export interface NormalizedTurnUsage {
   sessionCredits: number | null;
   cost: number | null;
   durationMs: number | null;
+  outputTokensPerSecond?: number | null;
   modelCallCount?: number | null;
   models?: string[];
 }

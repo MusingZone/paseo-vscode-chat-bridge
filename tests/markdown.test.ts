@@ -5,10 +5,13 @@ import type { Turn } from "../shared/contracts";
 import {
   DEFAULT_BOUNDED_MAP_MAX,
   countGraphemes,
+  formatElapsedClock,
   formatFileSizeShort,
   formatModelAndThinkingDisplay,
+  formatOutputTokenRate,
   formatRelativeTimeZh,
   formatSessionUsageLine,
+  formatTurnRuntimeStatus,
   formatTurnThinkingDetail,
   formatTurnIdentityLine,
   formatTurnIdentityWithThinking,
@@ -1111,6 +1114,89 @@ test("Batch-2 audit formatters: streaming tool status, lone-surrogate SHA-256 pa
       { includeDuration: false, includeTokenCounts: false },
     ),
     "1.5 credits · 缓存80% · 调用×3",
+  );
+
+  const runtimeUsage = {
+    model: "mai-code-2",
+    inputTokens: 100,
+    outputTokens: 65,
+    cacheReadTokens: 0,
+    credits: 1,
+    sessionCredits: 1,
+    cost: null,
+    durationMs: 1000,
+    outputTokensPerSecond: 65,
+  };
+  const runningTurn = {
+    state: "running",
+    startedAt: "2026-12-15T00:00:00.000Z",
+    completedAt: null,
+    usage: runtimeUsage,
+  };
+  assert.equal(formatElapsedClock(499), "8m 19s");
+  assert.equal(formatElapsedClock(3605), "1h 0m 5s");
+  assert.equal(formatOutputTokenRate(runtimeUsage), "65 tk/s");
+  assert.match(formatTurnUsageLine(runtimeUsage), /65 tk\/s/);
+  assert.equal(
+    formatTurnRuntimeStatus(runningTurn, {
+      nowMs: Date.parse("2026-12-15T00:08:19.000Z"),
+    }),
+    "Working 8m 19s · 最近调用 65 tk/s",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus(
+      {
+        ...runningTurn,
+        usage: {
+          ...runtimeUsage,
+          outputTokensPerSecond: null,
+        },
+      },
+      { nowMs: Date.parse("2026-12-15T00:08:19.000Z") },
+    ),
+    "Working 8m 19s · tk/s 待调用完成",
+    "missing host throughput must be explicit instead of inferred from text or elapsed time",
+  );
+  assert.equal(
+    formatOutputTokenRate({ ...runtimeUsage, outputTokensPerSecond: 0.05 }),
+    "0.1 tk/s",
+    "display rounding must match VS Code's one-decimal minimum",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus(runningTurn, {
+      nowMs: Date.parse("2026-12-15T00:08:19.000Z"),
+      kind: "tool",
+    }),
+    "工具运行中 8m 19s",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus(runningTurn, {
+      nowMs: Date.parse("2026-12-15T00:08:19.000Z"),
+      kind: "input",
+    }),
+    "等待输入",
+    "AHP exposes no input-wait start, so never include ambiguous wait time",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus(runningTurn, {
+      nowMs: Date.parse("2026-12-15T00:08:19.000Z"),
+      kind: "background",
+    }),
+    "后台运行中 8m 19s",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus(runningTurn, {
+      nowMs: Date.parse("2026-12-15T00:08:19.000Z"),
+      kind: "disconnected",
+    }),
+    "实时进度已暂停 8m 19s",
+  );
+  assert.equal(
+    formatTurnRuntimeStatus({ ...runningTurn, state: "complete" }, {
+      nowMs: Date.parse("2026-12-15T00:10:00.000Z"),
+    }),
+    "",
+    "completed turns must stop their live Working timer",
   );
 
   // 5. Root path "/" is preserved rather than stripped to ""

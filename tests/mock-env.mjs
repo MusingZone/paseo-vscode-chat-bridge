@@ -626,6 +626,7 @@ const STUBS = new Map([
       import React, { useImperativeHandle, useRef, useState } from "react";
       const make = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
       export const Icon = (props) => React.createElement("Icon", props);
+      export const HtmlFrame = (props) => React.createElement("HtmlFrame", props);
       export const Markdown = ({ children }) => React.createElement("HostMarkdown", { markdown: children }, children);
       export const ScrollView = make("ScrollView");
       export const TextInput = make("TextInput");

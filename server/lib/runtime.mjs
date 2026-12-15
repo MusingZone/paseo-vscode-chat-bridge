@@ -653,6 +653,8 @@ const MAX_UI_STATE_READ_OVERRIDES = 400;
 const MAX_UI_STATE_PIN_OVERRIDES = 400;
 const MAX_UI_STATE_SESSION_ALIASES = 200;
 const MAX_UI_STATE_INPUT_PUSH_DELIVERIES = 200;
+const MAX_UI_STATE_PC_PINNED_FILES = 100;
+const MAX_UI_STATE_PC_RECENT_FILES = 60;
 
 let uiStateFileCache = null;
 
@@ -680,6 +682,8 @@ function cloneUiStateRecord(state) {
     inputPushDeliveries: Object.fromEntries(
       Object.entries(state.inputPushDeliveries || {}).map(([k, v]) => [k, { ...v }]),
     ),
+    pcPinnedFiles: (state.pcPinnedFiles || []).map((item) => ({ ...item })),
+    pcRecentlyOpenedFiles: (state.pcRecentlyOpenedFiles || []).map((item) => ({ ...item })),
   };
 }
 
@@ -1027,6 +1031,8 @@ function normalizeUiStateRecord(raw) {
     pinStateOverrides: {},
     sessionAliases: {},
     inputPushDeliveries: {},
+    pcPinnedFiles: [],
+    pcRecentlyOpenedFiles: [],
   };
   if (!isPlainObject(raw)) return base;
   base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
@@ -1135,7 +1141,36 @@ function normalizeUiStateRecord(raw) {
       base.inputPushDeliveries[k] = norm;
     }
   }
+  base.pcPinnedFiles = normalizePcFileStateRecords(
+    raw.pcPinnedFiles,
+    MAX_UI_STATE_PC_PINNED_FILES,
+  );
+  base.pcRecentlyOpenedFiles = normalizePcFileStateRecords(
+    raw.pcRecentlyOpenedFiles,
+    MAX_UI_STATE_PC_RECENT_FILES,
+  );
   return base;
+}
+
+function normalizePcFileStateRecords(raw, limit) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (let i = raw.length - 1; i >= 0 && out.length < limit; i -= 1) {
+    const value = raw[i];
+    if (!isPlainObject(value)) continue;
+    const filePath = typeof value.path === 'string' ? value.path.trim() : '';
+    const key = filePath.replaceAll('\\', '/').toLowerCase();
+    if (!filePath || filePath.length > 2048 || seen.has(key)) continue;
+    const updatedAt =
+      typeof value.updatedAt === 'string' && value.updatedAt.trim()
+        ? value.updatedAt.trim().slice(0, 64)
+        : new Date(0).toISOString();
+    seen.add(key);
+    out.push({ path: filePath, updatedAt });
+  }
+  out.reverse();
+  return out;
 }
 
 export function readUiState() {
@@ -1235,6 +1270,8 @@ export function updateUiState(patch) {
     pinStateOverrides: { ...(current.pinStateOverrides || {}) },
     sessionAliases: { ...(current.sessionAliases || {}) },
     inputPushDeliveries: { ...(current.inputPushDeliveries || {}) },
+    pcPinnedFiles: [...(current.pcPinnedFiles || [])],
+    pcRecentlyOpenedFiles: [...(current.pcRecentlyOpenedFiles || [])],
   };
   if (isPlainObject(patch)) {
     if (typeof patch.recentModel === 'string') {
@@ -1440,6 +1477,40 @@ export function updateUiState(patch) {
             delete next.inputPushDeliveries[drop];
           }
         }
+      }
+    }
+    if (isPlainObject(patch.pcPinnedFile)) {
+      const filePath =
+        typeof patch.pcPinnedFile.path === 'string' ? patch.pcPinnedFile.path.trim() : '';
+      if (filePath && filePath.length <= 2048) {
+        const key = filePath.replaceAll('\\', '/').toLowerCase();
+        next.pcPinnedFiles = next.pcPinnedFiles.filter(
+          (record) => record.path.replaceAll('\\', '/').toLowerCase() !== key,
+        );
+        if (patch.pcPinnedFile.pinned === true) {
+          next.pcPinnedFiles.push({ path: filePath, updatedAt: new Date().toISOString() });
+        }
+        next.pcPinnedFiles = normalizePcFileStateRecords(
+          next.pcPinnedFiles,
+          MAX_UI_STATE_PC_PINNED_FILES,
+        );
+      }
+    }
+    if (isPlainObject(patch.pcRecentlyOpenedFile)) {
+      const filePath =
+        typeof patch.pcRecentlyOpenedFile.path === 'string'
+          ? patch.pcRecentlyOpenedFile.path.trim()
+          : '';
+      if (filePath && filePath.length <= 2048) {
+        const key = filePath.replaceAll('\\', '/').toLowerCase();
+        next.pcRecentlyOpenedFiles = next.pcRecentlyOpenedFiles.filter(
+          (record) => record.path.replaceAll('\\', '/').toLowerCase() !== key,
+        );
+        next.pcRecentlyOpenedFiles.push({ path: filePath, updatedAt: new Date().toISOString() });
+        next.pcRecentlyOpenedFiles = normalizePcFileStateRecords(
+          next.pcRecentlyOpenedFiles,
+          MAX_UI_STATE_PC_RECENT_FILES,
+        );
       }
     }
   }

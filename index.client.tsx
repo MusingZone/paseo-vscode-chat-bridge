@@ -8,6 +8,10 @@ import {
 } from "./client/settings-screen";
 import { UsageDashboardPanel, UsageDashboardScreen } from "./client/usage-dashboard";
 import {
+  PcFilesScreen,
+  setPcFilesChatOpener,
+} from "./client/pc-files-screen";
+import {
   buildNotificationOpenScreenInput,
   setPluginSettingsOpener,
   VscodeChatsPanel,
@@ -58,6 +62,21 @@ function VscodeUsageSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
   );
 }
 
+function PcFilesSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { t } = useBridgeTranslation();
+  const open = useCallback(() => {
+    openScreen({ screenId: "pc-files" });
+  }, [openScreen]);
+  return (
+    <SidebarRow
+      icon="Files"
+      label={t("app.filesTitle")}
+      active={currentScreen?.screenId === "pc-files"}
+      onPress={open}
+    />
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
@@ -81,6 +100,10 @@ export default function contribute(client: PluginClientContext) {
     () => client.openScreen({ screenId: "chats", params: { filter: "archived" } }),
   );
   cleanups.push(restoreArchivedOpener);
+  const restorePcFilesChatOpener = setPcFilesChatOpener((sessionUri) =>
+    client.openScreen({ screenId: "chats", params: { session: sessionUri } }),
+  );
+  cleanups.push(restorePcFilesChatOpener);
 
   const removeScreen = client.addScreen({
     id: "chats",
@@ -127,6 +150,20 @@ export default function contribute(client: PluginClientContext) {
     Component: UsageDashboardPanel,
   });
   if (typeof removeUsagePanel === "function") cleanups.push(removeUsagePanel);
+
+  const removePcFilesScreen = client.addScreen({
+    id: "pc-files",
+    title: bridgeMessages.message("app.filesTitle"),
+    Component: PcFilesScreen,
+  });
+  if (typeof removePcFilesScreen === "function") cleanups.push(removePcFilesScreen);
+
+  const removePcFilesSidebar = client.addSidebarHeaderItem({
+    id: "pc-files",
+    title: bridgeMessages.message("app.filesTitle"),
+    Component: PcFilesSidebarItem,
+  });
+  if (typeof removePcFilesSidebar === "function") cleanups.push(removePcFilesSidebar);
 
   const removeOpenCmd = client.addCommandCenterItem({
     id: "open-vscode-chats",
@@ -187,6 +224,18 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   if (typeof removeUsagePanelCmd === "function") cleanups.push(removeUsagePanelCmd);
+
+  const removePcFilesCmd = client.addCommandCenterItem({
+    id: "open-pc-files",
+    title: bridgeMessages.message("commands.openFiles"),
+    icon: "Files",
+    keywords: ["file", "path", "folder", "browse", "电脑文件", "打开文件", "路径"],
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: "pc-files" });
+    },
+  });
+  if (typeof removePcFilesCmd === "function") cleanups.push(removePcFilesCmd);
 
   if (canOpenSettings) {
     const removeSettingsCmd = client.addCommandCenterItem({

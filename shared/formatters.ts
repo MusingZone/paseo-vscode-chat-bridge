@@ -105,6 +105,18 @@ export function formatDurationZh(seconds: number | null | undefined): string {
   return remM > 0 ? `${h}小时${remM}分` : `${h}小时`;
 }
 
+export function formatElapsedClock(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const remS = total % 60;
+  if (mins < 60) return `${mins}m ${remS}s`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return `${hrs}h ${remM}m ${remS}s`;
+}
+
 export function formatFileSizeShort(bytes: number | null | undefined): string {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -738,6 +750,61 @@ export function formatTurnDuration(
   return `${(usage.durationMs / 1000).toFixed(1)}s`;
 }
 
+export function formatOutputTokenRate(
+  usage: TurnUsage | null | undefined,
+): string {
+  const rate = usage?.outputTokensPerSecond;
+  if (
+    typeof rate !== "number" ||
+    !Number.isFinite(rate) ||
+    rate <= 0
+  ) {
+    return "";
+  }
+  const value =
+    rate >= 10
+      ? String(Math.round(rate))
+      : Math.max(0.1, rate).toFixed(1).replace(/\.0$/, "");
+  return `${value} tk/s`;
+}
+
+export type TurnRuntimeKind = "model" | "tool" | "background" | "input" | "disconnected";
+
+export function formatTurnRuntimeStatus(
+  turn: Pick<Turn, "state" | "startedAt" | "completedAt" | "usage">,
+  opts: { nowMs?: number; kind?: TurnRuntimeKind } = {},
+): string {
+  const running = turn.state === "running";
+  if (!running) return "";
+  const startMs = turn.startedAt ? Date.parse(turn.startedAt) : Number.NaN;
+  const elapsed =
+    Number.isFinite(startMs)
+      ? Math.max(0, ((opts.nowMs ?? Date.now()) - startMs) / 1000)
+      : null;
+  const elapsedText = formatElapsedClock(elapsed);
+  const kind = opts.kind ?? "model";
+  const label =
+    kind === "input"
+      ? "等待输入"
+      : kind === "tool"
+        ? "工具运行中"
+        : kind === "background"
+          ? "后台运行中"
+          : kind === "disconnected"
+            ? "实时进度已暂停"
+            : "Working";
+  const progress = [label, elapsedText].filter(Boolean).join(" ");
+  if (kind === "model") {
+    const latestCallRate = formatOutputTokenRate(turn.usage);
+    return [
+      progress,
+      latestCallRate ? `最近调用 ${latestCallRate}` : "tk/s 待调用完成",
+    ].filter(Boolean).join(" · ");
+  }
+  if (kind === "input") return label;
+  return progress;
+}
+
 export function formatTurnUsageLine(
   usage: TurnUsage | null | undefined,
   opts: { includeDuration?: boolean; includeTokenCounts?: boolean } = {},
@@ -791,6 +858,10 @@ export function formatTurnUsageLine(
     usage.modelCallCount > 1
   ) {
     parts.push(`调用×${usage.modelCallCount}`);
+  }
+  const outputRate = formatOutputTokenRate(usage);
+  if (outputRate) {
+    parts.push(outputRate);
   }
   const duration = formatTurnDuration(usage);
   if (opts.includeDuration !== false && duration) {

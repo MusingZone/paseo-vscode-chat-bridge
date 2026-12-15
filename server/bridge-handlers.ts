@@ -3482,6 +3482,10 @@ export async function handleSaveUiState(
         ? { pinStateOverride: input.pinStateOverride }
         : {}),
       ...(input.sessionAlias !== undefined ? { sessionAlias: input.sessionAlias } : {}),
+      ...(input.pcPinnedFile !== undefined ? { pcPinnedFile: input.pcPinnedFile } : {}),
+      ...(input.pcRecentlyOpenedFile !== undefined
+        ? { pcRecentlyOpenedFile: input.pcRecentlyOpenedFile }
+        : {}),
     });
     if (input.acknowledgedFailure !== undefined) {
       const sessionUri = input.acknowledgedFailure.sessionUri.trim();

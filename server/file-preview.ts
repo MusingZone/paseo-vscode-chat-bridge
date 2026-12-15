@@ -107,13 +107,15 @@ export interface FilePreviewInput {
 
 export interface FilePreviewOptions {
   homeDir?: string;
+  globalAccess?: boolean;
+  confirmSensitive?: boolean;
   resolveSessionContext?: (
     sessionUri: string,
     chatUri?: string | null,
   ) => Promise<SessionPreviewContext>;
 }
 
-function isSensitiveFilePath(targetPath: string): boolean {
+export function isSensitiveFilePath(targetPath: string): boolean {
   const norm = targetPath.replaceAll("\\", "/");
   const lower = norm.toLowerCase();
   const base = fileBasenameCrossPlatform(norm).toLowerCase();
@@ -134,11 +136,13 @@ function isSensitiveFilePath(targetPath: string): boolean {
   return false;
 }
 
-function isWindowsDevicePath(raw: string): boolean {
+export function isWindowsDevicePath(raw: string): boolean {
   const norm = raw.replaceAll("/", "\\");
   if (norm.startsWith("\\\\.\\") || norm.startsWith("\\\\?\\")) return true;
-  const base = fileBasenameCrossPlatform(norm);
-  return WINDOWS_RESERVED_DEVICE_RE.test(base);
+  return norm
+    .split("\\")
+    .filter(Boolean)
+    .some((segment) => WINDOWS_RESERVED_DEVICE_RE.test(segment));
 }
 
 const BROAD_SYSTEM_ROOTS = new Set([
@@ -216,6 +220,22 @@ function tryRealpath(p: string): string {
       : fs.realpathSync(p);
   } catch {
     return path.resolve(p);
+  }
+}
+
+async function tryRealpathAsync(p: string, timeoutMs = 3_000): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      fs.promises.realpath(p),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve(path.resolve(p)), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return path.resolve(p);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -589,7 +609,10 @@ export async function handleFilePreview(
     parsed.lineEnd ??
     (targetLineStart !== null && input.lineEnd === undefined ? parsed.lineEnd : null);
 
-  if (isWindowsDevicePath(parsed.path) || isUncPath(parsed.path)) {
+  if (
+    isWindowsDevicePath(parsed.path) ||
+    (!options.globalAccess && isUncPath(parsed.path))
+  ) {
     const isDev = isWindowsDevicePath(parsed.path);
     return buildErrorResult({
       kind: "access_denied",
@@ -659,7 +682,10 @@ export async function handleFilePreview(
 
   // Re-check device & UNC namespaces AFTER `path.resolve()` and BEFORE touching `fs.statSync()`
   // so mixed-slash forms (`/\\host/share`, `\\/./pipe/...`, `/\\?/C:/...`) can never probe SMB/pipes.
-  if (isWindowsDevicePath(candidateFsPath) || isUncPath(candidateFsPath)) {
+  if (
+    isWindowsDevicePath(candidateFsPath) ||
+    (!options.globalAccess && isUncPath(candidateFsPath))
+  ) {
     const isDev = isWindowsDevicePath(candidateFsPath);
     return buildErrorResult({
       kind: "access_denied",
@@ -672,14 +698,20 @@ export async function handleFilePreview(
   }
 
   // Fail-closed sensitive-file check BEFORE touching the filesystem
-  if (isSensitiveFilePath(candidateFsPath)) {
+  if (isSensitiveFilePath(candidateFsPath) && !options.confirmSensitive) {
     return buildErrorResult({
       kind: "access_denied",
       displayPath: fileBasenameCrossPlatform(candidateFsPath) || parsed.path,
       fileName: fileBasenameCrossPlatform(candidateFsPath),
       scope: "external_blocked",
-      error: "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
-      errorCode: "SENSITIVE_FILE_BLOCKED",
+      error: options.globalAccess
+        ? "该文件可能包含凭据或密钥。请先确认后再显示内容。"
+        : "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
+      errorCode: options.globalAccess
+        ? "SENSITIVE_CONFIRM_REQUIRED"
+        : "SENSITIVE_FILE_BLOCKED",
+      sensitive: true,
+      requiresSensitiveConfirmation: options.globalAccess,
     });
   }
 
@@ -699,7 +731,11 @@ export async function handleFilePreview(
     exists = false;
   }
 
-  const canonicalTarget = exists ? tryRealpath(candidateFsPath) : candidateFsPath;
+  const canonicalTarget = exists
+    ? options.globalAccess
+      ? await tryRealpathAsync(candidateFsPath)
+      : tryRealpath(candidateFsPath)
+    : candidateFsPath;
 
   // Check authorization scope: (1) inside workspace root, or (2) explicitly referenced in session
   let matchedWorkspaceRoot: string | null = null;
@@ -710,10 +746,12 @@ export async function handleFilePreview(
     }
   }
 
-  let scope: FilePreviewResult["scope"] = "external_blocked";
-  if (matchedWorkspaceRoot) {
+  let scope: FilePreviewResult["scope"] = options.globalAccess
+    ? "external"
+    : "external_blocked";
+  if (matchedWorkspaceRoot && !options.globalAccess) {
     scope = "workspace";
-  } else {
+  } else if (!options.globalAccess) {
     // External (outside-workspace) authorization is STRICTLY exact-file match only:
     // - Never recursively expand a mentioned external directory into arbitrary unmentioned children.
     // - Never allow directory enumeration outside the session's workspace root.
@@ -779,14 +817,20 @@ export async function handleFilePreview(
   }
 
   // Post-realpath sensitive-file check runs AFTER scope validation (so external symlinks never act as an oracle)
-  if (isSensitiveFilePath(canonicalTarget)) {
+  if (isSensitiveFilePath(canonicalTarget) && !options.confirmSensitive) {
     return buildErrorResult({
       kind: "access_denied",
       displayPath: fileBasenameCrossPlatform(candidateFsPath) || parsed.path,
       fileName: fileBasenameCrossPlatform(candidateFsPath),
       scope: "external_blocked",
-      error: "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
-      errorCode: "SENSITIVE_FILE_BLOCKED",
+      error: options.globalAccess
+        ? "该文件可能包含凭据或密钥。请先确认后再显示内容。"
+        : "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
+      errorCode: options.globalAccess
+        ? "SENSITIVE_CONFIRM_REQUIRED"
+        : "SENSITIVE_FILE_BLOCKED",
+      sensitive: true,
+      requiresSensitiveConfirmation: options.globalAccess,
     });
   }
 
@@ -827,7 +871,7 @@ export async function handleFilePreview(
 
   const modifiedAt = stat.mtime ? stat.mtime.toISOString() : null;
 
-  if (stat.isDirectory() && scope === "external") {
+  if (stat.isDirectory() && scope === "external" && !options.globalAccess) {
     return buildErrorResult({
       kind: "access_denied",
       resolvedPath: canonicalTarget,
@@ -848,9 +892,9 @@ export async function handleFilePreview(
       const entries: FilePreviewDirectoryEntry[] = [];
       for (const d of dirents) {
         const childPath = path.join(canonicalTarget, d.name);
-        if (isSensitiveFilePath(childPath)) continue;
-        const childCanonical = tryRealpath(childPath);
-        if (isSensitiveFilePath(childCanonical)) continue;
+        if (!options.globalAccess && isSensitiveFilePath(childPath)) continue;
+        const childCanonical = options.globalAccess ? childPath : tryRealpath(childPath);
+        if (!options.globalAccess && isSensitiveFilePath(childCanonical)) continue;
         if (matchedWorkspaceRoot && !isPathInsideRoot(matchedWorkspaceRoot, childCanonical)) continue;
         let isDir = d.isDirectory();
         let sizeBytes: number | null = null;

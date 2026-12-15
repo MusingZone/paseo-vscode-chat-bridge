@@ -1478,7 +1478,11 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
     model: 'claude-opus-4.6',
     _meta: {
       cost: 3,
-      'vscode.modelCall': { durationMs: 4200, model: 'claude-opus-4.6' },
+      'vscode.modelCall': {
+        durationMs: 4200,
+        outputTokens: 350,
+        model: 'claude-opus-4.6',
+      },
       copilotUsage: { totalNanoAiu: 1_500_000_000, sessionTotalNanoAiu: 4_500_000_000 },
     },
   });
@@ -1490,6 +1494,7 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
   assert.equal(u1.cacheReadTokens, 800);
   assert.equal(u1.cost, 3);
   assert.equal(u1.durationMs, 4200);
+  assert.equal(u1.outputTokensPerSecond, 350 / 4.2);
   assert.equal(u1.modelCallCount, 1);
 
   // BYOK model with _meta.turnTokenTotals array but no copilotUsage credits
@@ -1499,7 +1504,7 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
         { inputTokens: 3000, outputTokens: 500, cachedTokens: 2500 },
         { inputTokens: 2000, outputTokens: 400, cachedTokens: 1500 },
       ],
-      'vscode.modelCall': { durationMs: 1850 },
+      'vscode.modelCall': { durationMs: 1850, outputTokens: 900 },
     },
   });
   assert.ok(uByok);
@@ -1508,7 +1513,26 @@ test('DEFAULT_MODEL_ID, pending-message builders, extractTurnUsage, and per-chat
   assert.equal(uByok.outputTokens, 900);
   assert.equal(uByok.cacheReadTokens, 4000);
   assert.equal(uByok.durationMs, 1850);
+  assert.ok(
+    Math.abs(uByok.outputTokensPerSecond - (900 / 1.85)) < 1e-9,
+    'matching modelCall output/duration remain valid with aggregate totals',
+  );
   assert.equal(uByok.modelCallCount, null, 'per-model token totals are not a model-call count');
+
+  const topLevelDurationOnly = extractTurnUsage({
+    outputTokens: 100,
+    durationMs: 2000,
+  });
+  assert.equal(topLevelDurationOnly.outputTokensPerSecond, undefined, 'unscoped duration must not claim throughput');
+
+  const mismatchedTopLevelTokens = extractTurnUsage({
+    outputTokens: 999,
+    _meta: {
+      turnTokenTotals: [{ outputTokens: 999 }],
+      'vscode.modelCall': { durationMs: 2000, outputTokens: 100 },
+    },
+  });
+  assert.equal(mismatchedTopLevelTokens.outputTokensPerSecond, 50, 'rate must use the matching latest model-call pair');
 
   const mixedUsage = extractTurnUsage({
     model: 'test-gateway/custom-model',

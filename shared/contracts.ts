@@ -209,6 +209,7 @@ export const TurnUsageSchema = z.object({
   sessionCredits: z.number().nullable(),
   cost: z.number().nullable(),
   durationMs: z.number().nullable(),
+  outputTokensPerSecond: z.number().positive().nullable().optional(),
   modelCallCount: z.number().int().positive().nullable().optional(),
   models: z.array(z.string()).max(32).optional(),
 });
@@ -710,6 +711,12 @@ export const SessionAliasRecordSchema = z.object({
 });
 export type SessionAliasRecord = z.infer<typeof SessionAliasRecordSchema>;
 
+export const PcFileStateRecordSchema = z.object({
+  path: z.string().min(1).max(2048),
+  updatedAt: z.string(),
+});
+export type PcFileStateRecord = z.infer<typeof PcFileStateRecordSchema>;
+
 export const InputPushDeliverySchema = z.object({
   delivery: z.enum(["delivered", "queued"]),
   updatedAt: z.string(),
@@ -727,6 +734,8 @@ export const UiStateSchema = z.object({
   pinStateOverrides: z.record(z.string(), PinStateOverrideSchema).optional(),
   sessionAliases: z.record(z.string(), SessionAliasRecordSchema).optional(),
   inputPushDeliveries: z.record(z.string(), InputPushDeliverySchema).optional(),
+  pcPinnedFiles: z.array(PcFileStateRecordSchema).optional(),
+  pcRecentlyOpenedFiles: z.array(PcFileStateRecordSchema).optional(),
 });
 export type UiState = z.infer<typeof UiStateSchema>;
 
@@ -1074,6 +1083,17 @@ export const saveUiStateRpc = defineRpc({
         alias: z.string().max(40).nullable(),
       })
       .optional(),
+    pcPinnedFile: z
+      .object({
+        path: z.string().min(1).max(2048),
+        pinned: z.boolean(),
+      })
+      .optional(),
+    pcRecentlyOpenedFile: z
+      .object({
+        path: z.string().min(1).max(2048),
+      })
+      .optional(),
   }),
   output: z.object({
     saved: z.boolean(),
@@ -1221,6 +1241,8 @@ export const FilePreviewResultSchema = z.object({
   scope: FilePreviewScopeSchema,
   error: z.string().nullable().optional(),
   errorCode: z.string().nullable().optional(),
+  sensitive: z.boolean().optional(),
+  requiresSensitiveConfirmation: z.boolean().optional(),
 });
 export type FilePreviewResult = z.infer<typeof FilePreviewResultSchema>;
 
@@ -1237,6 +1259,144 @@ export const filePreviewRpc = defineRpc({
     maxBytes: z.number().int().min(1024).max(1_048_576).optional(),
     workspaceHint: z.string().max(1024).nullable().optional(),
     allowExternalAbsolute: z.boolean().optional(),
+  }),
+  output: FilePreviewResultSchema,
+});
+
+export const PcFileVersionSchema = z.object({
+  path: z.string().min(1).max(2048),
+  name: z.string().min(1).max(512),
+  versionLabel: z.string().max(32),
+  extension: z.string().max(32),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAt: z.string(),
+  sensitive: z.boolean(),
+});
+export type PcFileVersion = z.infer<typeof PcFileVersionSchema>;
+
+export const PcFileItemSchema = z.object({
+  path: z.string().min(1).max(2048),
+  name: z.string().min(1).max(512),
+  foldedName: z.string().min(1).max(512),
+  extension: z.string().max(32),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAt: z.string(),
+  sensitive: z.boolean(),
+  source: z.enum(["session_output", "chat_reference", "recent_open", "pinned"]),
+  sessionUri: z.string().nullable(),
+  sessionTitle: z.string().nullable(),
+  versions: z.array(PcFileVersionSchema).optional(),
+});
+export type PcFileItem = z.infer<typeof PcFileItemSchema>;
+
+export const PcFileGroupSchema = z.object({
+  sessionUri: z.string().nullable(),
+  title: z.string(),
+  modifiedAt: z.string().nullable(),
+  items: z.array(PcFileItemSchema),
+  truncated: z.boolean(),
+});
+export type PcFileGroup = z.infer<typeof PcFileGroupSchema>;
+
+export const PcQuickRootSchema = z.object({
+  key: z.enum(["computer", "home", "desktop", "documents", "downloads", "workspace"]),
+  label: z.string(),
+  path: z.string().min(1).max(2048),
+  available: z.boolean(),
+});
+export type PcQuickRoot = z.infer<typeof PcQuickRootSchema>;
+
+export const PcFilesListResultSchema = z.object({
+  ok: z.boolean(),
+  groups: z.array(PcFileGroupSchema),
+  pinned: z.array(PcFileItemSchema),
+  recentlyOpened: z.array(PcFileItemSchema),
+  quickRoots: z.array(PcQuickRootSchema),
+  generatedAt: z.string(),
+  warning: z.string().nullable(),
+});
+export type PcFilesListResult = z.infer<typeof PcFilesListResultSchema>;
+
+export const listPcFilesRpc = defineRpc({
+  name: "vsc.pc-files.list",
+  input: z.object({
+    sessionUri: z.string().min(1).max(512).optional(),
+    chatUri: z.string().min(1).max(512).nullable().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  }),
+  output: PcFilesListResultSchema,
+});
+
+export const PcPathKindSchema = z.enum([
+  "file",
+  "directory",
+  "drive_root",
+  "not_found",
+  "access_denied",
+  "error",
+]);
+export type PcPathKind = z.infer<typeof PcPathKindSchema>;
+
+export const PcDirectoryEntrySchema = z.object({
+  name: z.string().min(1).max(512),
+  path: z.string().min(1).max(2048),
+  isDirectory: z.boolean(),
+  isSymlink: z.boolean(),
+  sizeBytes: z.number().int().nonnegative().nullable(),
+  modifiedAt: z.string().nullable(),
+  sensitive: z.boolean(),
+});
+export type PcDirectoryEntry = z.infer<typeof PcDirectoryEntrySchema>;
+
+export const resolvePcPathRpc = defineRpc({
+  name: "vsc.pc-files.resolve",
+  input: z.object({
+    path: z.string().min(1).max(2048),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    kind: PcPathKindSchema,
+    inputPath: z.string(),
+    normalizedPath: z.string().nullable(),
+    name: z.string(),
+    sizeBytes: z.number().int().nonnegative().nullable(),
+    modifiedAt: z.string().nullable(),
+    sensitive: z.boolean(),
+    error: z.string().nullable(),
+    errorCode: z.string().nullable(),
+    completions: z.array(PcDirectoryEntrySchema),
+  }),
+});
+
+export const listPcDirectoryRpc = defineRpc({
+  name: "vsc.pc-files.list-directory",
+  input: z.object({
+    path: z.string().min(1).max(2048),
+    cursor: z.string().max(64).nullable().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    sort: z.enum(["name", "modified"]).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    path: z.string(),
+    parentPath: z.string().nullable(),
+    entries: z.array(PcDirectoryEntrySchema),
+    nextCursor: z.string().nullable(),
+    totalCount: z.number().int().nonnegative(),
+    capped: z.boolean(),
+    error: z.string().nullable(),
+    errorCode: z.string().nullable(),
+  }),
+});
+
+export const previewPcFileRpc = defineRpc({
+  name: "vsc.pc-files.preview",
+  input: z.object({
+    path: z.string().min(1).max(2048),
+    confirmSensitive: z.boolean().optional(),
+    windowStartLine: z.number().int().positive().max(10_000_000).nullable().optional(),
+    maxLines: z.number().int().min(1).max(2000).optional(),
+    maxBytes: z.number().int().min(1024).max(1_048_576).optional(),
   }),
   output: FilePreviewResultSchema,
 });

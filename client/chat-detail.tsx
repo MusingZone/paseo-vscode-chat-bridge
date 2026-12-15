@@ -26,6 +26,7 @@ import {
   getComposeOptionsRpc,
   getSessionDetailRpc,
   getUiStateRpc,
+  listPcFilesRpc,
   releaseActiveClientRpc,
   renameSessionRpc,
   removePendingMessageRpc,
@@ -44,6 +45,7 @@ import {
   type InputNeededItem,
   type MessageAttachment,
   type ModelOption,
+  type PcFileItem,
   type PendingMessage,
   type PendingMessageOrigin,
   type PreservedChatDraftSnapshot,
@@ -69,6 +71,7 @@ import {
   formatModelAndThinkingDisplay,
   formatRelativeTimeZh,
   formatSessionUsageLine,
+  formatTurnRuntimeStatus,
   formatTurnThinkingDetail,
   formatTurnIdentityWithThinking,
   formatTurnUsageLine,
@@ -89,6 +92,7 @@ import {
   summarizeToolCallsZh,
   toolStatusDisplay,
   truncateGraphemes,
+  type TurnRuntimeKind,
 } from "../shared/formatters";
 import {
   extractPromptFileLinks,
@@ -174,6 +178,10 @@ import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input"
 import { useInlineActionConfirmation } from "./inline-action-confirmation";
 import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
 import { FilePreviewModal } from "./file-preview-modal";
+import {
+  PcChatFilesSheet,
+  pcItemToPreviewTarget,
+} from "./pc-files-screen";
 import { InputRequestPanel } from "./input-request-panel";
 import {
   resolveBottomSafeAreaPadding,
@@ -693,6 +701,7 @@ function areTurnUsageEqual(a: TurnUsage | null | undefined, b: TurnUsage | null 
     a.sessionCredits === b.sessionCredits &&
     a.cost === b.cost &&
     a.durationMs === b.durationMs &&
+    a.outputTokensPerSecond === b.outputTokensPerSecond &&
     (a.modelCallCount ?? null) === (b.modelCallCount ?? null) &&
     areStringArraysEqual(a.models, b.models)
   );
@@ -1076,6 +1085,7 @@ interface TurnCardProps {
   toolsOpen: boolean;
   promptExpanded: boolean;
   hasGlobalPendingInput: boolean;
+  runtimeKind: TurnRuntimeKind;
   liveActivity: string | null;
   linkedStages: ChatSummary[];
   theme: PluginTheme;
@@ -1103,6 +1113,7 @@ const TurnCard = memo(function TurnCard({
   promptExpanded,
   reasoningExpanded,
   hasGlobalPendingInput,
+  runtimeKind,
   liveActivity,
   linkedStages,
   theme,
@@ -1168,6 +1179,39 @@ const TurnCard = memo(function TurnCard({
         : turn.state === "cancelled"
           ? "已中断"
           : "";
+
+  const [runtimeNowMs, setRuntimeNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (
+      turn.state !== "running" ||
+      runtimeKind === "disconnected" ||
+      runtimeKind === "input"
+    ) {
+      return undefined;
+    }
+    setRuntimeNowMs(Date.now());
+    const timer = setInterval(() => setRuntimeNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [turn.id, turn.state, runtimeKind]);
+  const effectiveRuntimeKind: TurnRuntimeKind =
+    runtimeKind === "disconnected"
+      ? "disconnected"
+      : hasGlobalPendingInput
+        ? "input"
+        : runningTool
+          ? "tool"
+          : runtimeKind;
+  const runtimeStatus = formatTurnRuntimeStatus(turn, {
+    nowMs: runtimeNowMs,
+    kind: effectiveRuntimeKind,
+  });
+  const runtimeActivity =
+    runtimeStatus &&
+    liveActivity &&
+    effectiveRuntimeKind !== "model" &&
+    effectiveRuntimeKind !== "disconnected"
+      ? `${runtimeStatus} · ${liveActivity}`
+      : runtimeStatus || liveActivity || "模型正在生成回复，请稍候…";
 
   const turnThinkingDetail = formatTurnThinkingDetail(turn);
   const promotion = resolveCopilotTurnPromotion(turn, provider, { fusionRouter });
@@ -1976,11 +2020,11 @@ const TurnCard = memo(function TurnCard({
               borderWidth: 1,
               borderColor: theme.colors.accent,
             }}
-            testID="vsc-live-activity"
+            testID={`vsc-turn-runtime-${idx}`}
           >
             <Icon name="Clock" size={15} color={theme.colors.accent} />
             <SelectableOutputText
-              text={liveActivity || "模型正在生成回复，请稍候…"}
+              text={runtimeActivity}
               selectionColor={theme.colors.accent}
               onSelectionActiveChange={onSelectionActiveChange}
               style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}
@@ -2019,7 +2063,7 @@ const TurnCard = memo(function TurnCard({
           />
         )}
 
-        {replyText && turn.state === "running" && liveActivity && !hasGlobalPendingInput ? (
+        {replyText && turn.state === "running" && runtimeStatus ? (
           <View
             style={{
               flexDirection: "row",
@@ -2030,11 +2074,11 @@ const TurnCard = memo(function TurnCard({
               borderRadius: 8,
               backgroundColor: theme.colors.surface2,
             }}
-            testID="vsc-live-activity"
+            testID={`vsc-turn-runtime-${idx}`}
           >
             <Icon name="Clock" size={13} color={theme.colors.accent} />
             <SelectableOutputText
-              text={liveActivity}
+              text={runtimeActivity}
               selectionColor={theme.colors.accent}
               onSelectionActiveChange={onSelectionActiveChange}
               style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }}
@@ -2242,6 +2286,7 @@ export function ChatDetail({
   const setSessionPinned = useRpc(setSessionPinnedRpc);
   const setSessionArchived = useRpc(setSessionArchivedRpc);
   const fetchAgyRunProgress = useRpc(getAgyRunProgressRpc);
+  const fetchPcFiles = useRpc(listPcFilesRpc);
   const fetchSessionDetailRpc = useRpc(getSessionDetailRpc);
   const fetchSessionDetailRpcRef = useRef(fetchSessionDetailRpc);
   const [appStateActive, setAppStateActive] = useState(
@@ -2271,6 +2316,21 @@ export function ChatDetail({
     },
     [sessionUri],
   );
+  const chatFilesQuery = useQuery({
+    queryKey: ["vsc-chat-files", sessionUri, selectedChatUri],
+    queryFn: () =>
+      fetchPcFiles({
+        sessionUri,
+        chatUri: selectedChatUri,
+        limit: 120,
+      }),
+    staleTime: 30_000,
+  });
+  const chatFileCount =
+    chatFilesQuery.data?.groups?.reduce(
+      (sum, group) => sum + (Array.isArray(group.items) ? group.items.length : 0),
+      0,
+    ) ?? 0;
   const initialReadingKey = makeReadingPositionKey(sessionUri, null);
   const initialSavedReadingPos = peekMemoryReadingPosition(initialReadingKey);
   const scrollRef = useRef<NativeScrollView>(null);
@@ -2477,6 +2537,8 @@ export function ChatDetail({
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [filePreviewTarget, setFilePreviewTarget] = useState<ParsedFileLinkRef | null>(null);
+  const [chatFilesSheetOpen, setChatFilesSheetOpen] = useState(false);
+  const [pcReaderFile, setPcReaderFile] = useState<PcFileItem | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
@@ -8998,6 +9060,27 @@ export function ChatDetail({
     setFilePreviewTarget(null);
   }, []);
 
+  const handleOpenChatFile = useCallback(
+    (item: PcFileItem) => {
+      setChatFilesSheetOpen(false);
+      setFilePreviewTarget(null);
+      setPcReaderFile(item);
+      void saveUiStateRef.current({ pcRecentlyOpenedFile: { path: item.path } })
+        .then(() => chatFilesQuery.refetch())
+        .catch(() => {});
+    },
+    [chatFilesQuery],
+  );
+
+  const handleTogglePcFilePin = useCallback(
+    (targetPath: string, pinned: boolean) => {
+      void saveUiStateRef.current({ pcPinnedFile: { path: targetPath, pinned } })
+        .then(() => chatFilesQuery.refetch())
+        .catch((err: unknown) => toast.error(err instanceof Error ? err.message : String(err)));
+    },
+    [chatFilesQuery, toast],
+  );
+
   const handleInsertToComposer = useCallback(
     (snippet: string) => {
       const trimmed = snippet.trim();
@@ -12041,6 +12124,21 @@ export function ChatDetail({
               style={[styles.toolActions, { flexShrink: 0, gap: collapsedLayout.gap }]}
               testID="vsc-collapsed-toolbar-actions"
             >
+              {chatFileCount > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("detail.filesButton", { count: chatFileCount })}
+                  testID="vsc-chat-files-chip"
+                  style={[
+                    styles.compactToolbarBtn,
+                    { paddingHorizontal: 7, gap: 3, flexDirection: "row", alignItems: "center" },
+                  ]}
+                  onPress={() => setChatFilesSheetOpen(true)}
+                >
+                  <Icon name="Paperclip" size={14} color={theme.colors.foreground} />
+                  <Text style={styles.btnText} numberOfLines={1}>{chatFileCount}</Text>
+                </Pressable>
+              ) : null}
               {!readOnlyDetail && isTurnRunning ? (
                 <Pressable
                   accessibilityRole="button"
@@ -12144,6 +12242,21 @@ export function ChatDetail({
                 />
               </View>
               <View style={[styles.toolActions, { flexShrink: 0 }]} testID="vsc-detail-toolbar-actions">
+                {chatFileCount > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("detail.filesButton", { count: chatFileCount })}
+                    testID="vsc-chat-files-chip"
+                    style={[
+                      compact ? styles.compactToolbarBtn : styles.btn,
+                      { paddingHorizontal: 8, flexDirection: "row", alignItems: "center", gap: 4 },
+                    ]}
+                    onPress={() => setChatFilesSheetOpen(true)}
+                  >
+                    <Icon name="Paperclip" size={14} color={theme.colors.foreground} />
+                    <Text style={styles.btnText} numberOfLines={1}>{chatFileCount}</Text>
+                  </Pressable>
+                ) : null}
                 {showInlineStagesToggle ? (
                   <Pressable
                     accessibilityRole="button"
@@ -13470,6 +13583,21 @@ export function ChatDetail({
                       promptExpanded={Boolean(expandedPrompts[turn.id])}
                       reasoningExpanded={Boolean(expandedReasoning[turn.id])}
                       hasGlobalPendingInput={detail.inputNeeded.length > 0}
+                      runtimeKind={
+                        streamState.disconnectedReason || streamState.fallback
+                          ? "disconnected"
+                          : detail.inputNeeded.length > 0
+                            ? "input"
+                            : detail.health?.state === "tool_running" ||
+                                detail.health?.state === "tool_long_running" ||
+                                detail.health?.state === "stalled_client_tool"
+                              ? "tool"
+                              : detail.health?.state === "background_waiting" ||
+                                  detail.health?.state === "delegated_running" ||
+                                  Boolean(detail.backgroundWork?.length)
+                                ? "background"
+                                : "model"
+                      }
                       liveActivity={turn.state === "running" ? detail.activity : null}
                       linkedStages={partitionedChats.stagesByTurnId[turn.id] ?? EMPTY_STAGES}
                       theme={theme}
@@ -16220,6 +16348,14 @@ export function ChatDetail({
         </View>
         </View>
         </KeyboardAvoidingView>
+        <PcChatFilesSheet
+          open={chatFilesSheetOpen}
+          result={chatFilesQuery.data ?? null}
+          theme={theme}
+          compact={compact}
+          onClose={() => setChatFilesSheetOpen(false)}
+          onOpen={handleOpenChatFile}
+        />
         <FilePreviewModal
           open={filePreviewTarget !== null}
           onClose={handleCloseFilePreview}
@@ -16232,6 +16368,20 @@ export function ChatDetail({
           theme={theme}
           compact={compact}
           onInsertToComposer={!isViewingStageChat && !readOnlyDetail ? handleInsertToComposer : undefined}
+        />
+        <FilePreviewModal
+          open={pcReaderFile !== null}
+          onClose={() => setPcReaderFile(null)}
+          target={pcReaderFile ? pcItemToPreviewTarget(pcReaderFile) : null}
+          sessionUri="pc-files:global"
+          host={host ?? null}
+          navigation={navigation}
+          theme={theme}
+          compact={compact}
+          pcFile={pcReaderFile}
+          pinnedPcPaths={chatFilesQuery.data?.pinned?.map((item) => item.path) ?? []}
+          onTogglePcPin={handleTogglePcFilePin}
+          onOpenSourceChat={() => setPcReaderFile(null)}
         />
     </View>
   );

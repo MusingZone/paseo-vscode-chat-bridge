@@ -156,6 +156,14 @@ import {
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
 import {
+  foldPcFileVersions,
+  groupPcFilesBySession,
+  handleListPcDirectory,
+  handleListPcFiles,
+  handlePreviewPcFile,
+  normalizePcPathInput,
+} from "../server/pc-files";
+import {
   clearChatPreviews,
   readLatestCompletedReplyFromSdkTail,
   selectSdkPreviewRow,
@@ -3387,12 +3395,29 @@ test("applyAhpActionToDetail preserves completed turn references, updates pendin
       usage: {
         inputTokens: 1000,
         outputTokens: 200,
-        _meta: { copilotUsage: { totalNanoAiu: 1_000_000_000, sessionTotalNanoAiu: 2_500_000_000 } },
+        _meta: {
+          copilotUsage: { totalNanoAiu: 1_000_000_000, sessionTotalNanoAiu: 2_500_000_000 },
+          turnTokenTotals: [{ model: DEFAULT_MODEL_ID, inputTokens: 1000, outputTokens: 200 }],
+          "vscode.modelCall": {
+            durationMs: 4000,
+            outputTokens: 200,
+            model: DEFAULT_MODEL_ID,
+          },
+        },
       },
     },
   }).detail;
   assert.equal(detail.turns[2].usage?.credits, 1);
+  assert.equal(detail.turns[2].usage?.outputTokensPerSecond, 50);
   assert.equal(detail.sessionUsage?.totalCredits, 2.5);
+
+  // The rate remains the latest completed model-call metric, never a live
+  // estimate for a later streaming segment.
+  detail = applyAhpActionToDetail(detail, {
+    channel: "ahp-chat:/main",
+    action: { type: ActionType.ChatDelta, turnId: "turn-3", content: "下一段" },
+  }).detail;
+  assert.equal(detail.turns[2].usage?.outputTokensPerSecond, 50);
 
   // VS Code may report sessionTotalNanoAiu = 0 on a billed turn; total must not drop below the turn sum
   detail = applyAhpActionToDetail(detail, {
@@ -3404,6 +3429,7 @@ test("applyAhpActionToDetail preserves completed turn references, updates pendin
     },
   }).detail;
   assert.equal(detail.turns[2].usage?.credits, 6.525);
+  assert.equal(detail.turns[2].usage?.outputTokensPerSecond, undefined);
   assert.equal(detail.sessionUsage?.totalCredits, 6.525);
 
   // SessionActiveClientRemoved removes released client
@@ -13416,6 +13442,13 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
           updatedAt: "2026-11-29T12:00:01Z",
         },
       },
+      pcPinnedFile: {
+        path: "D:\\Reports\\assessment.html",
+        pinned: true,
+      },
+      pcRecentlyOpenedFile: {
+        path: "D:\\Reports\\assessment.html",
+      },
     });
     assert.equal(saved1.saved, true);
     updateUiState({
@@ -13437,6 +13470,8 @@ test("Batch-2 C & D server reconciliation: applyAhpActionToDetail rejects reject
     assert.equal(gotA.state.lastComposerSelection?.thinking, "max");
     assert.equal(gotA.state.thinkingByModel["claude-opus-4.5"], "max");
     assert.equal(gotA.state.pinStateOverrides?.["ahp-session:/chat-a"]?.isPinned, true);
+    assert.equal(gotA.state.pcPinnedFiles?.[0]?.path, "D:\\Reports\\assessment.html");
+    assert.equal(gotA.state.pcRecentlyOpenedFiles?.[0]?.path, "D:\\Reports\\assessment.html");
     assert.deepEqual(
       gotA.state.inputPushDeliveries?.["ahp-session:/chat-a:turn-1:input:req-1"],
       { delivery: "delivered", updatedAt: "2026-11-29T12:00:01Z" },
@@ -17755,6 +17790,156 @@ test("Failure acknowledgement reconciles list summary/detail turn keys, survives
     if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test("PC files normalize typed paths, reject device namespaces, fold versions, group chat recents, paginate directories, and gate sensitive reads", async () => {
+  const normalizedCases = [
+    ['  "D:/Profiles/Test/report.html"  ', "D:\\Profiles\\Test\\report.html"],
+    ["file:///D:/Profiles/Test/My%20File.html", "D:\\Profiles\\Test\\My File.html"],
+    ["~\\Desktop\\report.md", "C:\\Profile\\Desktop\\report.md"],
+    ["%USERPROFILE%/Downloads/a.txt", "C:\\Profile\\Downloads\\a.txt"],
+    ["\\\\server\\share\\report.md", "\\\\server\\share\\report.md"],
+  ] as const;
+  for (const [raw, expected] of normalizedCases) {
+    const result = normalizePcPathInput(raw, {
+      homeDir: "C:\\Profile",
+      env: { USERPROFILE: "C:\\Profile" },
+      platform: "win32",
+    });
+    assert.equal(result.error, null, `${raw} should normalize`);
+    assert.equal(result.path, expected);
+  }
+
+  for (const raw of ["\\\\?\\C:\\Windows\\win.ini", "\\\\.\\pipe\\agent", "C:\\temp\\NUL.txt"]) {
+    const result = normalizePcPathInput(raw, { platform: "win32", homeDir: "C:\\Profile" });
+    assert.equal(result.errorCode, "DEVICE_PATH_BLOCKED", `${raw} must be rejected before fs access`);
+    assert.equal(result.devicePath, true);
+  }
+
+  const rawFiles = ["v2", "v3", "v4"].map((version, index) => ({
+    path: `C:\\Reports\\SelfAssessment_2026_${version}.html`,
+    name: `SelfAssessment_2026_${version}.html`,
+    extension: "html",
+    sizeBytes: 1000 + index,
+    modifiedAt: new Date(Date.UTC(2026, 0, 1, index)).toISOString(),
+    sensitive: false,
+    source: "session_output" as const,
+    sessionUri: "ahp-session:/alpha",
+    sessionTitle: "Assessment",
+  }));
+  const folded = foldPcFileVersions(rawFiles);
+  assert.equal(folded.length, 1);
+  assert.equal(folded[0].foldedName, "SelfAssessment_2026.html");
+  assert.equal(folded[0].path, rawFiles[2].path);
+  assert.deepEqual(folded[0].versions?.map((version) => version.versionLabel), ["v4", "v3", "v2"]);
+
+  const grouped = groupPcFilesBySession([
+    ...folded,
+    {
+      path: "C:\\Reports\\notes.md",
+      name: "notes.md",
+      foldedName: "notes.md",
+      extension: "md",
+      sizeBytes: 20,
+      modifiedAt: "2026-01-02T00:00:00.000Z",
+      sensitive: false,
+      source: "chat_reference",
+      sessionUri: "ahp-session:/beta",
+      sessionTitle: "Notes",
+    },
+  ]);
+  assert.deepEqual(grouped.map((group) => group.title), ["Notes", "Assessment"]);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-pc-files-"));
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  try {
+    const reports = path.join(tmpRoot, "reports");
+    fs.mkdirSync(path.join(reports, "folder-first"), { recursive: true });
+    for (const name of ["a.txt", "b.txt", "c.txt", "d.txt"]) {
+      fs.writeFileSync(path.join(reports, name), name, "utf8");
+    }
+    const firstPage = await handleListPcDirectory(
+      { path: reports, limit: 2, sort: "name" },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(firstPage.ok, true);
+    assert.equal(firstPage.capped, false);
+    assert.equal(firstPage.totalCount, 5);
+    assert.equal(firstPage.entries[0].isDirectory, true);
+    assert.ok(firstPage.nextCursor);
+    const secondPage = await handleListPcDirectory(
+      { path: reports, cursor: firstPage.nextCursor, limit: 4, sort: "name" },
+      { timeoutMs: 1000 },
+    );
+    assert.equal(secondPage.entries.length, 3);
+    assert.equal(secondPage.nextCursor, null);
+    const capped = await handleListPcDirectory(
+      { path: reports, limit: 10, sort: "name" },
+      { maxDirectoryScan: 3, timeoutMs: 1000 },
+    );
+    assert.equal(capped.capped, true);
+    assert.equal(capped.totalCount, 3);
+
+    const sessionId = "00000000-0000-4000-8000-00000000pc01";
+    const sessionFiles = path.join(tmpRoot, "session-state", sessionId, "files");
+    fs.mkdirSync(sessionFiles, { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, "ui-state"), { recursive: true });
+    process.env.VSC_BRIDGE_STATE_DIR = path.join(tmpRoot, "ui-state");
+    fs.writeFileSync(path.join(sessionFiles, "report_v2.html"), "<p>v2</p>", "utf8");
+    fs.writeFileSync(path.join(sessionFiles, "report_v3.html"), "<p>v3</p>", "utf8");
+    const referencedPath = path.join(tmpRoot, "referenced.md");
+    fs.writeFileSync(referencedPath, "# referenced\n", "utf8");
+    const recentList = await handleListPcFiles(
+      { limit: 20 },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async () => ({
+          sessions: [{
+            resource: `ahp-session:/${sessionId}`,
+            title: "Report chat",
+            modifiedAt: "2026-01-03T00:00:00.000Z",
+            defaultChat: `ahp-chat:/${sessionId}`,
+            workingDirectories: [tmpRoot],
+          }],
+        }),
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: [referencedPath],
+        }),
+      },
+    );
+    assert.equal(recentList.groups.length, 1);
+    assert.equal(recentList.groups[0].title, "Report chat");
+    assert.equal(recentList.groups[0].items.length, 2);
+    assert.equal(
+      recentList.groups[0].items.find((item) => item.extension === "html")?.versions?.length,
+      2,
+    );
+    assert.ok(recentList.groups[0].items.some((item) => item.name === "referenced.md"));
+
+    const secretPath = path.join(tmpRoot, ".env");
+    fs.writeFileSync(secretPath, "TOKEN=must-not-load-before-confirm\n", "utf8");
+    const blocked = await handlePreviewPcFile(
+      { path: secretPath },
+      { timeoutMs: 1000, homeDir: tmpRoot },
+    );
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.errorCode, "SENSITIVE_CONFIRM_REQUIRED");
+    assert.equal(blocked.requiresSensitiveConfirmation, true);
+    assert.equal(blocked.content, null);
+    const confirmed = await handlePreviewPcFile(
+      { path: secretPath, confirmSensitive: true },
+      { timeoutMs: 1000, homeDir: tmpRoot },
+    );
+    assert.equal(confirmed.ok, true);
+    assert.match(confirmed.content ?? "", /TOKEN=must-not-load/);
+  } finally {
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
