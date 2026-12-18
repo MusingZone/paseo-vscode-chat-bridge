@@ -111,10 +111,12 @@ import {
   notifyHealthTransitionWithDiagnostic,
   notifyInputNeededWithDiagnostic,
   scanRecentAgyRuns,
+  subscribeChatMutationChanges,
   subscribeFailureAckChanges,
   subscribePendingMessageChanges,
   subscribePinStateChanges,
   subscribeReadStateChanges,
+  type ChatMutationChangeEvent,
   type HealthNotifyDiagnostic,
   type HealthNotifySource,
   type PendingMessageChangeEvent,
@@ -1143,6 +1145,101 @@ export function applyPendingMessageChangeToDetail(
     },
     changed: true,
   };
+}
+
+export function applyChatMutationChangeToDetail(
+  current: SessionDetail,
+  event: ChatMutationChangeEvent,
+): { detail: SessionDetail; changed: boolean } {
+  if (event.sessionUri !== current.resource) {
+    return { detail: current, changed: false };
+  }
+  if (event.chatUri && current.chatUri && event.chatUri !== current.chatUri) {
+    return { detail: current, changed: false };
+  }
+  if (event.kind === "refresh") {
+    return { detail: current, changed: false };
+  }
+  if (event.kind === "turn-started") {
+    if (current.turns.some((turn) => turn.id === event.turnId)) {
+      return { detail: current, changed: false };
+    }
+    const { detail, outcome } = applyAhpActionToDetail(current, {
+      channel: event.chatUri ?? current.chatUri ?? undefined,
+      action: {
+        type: ActionType.ChatTurnStarted,
+        turnId: event.turnId,
+        startedAt: new Date().toISOString(),
+        message: {
+          text: event.prompt,
+          origin: { kind: "user" },
+          ...(event.model
+            ? {
+                model: {
+                  id: event.model,
+                  ...(event.thinking
+                    ? { config: { thinkingLevel: event.thinking } }
+                    : {}),
+                },
+              }
+            : {}),
+        },
+      },
+    });
+    return { detail, changed: outcome.changed };
+  }
+  if (event.kind === "tool-confirmed") {
+    const hasMatchingInput = current.inputNeeded.some(
+      (item) =>
+        item.kind === "toolConfirmation" &&
+        (item.toolCallId === event.toolCallId ||
+          !event.toolCallId),
+    );
+    const targetTool = current.turns
+      .find((turn) => turn.id === event.turnId)
+      ?.toolCalls.find((tool) => tool.id === event.toolCallId);
+    const alreadyApplied =
+      !hasMatchingInput &&
+      (!targetTool ||
+        (event.isResultConfirmation
+          ? targetTool.status !== "pending-confirmation"
+          : targetTool.status !== "pending-confirmation" &&
+            (event.approved
+              ? targetTool.status !== "cancelled"
+              : targetTool.status === "cancelled")));
+    if (alreadyApplied) {
+      return { detail: current, changed: false };
+    }
+    const { detail, outcome } = applyAhpActionToDetail(current, {
+      channel: event.chatUri ?? current.chatUri ?? undefined,
+      action: {
+        type: event.isResultConfirmation
+          ? ActionType.ChatToolCallResultConfirmed
+          : ActionType.ChatToolCallConfirmed,
+        turnId: event.turnId,
+        toolCallId: event.toolCallId,
+        approved: event.approved,
+      },
+    });
+    return { detail, changed: outcome.changed };
+  }
+  if (
+    !current.inputNeeded.some(
+      (item) =>
+        item.kind === "chatInput" &&
+        item.requestId === event.inputRequestId,
+    )
+  ) {
+    return { detail: current, changed: false };
+  }
+  const { detail, outcome } = applyAhpActionToDetail(current, {
+    channel: event.chatUri ?? current.chatUri ?? undefined,
+    action: {
+      type: ActionType.ChatInputCompleted,
+      requestId: event.inputRequestId,
+    },
+  });
+  return { detail, changed: outcome.changed };
 }
 
 /**
@@ -3375,8 +3472,11 @@ export async function handleChatWatch(
 
       let disconnectReason: string | null = null;
       const bufferedEnvelopes: LiveAhpActionEnvelope[] = [];
+      const bufferedMutationEvents: ChatMutationChangeEvent[] = [];
       let liveReady = false;
+      let mutationReady = false;
       let handleLiveEnvelope: ((env: LiveAhpActionEnvelope) => void) | null = null;
+      let handleMutationChange: ((event: ChatMutationChangeEvent) => void) | null = null;
 
       const offEarlyClose = client.onClose(() => {
         closedEarly = true;
@@ -3390,6 +3490,17 @@ export async function handleChatWatch(
         } else {
           handleLiveEnvelope?.(env);
         }
+      });
+      const offMutation = subscribeChatMutationChanges((event) => {
+        if (event.sessionUri !== input.sessionUri) return;
+        if (!mutationReady) {
+          bufferedMutationEvents.push(event);
+          if (bufferedMutationEvents.length > 64) {
+            bufferedMutationEvents.shift();
+          }
+          return;
+        }
+        handleMutationChange?.(event);
       });
 
       try {
@@ -3881,8 +3992,18 @@ export async function handleChatWatch(
                 livePeerContextAtMs = nowFn();
                 emitSnapshot(true);
               })
-              .catch(() => {
-                // Keep existing live state if resync races with close
+              .catch((error) => {
+                if (attemptClosed || signal.aborted) return;
+                if (resyncRetriesInBurst < 3) {
+                  resyncNeeded = true;
+                  resyncRetriesInBurst += 1;
+                  scheduleAuthoritativeResync(true);
+                } else {
+                  console.warn(
+                    "[vscode-chat-bridge] Authoritative chat resync failed after retry budget:",
+                    error instanceof Error ? error.name : "unknown",
+                  );
+                }
               });
           }, resyncDelayMs);
           resyncTimer.unref?.();
@@ -3943,11 +4064,48 @@ export async function handleChatWatch(
         };
         liveReady = true;
 
+        const applyLiveMutation = (
+          event: ChatMutationChangeEvent,
+          emitChange: boolean,
+        ) => {
+          if (attemptClosed || signal.aborted) return;
+          if (
+            event.sessionUri !== liveDetail.resource ||
+            (event.chatUri && liveDetail.chatUri && event.chatUri !== liveDetail.chatUri)
+          ) {
+            return;
+          }
+          liveMutationSeq += 1;
+          const { detail: nextDetail, changed } = applyChatMutationChangeToDetail(
+            liveDetail,
+            event,
+          );
+          if (changed) {
+            liveDetail = nextDetail;
+            if (deltaTimer) {
+              clearTimeout(deltaTimer);
+              deltaTimer = null;
+            }
+            if (emitChange) {
+              emitSnapshot(true, false, true);
+            }
+          }
+          resyncNeeded = true;
+          if (emitChange) {
+            scheduleAuthoritativeResync();
+          }
+        };
+        handleMutationChange = (event) => applyLiveMutation(event, true);
+        mutationReady = true;
+        for (const event of bufferedMutationEvents.splice(0)) {
+          applyLiveMutation(event, false);
+        }
+
         if (bufferedNeedsResync) {
           resyncNeeded = true;
         }
         emitSnapshot(true, true);
-        if (bufferedNeedsResync) {
+        if (resyncNeeded) {
           scheduleAuthoritativeResync();
         }
         pinSyncTimer = setInterval(() => {
@@ -3991,6 +4149,9 @@ export async function handleChatWatch(
             offRead();
             offPin();
             offPending();
+            mutationReady = false;
+            handleMutationChange = null;
+            offMutation();
             offClose();
             signal.removeEventListener("abort", onAbort);
             resolve(reason);
@@ -4061,6 +4222,7 @@ export async function handleChatWatch(
       } finally {
         offNotif();
         offEarlyClose();
+        offMutation();
         closeAttempt();
         activeCleanup = null;
       }

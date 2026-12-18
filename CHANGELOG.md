@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+### Fixed
+- **Mounted chats refresh after accepted actions:** Answers, follow-up sends, tool decisions, stop/release actions, and pending-message removals now wake the existing chat watch even when Agent Host omits a cross-connection action echo. Accepted submissions also release stale momentum/input-selection deferral so new output appears without leaving and reopening the chat.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added
@@ -217,7 +222,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.4...v0.9.0
 [0.8.4]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.2...v0.8.3

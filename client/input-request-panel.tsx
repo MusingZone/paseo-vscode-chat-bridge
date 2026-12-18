@@ -399,6 +399,14 @@ const ChatInputCard = memo(function ChatInputCard({
         onDraftChangeRef.current(snap.targetRequestId, null, snap.targetSessionUri);
       }
       if (!requestGuard.isScopeCurrent(payload.token)) return;
+      onInputSelectionActiveChangeRef.current?.(false);
+      if (focusedFieldIdRef.current !== null) {
+        focusedFieldIdRef.current = null;
+        setFocusedFieldId(null);
+        onInputBlurRef.current?.(focusedInputRef.current);
+        focusedInputRef.current = null;
+      }
+      Keyboard.dismiss();
       setConfirmingCancel(false);
       setSubmittedDecisionKey(payload.decisionKey);
       setErrorMsg(null);

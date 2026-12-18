@@ -8724,6 +8724,346 @@ test("Accept2 New Issue #1 regression: ImeSafeTextInput resets selectionActiveRe
   });
 });
 
+test("Submitting an answer releases a live input selection and flushes the accepted refresh snapshot", async () => {
+  const originalOs = Platform.OS;
+  (Platform as { OS: string }).OS = "ios";
+  clearAllMemoryChatDrafts();
+  try {
+    const sessionUri = "ahp-session:/answer-refresh-regression";
+    const chatUri = "ahp-chat:/answer-refresh-regression-main";
+    const requestId = "req-answer-refresh-regression";
+    const answerRpc = createDeferred<{
+      resource: string;
+      chatUri: string;
+      inputRequestId: string;
+      response: "accept";
+      message: string;
+      deduplicated: boolean;
+    }>();
+    let pushDetailEvent: ((event: ChatWatchEvent) => void) | null = null;
+    const makeDetail = (waiting: boolean, reply: string): SessionDetail => ({
+      ...SAMPLE_DETAIL,
+      resource: sessionUri,
+      defaultChat: chatUri,
+      chatUri,
+      statusKey: waiting ? "input" : "running",
+      status: waiting ? 24 : 16,
+      statusLabel: waiting ? "input" : "running",
+      pendingMessages: [],
+      inputNeeded: waiting
+        ? [
+            {
+              id: `chatInput:${chatUri}:${requestId}`,
+              requestId,
+              kind: "chatInput",
+              chatUri,
+              label: "继续确认",
+              turnId: "turn-answer-refresh",
+              questions: [
+                {
+                  id: "q-answer-refresh",
+                  kind: "text",
+                  title: "补充说明",
+                  message: "请输入补充说明",
+                },
+              ],
+            },
+          ]
+        : [],
+      turns: [
+        {
+          ...SAMPLE_DETAIL.turns[0],
+          id: "turn-answer-refresh",
+          state: "running",
+          assistantParts: [reply],
+          finalAssistantText: reply,
+          userText: "检查提交后的刷新",
+        },
+      ],
+    });
+
+    setHarness({
+      rpc: async (method) => {
+        if (method === "vsc.input.answer") return answerRpc.promise;
+        if (method === "vsc.chat-draft.get") {
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.chat-draft.save") {
+          return { saved: true, reason: "ok", currentRevision: 1, currentUpdatedAt: null };
+        }
+        if (method === "vsc.ui-state.get") {
+          return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+        }
+        if (method === "vsc.ui-state.save") return { saved: true };
+        if (method === "vsc.compose.options") {
+          return {
+            connected: true,
+            defaultModel: "claude-opus-4.6",
+            defaultThinking: "high",
+            models: [],
+            folders: [],
+          };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          pushDetailEvent = onEvent as (event: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: makeDetail(true, "等待回答前的输出"),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-18T03:00:00.000Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const view = renderWithQuery(
+      React.createElement(ChatDetail, {
+        theme: DARK_THEME,
+        compact: true,
+        sessionUri,
+        initialTitle: "提交回答刷新回归",
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const answerInput = findNativeInput(view.renderer.root, "vsc-q-text-q-answer-refresh");
+    act(() => {
+      answerInput.props.onChangeText("继续执行");
+      answerInput.props.onSelectionChange({
+        nativeEvent: { selection: { start: 0, end: 2 } },
+      });
+      view.renderer.root
+        .findByProps({ testID: `vsc-input-submit-${requestId}` })
+        .props.onPress();
+    });
+    assert.equal(
+      view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+      false,
+      "the regression setup must hold a live answer-input selection lock",
+    );
+
+    act(() => {
+      pushDetailEvent?.({
+        type: "snapshot",
+        detail: makeDetail(false, "回答提交后模型已继续输出"),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-18T03:00:01.000Z",
+      });
+    });
+    assert.doesNotMatch(
+      collectNodeText(view.renderer.root),
+      /回答提交后模型已继续输出/,
+      "a genuinely active selection may defer the first incoming snapshot",
+    );
+
+    await act(async () => {
+      answerRpc.resolve({
+        resource: sessionUri,
+        chatUri,
+        inputRequestId: requestId,
+        response: "accept",
+        message: "已提交回答，对话将继续执行。",
+        deduplicated: false,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: `vsc-input-card-${requestId}` }).length,
+      0,
+      "accepted answer must not wait for the card to unmount before releasing selection",
+    );
+    assert.equal(
+      view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+      true,
+      "accepted answer must release the stale selection lock",
+    );
+    assert.match(
+      collectNodeText(view.renderer.root),
+      /回答提交后模型已继续输出/,
+      "the deferred post-answer snapshot must flush without leaving and re-entering the chat",
+    );
+    act(() => {
+      view.renderer.unmount();
+    });
+  } finally {
+    (Platform as { OS: string }).OS = originalOs;
+  }
+});
+
+test("Accepted follow-up flushes a snapshot trapped behind a stale momentum gesture", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/followup-refresh-regression";
+  const chatUri = "ahp-chat:/followup-refresh-regression-main";
+  const sendRpc = createDeferred<{
+    resource: string;
+    chatUri: string;
+    turnId: string;
+    pendingId: string;
+    mode: "queued";
+    title: string;
+    model: string;
+    thinking: null;
+    deduplicated: boolean;
+  }>();
+  let pushDetailEvent: ((event: ChatWatchEvent) => void) | null = null;
+  const makeDetail = (reply: string, pendingId: string | null): SessionDetail => ({
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: chatUri,
+    chatUri,
+    statusKey: "running",
+    status: 16,
+    statusLabel: "running",
+    pendingMessages: pendingId
+      ? [{ id: pendingId, kind: "queued", text: "提交后继续刷新", model: "claude-opus-4.6", thinking: null }]
+      : [],
+    inputNeeded: [],
+    turns: [
+      {
+        ...SAMPLE_DETAIL.turns[0],
+        id: "turn-followup-refresh",
+        state: "running",
+        assistantParts: [reply],
+        finalAssistantText: reply,
+      },
+    ],
+  });
+
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat.send") return sendRpc.promise;
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.chat-draft.save") {
+        return { saved: true, reason: "ok", currentRevision: 1, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+      }
+      if (method === "vsc.ui-state.save") return { saved: true };
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          defaultModel: "claude-opus-4.6",
+          defaultThinking: "high",
+          models: [
+            {
+              id: "claude-opus-4.6",
+              name: "Claude Opus 4.6",
+              provider: "copilotcli",
+              isDefault: true,
+              thinkingLevels: ["high"],
+            },
+          ],
+          folders: [],
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        pushDetailEvent = onEvent as (event: ChatWatchEvent) => void;
+        onEvent({
+          type: "snapshot",
+          detail: makeDetail("追问提交前的运行输出", null),
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-18T03:10:00.000Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+      initialTitle: "追问提交刷新回归",
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+  });
+  act(() => {
+    findNativeInput(view.renderer.root, "vsc-followup-input").props.onChangeText("提交后继续刷新");
+  });
+  await act(async () => {
+    view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.onMomentumScrollBegin();
+    pushDetailEvent?.({
+      type: "snapshot",
+      detail: makeDetail("追问提交后模型界面已刷新", "pending-followup-refresh"),
+      fallback: false,
+      versionWarning: null,
+      updatedAt: "2026-12-18T03:10:01.000Z",
+    });
+  });
+  assert.doesNotMatch(
+    collectNodeText(view.renderer.root),
+    /追问提交后模型界面已刷新/,
+    "the incoming snapshot may be deferred while native momentum is active",
+  );
+
+  await act(async () => {
+    view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 420 },
+        contentSize: { height: 1400 },
+        layoutMeasurement: { height: 600 },
+      },
+    });
+    sendRpc.resolve({
+      resource: sessionUri,
+      chatUri,
+      turnId: "",
+      pendingId: "pending-followup-refresh",
+      mode: "queued",
+      title: "追问提交刷新回归",
+      model: "claude-opus-4.6",
+      thinking: null,
+      deduplicated: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+
+  assert.doesNotMatch(
+    collectNodeText(view.renderer.root),
+    /追问提交后模型界面已刷新/,
+    "accepted follow-up must not interrupt genuinely active momentum just because the RPC completed",
+  );
+
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 280));
+  });
+  assert.match(
+    collectNodeText(view.renderer.root),
+    /追问提交后模型界面已刷新/,
+    "accepted follow-up must release a stale momentum lock without requiring list re-entry",
+  );
+  act(() => {
+    view.renderer.unmount();
+  });
+});
+
 test("Accept2 New Issue #2 & non-blocking #1 regression: VscodeChatsShell multi-session dismissed key set does not hide other waiting sessions, clears stale banners, avoids re-popping dismissed sessions, prunes/caps at 50, and wide-mode switch resets removePendingMutation.isPending", async () => {
   // 1. Capacity cap check on recordDismissedInputKey (keeps latest 50 keys, LRU order)
   const capSet = new Set<string>();

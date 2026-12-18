@@ -2354,6 +2354,9 @@ export function ChatDetail({
   const pendingMomentumUntilMsRef = useRef(0);
   const scrollGestureHandoffTimerRef =
     useRef<ReturnType<typeof setTimeout> | null>(null);
+  const acceptedMutationFlushTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollEventAtMsRef = useRef(0);
   const scrollGestureActiveRef = useRef(false);
   const pendingInitialScrollRef = useRef(true);
   const pendingScrollModeRef = useRef<"none" | "initial" | "follow">("none");
@@ -2975,6 +2978,12 @@ export function ChatDetail({
       scrollGestureHandoffTimerRef.current = null;
     }
   }, []);
+  const clearAcceptedMutationFlushTimer = useCallback(() => {
+    if (acceptedMutationFlushTimerRef.current !== null) {
+      clearTimeout(acceptedMutationFlushTimerRef.current);
+      acceptedMutationFlushTimerRef.current = null;
+    }
+  }, []);
   const setScrollGestureActiveNow = useCallback((active: boolean) => {
     scrollGestureActiveRef.current = active;
     setScrollGestureActive((previous) => (previous === active ? previous : active));
@@ -2990,9 +2999,10 @@ export function ChatDetail({
   useEffect(
     () => () => {
       clearScrollGestureHandoffTimer();
+      clearAcceptedMutationFlushTimer();
       scrollGestureActiveRef.current = false;
     },
-    [clearScrollGestureHandoffTimer],
+    [clearAcceptedMutationFlushTimer, clearScrollGestureHandoffTimer],
   );
   const prevKeyboardVisibleRef = useRef(keyboardVisible);
   useEffect(() => {
@@ -3592,7 +3602,9 @@ export function ChatDetail({
     momentumScrollingRef.current = false;
     userDraggingRef.current = false;
     pendingMomentumUntilMsRef.current = 0;
+    lastScrollEventAtMsRef.current = 0;
     clearScrollGestureHandoffTimer();
+    clearAcceptedMutationFlushTimer();
     setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
     agyProgressCacheRef.current = null;
@@ -3695,6 +3707,7 @@ export function ChatDetail({
     cancelExpandedLayoutFallback,
     rotateSendRequestIdForTarget,
     clearScrollGestureHandoffTimer,
+    clearAcceptedMutationFlushTimer,
     setScrollGestureActiveNow,
   ]);
 
@@ -3754,7 +3767,9 @@ export function ChatDetail({
     userDraggingRef.current = false;
     momentumScrollingRef.current = false;
     pendingMomentumUntilMsRef.current = 0;
+    lastScrollEventAtMsRef.current = 0;
     clearScrollGestureHandoffTimer();
+    clearAcceptedMutationFlushTimer();
     setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
     answerInputFocusedRef.current = false;
@@ -3798,6 +3813,7 @@ export function ChatDetail({
     rotateSendRequestIdForTarget,
     recomputeTextSelectingRef,
     clearScrollGestureHandoffTimer,
+    clearAcceptedMutationFlushTimer,
     setScrollGestureActiveNow,
   ]);
 
@@ -5557,6 +5573,53 @@ export function ChatDetail({
     flushDeferredAfterGestureRef.current = flushDeferredAfterGesture;
   }, [flushDeferredAfterGesture]);
 
+  const flushDeferredAfterAcceptedMutation = useCallback(() => {
+    clearAcceptedMutationFlushTimer();
+    if (followUpSelectingRef.current) {
+      followUpSelectingRef.current = false;
+      setIsFollowUpSelecting(false);
+    }
+    if (innerInputSelectingRef.current) {
+      innerInputSelectingRef.current = false;
+      setIsInnerInputSelecting(false);
+    }
+    recomputeTextSelectingRef();
+
+    const settle = () => {
+      clearAcceptedMutationFlushTimer();
+      if (userDraggingRef.current) {
+        return;
+      }
+      const hasMomentumState =
+        momentumScrollingRef.current ||
+        Date.now() < pendingMomentumUntilMsRef.current ||
+        scrollGestureActiveRef.current;
+      if (hasMomentumState) {
+        const lastMovementAge =
+          lastScrollEventAtMsRef.current > 0
+            ? Date.now() - lastScrollEventAtMsRef.current
+            : Number.POSITIVE_INFINITY;
+        const staleAfterMs = 240;
+        if (lastMovementAge < staleAfterMs) {
+          acceptedMutationFlushTimerRef.current = setTimeout(
+            settle,
+            staleAfterMs - lastMovementAge + 20,
+          );
+          return;
+        }
+        momentumScrollingRef.current = false;
+        pendingMomentumUntilMsRef.current = 0;
+        setScrollGestureActiveNow(false);
+      }
+      flushDeferredAfterGestureRef.current();
+    };
+    settle();
+  }, [
+    clearAcceptedMutationFlushTimer,
+    recomputeTextSelectingRef,
+    setScrollGestureActiveNow,
+  ]);
+
   // Flush snapshots and deferred Gemini progress ticks once text selection completes.
   useEffect(() => {
     if (isFollowUpSelecting || isInnerInputSelecting || isInnerOutputSelecting) return;
@@ -5842,6 +5905,7 @@ export function ChatDetail({
       if (requestGuard.isMounted()) {
         toast.show(res.message, { variant: "success" });
       }
+      flushDeferredAfterAcceptedMutation();
       onListRefreshNeededRef.current?.();
     },
     onError: (err) => {
@@ -6364,7 +6428,7 @@ export function ChatDetail({
         pendingScrollModeRef.current = "follow";
         setHasUnreadOutput(false);
 
-        flushDeferredAfterGestureRef.current();
+        flushDeferredAfterAcceptedMutation();
         if (variables.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -6562,7 +6626,7 @@ export function ChatDetail({
         pendingScrollModeRef.current = "follow";
         setHasUnreadOutput(false);
 
-        flushDeferredAfterGestureRef.current();
+        flushDeferredAfterAcceptedMutation();
         if (target.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -6612,6 +6676,7 @@ export function ChatDetail({
       applyAcceptedSendDraftClear,
       dismissAllOverlays,
       dispatchPendingQueue,
+      flushDeferredAfterAcceptedMutation,
       reconcileReplacedOriginAfterAcceptedSend,
       restorePreEditNormalDraft,
       rotateSendRequestIdForTarget,
@@ -7991,6 +8056,7 @@ export function ChatDetail({
 
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      lastScrollEventAtMsRef.current = Date.now();
       const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
       const prevContentHeight = lastMeasuredHeightRef.current;
       const prevLayoutHeight = lastLayoutHeightRef.current;
@@ -8419,6 +8485,7 @@ export function ChatDetail({
 
   const handleScrollBeginDrag = useCallback(() => {
     const nowMs = Date.now();
+    lastScrollEventAtMsRef.current = nowMs;
     clearScrollGestureHandoffTimer();
     setScrollGestureActiveNow(true);
     const rawProg = programmaticScrollRef.current;
@@ -8485,6 +8552,7 @@ export function ChatDetail({
 
   const handleScrollEndDrag = useCallback(
     (e?: NativeSyntheticEvent<NativeScrollEvent>) => {
+      lastScrollEventAtMsRef.current = Date.now();
       userDraggingRef.current = false;
       const velY = e?.nativeEvent?.velocity?.y;
       if (typeof velY === "number" && Number.isFinite(velY) && Math.abs(velY) > 0.05) {
@@ -8518,6 +8586,7 @@ export function ChatDetail({
 
   const handleMomentumScrollBegin = useCallback(() => {
     const nowMs = Date.now();
+    lastScrollEventAtMsRef.current = nowMs;
     clearScrollGestureHandoffTimer();
     setScrollGestureActiveNow(true);
     const rawProg = programmaticScrollRef.current;
@@ -8578,12 +8647,15 @@ export function ChatDetail({
   ]);
 
   const handleMomentumScrollEnd = useCallback(() => {
+    lastScrollEventAtMsRef.current = Date.now();
+    clearAcceptedMutationFlushTimer();
     clearScrollGestureHandoffTimer();
     momentumScrollingRef.current = false;
     pendingMomentumUntilMsRef.current = 0;
     setScrollGestureActiveNow(false);
     flushDeferredAfterGesture();
   }, [
+    clearAcceptedMutationFlushTimer,
     clearScrollGestureHandoffTimer,
     flushDeferredAfterGesture,
     setScrollGestureActiveNow,
@@ -10899,6 +10971,12 @@ export function ChatDetail({
     nearBottomRef.current = true;
     setIsNearBottom(true);
     pendingScrollModeRef.current = "follow";
+    inputFocusedRef.current = false;
+    answerInputFocusedRef.current = false;
+    focusedAnswerInputRef.current = null;
+    setInputFocused(false);
+    setAnswerInputFocused(false);
+    flushDeferredAfterAcceptedMutation();
     const curDetail = streamStateRef.current.detail;
     if (!curDetail || curDetail.inputNeeded.length <= 1) {
       emitClientListSync({
@@ -10907,7 +10985,7 @@ export function ChatDetail({
       });
     }
     onListRefreshNeededRef.current?.();
-  }, []);
+  }, [flushDeferredAfterAcceptedMutation]);
 
   const pendingQueue = useMemo(
     () =>

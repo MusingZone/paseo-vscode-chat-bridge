@@ -270,12 +270,45 @@ export type PendingMessageChangeEvent =
       kind?: "steering" | "queued" | null;
     };
 
+export type ChatMutationChangeEvent =
+  | {
+      kind: "turn-started";
+      sessionUri: string;
+      chatUri: string | null;
+      turnId: string;
+      prompt: string;
+      model: string | null;
+      thinking: string | null;
+    }
+  | {
+      kind: "input-completed";
+      sessionUri: string;
+      chatUri: string | null;
+      inputRequestId: string;
+    }
+  | {
+      kind: "tool-confirmed";
+      sessionUri: string;
+      chatUri: string | null;
+      turnId: string;
+      toolCallId: string;
+      approved: boolean;
+      isResultConfirmation: boolean;
+    }
+  | {
+      kind: "refresh";
+      sessionUri: string;
+      chatUri: string | null;
+      reason: "send" | "stop" | "release-client" | "remove-pending";
+    };
+
 const sessionProgressMap = new Map<string, TrackedProgress>();
 const cachedHealthBySession = new Map<string, CachedSessionHealthEntry>();
 const failureAckListeners = new Set<(event: FailureAckChangeEvent) => void>();
 const readStateListeners = new Set<(event: ReadStateChangeEvent) => void>();
 const pinStateListeners = new Set<(event: PinStateChangeEvent) => void>();
 const pendingMessageListeners = new Set<(event: PendingMessageChangeEvent) => void>();
+const chatMutationListeners = new Set<(event: ChatMutationChangeEvent) => void>();
 
 export function subscribeFailureAckChanges(
   listener: (event: FailureAckChangeEvent) => void,
@@ -345,6 +378,25 @@ export function subscribePendingMessageChanges(
 
 export function emitPendingMessageChange(event: PendingMessageChangeEvent): void {
   for (const listener of [...pendingMessageListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // isolate subscriber failures
+    }
+  }
+}
+
+export function subscribeChatMutationChanges(
+  listener: (event: ChatMutationChangeEvent) => void,
+): () => void {
+  chatMutationListeners.add(listener);
+  return () => {
+    chatMutationListeners.delete(listener);
+  };
+}
+
+export function emitChatMutationChange(event: ChatMutationChangeEvent): void {
+  for (const listener of [...chatMutationListeners]) {
     try {
       listener(event);
     } catch {

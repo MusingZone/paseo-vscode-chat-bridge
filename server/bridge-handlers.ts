@@ -133,6 +133,7 @@ import {
   collectListExactAgyClaims,
   computeNextWatchdogDelayMs,
   countSameFolderActiveSessions,
+  emitChatMutationChange,
   emitFailureAckChange,
   emitPendingMessageChange,
   emitPinStateChange,
@@ -275,6 +276,68 @@ const editPendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof editPendi
 const removePendingDedupe = new Map<string, DedupeEntry<RpcOutput<typeof removePendingMessageRpc>>>();
 const answerDedupe = new Map<string, DedupeEntry<RpcOutput<typeof answerInputRpc>>>();
 const confirmDedupe = new Map<string, DedupeEntry<RpcOutput<typeof confirmToolRpc>>>();
+
+function emitFollowUpMutationChange(
+  input: RpcInput<typeof sendFollowUpRpc>,
+  result: {
+    resource: string;
+    chatUri: string;
+    turnId: string;
+    pendingId?: string | null;
+    mode?: string;
+    model: string;
+    thinking: string | null;
+  },
+  prompt = input.prompt,
+): void {
+  const chatUri = result.chatUri || input.chatUri || null;
+  if (result.mode !== "queued" && result.mode !== "steering" && result.turnId) {
+    emitChatMutationChange({
+      kind: "turn-started",
+      sessionUri: result.resource || input.sessionUri,
+      chatUri,
+      turnId: result.turnId,
+      prompt,
+      model: result.model || null,
+      thinking: result.thinking ?? null,
+    });
+    return;
+  }
+  emitChatMutationChange({
+    kind: "refresh",
+    sessionUri: result.resource || input.sessionUri,
+    chatUri,
+    reason: "send",
+  });
+}
+
+function emitAnswerMutationChange(
+  input: RpcInput<typeof answerInputRpc>,
+  result: RpcOutput<typeof answerInputRpc>,
+): void {
+  emitChatMutationChange({
+    kind: "input-completed",
+    sessionUri: result.resource || input.sessionUri,
+    chatUri: result.chatUri || input.chatUri || null,
+    inputRequestId: result.inputRequestId || input.inputRequestId,
+  });
+}
+
+function emitConfirmMutationChange(
+  input: RpcInput<typeof confirmToolRpc>,
+  result: RpcOutput<typeof confirmToolRpc>,
+): void {
+  emitChatMutationChange({
+    kind: "tool-confirmed",
+    sessionUri: result.resource || input.sessionUri,
+    chatUri: result.chatUri || input.chatUri || null,
+    turnId: result.turnId || input.turnId,
+    toolCallId: result.toolCallId || input.toolCallId,
+    approved: result.approved,
+    isResultConfirmation: input.isResultConfirmation === true,
+  });
+}
+
 interface DraftWriteMeta {
   ms: number;
   revision: number | null;
@@ -2107,10 +2170,12 @@ export async function handleSendFollowUp(
       );
     }
     if (existing.value) {
+      emitFollowUpMutationChange(input, existing.value);
       return { ...existing.value, deduplicated: true };
     }
     if (existing.promise) {
       const resolved = await existing.promise;
+      emitFollowUpMutationChange(input, resolved);
       return { ...resolved, deduplicated: true };
     }
     if (existing.uncertain) {
@@ -2207,6 +2272,7 @@ export async function handleSendFollowUp(
             clientPendingId: existing.clientPendingId,
             value: reconciledVal,
           });
+          emitFollowUpMutationChange(input, reconciledVal);
           return reconciledVal;
         }
       } catch {
@@ -2246,6 +2312,7 @@ export async function handleSendFollowUp(
       input.thinkingExplicit === true,
     );
     sentIsDefaultChat = sent.isDefaultChat;
+    emitFollowUpMutationChange(input, sent, effectivePrompt);
     if ((sent.mode === "queued" || sent.mode === "steering") && sent.pendingId) {
       emitPendingMessageChange({
         action: "upsert",
@@ -2453,6 +2520,12 @@ export async function handleRemovePendingMessage(
         kind: res.kind,
       });
     }
+    emitChatMutationChange({
+      kind: "refresh",
+      sessionUri: res.resource || input.sessionUri,
+      chatUri: res.chatUri || input.chatUri || null,
+      reason: "remove-pending",
+    });
     const message =
       res.status === "already_consumed"
         ? "该排队项已不在队列中（可能已被宿主开始执行），未执行移除。"
@@ -2492,6 +2565,12 @@ export async function handleReleaseActiveClient(
     clientId: input.clientId,
     endpointOptions,
   });
+  emitChatMutationChange({
+    kind: "refresh",
+    sessionUri: res.resource || input.sessionUri,
+    chatUri: null,
+    reason: "release-client",
+  });
   return {
     resource: res.resource,
     clientId: res.clientId,
@@ -2515,6 +2594,12 @@ export async function handleStopChat(
       : res.cancelled === 0
         ? "当前没有正在运行的回复。"
         : `已停止 ${res.cancelled} 个正在运行的回复。`;
+  emitChatMutationChange({
+    kind: "refresh",
+    sessionUri: res.resource || input.sessionUri,
+    chatUri: input.chatUri ?? null,
+    reason: "stop",
+  });
   return {
     resource: res.resource,
     title: res.title,
@@ -2532,9 +2617,13 @@ export async function handleAnswerInput(
 
   const existing = answerDedupe.get(input.requestId);
   if (existing) {
-    if (existing.value) return { ...existing.value, deduplicated: true };
+    if (existing.value) {
+      emitAnswerMutationChange(input, existing.value);
+      return { ...existing.value, deduplicated: true };
+    }
     if (existing.promise) {
       const resolved = await existing.promise;
+      emitAnswerMutationChange(input, resolved);
       return { ...resolved, deduplicated: true };
     }
   }
@@ -2567,6 +2656,7 @@ export async function handleAnswerInput(
   try {
     const value = await run;
     answerDedupe.set(input.requestId, { createdAtMs: Date.now(), value });
+    emitAnswerMutationChange(input, value);
     return value;
   } catch (err) {
     answerDedupe.delete(input.requestId);
@@ -2583,9 +2673,13 @@ export async function handleConfirmTool(
 
   const existing = confirmDedupe.get(input.requestId);
   if (existing) {
-    if (existing.value) return { ...existing.value, deduplicated: true };
+    if (existing.value) {
+      emitConfirmMutationChange(input, existing.value);
+      return { ...existing.value, deduplicated: true };
+    }
     if (existing.promise) {
       const resolved = await existing.promise;
+      emitConfirmMutationChange(input, resolved);
       return { ...resolved, deduplicated: true };
     }
   }
@@ -2619,6 +2713,7 @@ export async function handleConfirmTool(
   try {
     const value = await run;
     confirmDedupe.set(input.requestId, { createdAtMs: Date.now(), value });
+    emitConfirmMutationChange(input, value);
     return value;
   } catch (err) {
     confirmDedupe.delete(input.requestId);

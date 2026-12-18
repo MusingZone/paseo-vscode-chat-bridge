@@ -116,6 +116,7 @@ import {
   cancelTurnWatchdog,
   clearHealthMonitorState,
   computeNextWatchdogDelayMs,
+  emitChatMutationChange,
   evaluateDetailHealth,
   evaluateSummaryHealth,
   getRecentHealthDiagnostics,
@@ -135,8 +136,10 @@ import {
   scheduleTurnWatchdog,
   setHealthDiagnosticLogger,
   setPaseoPluginNotificationSender,
+  subscribeChatMutationChanges,
   subscribeFailureAckChanges,
   turnProgressFingerprint,
+  type ChatMutationChangeEvent,
   type HealthNotifyDiagnostic,
   type PaseoPluginNotificationInput,
 } from "../server/health-monitor";
@@ -146,6 +149,7 @@ import {
 } from "../server/agy-runs";
 import {
   applyAhpActionToDetail,
+  applyChatMutationChangeToDetail,
   closeAllActiveSubscriptions,
   detailSnapshotFingerprint,
   diffSessionInputTransitions,
@@ -2452,6 +2456,37 @@ test("server handlers support workspaceless chat creation, answering questions, 
   assert.equal(detail.inputNeeded[0].questions?.length, 1);
   assert.equal(detail.inputNeeded[0].questions?.[0].options?.length, 2);
 
+  const locallyResolvedInput = applyChatMutationChangeToDetail(detail, {
+    kind: "input-completed",
+    sessionUri: detail.resource,
+    chatUri,
+    inputRequestId: "req-q-9",
+  });
+  assert.equal(locallyResolvedInput.changed, true);
+  assert.equal(locallyResolvedInput.detail.inputNeeded.length, 0);
+  assert.equal(
+    locallyResolvedInput.detail.statusKey,
+    "running",
+    "accepted answers must immediately resume the mounted live detail",
+  );
+
+  const locallyStartedTurn = applyChatMutationChangeToDetail(detail, {
+    kind: "turn-started",
+    sessionUri: detail.resource,
+    chatUri,
+    turnId: "t-local-send",
+    prompt: "继续分析",
+    model: "claude-opus-4.6",
+    thinking: "high",
+  });
+  assert.equal(locallyStartedTurn.changed, true);
+  assert.equal(
+    locallyStartedTurn.detail.turns.at(-1)?.id,
+    "t-local-send",
+    "accepted follow-ups must be visible before a cross-connection AHP echo",
+  );
+  assert.equal(locallyStartedTurn.detail.turns.at(-1)?.userText, "继续分析");
+
   // Completing turn without extra post-tool deltas preserves pre-tool intro text
   detail = applyAhpActionToDetail(detail, {
     channel: chatUri,
@@ -2544,6 +2579,10 @@ test("server handlers support workspaceless chat creation, answering questions, 
 
   const createPayloads: Array<Record<string, unknown>> = [];
   const dispatched: Array<Record<string, unknown>> = [];
+  const mutationEvents: ChatMutationChangeEvent[] = [];
+  const offMutationEvents = subscribeChatMutationChanges((event) => {
+    mutationEvents.push(event);
+  });
   let clientId = "";
 
   const server = createMockAhpServer(token, (api) => {
@@ -2728,6 +2767,15 @@ test("server handlers support workspaceless chat creation, answering questions, 
       dispatched.filter((d) => (d.action as { type?: string })?.type === ActionType.ChatInputCompleted).length,
       1,
     );
+    assert.equal(
+      mutationEvents.filter(
+        (event) =>
+          event.kind === "input-completed" &&
+          event.inputRequestId === "req-100",
+      ).length,
+      2,
+      "original and deduplicated accepted answers must each wake a mounted watch",
+    );
 
     // Tool confirm + dedupe
     const tc1 = await handleConfirmTool({
@@ -2749,6 +2797,17 @@ test("server handlers support workspaceless chat creation, answering questions, 
     assert.equal(
       dispatched.filter((d) => (d.action as { type?: string })?.type === ActionType.ChatToolCallConfirmed).length,
       1,
+    );
+    assert.equal(
+      mutationEvents.filter(
+        (event) =>
+          event.kind === "tool-confirmed" &&
+          event.turnId === "turn-5" &&
+          event.toolCallId === "call-55" &&
+          event.approved,
+      ).length,
+      2,
+      "original and deduplicated tool decisions must each wake a mounted watch",
     );
 
     // Draft persistence roundtrip, out-of-order stale write protection, & clear
@@ -2789,6 +2848,7 @@ test("server handlers support workspaceless chat creation, answering questions, 
     assert.equal(safeClear.saved, true);
     assert.equal((await handleGetComposeDraft()).draft, null);
   } finally {
+    offMutationEvents();
     clearHealthMonitorState();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevEp === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
@@ -15975,6 +16035,10 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
   process.env.VSC_DISABLE_STALL_PUSH = "1";
   clearServerDedupeState();
   clearHealthMonitorState();
+  const sendMutationEvents: ChatMutationChangeEvent[] = [];
+  const offSendMutationEvents = subscribeChatMutationChanges((event) => {
+    sendMutationEvents.push(event);
+  });
 
   const sessionUri = "ahp-session:/00000000-0000-4000-8000-000000000031";
   const chatUri = "ahp-chat:/00000000-0000-4000-8000-000000000032";
@@ -16211,6 +16275,17 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
         requestedThinkingSource: "explicit",
       },
       "accepted turn must retain the explicit requested tier when the host drops model.config",
+    );
+    assert.ok(
+      sendMutationEvents.some(
+        (event) =>
+          event.kind === "turn-started" &&
+          event.sessionUri === sessionUri &&
+          event.chatUri === chatUri &&
+          event.turnId === sentTurn.turnId &&
+          event.prompt === "follow-up across socket drop",
+      ),
+      "accepted normal follow-up must immediately notify mounted chat watches",
     );
 
     // Read-only `checkSendRequestId` on `handleGetSessionDetail` confirms server receipt if phone missed RPC response
@@ -16463,6 +16538,7 @@ test("ConvIdPhoneSubmission: accepted-but-ack-lost AHP reconciliation, uncertain
     assert.match(unknownSelection.modelPreferencesWarning || "", /未能确认模型/);
     assert.deepEqual(readUiState().recentModels, recentBeforeUnknown);
   } finally {
+    offSendMutationEvents();
     cancelTurnWatchdog(sessionUri);
     clearServerDedupeState();
     clearHealthMonitorState();
@@ -25912,6 +25988,8 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
   };
   const watchConn: { api: { sendText: (s: string) => void } | null } = { api: null };
   let serverSeq = 10;
+  let mainChatSubscribeCount = 0;
+  let emittedPreSnapshotMutation = false;
 
   const server = createMockAhpServer(token, (api) => {
     let connClientId = "";
@@ -25985,6 +26063,9 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
         if (channel === mainChatUri && view?.turns === 5 && !watchConn.api) {
           watchConn.api = api;
         }
+        if (channel === mainChatUri) {
+          mainChatSubscribeCount += 1;
+        }
         api.sendText(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -26029,6 +26110,15 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
             },
           }),
         );
+        if (channel === mainChatUri && !emittedPreSnapshotMutation) {
+          emittedPreSnapshotMutation = true;
+          emitChatMutationChange({
+            kind: "refresh",
+            sessionUri,
+            chatUri: mainChatUri,
+            reason: "send",
+          });
+        }
       } else if (msg.method === "dispatchAction") {
         const channel = String(msg.params?.channel || "");
         const action = (msg.params?.action ?? {}) as Record<string, unknown>;
@@ -26090,6 +26180,14 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
       { endpointOptions: { entriesDir } },
     );
     await waitUntil(() => detailEvents.some((ev) => ev.type === "snapshot"));
+    await waitUntil(
+      () => mainChatSubscribeCount >= 2,
+      1_000,
+    );
+    assert.ok(
+      mainChatSubscribeCount >= 2,
+      "a mutation accepted while the initial snapshot is loading must be replayed and resynced",
+    );
 
     // 1. Queue first follow-up ("请继续")
     const res1 = await handleSendFollowUp(
@@ -26211,6 +26309,30 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
       afterRm?.type === "snapshot" ? (afterRm.detail.pendingMessages ?? []).map((pm) => pm.id) : [],
       [res2.pendingId],
     );
+
+    // 6. A normal turn accepted over a different AHP client refreshes this mounted
+    // watch even when the host never broadcasts the action cross-connection.
+    emitChatMutationChange({
+      kind: "turn-started",
+      sessionUri,
+      chatUri: mainChatUri,
+      turnId: "turn-live-local-mutation",
+      prompt: "普通追问无需重进会话即可显示",
+      model: res1.model,
+      thinking: null,
+    });
+    await waitUntil(() => {
+      const latest = detailEvents.filter((e) => e.type === "snapshot").at(-1);
+      return (
+        latest?.type === "snapshot" &&
+        latest.detail.turns.some(
+          (turn) =>
+            turn.id === "turn-live-local-mutation" &&
+            turn.userText === "普通追问无需重进会话即可显示" &&
+            turn.state === "running",
+        )
+      );
+    });
   } finally {
     detailAbort.abort();
     closeAllActiveSubscriptions();
