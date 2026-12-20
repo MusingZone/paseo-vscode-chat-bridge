@@ -4,7 +4,7 @@
  * silent UTF-8 subprocess invocation, and phone push helper.
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1583,16 +1583,100 @@ export function buildSpawnSpec(binPath, args) {
   };
 }
 
+function killChildProcessTreeBestEffort(child) {
+  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 5000,
+      });
+      return;
+    } catch {
+      // Fall back to direct kill if taskkill is unavailable.
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Already exited.
+  }
+}
+
 export async function runSilent(binPath, args, { timeoutMs = 30000, maxBuffer = 20 * 1024 * 1024, env } = {}) {
   const spec = buildSpawnSpec(binPath, args);
-  const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
-    ...spec.options,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer,
-    env: env ? { ...process.env, ...env } : process.env,
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let maxBufferExceeded = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+
+    const child = spawn(spec.command, spec.args, {
+      ...spec.options,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: env ? { ...process.env, ...env } : process.env,
+    });
+
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          killChildProcessTreeBestEffort(child);
+        }, timeoutMs)
+      : null;
+
+    const collect = (chunk, chunks, isStderr) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (isStderr) stderrBytes += buf.length;
+      else stdoutBytes += buf.length;
+      if ((isStderr ? stderrBytes : stdoutBytes) <= maxBuffer) {
+        chunks.push(buf);
+      } else if (!maxBufferExceeded) {
+        maxBufferExceeded = true;
+        killChildProcessTreeBestEffort(child);
+      }
+    };
+
+    if (child.stdout) child.stdout.on('data', (c) => collect(c, stdoutChunks, false));
+    if (child.stderr) child.stderr.on('data', (c) => collect(c, stderrChunks, true));
+
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(err);
+    });
+
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (maxBufferExceeded) {
+        const err = new Error('stdout/stderr maxBuffer length exceeded');
+        err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      if (timedOut || code !== 0) {
+        const err = new Error(`Command failed: ${spec.command}${stderr ? ': ' + stderr.trim() : ''}`);
+        err.code = timedOut ? 'ETIMEDOUT' : code;
+        err.killed = timedOut;
+        err.signal = signal;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
   });
-  return { stdout, stderr };
 }
 
 export function spawnSilent(binPath, args, { env } = {}) {
@@ -1804,12 +1888,71 @@ export function locatePushHelper() {
 
 let cachedCodeVersion = undefined;
 
+/**
+ * Read VS Code's version and commit directly from `product.json` next to the
+ * CLI wrapper in 0 ms without spawning `Code.exe`. Spawning `code.cmd --version`
+ * on Windows when `Code.exe` has a `RUNASADMIN` AppCompat flag strips
+ * `ELECTRON_RUN_AS_NODE=1` via UAC `ShellExecuteEx` and opens an empty GUI window.
+ */
+export function readCodeVersionFromProductJson(codeCli) {
+  if (typeof codeCli !== 'string' || !codeCli.trim()) return null;
+  const binDir = path.dirname(codeCli);
+  const candidates = [];
+
+  try {
+    const st = fs.statSync(codeCli);
+    if (st.isFile() && st.size > 0 && st.size <= 32_768 && !/\.exe$/i.test(codeCli)) {
+      const scriptText = fs.readFileSync(codeCli, 'utf8');
+      const relCliMatch = /(?:\.\.[\\/])([^\\/\r\n"']+)[\\/]resources[\\/]app[\\/]out[\\/]cli\.js/i.exec(scriptText);
+      if (relCliMatch && relCliMatch[1]) {
+        candidates.push(path.resolve(binDir, '..', relCliMatch[1], 'resources', 'app', 'product.json'));
+      }
+    } else if (/\.exe$/i.test(codeCli)) {
+      const siblingCmd = path.join(binDir, 'bin', 'code.cmd');
+      if (fs.existsSync(siblingCmd)) {
+        const scriptText = fs.readFileSync(siblingCmd, 'utf8');
+        const relCliMatch = /(?:\.\.[\\/])([^\\/\r\n"']+)[\\/]resources[\\/]app[\\/]out[\\/]cli\.js/i.exec(scriptText);
+        if (relCliMatch && relCliMatch[1]) {
+          candidates.push(path.resolve(binDir, relCliMatch[1], 'resources', 'app', 'product.json'));
+        }
+      }
+    }
+  } catch {
+    // Ignore wrapper read errors; fall back to standard candidate paths.
+  }
+
+  candidates.push(
+    path.resolve(binDir, '..', 'resources', 'app', 'product.json'),
+    path.resolve(binDir, '..', 'product.json'),
+    path.resolve(binDir, 'resources', 'app', 'product.json'),
+  );
+
+  for (const prodPath of candidates) {
+    try {
+      if (!fs.existsSync(prodPath) || !fs.statSync(prodPath).isFile()) continue;
+      const parsed = JSON.parse(fs.readFileSync(prodPath, 'utf8'));
+      const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+      if (!version) continue;
+      const commit = typeof parsed?.commit === 'string' && parsed.commit.trim() ? parsed.commit.trim() : 'unknown';
+      return { version, commit, arch: process.arch };
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
 export async function getCodeVersion() {
   if (cachedCodeVersion !== undefined) return cachedCodeVersion;
   const codeCli = locateCodeCli();
   if (!codeCli) {
     cachedCodeVersion = null;
     return null;
+  }
+  const fromProductJson = readCodeVersionFromProductJson(codeCli);
+  if (fromProductJson) {
+    cachedCodeVersion = fromProductJson;
+    return cachedCodeVersion;
   }
   try {
     const { stdout } = await runSilent(codeCli, ['--version'], { timeoutMs: 8000 });

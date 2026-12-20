@@ -403,6 +403,7 @@ export function discoverEndpoints({
   checkEndpoint = createEndpointPresenceCheck(),
 } = {}) {
   const byIdentity = new Map();
+  const entryMtimes = new WeakMap();
 
   // 1. Per-instance entry files (canonical v2 registry)
   if (entriesDir && fs.existsSync(entriesDir)) {
@@ -415,11 +416,18 @@ export function discoverEndpoints({
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       try {
-        const raw = fs.readFileSync(path.join(entriesDir, file), 'utf8');
+        const fullPath = path.join(entriesDir, file);
+        const raw = fs.readFileSync(fullPath, 'utf8');
         const entry = JSON.parse(raw);
         if (!isValidEndpointEntry(entry)) continue;
         if (checkPid && !checkPid(entry.pid)) continue;
         if (checkEndpoint && !checkEndpoint(entry)) continue;
+        try {
+          const st = fs.statSync(fullPath);
+          if (Number.isFinite(st.mtimeMs)) entryMtimes.set(entry, Math.trunc(st.mtimeMs));
+        } catch {
+          // Ignore stat failures
+        }
         const key = `${entry.type}\0${entry.pid}\0${entry.instanceId}`;
         byIdentity.set(key, entry);
       } catch {
@@ -449,9 +457,15 @@ export function discoverEndpoints({
   }
 
   const list = [...byIdentity.values()];
-  // Prefer editor endpoints first, deterministic ordering by pid/instanceId
+  // Prefer editor endpoints first, newer entry mtime (>1s apart) ahead of older
+  // orphaned utility processes, then deterministic ordering by pid/instanceId.
   list.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'editor' ? -1 : 1;
+    const mtimeA = entryMtimes.get(a);
+    const mtimeB = entryMtimes.get(b);
+    if (mtimeA !== undefined && mtimeB !== undefined && Math.abs(mtimeA - mtimeB) > 1000) {
+      return mtimeB - mtimeA;
+    }
     if (a.pid !== b.pid) return a.pid - b.pid;
     return a.instanceId.localeCompare(b.instanceId);
   });

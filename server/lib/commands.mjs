@@ -27,6 +27,7 @@ import {
   classifyStatus,
   DEFAULT_MODEL_ID,
   DEFAULT_THINKING_LEVEL,
+  discoverEndpoints,
   extractModelThinkingLevels,
   extractModelThinkingPresentation,
   findHostDefaultEligibleModel,
@@ -204,47 +205,84 @@ export async function connectWithVersionCheck({
   endpointOptions = {},
   includeCodeVersion = true,
 } = {}) {
-  const endpoint = requireEndpoint(endpointOptions);
-  const versionCheck = checkProtocolVersion(endpoint.protocolVersion);
-  const codeVersion = includeCodeVersion || !versionCheck.known ? await getCodeVersion() : null;
-
-  if (!versionCheck.known && requireKnownForWrite) {
-    const codeVerStr = codeVersion ? `VS Code ${codeVersion.version}` : 'VS Code';
-    throw new BridgeError(
-      `Refused write command: ${codeVerStr} reports ${versionCheck.reason}`,
-      { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
-    );
+  const endpoints = discoverEndpoints(endpointOptions);
+  if (endpoints.length === 0) {
+    throw new BridgeError(NO_RUNNING_HOST_MESSAGE, { code: 'NO_RUNNING_HOST', exitCode: 1 });
   }
 
-  if (!versionCheck.known) {
+  let codeVersionLoaded = false;
+  let codeVersion = null;
+  const ensureCodeVersion = async () => {
+    if (!codeVersionLoaded) {
+      codeVersionLoaded = true;
+      codeVersion = await getCodeVersion();
+    }
+    return codeVersion;
+  };
+  if (includeCodeVersion) {
+    await ensureCodeVersion();
+  }
+
+  let firstTransportError = null;
+  let fallbackCandidate = null;
+
+  for (const endpoint of endpoints) {
+    const versionCheck = checkProtocolVersion(endpoint.protocolVersion);
+    if (!versionCheck.known) {
+      await ensureCodeVersion();
+      if (requireKnownForWrite) {
+        const codeVerStr = codeVersion ? `VS Code ${codeVersion.version}` : 'VS Code';
+        const driftErr = new BridgeError(
+          `Refused write command: ${codeVerStr} reports ${versionCheck.reason}`,
+          { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
+        );
+        if (!firstTransportError) firstTransportError = driftErr;
+        continue;
+      }
+      if (!fallbackCandidate) {
+        fallbackCandidate = {
+          codeVersion,
+          endpoint,
+          versionCheck,
+          client: null,
+          fallback: true,
+        };
+      }
+      continue;
+    }
+
+    let client = null;
+    try {
+      client = await AhpClient.connect(endpoint, { initialSubscriptions });
+    } catch (err) {
+      if (!firstTransportError) firstTransportError = err;
+      continue;
+    }
+
+    // Also validate negotiated protocolVersion from initialize response
+    const negotiated = client.initResult?.protocolVersion || endpoint.protocolVersion;
+    const negCheck = checkProtocolVersion(negotiated);
+    if (!negCheck.known && requireKnownForWrite) {
+      client.close();
+      const driftErr = new BridgeError(
+        `Refused write command: negotiated ${negCheck.reason}`,
+        { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
+      );
+      if (!firstTransportError) firstTransportError = driftErr;
+      continue;
+    }
+
     return {
       codeVersion,
       endpoint,
-      versionCheck,
-      client: null,
-      fallback: true,
+      versionCheck: negCheck,
+      client,
+      fallback: !negCheck.known,
     };
   }
 
-  const client = await AhpClient.connect(endpoint, { initialSubscriptions });
-  // Also validate negotiated protocolVersion from initialize response
-  const negotiated = client.initResult?.protocolVersion || endpoint.protocolVersion;
-  const negCheck = checkProtocolVersion(negotiated);
-  if (!negCheck.known && requireKnownForWrite) {
-    client.close();
-    throw new BridgeError(
-      `Refused write command: negotiated ${negCheck.reason}`,
-      { code: 'PROTOCOL_VERSION_DRIFT', exitCode: 1 }
-    );
-  }
-
-  return {
-    codeVersion,
-    endpoint,
-    versionCheck: negCheck,
-    client,
-    fallback: !negCheck.known,
-  };
+  if (fallbackCandidate) return fallbackCandidate;
+  throw firstTransportError || new BridgeError(NO_RUNNING_HOST_MESSAGE, { code: 'NO_RUNNING_HOST', exitCode: 1 });
 }
 
 async function fetchAllSessions(ctx) {

@@ -2,6 +2,7 @@ import type {
   ChatDraft,
   ComposeDraft,
   DraftSaveReason,
+  PendingMessage,
   PendingMessageOrigin,
   PreservedChatDraftSnapshot,
   PreservedComposeDraft,
@@ -176,7 +177,7 @@ export function shouldClearStaleDraftSaveWarningOnAuthoritativeGet(params: {
     return params.isMemoryEmpty;
   }
   if (params.currentClearSeq > params.fetchStartClearSeq) return false;
-  return params.isMemoryEmpty || params.isContentEquivalent;
+  return params.isContentEquivalent;
 }
 
 type DraftStoreDiagnosticLogger = (diag: DraftStoreDiagnostic) => void;
@@ -236,6 +237,394 @@ const chatDraftExternalClearListenersBySession = new Map<
   string,
   Set<(info: ChatDraftExternalClearEvent) => void>
 >();
+
+export interface AcceptedSendClearSpec {
+  kind: "prompt" | "preserved_edit";
+  sentRawPrompt: string;
+  sentEditEpoch: number;
+  preservedEditId?: string;
+  clearSeq: number;
+  /** Client ID that initiated this clear (distinguishes our own pre-send saves from another client's later draft). */
+  clientId: string;
+  /** Authoritative server revision already acknowledged before this clear began (`null` on unhydrated cold start). */
+  baseAckRevision: number | null;
+  /** True once the user explicitly bumped this field's edit epoch after sending. */
+  invalidatedByNewerEdit?: boolean;
+  /** Server revision that persisted or superseded this clear (`null` until settled). */
+  settledRevision: number | null;
+}
+
+export type AcceptedSendClearInput = Omit<
+  AcceptedSendClearSpec,
+  "settledRevision" | "clientId" | "baseAckRevision" | "invalidatedByNewerEdit"
+> & {
+  clientId?: string;
+  baseAckRevision?: number | null;
+};
+
+export interface TrackedFollowUpSubmission {
+  requestId: string;
+  baseRequestId: string;
+  targetScopeKey: string;
+  targetSessionUri: string;
+  targetChatUri: string | null;
+  clientTurnId: string;
+  clientPendingId: string;
+  mode: "send" | "steer" | "queue";
+  sentRawPrompt: string;
+  sentPromptDraftEpoch: number;
+  sentPreservedEditEpoch: number;
+  consumedPreservedEditId?: string | null;
+  sourcePendingOrigin?: PendingMessageOrigin | null;
+  sourcePendingSnapshot?: PendingMessage | null;
+  editingPendingId?: string | null;
+  optimisticId?: string | null;
+  preSendFallbackDraft?: {
+    model: string | null;
+    thinking: string | null;
+    inputDrafts: Record<string, Record<string, QuestionDraftState>>;
+    preservedEdits: PreservedQueueEdit[];
+    conflictSnapshots: PreservedChatDraftSnapshot[];
+  };
+  phase: "in_flight" | "checking" | "unconfirmed";
+  startedAtMs: number;
+  /** True once accepted-send draft clear has already been executed for this requestId. */
+  draftCleared?: boolean;
+}
+
+const MAX_ACCEPTED_CLEAR_FENCES_PER_SESSION = 8;
+const MAX_TRACKED_SUBMISSIONS_PER_SESSION = 24;
+const MAX_ACCEPTED_SEND_CLEAR_CAS_RETRIES = 2;
+const acceptedSendClearFencesBySession = new Map<string, AcceptedSendClearSpec[]>();
+const trackedSubmissionsBySession = new Map<string, Map<string, TrackedFollowUpSubmission>>();
+const trackedSubmissionListenersBySession = new Map<string, Set<() => void>>();
+
+function notifyTrackedSubmissionListeners(sessionUri: string): void {
+  const listeners = trackedSubmissionListenersBySession.get(sessionUri);
+  if (!listeners) return;
+  for (const fn of [...listeners]) {
+    try {
+      fn();
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+export function subscribeTrackedSubmissions(
+  sessionUri: string,
+  listener: () => void,
+): () => void {
+  let set = trackedSubmissionListenersBySession.get(sessionUri);
+  if (!set) {
+    set = new Set();
+    trackedSubmissionListenersBySession.set(sessionUri, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) trackedSubmissionListenersBySession.delete(sessionUri);
+  };
+}
+
+export function recordTrackedSubmission(sub: TrackedFollowUpSubmission): void {
+  let perSession = trackedSubmissionsBySession.get(sub.targetSessionUri);
+  if (!perSession) {
+    perSession = new Map();
+    setBoundedMapEntry(
+      trackedSubmissionsBySession,
+      sub.targetSessionUri,
+      perSession,
+      MAX_SESSION_STORE_ENTRIES,
+      isSessionEntryEvictable,
+      evictCoordinatedSessionUri,
+    );
+  }
+  perSession.delete(sub.requestId);
+  perSession.set(sub.requestId, sub);
+  while (perSession.size > MAX_TRACKED_SUBMISSIONS_PER_SESSION) {
+    const oldest = perSession.keys().next().value;
+    if (oldest === undefined) break;
+    perSession.delete(oldest);
+  }
+  notifyTrackedSubmissionListeners(sub.targetSessionUri);
+}
+
+export function getTrackedSubmissionsForSession(sessionUri: string): TrackedFollowUpSubmission[] {
+  const perSession = trackedSubmissionsBySession.get(sessionUri);
+  return perSession ? [...perSession.values()] : [];
+}
+
+export function getTrackedSubmission(
+  sessionUri: string,
+  requestId: string,
+): TrackedFollowUpSubmission | null {
+  return trackedSubmissionsBySession.get(sessionUri)?.get(requestId) ?? null;
+}
+
+export function getUncertainSubmissionsByTargetForSession(
+  sessionUri: string,
+): Record<string, TrackedFollowUpSubmission> {
+  const out: Record<string, TrackedFollowUpSubmission> = {};
+  const perSession = trackedSubmissionsBySession.get(sessionUri);
+  if (!perSession) return out;
+  for (const sub of perSession.values()) {
+    if (sub.phase === "checking" || sub.phase === "unconfirmed") {
+      out[sub.targetScopeKey] = sub;
+    }
+  }
+  return out;
+}
+
+export function updateTrackedSubmission(
+  sessionUri: string,
+  requestId: string,
+  patch: Partial<TrackedFollowUpSubmission>,
+): TrackedFollowUpSubmission | null {
+  const perSession = trackedSubmissionsBySession.get(sessionUri);
+  const existing = perSession?.get(requestId);
+  if (!perSession || !existing) return null;
+  const next: TrackedFollowUpSubmission = { ...existing, ...patch };
+  perSession.set(requestId, next);
+  notifyTrackedSubmissionListeners(sessionUri);
+  return next;
+}
+
+export function removeTrackedSubmission(sessionUri: string, requestId: string): void {
+  const perSession = trackedSubmissionsBySession.get(sessionUri);
+  if (!perSession || !perSession.delete(requestId)) return;
+  if (perSession.size === 0) {
+    trackedSubmissionsBySession.delete(sessionUri);
+  }
+  notifyTrackedSubmissionListeners(sessionUri);
+}
+
+export function recordAcceptedSendClearFence(
+  sessionUri: string,
+  spec: AcceptedSendClearInput,
+): AcceptedSendClearSpec {
+  const existing = acceptedSendClearFencesBySession.get(sessionUri) ?? [];
+  const prev = existing.find((entry) => entry.clearSeq === spec.clearSeq);
+  const normalized: AcceptedSendClearSpec = {
+    kind: spec.kind,
+    sentRawPrompt: spec.sentRawPrompt,
+    sentEditEpoch: spec.sentEditEpoch,
+    ...(spec.preservedEditId !== undefined ? { preservedEditId: spec.preservedEditId } : {}),
+    clearSeq: spec.clearSeq,
+    clientId: spec.clientId ?? prev?.clientId ?? getDraftClientId(),
+    baseAckRevision:
+      spec.baseAckRevision !== undefined
+        ? spec.baseAckRevision
+        : prev !== undefined
+          ? prev.baseAckRevision
+          : (serverAckVersionBySession.get(sessionUri)?.revision ?? null),
+    ...(prev?.invalidatedByNewerEdit ? { invalidatedByNewerEdit: true } : {}),
+    settledRevision: null,
+  };
+  const filtered = existing.filter((entry) => entry.clearSeq !== spec.clearSeq);
+  filtered.push(normalized);
+  while (filtered.length > MAX_ACCEPTED_CLEAR_FENCES_PER_SESSION) {
+    const settledIdx = filtered.findIndex(
+      (entry) => entry.settledRevision !== null || entry.invalidatedByNewerEdit === true,
+    );
+    filtered.splice(settledIdx >= 0 ? settledIdx : 0, 1);
+  }
+  setBoundedMapEntry(
+    acceptedSendClearFencesBySession,
+    sessionUri,
+    filtered,
+    MAX_SESSION_STORE_ENTRIES,
+    isSessionEntryEvictable,
+    evictCoordinatedSessionUri,
+  );
+  return normalized;
+}
+
+export function markAcceptedSendClearSettled(
+  sessionUri: string,
+  clearSeq: number,
+  settledRevision: number | null,
+): void {
+  const list = acceptedSendClearFencesBySession.get(sessionUri);
+  if (!list) return;
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i].clearSeq === clearSeq) {
+      const existing = list[i].settledRevision;
+      if (existing === null || (settledRevision !== null && settledRevision < existing)) {
+        list[i] = { ...list[i], settledRevision };
+      }
+      break;
+    }
+  }
+}
+
+export function settleAcceptedSendClearsUpToClearSeq(
+  sessionUri: string,
+  maxClearSeq: number,
+  settledRevision: number,
+): void {
+  const list = acceptedSendClearFencesBySession.get(sessionUri);
+  if (!list) return;
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i].settledRevision === null && list[i].clearSeq <= maxClearSeq) {
+      list[i] = { ...list[i], settledRevision };
+    }
+  }
+}
+
+export function getAcceptedSendClearFences(sessionUri: string): readonly AcceptedSendClearSpec[] {
+  return acceptedSendClearFencesBySession.get(sessionUri) ?? [];
+}
+
+export function getLatestUnsettledAcceptedSendClear(
+  sessionUri: string,
+): AcceptedSendClearInput | undefined {
+  const list = acceptedSendClearFencesBySession.get(sessionUri);
+  if (!list || list.length === 0) return undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i];
+    if (entry.settledRevision !== null || entry.invalidatedByNewerEdit) continue;
+    const epochCurrent =
+      entry.kind === "prompt"
+        ? getChatPromptDraftEpoch(sessionUri) === entry.sentEditEpoch
+        : Boolean(
+            entry.preservedEditId &&
+              getChatPreservedEditEpoch(sessionUri, entry.preservedEditId) === entry.sentEditEpoch,
+          );
+    if (!epochCurrent) continue;
+    const { settledRevision: _ignored, invalidatedByNewerEdit: _inv, ...rest } = entry;
+    return rest;
+  }
+  return undefined;
+}
+
+/**
+ * Pure reconciliation of an incoming disk `ChatDraft` against local accepted-send clear fences.
+ * Strips ONLY the exact accepted sent `prompt` or `preservedEdits` entry when the GET is stale
+ * relative to a settled clear or safely proven to be the pre-clear draft for an unsettled clear —
+ * NEVER strips unrelated remote prompts, newer local edit epochs, another client's later draft
+ * with identical text, `inputDrafts`, or `conflictSnapshots`.
+ */
+export function reconcileDiskDraftAgainstAcceptedSendClears(params: {
+  disk: ChatDraft | null;
+  serverRevision: number | null;
+  fetchStartClearSeq: number;
+  currentClearSeq: number;
+  fences: readonly AcceptedSendClearSpec[];
+  currentPromptEditEpoch?: number;
+  currentPreservedEditEpochs?: Readonly<Record<string, number>>;
+}): {
+  draft: ChatDraft | null;
+  stripped: boolean;
+  matchedUnsettledFence: AcceptedSendClearSpec | null;
+} {
+  const {
+    disk,
+    serverRevision,
+    fetchStartClearSeq,
+    fences,
+    currentPromptEditEpoch,
+    currentPreservedEditEpochs,
+  } = params;
+  if (!disk || fences.length === 0) {
+    return { draft: disk, stripped: false, matchedUnsettledFence: null };
+  }
+  let nextDraft: ChatDraft = disk;
+  let stripped = false;
+  let matchedUnsettledFence: AcceptedSendClearSpec | null = null;
+  const diskClientId =
+    typeof disk.clientId === "string" && disk.clientId.length > 0 ? disk.clientId : null;
+
+  for (const fence of fences) {
+    const fetchStartedBeforeFence = fetchStartClearSeq < fence.clearSeq;
+    const fenceEpochStillCurrent =
+      !fence.invalidatedByNewerEdit &&
+      (fence.kind === "prompt"
+        ? currentPromptEditEpoch === undefined || currentPromptEditEpoch === fence.sentEditEpoch
+        : !fence.preservedEditId ||
+          currentPreservedEditEpochs === undefined ||
+          (currentPreservedEditEpochs[fence.preservedEditId] ?? 0) === fence.sentEditEpoch);
+
+    let applies = false;
+    let canTriggerUnsettledClearWrite = false;
+
+    if (fence.settledRevision !== null) {
+      applies =
+        (serverRevision !== null && serverRevision < fence.settledRevision) ||
+        (fetchStartedBeforeFence &&
+          serverRevision === null &&
+          diskClientId !== null &&
+          diskClientId === fence.clientId);
+    } else {
+      const isOwnClient = Boolean(diskClientId && fence.clientId && diskClientId === fence.clientId);
+      const withinBaseAck =
+        fence.baseAckRevision !== null &&
+        serverRevision !== null &&
+        serverRevision <= fence.baseAckRevision;
+      const beyondBaseAck =
+        fence.baseAckRevision !== null &&
+        serverRevision !== null &&
+        serverRevision > fence.baseAckRevision;
+
+      if (fenceEpochStillCurrent) {
+        if (isOwnClient) {
+          applies = true;
+          canTriggerUnsettledClearWrite = true;
+        } else if (withinBaseAck) {
+          applies = true;
+          canTriggerUnsettledClearWrite = true;
+        } else if (beyondBaseAck) {
+          applies = false;
+        }
+      } else if (fetchStartedBeforeFence && (isOwnClient || withinBaseAck)) {
+        applies = true;
+        canTriggerUnsettledClearWrite = false;
+      }
+    }
+
+    if (!applies) continue;
+
+    if (fence.kind === "prompt") {
+      if (nextDraft.prompt.length > 0 && nextDraft.prompt === fence.sentRawPrompt) {
+        nextDraft = {
+          ...nextDraft,
+          prompt: "",
+          model: null,
+          thinking: null,
+          thinkingExplicit: undefined,
+          sourcePending: undefined,
+        };
+        stripped = true;
+        if (canTriggerUnsettledClearWrite) {
+          matchedUnsettledFence = fence;
+        }
+      }
+    } else if (fence.kind === "preserved_edit" && fence.preservedEditId) {
+      const peId = fence.preservedEditId;
+      const list = nextDraft.preservedEdits ?? [];
+      const hasMatch = list.some((p) => p.id === peId && p.text === fence.sentRawPrompt);
+      if (hasMatch) {
+        const filtered = list.filter((p) => !(p.id === peId && p.text === fence.sentRawPrompt));
+        nextDraft = {
+          ...nextDraft,
+          preservedEdits: filtered.length > 0 ? filtered : undefined,
+          activePreservedEditId:
+            nextDraft.activePreservedEditId === peId ? undefined : nextDraft.activePreservedEditId,
+        };
+        stripped = true;
+        if (canTriggerUnsettledClearWrite) {
+          matchedUnsettledFence = fence;
+        }
+      }
+    }
+  }
+
+  return {
+    draft: stripped && !isChatDraftNonEmpty(nextDraft) ? null : nextDraft,
+    stripped,
+    matchedUnsettledFence,
+  };
+}
 
 export interface DraftUnchangedSinceSubmitInput {
   sentPrompt: string;
@@ -315,6 +704,17 @@ function isSessionEntryEvictable(uri: string): boolean {
   if (saveListeners && saveListeners.size > 0) return false;
   const clearListeners = chatDraftExternalClearListenersBySession.get(uri);
   if (clearListeners && clearListeners.size > 0) return false;
+  const subListeners = trackedSubmissionListenersBySession.get(uri);
+  if (subListeners && subListeners.size > 0) return false;
+  const trackedSubs = trackedSubmissionsBySession.get(uri);
+  if (trackedSubs && trackedSubs.size > 0) return false;
+  const clearFences = acceptedSendClearFencesBySession.get(uri);
+  if (
+    clearFences &&
+    clearFences.some((f) => f.settledRevision === null && !f.invalidatedByNewerEdit)
+  ) {
+    return false;
+  }
   // Never silently evict unsaved memory-only drafts (save error, conflict, or stale warning)
   // or sessions holding unpersisted recovery-snapshot discards.
   if (memoryDraftWarningsBySession.has(uri)) return false;
@@ -338,6 +738,8 @@ function evictCoordinatedSessionUri(uri: string): void {
   chatPreservedEditEpochsBySession.delete(uri);
   chatDraftClearSeqBySession.delete(uri);
   chatInputDraftClearSeqBySession.delete(uri);
+  acceptedSendClearFencesBySession.delete(uri);
+  trackedSubmissionsBySession.delete(uri);
   const st = serializedWritesBySession.get(uri);
   if (st && !st.inFlight && !st.pending) {
     serializedWritesBySession.delete(uri);
@@ -403,11 +805,33 @@ export function bumpChatPromptDraftEpoch(sessionUri: string): number {
     isSessionEntryEvictable,
     evictCoordinatedSessionUri,
   );
+  const fences = acceptedSendClearFencesBySession.get(sessionUri);
+  if (fences) {
+    for (let i = 0; i < fences.length; i += 1) {
+      if (
+        fences[i].kind === "prompt" &&
+        fences[i].settledRevision === null &&
+        !fences[i].invalidatedByNewerEdit
+      ) {
+        fences[i] = { ...fences[i], invalidatedByNewerEdit: true };
+      }
+    }
+  }
   return nextDraftEditEpoch;
 }
 
 export function getChatPreservedEditEpoch(sessionUri: string, editId: string): number {
   return chatPreservedEditEpochsBySession.get(sessionUri)?.get(editId) ?? 0;
+}
+
+export function getChatPreservedEditEpochs(sessionUri: string): Record<string, number> {
+  const perSession = chatPreservedEditEpochsBySession.get(sessionUri);
+  if (!perSession || perSession.size === 0) return {};
+  const out: Record<string, number> = {};
+  for (const [id, epoch] of perSession) {
+    out[id] = epoch;
+  }
+  return out;
 }
 
 export function bumpChatPreservedEditEpoch(sessionUri: string, editId: string): number {
@@ -425,6 +849,19 @@ export function bumpChatPreservedEditEpoch(sessionUri: string, editId: string): 
     );
   }
   perSession.set(editId, nextDraftEditEpoch);
+  const fences = acceptedSendClearFencesBySession.get(sessionUri);
+  if (fences) {
+    for (let i = 0; i < fences.length; i += 1) {
+      if (
+        fences[i].kind === "preserved_edit" &&
+        fences[i].preservedEditId === editId &&
+        fences[i].settledRevision === null &&
+        !fences[i].invalidatedByNewerEdit
+      ) {
+        fences[i] = { ...fences[i], invalidatedByNewerEdit: true };
+      }
+    }
+  }
   return nextDraftEditEpoch;
 }
 
@@ -483,6 +920,9 @@ interface SerializedChatWriteState {
     draft: ChatDraft | null;
     explicitExpected?: { revision?: number | null; updatedAt?: string | null };
     discardRecoverySnapshotIds?: string[];
+    acceptedSendClears?: AcceptedSendClearSpec[];
+    coversUnsettledClearSeqs?: number[];
+    casRetries?: number;
     saveRpc: (payload: {
       sessionUri: string;
       draft: ChatDraft | null;
@@ -833,14 +1273,27 @@ export function enqueueSerializedChatDraftSave(params: {
   explicitExpected?: { revision?: number | null; updatedAt?: string | null };
   discardRecoverySnapshotIds?: string[];
   skipSessionClearSeq?: boolean;
+  acceptedSendClear?: AcceptedSendClearInput;
   saveRpc: SerializedChatWriteState["pending"] extends { saveRpc: infer F } | null ? F : never;
   onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void;
 }): void {
-  const { sessionUri, draft, explicitExpected, discardRecoverySnapshotIds, skipSessionClearSeq, saveRpc, onSettled } = params;
+  const {
+    sessionUri,
+    draft,
+    explicitExpected,
+    discardRecoverySnapshotIds,
+    skipSessionClearSeq,
+    acceptedSendClear,
+    saveRpc,
+    onSettled,
+  } = params;
   cancelDebouncedChatDraftSave(sessionUri);
   if ((!draft || !isChatDraftNonEmpty(draft)) && !skipSessionClearSeq) {
     recordChatDraftClearSeq(sessionUri);
   }
+  const normalizedClear = acceptedSendClear
+    ? recordAcceptedSendClearFence(sessionUri, acceptedSendClear)
+    : undefined;
   let state = serializedWritesBySession.get(sessionUri);
   if (!state) {
     state = { inFlight: false, pending: null };
@@ -863,10 +1316,27 @@ export function enqueueSerializedChatDraftSave(params: {
   ]);
   const mergedExplicitExpected =
     explicitExpected !== undefined ? explicitExpected : state.pending?.explicitExpected;
+  const mergedClearsMap = new Map<number, AcceptedSendClearSpec>();
+  for (const existingClear of state.pending?.acceptedSendClears ?? []) {
+    mergedClearsMap.set(existingClear.clearSeq, existingClear);
+  }
+  if (normalizedClear) {
+    mergedClearsMap.set(normalizedClear.clearSeq, normalizedClear);
+  }
+  const mergedClears = mergedClearsMap.size > 0 ? [...mergedClearsMap.values()] : undefined;
+  const coveredSeqs = new Set<number>(state.pending?.coversUnsettledClearSeqs ?? []);
+  for (const fence of acceptedSendClearFencesBySession.get(sessionUri) ?? []) {
+    if (fence.settledRevision === null) {
+      coveredSeqs.add(fence.clearSeq);
+    }
+  }
+  const nextCasRetries = normalizedClear ? 0 : (state.pending?.casRetries ?? 0);
   state.pending = {
     draft,
     explicitExpected: mergedExplicitExpected,
     ...(mergedDiscard.size > 0 ? { discardRecoverySnapshotIds: [...mergedDiscard] } : {}),
+    ...(mergedClears ? { acceptedSendClears: mergedClears, casRetries: nextCasRetries } : {}),
+    ...(coveredSeqs.size > 0 ? { coversUnsettledClearSeqs: [...coveredSeqs] } : {}),
     saveRpc,
     onSettledCallbacks: nextCallbacks,
   };
@@ -995,6 +1465,17 @@ export function enqueueSerializedChatDraftSave(params: {
           ackedRev !== null
             ? recordServerAckDraftVersion(sessionUri, { revision: ackedRev, updatedAt: ackedTs })
             : recordServerAckDraftVersion(sessionUri, { revision: ack?.revision ?? null, updatedAt: ackedTs });
+        const settledRev = ackedRev ?? ack?.revision ?? 0;
+        if (job.acceptedSendClears && job.acceptedSendClears.length > 0) {
+          for (const clearSpec of job.acceptedSendClears) {
+            markAcceptedSendClearSettled(sessionUri, clearSpec.clearSeq, settledRev);
+          }
+        }
+        if (job.coversUnsettledClearSeqs && job.coversUnsettledClearSeqs.length > 0) {
+          for (const seq of job.coversUnsettledClearSeqs) {
+            markAcceptedSendClearSettled(sessionUri, seq, settledRev);
+          }
+        }
         // Clear warning if no newer conflict superseded it (always clear transient error banners on save)
         const currentWarn = memoryDraftWarningsBySession.get(sessionUri);
         if (
@@ -1017,6 +1498,331 @@ export function enqueueSerializedChatDraftSave(params: {
         return;
       }
 
+      // CAS-safe recovery for accepted-send clears: if either this accepted-send clear OR an
+      // older in-flight pre-send save hit `stale`/`conflict`, inspect the authoritative
+      // `res.currentDraft` returned by the server. When disk is ALREADY empty or holds the
+      // EXACT sent prompt/preserved edit (even if the user already started typing a newer
+      // draft queued in `curState.pending` or debounce), perform bounded CAS recovery against
+      // `res.currentRevision` — NEVER overwriting a differing remote draft from another client.
+      const reason = res?.reason;
+      const mergedClearsBySeq = new Map<number, AcceptedSendClearSpec>();
+      for (const c of job.acceptedSendClears ?? []) {
+        mergedClearsBySeq.set(c.clearSeq, c);
+      }
+      for (const c of curState.pending?.acceptedSendClears ?? []) {
+        mergedClearsBySeq.set(c.clearSeq, c);
+      }
+      const activeClears = [...mergedClearsBySeq.values()];
+      const clearRetries = Math.max(job.casRetries ?? 0, curState.pending?.casRetries ?? 0);
+
+      if (
+        activeClears.length > 0 &&
+        (reason === "conflict" || reason === "stale") &&
+        typeof res?.currentRevision === "number"
+      ) {
+        const serverRev = res.currentRevision;
+        const serverTs = res.currentUpdatedAt ?? null;
+        const serverDraft = res.currentDraft ?? null;
+        const serverEmpty = !serverDraft || !isChatDraftNonEmpty(serverDraft);
+        const currentMem = getMemoryChatDraft(sessionUri);
+        const effectiveDiscardSet = new Set<string>([
+          ...(retainedChatDiscardIdsBySession.get(sessionUri) ?? []),
+          ...(job.discardRecoverySnapshotIds ?? []),
+          ...(curState.pending?.discardRecoverySnapshotIds ?? []),
+        ]);
+
+        if (serverEmpty) {
+          recordServerAckDraftVersion(sessionUri, {
+            revision: serverRev,
+            updatedAt: serverTs,
+          });
+          for (const c of activeClears) {
+            markAcceptedSendClearSettled(sessionUri, c.clearSeq, serverRev);
+          }
+          for (const seq of job.coversUnsettledClearSeqs ?? []) {
+            markAcceptedSendClearSettled(sessionUri, seq, serverRev);
+          }
+          setMemoryDraftSaveWarning(sessionUri, null);
+          const settledOk: DraftSaveRpcOutcome<ChatDraft> = {
+            saved: true,
+            reason: "ok",
+            currentRevision: serverRev,
+            currentUpdatedAt: serverTs,
+            currentDraft: null,
+          };
+
+          const pendingHasContent = Boolean(
+            curState.pending?.draft && isChatDraftNonEmpty(curState.pending.draft),
+          );
+          if (pendingHasContent && curState.pending) {
+            // Preserve the user's newer queued draft (or input/snapshot update) and drain it
+            // immediately against the newly acknowledged empty server revision!
+            for (const seq of curState.pending.coversUnsettledClearSeqs ?? []) {
+              markAcceptedSendClearSettled(sessionUri, seq, serverRev);
+            }
+            curState.pending = {
+              ...curState.pending,
+              acceptedSendClears: undefined,
+              coversUnsettledClearSeqs: undefined,
+              casRetries: undefined,
+            };
+            notifyCallbacks(job.onSettledCallbacks, settledOk);
+            notifyChatDraftSaveSettled(sessionUri, settledOk);
+            drain();
+            return;
+          }
+
+          // Disk is already empty and any pending clear-only job is already satisfied.
+          const pendingCbs = curState.pending?.onSettledCallbacks ?? [];
+          if (curState.pending?.coversUnsettledClearSeqs) {
+            for (const seq of curState.pending.coversUnsettledClearSeqs) {
+              markAcceptedSendClearSettled(sessionUri, seq, serverRev);
+            }
+          }
+          if (effectiveDiscardSet.size > 0) {
+            const retainedSet = retainedChatDiscardIdsBySession.get(sessionUri);
+            if (retainedSet) {
+              for (const id of effectiveDiscardSet) retainedSet.delete(id);
+              if (retainedSet.size === 0) retainedChatDiscardIdsBySession.delete(sessionUri);
+            }
+          }
+          curState.pending = null;
+          notifyCallbacks([...job.onSettledCallbacks, ...pendingCbs], settledOk);
+          notifyChatDraftSaveSettled(sessionUri, settledOk);
+          cleanupIdleWriteState();
+          return;
+        }
+
+        const serverClientId =
+          typeof serverDraft?.clientId === "string" && serverDraft.clientId.length > 0
+            ? serverDraft.clientId
+            : null;
+        const matchedClears: AcceptedSendClearSpec[] = [];
+        const unmatchedClears: AcceptedSendClearSpec[] = [];
+        for (const c of activeClears) {
+          const knownSentVersion =
+            (serverClientId !== null && serverClientId === c.clientId) ||
+            (c.baseAckRevision !== null && serverRev <= c.baseAckRevision);
+          const matchesExactSent =
+            knownSentVersion &&
+            (c.kind === "prompt"
+              ? Boolean(serverDraft && serverDraft.prompt.length > 0 && serverDraft.prompt === c.sentRawPrompt)
+              : Boolean(
+                  c.preservedEditId &&
+                    serverDraft?.preservedEdits?.some(
+                      (p) => p.id === c.preservedEditId && p.text === c.sentRawPrompt,
+                    ),
+                ));
+          if (matchesExactSent) {
+            matchedClears.push(c);
+          } else {
+            unmatchedClears.push(c);
+          }
+        }
+
+        // Any active clear whose sent text is ALREADY absent at authoritative `serverRev`
+        // (or superseded by a newer remote draft at `serverRev`) is settled at `serverRev`.
+        for (const c of unmatchedClears) {
+          markAcceptedSendClearSettled(sessionUri, c.clearSeq, serverRev);
+        }
+
+        // If a concurrent authoritative GET already hydrated and acknowledged this exact
+        // remote draft while an accepted-send clear was in flight (and no newer local write
+        // is queued), memory and disk are already converged — do not raise a false conflict.
+        if (
+          matchedClears.length === 0 &&
+          !curState.pending &&
+          serverDraft &&
+          currentMem &&
+          serverAckVersionBySession.get(sessionUri)?.revision === serverRev &&
+          areChatDraftContentsEquivalent(currentMem, serverDraft)
+        ) {
+          setMemoryDraftSaveWarning(sessionUri, null);
+          const alreadySynced: DraftSaveRpcOutcome<ChatDraft> = {
+            saved: true,
+            reason: "ok",
+            currentRevision: serverRev,
+            currentUpdatedAt: serverTs,
+            currentDraft: serverDraft,
+          };
+          notifyCallbacks(job.onSettledCallbacks, alreadySynced);
+          notifyChatDraftSaveSettled(sessionUri, alreadySynced);
+          cleanupIdleWriteState();
+          return;
+        }
+
+        if (
+          serverDraft &&
+          matchedClears.length > 0 &&
+          clearRetries < MAX_ACCEPTED_SEND_CLEAR_CAS_RETRIES
+        ) {
+          const hasNewerDebounce = debouncedChatSavesBySession.has(sessionUri);
+          const localDraft: ChatDraft | null = hasNewerDebounce
+            ? currentMem
+            : curState.pending
+              ? curState.pending.draft
+              : currentMem;
+
+          let strippedServer: ChatDraft = { ...serverDraft };
+          let promptWasCleared = false;
+          const clearedPreservedIds = new Set<string>();
+          for (const c of matchedClears) {
+            if (c.kind === "prompt" && strippedServer.prompt === c.sentRawPrompt) {
+              promptWasCleared = true;
+              strippedServer = {
+                ...strippedServer,
+                prompt: "",
+                model: null,
+                thinking: null,
+                thinkingExplicit: undefined,
+                sourcePending: undefined,
+              };
+            } else if (c.kind === "preserved_edit" && c.preservedEditId) {
+              const peId = c.preservedEditId;
+              clearedPreservedIds.add(peId);
+              const nextServerPe = (strippedServer.preservedEdits ?? []).filter(
+                (p) => !(p.id === peId && p.text === c.sentRawPrompt),
+              );
+              strippedServer = {
+                ...strippedServer,
+                preservedEdits: nextServerPe.length > 0 ? nextServerPe : undefined,
+                activePreservedEditId:
+                  strippedServer.activePreservedEditId === peId
+                    ? undefined
+                    : strippedServer.activePreservedEditId,
+              };
+            }
+          }
+
+          // If only a preserved edit was cleared while BOTH disk and local hold distinct
+          // non-empty prompts, abort CAS retry so the genuine prompt conflict stays visible.
+          const hasUnrelatedPromptConflict =
+            !promptWasCleared &&
+            strippedServer.prompt.length > 0 &&
+            Boolean(localDraft?.prompt && localDraft.prompt.length > 0) &&
+            localDraft!.prompt !== strippedServer.prompt;
+
+          if (!hasUnrelatedPromptConflict) {
+            const localInputClearSeqs = getChatInputDraftClearSeqs(sessionUri);
+            const mergedInputs: Record<string, Record<string, QuestionDraftState>> = {};
+            for (const [reqId, val] of Object.entries(strippedServer.inputDrafts ?? {})) {
+              if (!localInputClearSeqs[reqId]) {
+                mergedInputs[reqId] = val;
+              }
+            }
+            for (const [reqId, val] of Object.entries(localDraft?.inputDrafts ?? {})) {
+              mergedInputs[reqId] = val;
+            }
+
+            const mergedPreserved: PreservedQueueEdit[] = [];
+            const seenPeIds = new Set<string>();
+            for (const p of localDraft?.preservedEdits ?? []) {
+              if (p.text.length > 0 && !seenPeIds.has(p.id)) {
+                seenPeIds.add(p.id);
+                mergedPreserved.push(p);
+              }
+            }
+            for (const sp of strippedServer.preservedEdits ?? []) {
+              if (
+                sp.text.length > 0 &&
+                !seenPeIds.has(sp.id) &&
+                !clearedPreservedIds.has(sp.id) &&
+                getChatPreservedEditEpoch(sessionUri, sp.id) === 0
+              ) {
+                seenPeIds.add(sp.id);
+                mergedPreserved.push(sp);
+              }
+            }
+
+            const mergedSnapshots: PreservedChatDraftSnapshot[] = [];
+            const seenSnapIds = new Set<string>();
+            for (const s of localDraft?.conflictSnapshots ?? []) {
+              if (!effectiveDiscardSet.has(s.id) && !seenSnapIds.has(s.id)) {
+                seenSnapIds.add(s.id);
+                mergedSnapshots.push(s);
+              }
+            }
+            for (const ss of strippedServer.conflictSnapshots ?? []) {
+              if (!effectiveDiscardSet.has(ss.id) && !seenSnapIds.has(ss.id)) {
+                seenSnapIds.add(ss.id);
+                mergedSnapshots.push(ss);
+              }
+            }
+
+            const useLocalPrompt =
+              promptWasCleared || Boolean(localDraft?.prompt && localDraft.prompt.length > 0);
+            const promptSource = useLocalPrompt ? localDraft : strippedServer;
+            const nextPrompt = useLocalPrompt
+              ? (localDraft?.prompt ?? "")
+              : strippedServer.prompt;
+            const candidateActivePeId =
+              localDraft?.activePreservedEditId ?? strippedServer.activePreservedEditId;
+            const nextActivePeId =
+              candidateActivePeId && mergedPreserved.some((p) => p.id === candidateActivePeId)
+                ? candidateActivePeId
+                : undefined;
+
+            const nextDraftCandidate: ChatDraft = {
+              sessionUri,
+              prompt: nextPrompt,
+              model: nextPrompt.length > 0 ? (promptSource?.model ?? null) : null,
+              thinking: nextPrompt.length > 0 ? (promptSource?.thinking ?? null) : null,
+              ...(nextPrompt.length > 0 && promptSource?.thinkingExplicit
+                ? { thinkingExplicit: true }
+                : {}),
+              ...(nextPrompt.length > 0 && promptSource?.mode ? { mode: promptSource.mode } : {}),
+              ...(nextPrompt.length > 0 && promptSource?.sourcePending
+                ? { sourcePending: promptSource.sourcePending }
+                : {}),
+              ...(nextActivePeId ? { activePreservedEditId: nextActivePeId } : {}),
+              inputDrafts: mergedInputs,
+              ...(mergedPreserved.length > 0 ? { preservedEdits: mergedPreserved } : {}),
+              ...(mergedSnapshots.length > 0 ? { conflictSnapshots: mergedSnapshots } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+
+            const cleanRetryDraft = isChatDraftNonEmpty(nextDraftCandidate)
+              ? nextDraftCandidate
+              : null;
+            if (hasNewerDebounce) {
+              cancelDebouncedChatDraftSave(sessionUri);
+            }
+            recordServerAckDraftVersion(sessionUri, {
+              revision: serverRev,
+              updatedAt: serverTs,
+            });
+            const mergedCoveredSeqs = new Set<number>([
+              ...(job.coversUnsettledClearSeqs ?? []),
+              ...(curState.pending?.coversUnsettledClearSeqs ?? []),
+            ]);
+            const effectiveSaveRpc = curState.pending?.saveRpc ?? job.saveRpc;
+            const mergedCallbacks = [
+              ...job.onSettledCallbacks,
+              ...(curState.pending?.onSettledCallbacks ?? []),
+            ];
+            curState.pending = {
+              draft: cleanRetryDraft,
+              explicitExpected: {
+                revision: serverRev,
+                updatedAt: serverTs,
+              },
+              ...(effectiveDiscardSet.size > 0
+                ? { discardRecoverySnapshotIds: [...effectiveDiscardSet] }
+                : {}),
+              acceptedSendClears: matchedClears,
+              ...(mergedCoveredSeqs.size > 0
+                ? { coversUnsettledClearSeqs: [...mergedCoveredSeqs] }
+                : {}),
+              casRetries: clearRetries + 1,
+              saveRpc: effectiveSaveRpc,
+              onSettledCallbacks: mergedCallbacks,
+            };
+            drain();
+            return;
+          }
+        }
+      }
+
       // Server rejected (conflict / stale / storage_error): preserve any queued explicit
       // user conflict resolution (`explicitExpected`) and retained discard IDs; stop
       // auto-draining ordinary background writes and persist a visible warning.
@@ -1027,7 +1833,6 @@ export function enqueueSerializedChatDraftSave(params: {
         retainDiscardIds(curState.pending?.discardRecoverySnapshotIds);
         curState.pending = null;
       }
-      const reason = res?.reason;
       const kind: "error" | "stale" | "conflict" =
         reason === "conflict" ? "conflict" : reason === "stale" ? "stale" : "error";
       const message =
@@ -1946,5 +2751,7 @@ export function clearAllMemoryChatDrafts(): void {
   chatPreservedEditEpochsBySession.clear();
   chatDraftClearSeqBySession.clear();
   chatInputDraftClearSeqBySession.clear();
+  acceptedSendClearFencesBySession.clear();
+  trackedSubmissionsBySession.clear();
   lastMonotonicDraftMs = 0;
 }

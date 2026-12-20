@@ -67,7 +67,10 @@ import type {
   ToolCall,
   Turn,
 } from "../shared/contracts";
-import { diffChatWindow } from "../shared/chat-window";
+import {
+  diffChatWindow,
+  diffChatWindowPatched,
+} from "../shared/chat-window";
 import {
   computeSessionOngoing,
   resolveEffectiveSessionReadState,
@@ -93,6 +96,10 @@ import {
   rememberChatPreview,
   restoreChatPreviewFromSdk,
 } from "./chat-preview";
+import {
+  compactChatDetailForTransport,
+  rememberLiveChatDetail,
+} from "./live-detail-cache";
 import {
   cancelTurnWatchdog,
   collectListExactAgyClaims,
@@ -126,6 +133,34 @@ const DELTA_THROTTLE_MS = 150;
 const LIST_DEBOUNCE_MS = 320;
 const RUNNING_HEALTH_TICK_MS = 30_000;
 const PIN_SYNC_POLL_MS = 2_000;
+const INPUT_ATTENTION_ACTION_TYPES = new Set<string>([
+  ActionType.SessionReady,
+  ActionType.SessionInputNeededSet,
+  ActionType.SessionInputNeededRemoved,
+  ActionType.SessionChatAdded,
+  ActionType.SessionChatRemoved,
+  ActionType.ChatInputRequested,
+  ActionType.ChatInputCompleted,
+  ActionType.ChatToolCallConfirmed,
+  ActionType.ChatToolCallResultConfirmed,
+  ActionType.ChatToolCallAuthRequired,
+  ActionType.ChatToolCallAuthResolved,
+  ActionType.ChatTurnComplete,
+  ActionType.ChatTurnCancelled,
+  ActionType.ChatError,
+]);
+const HIGH_VOLUME_LIST_ACTION_TYPES = new Set<string>([
+  ActionType.ChatDelta,
+  ActionType.ChatResponsePart,
+  ActionType.ChatReasoning,
+  ActionType.ChatUsage,
+  ActionType.ChatActivityChanged,
+  ActionType.ChatToolCallStart,
+  ActionType.ChatToolCallDelta,
+  ActionType.ChatToolCallReady,
+  ActionType.ChatToolCallComplete,
+]);
+const LIST_PROGRESS_REFRESH_MS = 3_000;
 export const DEFAULT_RECONNECT_BACKOFF_MS: readonly number[] = [1500, 3000, 6000, 12000, 20000, 30000];
 export const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
 
@@ -199,6 +234,57 @@ function isRecord(val: unknown): val is Record<string, unknown> {
 export interface LiveAhpActionEnvelope extends AhpActionEnvelope {
   serverSeq?: number;
   rejectionReason?: string;
+}
+
+export function shouldRefreshSessionsWatchForNotification(
+  message: { method?: unknown; params?: unknown },
+  inputAttentionOnly: boolean,
+): boolean {
+  const method = typeof message.method === "string" ? message.method : "";
+  if (!method) return false;
+  if (!inputAttentionOnly) {
+    return method.startsWith("root/") ||
+      method === "action" ||
+      method.startsWith("session");
+  }
+  if (method.startsWith("root/") || method.startsWith("session")) {
+    return method === "session/added" ||
+      method === "session/removed" ||
+      method === "session/updated" ||
+      method === "session/ready";
+  }
+  if (method !== "action") return false;
+  const envelope = asAhpActionEnvelope(message.params);
+  const actionType = envelope?.action?.type;
+  if (actionType === ActionType.ChatToolCallReady) {
+    return envelope?.action?.confirmed !== true;
+  }
+  if (actionType === ActionType.ChatToolCallComplete) {
+    return envelope?.action?.requiresResultConfirmation === true;
+  }
+  if (actionType === ActionType.SessionChatUpdated) {
+    const summary = isRecord(envelope?.action?.summary) ? envelope.action.summary : null;
+    return (
+      typeof summary?.status === "number" &&
+      Boolean(summary.status & SessionStatus.InputNeeded)
+    );
+  }
+  return Boolean(actionType && INPUT_ATTENTION_ACTION_TYPES.has(actionType));
+}
+
+export function sessionListRefreshDelayForNotification(
+  message: { method?: unknown; params?: unknown },
+  inputAttentionOnly: boolean,
+): number | null {
+  if (!shouldRefreshSessionsWatchForNotification(message, inputAttentionOnly)) {
+    return null;
+  }
+  if (inputAttentionOnly) return LIST_DEBOUNCE_MS;
+  const envelope = asAhpActionEnvelope(message.params);
+  const actionType = envelope?.action?.type;
+  return actionType && HIGH_VOLUME_LIST_ACTION_TYPES.has(actionType)
+    ? LIST_PROGRESS_REFRESH_MS
+    : LIST_DEBOUNCE_MS;
 }
 
 function asAhpActionEnvelope(params: unknown): LiveAhpActionEnvelope | null {
@@ -2610,6 +2696,7 @@ export async function handleSessionsWatch(
       const codeVersion = ctx.codeVersion?.version ?? null;
       const protocolVersion = ctx.endpoint.protocolVersion;
       let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      let debounceDueAtMs = 0;
       let pinSyncTimer: ReturnType<typeof setInterval> | null = null;
       let attemptClosed = false;
       let listFetchSeq = 0;
@@ -2623,6 +2710,7 @@ export async function handleSessionsWatch(
         if (debounceTimer) {
           clearTimeout(debounceTimer);
           debounceTimer = null;
+          debounceDueAtMs = 0;
         }
         if (pinSyncTimer) {
           clearInterval(pinSyncTimer);
@@ -2790,17 +2878,21 @@ export async function handleSessionsWatch(
             resolve(reason);
           };
           const onAbort = () => finish(null);
-          const scheduleRefresh = () => {
+          const scheduleRefresh = (delayMs = LIST_DEBOUNCE_MS) => {
             if (attemptClosed || signal.aborted) return;
+            const nextDueAtMs = Date.now() + delayMs;
+            if (debounceTimer && debounceDueAtMs <= nextDueAtMs) return;
             if (debounceTimer) clearTimeout(debounceTimer);
+            debounceDueAtMs = nextDueAtMs;
             debounceTimer = setTimeout(() => {
               debounceTimer = null;
+              debounceDueAtMs = 0;
               void pushFreshList(false).catch((err) => {
                 if (!attemptClosed && !signal.aborted) {
                   finish(safeErrorMessage(err));
                 }
               });
-            }, LIST_DEBOUNCE_MS);
+            }, delayMs);
           };
           const offAck = subscribeFailureAckChanges(() => {
             if (attemptClosed || signal.aborted) return;
@@ -2827,13 +2919,11 @@ export async function handleSessionsWatch(
             });
           });
           const offNotif = client.onNotification((msg) => {
-            if (
-              msg.method.startsWith("root/") ||
-              msg.method === "action" ||
-              msg.method.startsWith("session")
-            ) {
-              scheduleRefresh();
-            }
+            const delayMs = sessionListRefreshDelayForNotification(
+              msg,
+              Boolean(options?.inputAttentionOnly),
+            );
+            if (delayMs !== null) scheduleRefresh(delayMs);
           });
           const offClose = client.onClose(() => {
             finish(signal.aborted ? null : "与 VS Code Agent Host 的连接已断开");
@@ -3264,7 +3354,9 @@ export async function handleChatWatch(
   let consecutiveFailures = 0;
   let hasEmittedInitialSnapshot = false;
   let activeInputNotifySig = "";
-  const progressiveDelivery = input.delivery === "progressive-v1";
+  const progressiveDelivery =
+    input.delivery === "progressive-v1" ||
+    input.delivery === "progressive-v2";
   const watchId = progressiveDelivery ? input.watchId : undefined;
   const push = (frame: ChatWatchEvent) => pushEvent(watchId ? { ...frame, watchId } : frame);
   const nowFn = options?.now ?? (() => Date.now());
@@ -3354,17 +3446,22 @@ export async function handleChatWatch(
             fbNowMs,
             { ...healthEvalOpts, authoritativeHost: false },
           );
+          const fullDetail = mapSessionDetail(res.detail, null, {
+            ...healthEvalOpts,
+            nowMs: fbNowMs,
+            authoritativeHost: false,
+            agyRuns: fbPeerCtx.agyRuns,
+            allowDirectDiskLookup: true,
+            excludedAgyRunIds: fbPeerCtx.excludedAgyRunIds,
+            sameFolderActiveSessionCount: fbPeerCtx.sameFolderActiveSessionCount,
+          });
+          rememberLiveChatDetail(fullDetail, fbNowMs);
           await push({
             type: "snapshot",
-            detail: mapSessionDetail(res.detail, null, {
-              ...healthEvalOpts,
-              nowMs: fbNowMs,
-              authoritativeHost: false,
-              agyRuns: fbPeerCtx.agyRuns,
-              allowDirectDiskLookup: true,
-              excludedAgyRunIds: fbPeerCtx.excludedAgyRunIds,
-              sameFolderActiveSessionCount: fbPeerCtx.sameFolderActiveSessionCount,
-            }),
+            detail:
+              input.delivery === "progressive-v2"
+                ? compactChatDetailForTransport(fullDetail)
+                : fullDetail,
             fallback: true,
             versionWarning: res.versionWarning,
             updatedAt: new Date(fbNowMs).toISOString(),
@@ -3445,7 +3542,12 @@ export async function handleChatWatch(
           while (queuedFrame && !attemptClosed && !signal.aborted) {
             const frame = queuedFrame;
             queuedFrame = null;
-            const delta = sentDetail && streamId ? diffChatWindow(sentDetail, frame.detail) : null;
+            const delta =
+              sentDetail && streamId
+                ? input.delivery === "progressive-v2"
+                  ? diffChatWindowPatched(sentDetail, frame.detail)
+                  : diffChatWindow(sentDetail, frame.detail)
+                : null;
             const nextSeq = snapshotSeq + 1;
             try {
               await push(delta && streamId ? {
@@ -3898,6 +4000,7 @@ export async function handleChatWatch(
             return;
           }
           lastPushedSnapshotFp = snapFp;
+          rememberLiveChatDetail(liveDetail, nowFn());
           const completedReply = lastCompletedReply(liveDetail.turns);
           if (lastPreviewTurn !== completedReply || lastPreviewRevision !== liveDetail.sessionModifiedAt || liveDetail.isArchived) {
             lastPreviewTurn = completedReply;
@@ -3906,7 +4009,10 @@ export async function handleChatWatch(
           }
           const frame = {
             type: "snapshot",
-            detail: liveDetail,
+            detail:
+              input.delivery === "progressive-v2"
+                ? compactChatDetailForTransport(liveDetail)
+                : liveDetail,
             fallback: false,
             versionWarning: null,
             updatedAt: new Date(nowFn()).toISOString(),

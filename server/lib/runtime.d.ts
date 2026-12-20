@@ -347,6 +347,9 @@ export function setDraftStorageFsForTests(
     statSync: (filePath: string) => { mtimeMs: number; size: number };
   }> | null,
 ): () => void;
+export function readCodeVersionFromProductJson(
+  codeCli: string,
+): { version: string; commit: string; arch: string } | null;
 export function getCodeVersion(): Promise<{ version: string; commit: string; arch: string } | null>;
 export function locatePaseoCli(): string | null;
 export function runSilent(

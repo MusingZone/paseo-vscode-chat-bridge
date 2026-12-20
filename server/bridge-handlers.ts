@@ -85,6 +85,7 @@ import {
   getAgyRunProgressRpc,
   getBridgeSettingsRpc,
   getChatDraftRpc,
+  getChatToolDetailsRpc,
   getComposeDraftRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
@@ -159,6 +160,12 @@ import {
   type TurnWatchdogStepOutcome,
 } from "./health-monitor";
 import type { AgyReadOptions } from "./agy-runs";
+import {
+  clearLiveChatDetailCache,
+  compactChatDetailForTransport,
+  rememberLiveChatDetail,
+  readCachedTurnToolCalls,
+} from "./live-detail-cache";
 
 const DEDUPE_TTL_MS = 90_000;
 const DEDUPE_MAX_ENTRIES = 100;
@@ -393,6 +400,7 @@ export function clearServerDedupeState(): void {
   lastComposeDraftWriteMeta = null;
   lastChatDraftWriteMeta.clear();
   clearSentTurnSelectionCacheForTests();
+  clearLiveChatDetailCache();
 }
 
 export function resolveSentTurnRequestedModel(
@@ -1724,12 +1732,75 @@ export async function handleGetSessionDetail(
     }
   }
 
+  rememberLiveChatDetail(mappedDetail, nowMs);
   return {
-    detail: mappedDetail,
+    detail: input.compactToolDetails
+      ? compactChatDetailForTransport(mappedDetail)
+      : mappedDetail,
     fallback: res.fallback,
     versionWarning: res.versionWarning,
     updatedAt: new Date(nowMs).toISOString(),
     ...(sendReceipt ? { sendReceipt } : {}),
+  };
+}
+
+export async function handleGetChatToolDetails(
+  input: RpcInput<typeof getChatToolDetailsRpc>,
+  endpointOptions?: Record<string, unknown>,
+): Promise<RpcOutput<typeof getChatToolDetailsRpc>> {
+  const nowMs = Date.now();
+  const cached = readCachedTurnToolCalls(
+    input.sessionUri,
+    input.chatUri ?? null,
+    input.turnId,
+    nowMs,
+  );
+  if (cached) {
+    return {
+      sessionUri: cached.detail.resource,
+      chatUri: cached.detail.chatUri,
+      turnId: input.turnId,
+      toolCalls: cached.toolCalls,
+      updatedAt: cached.detail.modifiedAt ?? new Date(nowMs).toISOString(),
+    };
+  }
+
+  const res = await fetchSessionDetail(input.sessionUri, {
+    turns: 50,
+    chat: input.chatUri ?? undefined,
+    endpointOptions,
+  });
+  const peerCtx = computePeerSessionHealthContext(
+    res.sessions,
+    {
+      resource: res.detail.resource,
+      folder: res.detail.folder,
+      workspaceless: res.detail.workspaceless,
+    },
+    nowMs,
+    { authoritativeHost: !res.fallback },
+  );
+  const detail = mapSessionDetail(res.detail, null, {
+    nowMs,
+    authoritativeHost: !res.fallback,
+    agyRuns: peerCtx.agyRuns,
+    allowDirectDiskLookup: true,
+    excludedAgyRunIds: peerCtx.excludedAgyRunIds,
+    sameFolderActiveSessionCount: peerCtx.sameFolderActiveSessionCount,
+  });
+  rememberLiveChatDetail(detail, nowMs);
+  const turn = detail.turns.find((candidate) => candidate.id === input.turnId);
+  if (!turn) {
+    throw new BridgeError("该轮次的工具详情已不在最近 50 轮缓存窗口中，请在 VS Code 中查看。", {
+      code: "TURN_NOT_FOUND",
+    });
+  }
+  return {
+    sessionUri: detail.resource,
+    chatUri: detail.chatUri,
+    turnId: turn.id,
+    toolCalls: turn.toolCalls,
+    updatedAt: detail.modifiedAt ?? new Date(nowMs).toISOString(),
   };
 }
 
@@ -1847,14 +1918,19 @@ export async function handleGetComposeOptions(
         provider,
         hiddenModelIds: nativePreferences.hiddenModelIds,
       });
-      const sessions = await ctx.client.listSessions();
-      const sessionChats = await lookupBatchSessionChatsReadOnly(sessions.map((session) => session.resource));
+      const includeFolders = input.includeFolders !== false;
+      const sessions = includeFolders ? await ctx.client.listSessions() : [];
+      const sessionChats = includeFolders
+        ? await lookupBatchSessionChatsReadOnly(sessions.map((session) => session.resource))
+        : new Map<string, ChatDbRow[]>();
       const modelPreferences = resolveVscodeModelPickerPreferences(
         rawModels.filter((model) => isModelEligible(model, blockedModels)),
         provider,
         nativePreferences,
         uiState,
-        recentPrimarySessionModels(sessions, sessionChats, provider),
+        includeFolders
+          ? recentPrimarySessionModels(sessions, sessionChats, provider)
+          : [],
       );
       const defaultModelEntry =
         models.find((m) => m.id.toLowerCase() === effectiveDefaultModel.toLowerCase()) ?? null;

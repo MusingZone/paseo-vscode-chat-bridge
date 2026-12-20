@@ -86,6 +86,7 @@ import {
   handleGetAgyRunProgress,
   handleGetBridgeSettings,
   handleGetChatDraft,
+  handleGetChatToolDetails,
   handleGetComposeDraft,
   handleGetComposeOptions,
   handleGetSessionDetail,
@@ -157,6 +158,8 @@ import {
   handleSessionsWatch,
   mergeAuthoritativeResyncDetail,
   resolveSessionPinState,
+  sessionListRefreshDelayForNotification,
+  shouldRefreshSessionsWatchForNotification,
 } from "../server/subscriptions";
 import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
 import {
@@ -187,7 +190,13 @@ import {
   setUsageDashboardTestHooks,
 } from "../server/usage-dashboard";
 import { inferToolCallFileTarget } from "../shared/file-links";
-import { applyChatWindowDelta } from "../shared/chat-window";
+import { applyChatWindowDelta, diffChatWindowPatched } from "../shared/chat-window";
+import {
+  clearLiveChatDetailCacheForTests,
+  compactChatDetailForTransport,
+  readCachedTurnToolCalls,
+  rememberLiveChatDetail,
+} from "../server/live-detail-cache";
 import {
   chatWatchSub,
   ChatWatchEventSchema,
@@ -200,6 +209,7 @@ import {
   type SessionDetail,
   type SessionSummary,
   type SessionsWatchEvent,
+  type Turn,
   type UsageSourceCard,
 } from "../shared/contracts";
 import {
@@ -1169,7 +1179,10 @@ test("input-attention session watch pushes fresh waiting input without a mounted
   );
 
   let detailProbeFailures = 1;
+  let listCalls = 0;
+  const activeApi: { current: MockClientApi | null } = { current: null };
   const server = createMockAhpServer(token, (api) => {
+    activeApi.current = api;
     api.onText = (text) => {
       const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
       if (msg.method === "initialize") {
@@ -1185,6 +1198,7 @@ test("input-attention session watch pushes fresh waiting input without a mounted
           }),
         );
       } else if (msg.method === "listSessions") {
+        listCalls += 1;
         api.sendText(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -1361,6 +1375,49 @@ test("input-attention session watch pushes fresh waiting input without a mounted
     assert.match(pushes[1].message, /等待你的回答/);
     assert.equal(pushes[1].sessionUri, sessionUri);
     assert.equal(retryTimers.size, 0);
+    const listCallsBeforeNoise = listCalls;
+    activeApi.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: chatUri,
+          action: {
+            type: ActionType.ChatDelta,
+            turnId: "turn-attention",
+            content: "high volume stream",
+          },
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(
+      listCalls,
+      listCallsBeforeNoise,
+      "input-only watcher must not rescan 185 sessions for a text delta",
+    );
+    activeApi.current?.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: chatUri,
+          action: {
+            type: ActionType.ChatInputRequested,
+            turnId: "turn-attention",
+            request: {
+              id: "request-attention-next",
+              questions: [{ id: "answer", kind: "text", message: "next?" }],
+            },
+          },
+        },
+      }),
+    );
+    const inputRefreshDeadline = Date.now() + 1_200;
+    while (listCalls === listCallsBeforeNoise && Date.now() < inputRefreshDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(listCalls > listCallsBeforeNoise, "input events must still refresh the watcher catalog");
     abort.abort();
     await watchPromise;
   } finally {
@@ -1375,6 +1432,193 @@ test("input-attention session watch pushes fresh waiting input without a mounted
     else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("input-attention watcher ignores high-volume text/tool noise but refreshes for input state", () => {
+  const action = (type: string) => ({
+    method: "action",
+    params: {
+      channel: "ahp-chat:/noise-1",
+      action: { type },
+    },
+  });
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatDelta), true),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatReasoning), true),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatToolCallDelta), true),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatToolCallStart), true),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification({
+      method: "action",
+      params: {
+        channel: "ahp-chat:/noise-1",
+        action: { type: ActionType.ChatToolCallReady, confirmed: true },
+      },
+    }, true),
+    false,
+    "auto-approved ready events are high-volume noise",
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification({
+      method: "action",
+      params: {
+        channel: "ahp-chat:/noise-1",
+        action: { type: ActionType.ChatToolCallComplete, requiresResultConfirmation: false },
+      },
+    }, true),
+    false,
+    "ordinary tool completions are not input transitions",
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatUsage), true),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatInputRequested), true),
+    true,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatToolCallReady), true),
+    true,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatTurnComplete), true),
+    true,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatDelta), false),
+    true,
+    "normal mounted list watcher must retain its broad live catalog behavior",
+  );
+  assert.equal(
+    sessionListRefreshDelayForNotification(action(ActionType.ChatDelta), false),
+    3000,
+    "normal list watcher may throttle stream noise without dropping final transitions",
+  );
+  assert.equal(
+    sessionListRefreshDelayForNotification(action(ActionType.ChatTurnComplete), false),
+    320,
+  );
+  assert.equal(
+    sessionListRefreshDelayForNotification(action(ActionType.ChatDelta), true),
+    null,
+  );
+});
+
+test("multi-tool single-turn snapshots compact initial transport and ship granular patches", async () => {
+  clearLiveChatDetailCacheForTests();
+  const detail = sampleDetail();
+  const toolCalls = Array.from({ length: 419 }, (_, index) => ({
+    id: `tool-${index}`,
+    name: `tool_${index % 11}`,
+    displayName: `Tool ${index % 11}`,
+    arg: `command ${index} ${"x".repeat(520)}`,
+    status: index === 418 ? "running" : "completed",
+    detail: `full structured tool detail ${index} ${"d".repeat(680)}`,
+    errorMessage: null,
+    contributorKind: index % 3 === 0 ? "client" : null,
+    contributorClientId: null,
+    filePath: `C:\\demo\\repo\\file-${index % 7}.ts`,
+  }));
+  const turn: Turn = {
+    id: "turn-large-live",
+    turnNumber: 1,
+    startedAt: "2026-12-18T10:00:00Z",
+    userText: "执行完整回归",
+    model: "claude-opus-4.6",
+    usage: null,
+    toolCalls,
+    assistantParts: ["初步说明", "最新模型输出"],
+    reasoningParts: ["较长的推理过程 ".repeat(40)],
+    finalAssistantText: "正在执行",
+    inputRequests: [],
+    errors: [],
+    state: "running",
+  };
+  detail.turns = [turn];
+  detail.totalTurns = 1;
+  detail.status = SessionStatus.InProgress;
+  detail.statusKey = "running";
+  detail.statusLabel = "running";
+
+  rememberLiveChatDetail(detail);
+  const cached = readCachedTurnToolCalls(detail.resource, detail.chatUri, turn.id);
+  assert.equal(cached?.toolCalls.length, 419, "live cache must preserve full tool data");
+  assert.equal(cached?.toolCalls[0].detailsOmitted, undefined);
+  const cachedRpc = await handleGetChatToolDetails({
+    sessionUri: detail.resource,
+    chatUri: detail.chatUri,
+    turnId: turn.id,
+  });
+  assert.equal(cachedRpc.toolCalls.length, 419);
+  assert.equal(cachedRpc.toolCalls[0].arg, toolCalls[0].arg);
+
+  const compact = compactChatDetailForTransport(detail);
+  const fullBytes = Buffer.byteLength(JSON.stringify(detail));
+  const compactBytes = Buffer.byteLength(JSON.stringify(compact));
+  assert.ok(compactBytes < fullBytes * 0.35, `expected compact initial frame, full=${fullBytes} compact=${compactBytes}`);
+  assert.equal(compact.turns[0].toolCalls[0].detailsOmitted, true);
+  assert.equal(
+    compact.turns[0].toolCalls.at(-1)?.detailsOmitted,
+    undefined,
+    "recent tool context stays complete for live status rendering",
+  );
+
+  const next = {
+    ...compact,
+    turns: [{
+      ...compact.turns[0],
+      assistantParts: ["初步说明", "最新模型输出补充"],
+      toolCalls: compact.turns[0].toolCalls.map((tool, index) =>
+        index === compact.turns[0].toolCalls.length - 1
+          ? { ...tool, status: "completed" }
+          : tool,
+      ),
+    }],
+  };
+  const patch = diffChatWindowPatched(compact, next);
+  assert.ok(patch);
+  assert.equal(patch.upsert.length, 0);
+  assert.equal(patch.turnPatches?.length, 1);
+  assert.equal(patch.turnPatches?.[0].toolCallPatches?.length, 1);
+  assert.equal(patch.turnPatches?.[0].assistantParts?.lastAppend, "补充");
+  const event = ChatWatchEventSchema.parse({
+    type: "delta",
+    streamId: "stream-large",
+    baseSeq: 1,
+    snapshotSeq: 2,
+    updatedAt: "2026-12-18T10:00:01Z",
+    ...patch,
+  });
+  if (event.type !== "delta") throw new Error("expected delta event");
+  const reconstructed = applyChatWindowDelta(compact, event);
+  assert.deepEqual(reconstructed, next);
+  const deltaBytes = Buffer.byteLength(JSON.stringify(event));
+  assert.ok(deltaBytes < 12_000, `single tool update should stay small, got ${deltaBytes} bytes`);
+  const clearingOptional = diffChatWindowPatched(
+    {
+      ...compact,
+      turns: [{ ...compact.turns[0], requestedModel: "claude-opus-4.6" }],
+    },
+    compact,
+  );
+  assert.equal(
+    clearingOptional,
+    null,
+    "clearing an optional turn field must request a baseline, not leave stale client metadata",
+  );
+  clearLiveChatDetailCacheForTests();
 });
 
 test("workspace inspection maps linked Git worktrees to the primary repository", () => {
@@ -1789,6 +2033,14 @@ test("server handlers handle disconnected host, compose options filtering, creat
       assert.deepEqual(opts.models.map((m) => m.id), ["claude-opus-4.6"]);
       assert.deepEqual(opts.models[0].thinkingLevels, ["low", "medium", "high"]);
       assert.equal(opts.folders.length, 1);
+      const detailOnlyOpts = await handleGetComposeOptions({ includeFolders: false });
+      assert.equal(detailOnlyOpts.connected, true);
+      assert.deepEqual(detailOnlyOpts.folders, []);
+      assert.deepEqual(
+        detailOnlyOpts.models.map((model) => model.id),
+        ["claude-opus-4.6"],
+        "existing-chat model options must not require the full session/folder catalog",
+      );
 
       // Policy blocks configured blockedModels entry
       await assert.rejects(
@@ -2006,11 +2258,14 @@ test("progressive chat watch previews a verified recent reply before host restor
       }
     };
   });
-  const run = (requestedChatUri?: string, legacy = false) => {
+  const run = (
+    requestedChatUri?: string,
+    delivery: "progressive-v1" | "progressive-v2" | null = "progressive-v2",
+  ) => {
     const events: ChatWatchEvent[] = [];
     const abort = new AbortController();
     const result = handleChatWatch(
-      { sessionUri, chatUri: requestedChatUri, maxTurns: 8, delivery: legacy ? undefined : "progressive-v1" },
+      { sessionUri, chatUri: requestedChatUri, maxTurns: 8, delivery: delivery ?? undefined },
       { paseo: {} as never, signal: abort.signal, push: async (ev) => { events.push(ChatWatchEventSchema.parse(ev)); } },
       { endpointOptions: { entriesDir } },
     );
@@ -2045,7 +2300,9 @@ test("progressive chat watch previews a verified recent reply before host restor
       const delta = first.events[2];
       assert.equal(delta.type, "delta");
       assert.equal(delta.baseSeq, initial.snapshotSeq);
-      assert.deepEqual(delta.upsert.map((turn) => turn.id), ["active"]);
+      assert.deepEqual(delta.upsert, []);
+      assert.deepEqual(delta.turnPatches?.map((turn) => turn.id), ["active"]);
+      assert.equal(delta.turnPatches?.[0].assistantParts?.lastAppend, " live");
       assert.ok(Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(initial)) / 20);
       assert.match(applyChatWindowDelta(initial.detail, delta)?.turns[1].finalAssistantText ?? "", / live$/);
     } finally {
@@ -2081,13 +2338,23 @@ test("progressive chat watch previews a verified recent reply before host restor
       }
     }
     holdSession = false;
-    const legacy = run(undefined, true);
+    const legacy = run(undefined, null);
     try {
       await legacy.next(() => legacy.events.length > 0);
       assert.equal(legacy.events[0].type, "snapshot");
       assert.equal(legacy.events[0].streamId, undefined);
     } finally {
       await legacy.close();
+    }
+    const progressiveV1 = run(undefined, "progressive-v1");
+    try {
+      await progressiveV1.next(() => progressiveV1.events.some((event) => event.type === "snapshot"));
+      assert.ok(
+        progressiveV1.events.some((event) => event.type === "snapshot" && Boolean(event.streamId)),
+        "progressive-v1 remains available to older clients",
+      );
+    } finally {
+      await progressiveV1.close();
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -17995,6 +18262,27 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
       2,
     );
     assert.ok(recentList.groups[0].items.some((item) => item.name === "referenced.md"));
+
+    const singleSessionList = await handleListPcFiles(
+      { sessionUri: `ahp-session:/${sessionId}`, limit: 20 },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async () => {
+          throw new Error("single-session file lists must not rescan the full catalog");
+        },
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: [referencedPath],
+        }),
+      },
+    );
+    assert.equal(singleSessionList.groups.length, 1);
+    assert.ok(
+      singleSessionList.groups[0].items.some((item) => item.name === "referenced.md"),
+      "scoped file drawer should use the exact local session without listSessions",
+    );
 
     const secretPath = path.join(tmpRoot, ".env");
     fs.writeFileSync(secretPath, "TOKEN=must-not-load-before-confirm\n", "utf8");

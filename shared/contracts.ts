@@ -197,6 +197,7 @@ export const ToolCallSchema = z.object({
   lineStart: z.number().int().positive().nullable().optional(),
   lineEnd: z.number().int().positive().nullable().optional(),
   detail: z.string().nullable().optional(),
+  detailsOmitted: z.boolean().optional(),
 });
 export type ToolCall = z.infer<typeof ToolCallSchema>;
 
@@ -251,6 +252,32 @@ export const TurnSchema = z.object({
   state: z.string(),
 });
 export type Turn = z.infer<typeof TurnSchema>;
+
+const StringArrayAppendPatchSchema = z.object({
+  baseLength: z.number().int().nonnegative(),
+  lastAppend: z.string().optional(),
+  append: z.array(z.string()).optional(),
+});
+
+export const TurnPatchSchema = z.object({
+  id: z.string(),
+  replace: TurnSchema.omit({
+    id: true,
+    toolCalls: true,
+    assistantParts: true,
+    reasoningParts: true,
+  }).partial().optional(),
+  assistantParts: StringArrayAppendPatchSchema.optional(),
+  reasoningParts: StringArrayAppendPatchSchema.optional(),
+  toolCallCount: z.number().int().nonnegative().optional(),
+  toolCallPatches: z.array(
+    z.object({
+      index: z.number().int().nonnegative(),
+      toolCall: ToolCallSchema,
+    }),
+  ).optional(),
+});
+export type TurnPatch = z.infer<typeof TurnPatchSchema>;
 
 export const PendingMessageSchema = z.object({
   id: z.string(),
@@ -638,6 +665,7 @@ export const getSessionDetailRpc = defineRpc({
     chatUri: z.string().nullable().optional(),
     turns: z.number().int().min(1).max(50).optional(),
     checkSendRequestId: z.string().min(1).max(160).optional(),
+    compactToolDetails: z.boolean().optional(),
   }),
   output: z.object({
     detail: SessionDetailSchema,
@@ -645,6 +673,22 @@ export const getSessionDetailRpc = defineRpc({
     versionWarning: z.string().nullable(),
     updatedAt: z.string(),
     sendReceipt: SendReceiptSchema.optional(),
+  }),
+});
+
+export const getChatToolDetailsRpc = defineRpc({
+  name: "vsc.chat.tool-details",
+  input: z.object({
+    sessionUri: z.string().min(1),
+    chatUri: z.string().nullable().optional(),
+    turnId: z.string().min(1),
+  }),
+  output: z.object({
+    sessionUri: z.string(),
+    chatUri: z.string().nullable(),
+    turnId: z.string(),
+    toolCalls: z.array(ToolCallSchema),
+    updatedAt: z.string(),
   }),
 });
 
@@ -744,6 +788,7 @@ export const getComposeOptionsRpc = defineRpc({
   input: z.object({
     provider: z.string().optional(),
     workspaceHint: z.string().max(2048).optional(),
+    includeFolders: z.boolean().optional(),
   }),
   output: z.object({
     connected: z.boolean(),
@@ -1696,6 +1741,7 @@ export const ChatWatchEventSchema = z.discriminatedUnion("type", [
     meta: SessionDetailSchema.omit({ turns: true }),
     turnOrder: z.array(z.string()),
     upsert: z.array(TurnSchema),
+    turnPatches: z.array(TurnPatchSchema).optional(),
   }),
   z.object({
     type: z.literal("disconnected"),
@@ -1717,7 +1763,7 @@ export const chatWatchSub = defineSubscription({
     chatUri: z.string().nullable().optional(),
     maxTurns: z.number().int().min(1).max(50),
     nonce: z.number().int().nonnegative().optional(),
-    delivery: z.literal("progressive-v1").optional(),
+    delivery: z.enum(["progressive-v1", "progressive-v2"]).optional(),
     watchId: chatWatchIdSchema,
   }),
   event: ChatWatchEventSchema,

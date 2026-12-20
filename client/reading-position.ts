@@ -976,6 +976,26 @@ export type NonUserScrollDisposition =
   | { kind: "preserve_bottom_follow"; shouldScheduleFollow: boolean }
   | { kind: "process_normal"; markUserInteracted: boolean };
 
+export function isIgnorableNativePassiveScrollReset(input: {
+  platform: string;
+  phase: ScrollRestorePhase;
+  isUserDriven: boolean;
+  contentOffsetY: number;
+  lastObservedScrollY: number | null;
+  topThresholdPx: number;
+  hasActiveProgrammaticScroll: boolean;
+}): boolean {
+  return (
+    input.platform !== "web" &&
+    input.phase === "settled" &&
+    !input.isUserDriven &&
+    !input.hasActiveProgrammaticScroll &&
+    input.contentOffsetY <= input.topThresholdPx &&
+    typeof input.lastObservedScrollY === "number" &&
+    input.lastObservedScrollY > Math.max(80, input.topThresholdPx + 12)
+  );
+}
+
 /**
  * Classifies a non-drag, non-momentum `onScroll` event so layout growth, queued mount
  * echoes, intermediate animated programmatic frames, and pending streaming-follow updates

@@ -752,6 +752,33 @@ async function discoverLocalSessionDescriptors(
   }
 }
 
+function exactLocalSessionDescriptor(
+  sessionUri: string,
+  chatUri: string | null,
+  sessionStateDir: string,
+): SessionDescriptor {
+  const sessionId = sessionIdFromResource(sessionUri);
+  const cached = sessionDescriptors(readLastLs()).find(
+    (session) => session.sessionUri === sessionUri,
+  );
+  if (cached) return cached;
+  const stat = sessionId ? (() => {
+    try {
+      return fs.statSync(path.join(sessionStateDir, sessionId));
+    } catch {
+      return null;
+    }
+  })() : null;
+  return {
+    sessionUri,
+    sessionId,
+    title: "当前对话",
+    modifiedAt: stat?.isDirectory() ? stat.mtime.toISOString() : null,
+    defaultChat: chatUri,
+    workspaceRoots: [],
+  };
+}
+
 async function scanSessionReferencedFiles(
   session: SessionDescriptor,
   chatUri: string | null,
@@ -868,34 +895,30 @@ export async function handleListPcFiles(
 
   let sessions: SessionDescriptor[] = [];
   let warning: string | null = null;
-  try {
-    const listResult = await withFsTimeout(
-      (options.listSessions ?? defaultListPcSessions)(),
-      timeoutMs,
-      "SESSION_LIST_TIMEOUT",
-    );
-    sessions = sessionDescriptors(listResult.sessions);
-  } catch (err) {
-    warning = `Agent Host 离线或暂时不可用：仅显示本机已保存文件（${errorCode(err)}）`;
-    sessions = sessionDescriptors(readLastLs());
-  }
-  sessions.push(
-    ...await discoverLocalSessionDescriptors(sessionStateDir, sessions, timeoutMs),
-  );
-  sessions.sort((a, b) => Date.parse(b.modifiedAt ?? "") - Date.parse(a.modifiedAt ?? ""));
   if (input.sessionUri) {
-    const requested = input.sessionUri.trim();
-    sessions = sessions.filter((session) => session.sessionUri === requested);
-    if (sessions.length === 0) {
-      sessions = [{
-        sessionUri: requested,
-        sessionId: sessionIdFromResource(requested),
-        title: "当前对话",
-        modifiedAt: null,
-        defaultChat: input.chatUri ?? null,
-        workspaceRoots: [],
-      }];
+    sessions = [
+      exactLocalSessionDescriptor(
+        input.sessionUri.trim(),
+        input.chatUri ?? null,
+        sessionStateDir,
+      ),
+    ];
+  } else {
+    try {
+      const listResult = await withFsTimeout(
+        (options.listSessions ?? defaultListPcSessions)(),
+        timeoutMs,
+        "SESSION_LIST_TIMEOUT",
+      );
+      sessions = sessionDescriptors(listResult.sessions);
+    } catch (err) {
+      warning = `Agent Host 离线或暂时不可用：仅显示本机已保存文件（${errorCode(err)}）`;
+      sessions = sessionDescriptors(readLastLs());
     }
+    sessions.push(
+      ...await discoverLocalSessionDescriptors(sessionStateDir, sessions, timeoutMs),
+    );
+    sessions.sort((a, b) => Date.parse(b.modifiedAt ?? "") - Date.parse(a.modifiedAt ?? ""));
   }
   sessions = sessions.slice(0, input.sessionUri ? 1 : MAX_SESSION_SCAN);
 

@@ -23,6 +23,7 @@ import {
   chatWatchSub,
   getAgyRunProgressRpc,
   getChatDraftRpc,
+  getChatToolDetailsRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
   getUiStateRpc,
@@ -115,13 +116,19 @@ import {
   enqueueSerializedChatDraftSave,
   flushDebouncedChatDraftSave,
   formatDraftLoadErrorMessage,
+  getAcceptedSendClearFences,
   getChatDraftClearSeq,
   getChatInputDraftClearSeqs,
   getChatPreservedEditEpoch,
+  getChatPreservedEditEpochs,
   getChatPromptDraftEpoch,
+  getLatestUnsettledAcceptedSendClear,
   getMemoryChatDraft,
   getMemoryDraftSaveWarning,
   getServerAckDraftVersion,
+  getTrackedSubmission,
+  getTrackedSubmissionsForSession,
+  getUncertainSubmissionsByTargetForSession,
   hasPendingOrInFlightChatDraftSave,
   isChatDraftNonEmpty,
   isDraftThinkingExplicit,
@@ -129,20 +136,28 @@ import {
   mergeConflictingChatDraftsLosslessly,
   nextUniqueSnapshotId,
   notifyChatDraftExternalClear,
+  reconcileDiskDraftAgainstAcceptedSendClears,
   recordChatDraftClearSeq,
   recordChatInputDraftClearSeq,
   recordServerAckDraftVersion,
+  recordTrackedSubmission,
+  removeTrackedSubmission,
   scheduleDebouncedChatDraftSave,
   setMemoryChatDraft,
   setMemoryDraftSaveWarning,
+  settleAcceptedSendClearsUpToClearSeq,
   shouldClearStaleDraftSaveWarningOnAuthoritativeGet,
   shouldDropStaleDraftGet,
   subscribeChatDraftExternalClear,
   subscribeChatDraftSaveSettled,
   subscribeMemoryDraftSaveWarning,
+  subscribeTrackedSubmissions,
+  updateTrackedSubmission,
+  type AcceptedSendClearInput,
   type ChatDraftSaveWarning,
   type ClassifiedDraftLoadError,
   type DraftSaveRpcOutcome,
+  type TrackedFollowUpSubmission,
 } from "./chat-draft-store";
 import { AgyTaskPanel } from "./agy-task-panel";
 import {
@@ -228,6 +243,7 @@ import {
   evaluateScrollRestoreStep,
   flushDebouncedReadingPositionSave,
   hydrateReadingPositionFromServer,
+  isIgnorableNativePassiveScrollReset,
   makeReadingPositionKey,
   matchPendingRestoreEcho,
   mergePendingBottomAck,
@@ -309,6 +325,25 @@ const MOMENTUM_HANDOFF_GRACE_MS = 120;
 const EMPTY_TURN_SNAPSHOT_GRACE_MS = 700;
 const HEADER_TOP_EXPAND_THRESHOLD_PX = 4;
 const HEADER_SHORT_CONTENT_MARGIN_PX = 16;
+const MAX_MEMORY_PEER_TAB_SCROLL_POSITIONS = 100;
+const memoryPeerTabScrollPositions = new Map<string, number>();
+
+export function clearPeerTabScrollMemoryForTests(): void {
+  memoryPeerTabScrollPositions.clear();
+}
+
+function peekPeerTabScrollPosition(sessionUri: string): number {
+  return memoryPeerTabScrollPositions.get(sessionUri) ?? 0;
+}
+
+function rememberPeerTabScrollPosition(sessionUri: string, x: number): void {
+  setBoundedMapEntry(
+    memoryPeerTabScrollPositions,
+    sessionUri,
+    Math.max(0, Number.isFinite(x) ? x : 0),
+    MAX_MEMORY_PEER_TAB_SCROLL_POSITIONS,
+  );
+}
 
 export interface HeaderScrollInput {
   contentOffsetY: number;
@@ -679,8 +714,10 @@ function areToolCallsEqual(a: readonly ToolCall[], b: readonly ToolCall[]): bool
       (x.contributorClientId ?? null) !== (y.contributorClientId ?? null) ||
       (x.errorMessage ?? null) !== (y.errorMessage ?? null) ||
       (x.filePath ?? null) !== (y.filePath ?? null) ||
+      !areStringArraysEqual(x.filePaths, y.filePaths) ||
       (x.lineStart ?? null) !== (y.lineStart ?? null) ||
       (x.lineEnd ?? null) !== (y.lineEnd ?? null) ||
+      (x.detailsOmitted ?? false) !== (y.detailsOmitted ?? false) ||
       (x.detail ?? null) !== (y.detail ?? null)
     ) {
       return false;
@@ -705,6 +742,40 @@ function areTurnUsageEqual(a: TurnUsage | null | undefined, b: TurnUsage | null 
     (a.modelCallCount ?? null) === (b.modelCallCount ?? null) &&
     areStringArraysEqual(a.models, b.models)
   );
+}
+
+function mergeHydratedToolCalls(
+  hydrated: ToolCall[] | undefined,
+  live: readonly ToolCall[],
+): ToolCall[] {
+  if (!hydrated) return [...live];
+  const byId = new Map(
+    hydrated
+      .filter((tool) => tool.id)
+      .map((tool) => [tool.id, tool] as const),
+  );
+  return live.map((tool, index) => {
+    const full = (tool.id ? byId.get(tool.id) : undefined) ?? hydrated[index];
+    if (!full) return tool;
+    return {
+      ...full,
+      status: tool.status,
+      contributorKind: tool.contributorKind ?? full.contributorKind,
+      contributorClientId: tool.contributorClientId ?? full.contributorClientId,
+      errorMessage: tool.errorMessage ?? full.errorMessage,
+      filePath: tool.filePath ?? full.filePath,
+      filePaths: tool.filePaths ?? full.filePaths,
+      lineStart: tool.lineStart ?? full.lineStart,
+      lineEnd: tool.lineEnd ?? full.lineEnd,
+      ...(tool.detailsOmitted
+        ? {}
+        : {
+            arg: tool.arg,
+            detail: tool.detail,
+            detailsOmitted: tool.detailsOmitted,
+          }),
+    };
+  });
 }
 
 export function areTurnsEqual(a: Turn, b: Turn): boolean {
@@ -1075,6 +1146,9 @@ const INITIAL_DETAIL_STATE: DetailStreamState = {
 // ─── Memoized Turn Card (prevents completed turns from re-rendering on deltas)
 
 interface TurnCardProps {
+  sessionUri: string;
+  chatUri: string | null;
+  fetchToolCalls: (sessionUri: string, chatUri: string | null, turnId: string) => Promise<ToolCall[]>;
   turn: Turn;
   idx: number;
   turnNumber: number;
@@ -1101,7 +1175,13 @@ interface TurnCardProps {
   onOpenStageChat: (chatUri: string) => void;
 }
 
+export const INITIAL_VISIBLE_TOOL_CALLS = 48;
+const TOOL_CALL_PAGE_SIZE = 48;
+
 const TurnCard = memo(function TurnCard({
+  sessionUri,
+  chatUri,
+  fetchToolCalls,
   turn,
   idx,
   turnNumber,
@@ -1128,6 +1208,7 @@ const TurnCard = memo(function TurnCard({
   onOpenStageChat,
 }: TurnCardProps) {
   const [expandedToolDetails, setExpandedToolDetails] = useState<Record<string, boolean>>({});
+  const [visibleToolCallCount, setVisibleToolCallCount] = useState(INITIAL_VISIBLE_TOOL_CALLS);
   const [usageDetailsHovered, setUsageDetailsHovered] = useState(false);
   const [usageDetailsPinned, setUsageDetailsPinned] = useState(false);
   const {
@@ -1138,6 +1219,25 @@ const TurnCard = memo(function TurnCard({
   } = getTurnDisplayParts(turn);
   const hasIntermediateFinalSplit = Boolean(intermediateText && finalReplyText);
   const displayedReplyText = hasIntermediateFinalSplit ? finalReplyText : replyText;
+  const needsToolDetails = turn.toolCalls.some((tool) => tool.detailsOmitted);
+  const toolDetailsQuery = useQuery({
+    queryKey: [
+      "vsc-chat-tool-details",
+      sessionUri,
+      chatUri,
+      turn.id,
+      turn.toolCalls.length,
+    ],
+    queryFn: () => fetchToolCalls(sessionUri, chatUri, turn.id),
+    enabled: toolsOpen && needsToolDetails,
+    staleTime: 5_000,
+    retry: false,
+  });
+  const displayedToolCalls = useMemo(
+    () => mergeHydratedToolCalls(toolDetailsQuery.data, turn.toolCalls),
+    [toolDetailsQuery.data, turn.toolCalls],
+  );
+  const visibleToolStart = Math.max(0, displayedToolCalls.length - visibleToolCallCount);
   const promptLines = turn.userText ? turn.userText.split("\n") : [];
   const promptIsLong = promptLines.length > 6 || hasMoreGraphemesThan(turn.userText, 360);
   const shownPrompt =
@@ -1156,19 +1256,19 @@ const TurnCard = memo(function TurnCard({
     return extractPromptFileLinks(turn.userText);
   }, [onOpenFileLink, turn.userText, promptIsLong, promptExpanded, promptParsed]);
 
-  const runningTool = turn.toolCalls.find(
+  const runningTool = displayedToolCalls.find(
     (tc) =>
       tc.status === "running" ||
       tc.status === "streaming" ||
       tc.status === "pending-confirmation" ||
       tc.status === "pending-result-confirmation",
   );
-  const failedTools = turn.toolCalls.filter(
+  const failedTools = displayedToolCalls.filter(
     (tc) => tc.status === "error" || tc.status === "failed" || Boolean(tc.errorMessage),
   );
   const toolGroupSummary = useMemo(
-    () => (turn.toolCalls.length > 0 ? summarizeToolCallsZh(turn.toolCalls) : ""),
-    [turn.toolCalls],
+    () => (displayedToolCalls.length > 0 ? summarizeToolCallsZh(displayedToolCalls) : ""),
+    [displayedToolCalls],
   );
 
   const turnStateLabel =
@@ -1583,7 +1683,58 @@ const TurnCard = memo(function TurnCard({
 
           {toolsOpen ? (
             <View style={{ gap: 6, paddingLeft: 4 }} testID={`vsc-tools-list-${idx}`}>
-              {turn.toolCalls.map((tc, tIdx) => {
+              {visibleToolStart > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID={`vsc-tools-show-older-${idx}`}
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    paddingHorizontal: 10,
+                  }}
+                  onPress={() =>
+                    setVisibleToolCallCount((count) => count + TOOL_CALL_PAGE_SIZE)
+                  }
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    显示更早的工具调用（还有 {visibleToolStart} 条）
+                  </Text>
+                </Pressable>
+              ) : null}
+              {toolDetailsQuery.isFetching ? (
+                <Text
+                  testID={`vsc-tools-loading-${idx}`}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}
+                >
+                  正在加载完整工具参数…
+                </Text>
+              ) : null}
+              {toolDetailsQuery.isError ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID={`vsc-tools-retry-${idx}`}
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                  onPress={() => void toolDetailsQuery.refetch()}
+                >
+                  <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+                    完整工具参数加载失败，点击重试
+                  </Text>
+                </Pressable>
+              ) : null}
+              {displayedToolCalls.slice(visibleToolStart).map((tc, visibleIdx) => {
+                const tIdx = visibleToolStart + visibleIdx;
                 const st = toolStatusDisplay(tc.status);
                 const symColor =
                   st.tone === "error"
@@ -2286,9 +2437,17 @@ export function ChatDetail({
   const setSessionPinned = useRpc(setSessionPinnedRpc);
   const setSessionArchived = useRpc(setSessionArchivedRpc);
   const fetchAgyRunProgress = useRpc(getAgyRunProgressRpc);
+  const fetchChatToolDetails = useRpc(getChatToolDetailsRpc);
   const fetchPcFiles = useRpc(listPcFilesRpc);
   const fetchSessionDetailRpc = useRpc(getSessionDetailRpc);
   const fetchSessionDetailRpcRef = useRef(fetchSessionDetailRpc);
+  const fetchToolCalls = useCallback(
+    async (sessionUri: string, chatUri: string | null, turnId: string) => {
+      const result = await fetchChatToolDetails({ sessionUri, chatUri, turnId });
+      return result.toolCalls;
+    },
+    [fetchChatToolDetails],
+  );
   const [appStateActive, setAppStateActive] = useState(
     () => (AppState?.currentState ?? "active") === "active",
   );
@@ -2316,6 +2475,19 @@ export function ChatDetail({
     },
     [sessionUri],
   );
+  const peerChatsScrollRef = useRef<NativeScrollView>(null);
+  const restorePeerChatsScroll = useCallback(() => {
+    const x = peekPeerTabScrollPosition(sessionUri);
+    if (x <= 0) return;
+    peerChatsScrollRef.current?.scrollTo?.({ x, y: 0, animated: false });
+  }, [sessionUri]);
+  const handlePeerChatsScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      rememberPeerTabScrollPosition(sessionUri, event.nativeEvent.contentOffset.x);
+    },
+    [sessionUri],
+  );
+  const [chatFilesSheetOpen, setChatFilesSheetOpen] = useState(false);
   const chatFilesQuery = useQuery({
     queryKey: ["vsc-chat-files", sessionUri, selectedChatUri],
     queryFn: () =>
@@ -2325,12 +2497,8 @@ export function ChatDetail({
         limit: 120,
       }),
     staleTime: 30_000,
+    enabled: chatFilesSheetOpen,
   });
-  const chatFileCount =
-    chatFilesQuery.data?.groups?.reduce(
-      (sum, group) => sum + (Array.isArray(group.items) ? group.items.length : 0),
-      0,
-    ) ?? 0;
   const initialReadingKey = makeReadingPositionKey(sessionUri, null);
   const initialSavedReadingPos = peekMemoryReadingPosition(initialReadingKey);
   const scrollRef = useRef<NativeScrollView>(null);
@@ -2540,17 +2708,28 @@ export function ChatDetail({
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [filePreviewTarget, setFilePreviewTarget] = useState<ParsedFileLinkRef | null>(null);
-  const [chatFilesSheetOpen, setChatFilesSheetOpen] = useState(false);
   const [pcReaderFile, setPcReaderFile] = useState<PcFileItem | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
+  const [searchMatchIndex, setSearchMatchIndex] = useState(0);
+  const searchTurnLayoutYsRef = useRef<Map<string, number>>(new Map());
+  const pendingSearchScrollTurnIdRef = useRef<string | null>(null);
+  const searchScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const filePreviewOpenRef = useRef(false);
   const searchOpenRef = useRef(false);
   useLayoutEffect(() => {
     filePreviewOpenRef.current = filePreviewTarget !== null;
     searchOpenRef.current = searchOpen;
   }, [filePreviewTarget, searchOpen]);
+  useEffect(() => {
+    return () => {
+      if (searchScrollTimerRef.current !== null) {
+        clearTimeout(searchScrollTimerRef.current);
+        searchScrollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Follow-up / Steer / Queue composer state + per-chat draft persistence
   const [composerOpen, setComposerOpen] = useState(() =>
@@ -2623,6 +2802,27 @@ export function ChatDetail({
   // Derive session detail & chat topology BEFORE `useExclusiveOverlay` so every overlay's
   // availability guard is 100% isomorphic with its JSX mount condition (zero ghost backdrops).
   const detail = streamState.detail;
+  const knownChatFileCount = useMemo(() => {
+    const paths = new Set<string>();
+    for (const turn of detail?.turns ?? []) {
+      for (const tool of turn.toolCalls) {
+        if (tool.filePath) paths.add(tool.filePath);
+        for (const filePath of tool.filePaths ?? []) paths.add(filePath);
+      }
+    }
+    return paths.size;
+  }, [detail?.turns]);
+  const loadedChatFileCount =
+    chatFilesQuery.data?.groups?.reduce(
+      (sum, group) => sum + (Array.isArray(group.items) ? group.items.length : 0),
+      0,
+    ) ?? 0;
+  const chatFileCount = Math.max(knownChatFileCount, loadedChatFileCount);
+  const chatFileCountLabel = chatFilesQuery.data
+    ? String(loadedChatFileCount)
+    : chatFileCount > 0
+      ? "…"
+      : "";
   const readOnlyDetail = streamState.fallback || wireRecovering;
   useEffect(() => {
     if (!readOnlyDetail) return;
@@ -3082,38 +3282,16 @@ export function ChatDetail({
   );
   const sendRequestIdsByTargetRef = useRef<Record<string, string>>(sendRequestIdsByTarget);
   const [sendError, setSendError] = useState<string | null>(null);
-  type UncertainSendRecord = {
-    token: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
-    targetScopeKey: string;
-    targetSessionUri: string;
-    targetChatUri: string | null;
-    baseRequestId: string;
-    requestId: string;
-    clientTurnId: string;
-    clientPendingId: string;
-    mode: "send" | "steer" | "queue";
-    sentRawPrompt: string;
-    sentPromptDraftEpoch: number;
-    sentPreservedEditEpoch: number;
-    consumedPreservedEditId?: string | null;
-    sourcePendingOrigin?: PendingMessageOrigin | null;
-    sourcePendingSnapshot?: PendingMessage | null;
-    editingPendingId?: string | null;
-    optimisticId?: string | null;
-    preSendFallbackDraft?: {
-      model: string | null;
-      thinking: string | null;
-      inputDrafts: Record<string, Record<string, QuestionDraftState>>;
-      preservedEdits: PreservedQueueEdit[];
-      conflictSnapshots: PreservedChatDraftSnapshot[];
-    };
+  type UncertainSendRecord = Omit<TrackedFollowUpSubmission, "phase"> & {
+    token?: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
     phase: "checking" | "unconfirmed";
-    startedAtMs: number;
   };
   const [uncertainSendsByTarget, setUncertainSendsByTarget] = useState<
     Record<string, UncertainSendRecord>
-  >({});
-  const uncertainSendsByTargetRef = useRef<Record<string, UncertainSendRecord>>({});
+  >(() => getUncertainSubmissionsByTargetForSession(sessionUri) as Record<string, UncertainSendRecord>);
+  const uncertainSendsByTargetRef = useRef<Record<string, UncertainSendRecord>>(
+    uncertainSendsByTarget,
+  );
   const reconciledUncertainReqIdsRef = useRef<Set<string>>(new Set());
   const uncertainSend = uncertainSendsByTarget[sendTargetKey] ?? null;
   const isUncertainSendBlockingCurrentDraft = Boolean(uncertainSend);
@@ -3187,8 +3365,17 @@ export function ChatDetail({
       const curRef = uncertainSendsByTargetRef.current;
       if (nextEntry === null) {
         const existing = curRef[targetKey];
-        if (!existing) return;
+        if (!existing) {
+          if (onlyIfRequestId) {
+            const targetSessionFromKey = targetKey.split("\0")[0];
+            if (targetSessionFromKey) {
+              removeTrackedSubmission(targetSessionFromKey, onlyIfRequestId);
+            }
+          }
+          return;
+        }
         if (onlyIfRequestId !== undefined && existing.requestId !== onlyIfRequestId) return;
+        removeTrackedSubmission(existing.targetSessionUri, existing.requestId);
         const nextRef: Record<string, UncertainSendRecord> = {};
         for (const k of Object.keys(curRef)) {
           if (k !== targetKey) nextRef[k] = curRef[k];
@@ -3208,6 +3395,8 @@ export function ChatDetail({
         });
         return;
       }
+      const { token: _discardToken, ...persistedSub } = nextEntry;
+      recordTrackedSubmission(persistedSub);
       const nextRef: Record<string, UncertainSendRecord> = {
         ...curRef,
         [targetKey]: nextEntry,
@@ -3263,6 +3452,41 @@ export function ChatDetail({
   const confirmingCancelInputItemId = overlay.getPayload("confirmCancelInput");
   // Strictly derived from guarded `overlay.hasVisibleBackdrop` — ghost backdrops are structurally impossible.
   const hasActiveTransientOverlay = overlay.hasVisibleBackdrop;
+
+  useEffect(() => {
+    const syncUncertainFromStore = () => {
+      if (!requestGuard.isMounted()) return;
+      const fromStore = getUncertainSubmissionsByTargetForSession(
+        sessionUri,
+      ) as Record<string, UncertainSendRecord>;
+      const curRef = uncertainSendsByTargetRef.current;
+      const merged: Record<string, UncertainSendRecord> = {};
+      for (const [k, v] of Object.entries(curRef)) {
+        if (v.targetSessionUri !== sessionUri) {
+          merged[k] = v;
+        }
+      }
+      for (const [k, v] of Object.entries(fromStore)) {
+        const existing = curRef[k];
+        merged[k] = existing && existing.requestId === v.requestId ? { ...v, token: existing.token } : v;
+      }
+      const prevKeys = Object.keys(curRef);
+      const nextKeys = Object.keys(merged);
+      const changed =
+        prevKeys.length !== nextKeys.length ||
+        nextKeys.some(
+          (k) =>
+            curRef[k]?.requestId !== merged[k]?.requestId ||
+            curRef[k]?.phase !== merged[k]?.phase ||
+            curRef[k]?.draftCleared !== merged[k]?.draftCleared,
+        );
+      if (!changed) return;
+      uncertainSendsByTargetRef.current = merged;
+      setUncertainSendsByTarget(merged);
+    };
+    syncUncertainFromStore();
+    return subscribeTrackedSubmissions(sessionUri, syncUncertainFromStore);
+  }, [sessionUri, requestGuard]);
 
   useEffect(() => {
     const initialWarning = getMemoryDraftSaveWarning(sessionUri);
@@ -3429,7 +3653,10 @@ export function ChatDetail({
       explicitExpected?: { revision?: number | null; updatedAt?: string | null },
       onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void,
       discardRecoverySnapshotIds?: string[],
-      options?: { skipSessionClearSeq?: boolean },
+      options?: {
+        skipSessionClearSeq?: boolean;
+        acceptedSendClear?: AcceptedSendClearInput;
+      },
     ) => {
       enqueueSerializedChatDraftSave({
         sessionUri: uri,
@@ -3437,6 +3664,7 @@ export function ChatDetail({
         explicitExpected,
         discardRecoverySnapshotIds,
         skipSessionClearSeq: options?.skipSessionClearSeq,
+        acceptedSendClear: options?.acceptedSendClear,
         saveRpc: (payload) => saveChatDraftRef.current(payload),
         onSettled,
       });
@@ -3455,7 +3683,10 @@ export function ChatDetail({
       explicitExpected?: { revision?: number | null; updatedAt?: string | null },
       onSettled?: (res: DraftSaveRpcOutcome<ChatDraft>) => void,
       discardRecoverySnapshotIds?: string[],
-      options?: { skipSessionClearSeq?: boolean },
+      options?: {
+        skipSessionClearSeq?: boolean;
+        acceptedSendClear?: AcceptedSendClearInput;
+      },
     ) => {
       // High-2 (B2): Cancel any cross-mount 350ms debounced timer for this `uri` before
       // updating memory & enqueuing the immediate write so stale closures NEVER win.
@@ -3625,8 +3856,21 @@ export function ChatDetail({
     setExpandedPrompts({});
     setExpandedReasoning({});
     setFilePreviewTarget(null);
+    setChatFilesSheetOpen(false);
     setSearchOpen(false);
     setSearchQuery("");
+    setSearchMatchIndex(0);
+    if (searchScrollTimerRef.current !== null) {
+      clearTimeout(searchScrollTimerRef.current);
+      searchScrollTimerRef.current = null;
+    }
+    pendingSearchScrollTurnIdRef.current = null;
+    searchTurnLayoutYsRef.current.clear();
+    peerChatsScrollRef.current?.scrollTo?.({
+      x: peekPeerTabScrollPosition(sessionUri),
+      y: 0,
+      animated: false,
+    });
     setSearchResetRev((n) => n + 1);
     dispatchPendingQueue({ type: "RESET" });
     editingPendingRef.current = null;
@@ -3754,6 +3998,14 @@ export function ChatDetail({
     committedMaxTurnsRef.current = nextMaxTurns;
     setMaxTurnsState({ readingKey: nextStageReadingKey, value: nextMaxTurns });
     dismissAllOverlays();
+    setChatFilesSheetOpen(false);
+    setSearchMatchIndex(0);
+    if (searchScrollTimerRef.current !== null) {
+      clearTimeout(searchScrollTimerRef.current);
+      searchScrollTimerRef.current = null;
+    }
+    pendingSearchScrollTurnIdRef.current = null;
+    searchTurnLayoutYsRef.current.clear();
     setPendingListExpanded(false);
     loadingOlderRef.current = null;
     loadOlderRetryNonceRef.current = null;
@@ -3882,6 +4134,16 @@ export function ChatDetail({
       const existingAck = getServerAckDraftVersion(targetSessionUri);
       const hasPendingSave = hasPendingOrInFlightChatDraftSave(targetSessionUri);
       const currentClearSeq = getChatDraftClearSeq(targetSessionUri);
+      const reconciled = reconcileDiskDraftAgainstAcceptedSendClears({
+        disk,
+        serverRevision: serverRev,
+        fetchStartClearSeq,
+        currentClearSeq,
+        fences: getAcceptedSendClearFences(targetSessionUri),
+        currentPromptEditEpoch: getChatPromptDraftEpoch(targetSessionUri),
+        currentPreservedEditEpochs: getChatPreservedEditEpochs(targetSessionUri),
+      });
+      disk = reconciled.draft;
       const mem = getMemoryChatDraft(targetSessionUri);
       const isDiskEmpty = !disk || !isChatDraftNonEmpty(disk);
       const isMemoryEmpty = !isChatDraftNonEmpty(mem);
@@ -3889,6 +4151,34 @@ export function ChatDetail({
         !isDiskEmpty && !isMemoryEmpty && disk !== null && mem !== null
           ? areChatDraftContentsEquivalent(mem, disk)
           : false;
+
+      if (reconciled.matchedUnsettledFence && !hasPendingSave && serverRev !== null) {
+        const fence = reconciled.matchedUnsettledFence;
+        const {
+          settledRevision: _ignored,
+          invalidatedByNewerEdit: _inv,
+          ...clearSpec
+        } = fence;
+        const clearTargetDraft =
+          disk && isChatDraftNonEmpty(disk)
+            ? disk
+            : mem && isChatDraftNonEmpty(mem)
+              ? mem
+              : null;
+        persistChatDraftNow(
+          targetSessionUri,
+          clearTargetDraft,
+          { revision: serverRev, updatedAt: serverTs },
+          undefined,
+          undefined,
+          { skipSessionClearSeq: true, acceptedSendClear: clearSpec },
+        );
+        return;
+      }
+
+      if (reconciled.stripped && (hasPendingSave || isDiskEmpty)) {
+        return;
+      }
 
       // High-1 / High-2 (Batch A conservative monotonic guard): ignore stale GETs
       // with `serverRev <= existingAck.revision` — EXCEPT when an authoritative GET
@@ -3922,10 +4212,37 @@ export function ChatDetail({
         return;
       }
 
+      // Never regress to an older GET revision than an active conflict/stale warning already observed.
+      const preHydrationWarning = getMemoryDraftSaveWarning(targetSessionUri);
+      if (
+        preHydrationWarning &&
+        (preHydrationWarning.kind === "conflict" || preHydrationWarning.kind === "stale") &&
+        typeof preHydrationWarning.serverRevision === "number" &&
+        serverRev !== null &&
+        serverRev < preHydrationWarning.serverRevision
+      ) {
+        return;
+      }
+
       // Case 1: Server slot is empty (gen 0) or tombstoned (gen N > 0, draft: null)
       if (isDiskEmpty || !disk) {
+        if (!hasPendingSave && serverRev !== null) {
+          settleAcceptedSendClearsUpToClearSeq(targetSessionUri, fetchStartClearSeq, serverRev);
+        }
         const currentDraftWarning = getMemoryDraftSaveWarning(targetSessionUri);
+        const supersededEmptyConflict =
+          Boolean(
+            currentDraftWarning &&
+              (currentDraftWarning.kind === "conflict" || currentDraftWarning.kind === "stale") &&
+              !hasPendingSave &&
+              isMemoryEmpty &&
+              !userTouchedFollowUpRef.current &&
+              typeof currentDraftWarning.serverRevision === "number" &&
+              serverRev !== null &&
+              serverRev > currentDraftWarning.serverRevision,
+          );
         if (
+          supersededEmptyConflict ||
           shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
             warningKind: currentDraftWarning?.kind,
             hasPendingOrInFlightSave: hasPendingSave,
@@ -3970,6 +4287,9 @@ export function ChatDetail({
       }
 
       // Clean hydration: no divergent local edits, safe to adopt server draft & ACK.
+      if (!hasPendingSave && !reconciled.stripped && serverRev !== null) {
+        settleAcceptedSendClearsUpToClearSeq(targetSessionUri, fetchStartClearSeq, serverRev);
+      }
       recordServerAckDraftVersion(targetSessionUri, {
         revision: serverRev,
         updatedAt: serverTs,
@@ -3977,7 +4297,17 @@ export function ChatDetail({
       setMemoryChatDraft(targetSessionUri, disk);
       const currentDraftWarning = getMemoryDraftSaveWarning(targetSessionUri);
       const adoptedDraft = getMemoryChatDraft(targetSessionUri);
+      const resolvedConflictViaCleanHydration = Boolean(
+        currentDraftWarning &&
+          (currentDraftWarning.kind === "conflict" || currentDraftWarning.kind === "stale") &&
+          !hasPendingSave &&
+          (isMemoryEmpty || isEquivalent) &&
+          !userTouchedFollowUpRef.current &&
+          (typeof currentDraftWarning.serverRevision !== "number" ||
+            (serverRev !== null && serverRev >= currentDraftWarning.serverRevision)),
+      );
       if (
+        resolvedConflictViaCleanHydration ||
         shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
           warningKind: currentDraftWarning?.kind,
           hasPendingOrInFlightSave: hasPendingSave,
@@ -4074,7 +4404,7 @@ export function ChatDetail({
         setInputDrafts((prev) => (Object.keys(prev).length > 0 ? prev : disk.inputDrafts ?? {}));
       }
     },
-    [],
+    [persistChatDraftNow],
   );
 
   const runChatDraftLoad = useCallback(
@@ -4204,9 +4534,12 @@ export function ChatDetail({
 
   // Routing tier labels come from the host, including on an unopened composer.
   const composeOptionsQuery = useQuery({
-    queryKey: ["vsc-compose-options"],
-    queryFn: () => fetchComposeOptions({}),
-    enabled: composerOpen || Boolean(editingPending) || detail?.provider?.toLowerCase() === "copilotcli",
+    queryKey: ["vsc-compose-options", "existing-chat"],
+    queryFn: () => fetchComposeOptions({ includeFolders: false }),
+    enabled:
+      composerOpen ||
+      Boolean(editingPending) ||
+      detail?.provider?.toLowerCase() === "copilotcli",
     staleTime: 30_000,
     retry: false,
   });
@@ -4368,7 +4701,15 @@ export function ChatDetail({
           const warning = getMemoryDraftSaveWarning(sessionUri);
           if (warning?.kind === "error" && warning.retryAfterReconnect) {
             lastDraftReconnectRetryAtRef.current = nowMs;
-            persistChatDraftNow(sessionUri, getMemoryChatDraft(sessionUri) ?? null);
+            const unsettledClear = getLatestUnsettledAcceptedSendClear(sessionUri);
+            persistChatDraftNow(
+              sessionUri,
+              getMemoryChatDraft(sessionUri) ?? null,
+              undefined,
+              undefined,
+              undefined,
+              unsettledClear ? { acceptedSendClear: unsettledClear } : undefined,
+            );
           }
         }
 
@@ -4443,7 +4784,7 @@ export function ChatDetail({
       chatUri: selectedChatUri,
       maxTurns,
       nonce,
-      delivery: "progressive-v1" as const,
+      delivery: "progressive-v2" as const,
       watchId: createClientRequestId("watch"),
     }),
     [sessionUri, selectedChatUri, maxTurns, nonce],
@@ -4696,6 +5037,7 @@ export function ChatDetail({
             sessionUri: probeSessionUri,
             chatUri: probeChatUri,
             turns: Math.min(20, maxTurnsRef.current),
+            compactToolDetails: true,
           })
           .then((res) => {
             if (!requestGuard.isLatest(probeToken) || !res?.detail || recoveringWireRef.current) return;
@@ -5065,7 +5407,7 @@ export function ChatDetail({
               : null;
       return {
         sessionUri,
-        prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : (latest?.prompt ?? followUpPrompt),
+        prompt: overrides && "prompt" in overrides ? (overrides.prompt ?? "") : (latest?.prompt ?? followUpPromptRef.current),
         model: overrides && "model" in overrides
           ? (overrides.model ?? null)
           : (latest?.model ?? (followUpModelExplicit ? followUpModel : null)),
@@ -5236,6 +5578,7 @@ export function ChatDetail({
         setActivePreservedEditId(null);
         setConvertedEditNotice(null);
         setSourcePending(existingNormalOrigin);
+        followUpPromptRef.current = existingNormalPrompt;
         setFollowUpPrompt(existingNormalPrompt);
         setFollowUpModel(existingNormalModel);
         setFollowUpModelExplicit(Boolean(existingNormalModel));
@@ -5414,6 +5757,7 @@ export function ChatDetail({
       activePreservedEditIdRef.current = null;
       setActivePreservedEditId(null);
       setConvertedEditNotice(null);
+      setDraftRestoredNotice(false);
       const mem = getMemoryChatDraft(targetUri);
       const restoredPrompt = preEdit !== null ? preEdit.prompt : (mem?.prompt ?? "");
       const restoredModel = preEdit !== null ? preEdit.model : (mem?.model ?? null);
@@ -5961,7 +6305,7 @@ export function ChatDetail({
         });
 
         if (preservedUnchanged) {
-          recordChatDraftClearSeq(params.targetSessionUri);
+          const clearSeq = recordChatDraftClearSeq(params.targetSessionUri);
           const basePreserved =
             latestForTarget?.preservedEdits ?? fallbackMeta?.preservedEdits ?? [];
           const nextPreserved = basePreserved.filter((p) => p.id !== peId);
@@ -5996,6 +6340,19 @@ export function ChatDetail({
           persistChatDraftNow(
             params.targetSessionUri,
             isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+            undefined,
+            undefined,
+            undefined,
+            {
+              skipSessionClearSeq: true,
+              acceptedSendClear: {
+                kind: "preserved_edit",
+                sentRawPrompt: params.sentRawPrompt,
+                sentEditEpoch: params.sentPreservedEditEpoch,
+                preservedEditId: peId,
+                clearSeq,
+              },
+            },
           );
           if (params.sameSession) {
             setPreservedEdits(nextPreserved);
@@ -6018,6 +6375,7 @@ export function ChatDetail({
               setFollowUpModelExplicit(Boolean(latestForTarget?.model));
               setFollowUpThinking(latestForTarget?.thinking ?? null);
               setFollowUpThinkingExplicit(nextNormalExplicit);
+              setDraftRestoredNotice(false);
               setFollowUpResetRev((n) => n + 1);
               inputFocusedRef.current = false;
               setInputFocused(false);
@@ -6060,7 +6418,7 @@ export function ChatDetail({
           });
 
         if (promptUnchanged) {
-          recordChatDraftClearSeq(params.targetSessionUri);
+          const clearSeq = recordChatDraftClearSeq(params.targetSessionUri);
           const keepPreservedRaw =
             latestForTarget?.preservedEdits ?? fallbackMeta?.preservedEdits;
           const cleanPreserved =
@@ -6087,6 +6445,18 @@ export function ChatDetail({
           persistChatDraftNow(
             params.targetSessionUri,
             isChatDraftNonEmpty(nextDraft) ? nextDraft : null,
+            undefined,
+            undefined,
+            undefined,
+            {
+              skipSessionClearSeq: true,
+              acceptedSendClear: {
+                kind: "prompt",
+                sentRawPrompt: params.sentRawPrompt,
+                sentEditEpoch: params.sentPromptDraftEpoch,
+                clearSeq,
+              },
+            },
           );
           if (params.sameSession && !editingOtherModeInUi) {
             clearedActiveComposerDraft = true;
@@ -6102,6 +6472,7 @@ export function ChatDetail({
             }
             recomputeTextSelectingRef();
             setComposerOpen(false);
+            setDraftRestoredNotice(false);
             flushDeferredAfterGestureRef.current();
             setFollowUpPrompt("");
             setFollowUpImageAttachments([]);
@@ -6146,7 +6517,8 @@ export function ChatDetail({
 
   const reconcileReplacedOriginAfterAcceptedSend = useCallback(
     (params: {
-      token: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
+      token?: RequestToken<ChatDetailScope, { sentRawPrompt: string }>;
+      targetScopeKey?: string;
       targetSessionUri: string;
       targetChatUri: string | null;
       sameSession: boolean;
@@ -6161,9 +6533,20 @@ export function ChatDetail({
 
       const allowUiStateUpdate = params.sameTargetChat ?? params.sameSession;
       const isStillSameSessionNow = () =>
-        requestGuard.matchesScope(params.token, isSameSessionScope);
-      const isStillSameTargetChatNow = () =>
-        requestGuard.matchesScope(params.token, sameChatDetailScope);
+        params.token
+          ? requestGuard.matchesScope(params.token, isSameSessionScope)
+          : requestGuard.isMounted() && currentSessionUriRef.current === params.targetSessionUri;
+      const isStillSameTargetChatNow = () => {
+        if (params.token) {
+          return requestGuard.matchesScope(params.token, sameChatDetailScope);
+        }
+        if (!requestGuard.isMounted()) return false;
+        const curScope = requestGuard.getScope();
+        if (params.targetScopeKey) {
+          return `${curScope.sessionUri}\0${curScope.chatUri ?? ""}` === params.targetScopeKey;
+        }
+        return curScope.sessionUri === params.targetSessionUri;
+      };
 
       const finishFallbackOriginRemove = (removed: boolean) => {
         if (!origin.id || !isStillSameTargetChatNow()) return;
@@ -6365,16 +6748,22 @@ export function ChatDetail({
       if (isSameTargetChat) {
         requestGuard.invalidateChannel("uncertainSendProbe");
       }
+      const trackedSub = getTrackedSubmission(variables.targetSessionUri, variables.requestId);
+      const alreadyClearedBySnapshot = Boolean(trackedSub?.draftCleared);
+      removeTrackedSubmission(variables.targetSessionUri, variables.requestId);
       setUncertainSendForTarget(variables.targetScopeKey, null, variables.requestId);
       rotateSendRequestIdForTarget(variables.targetScopeKey, variables.baseRequestId);
 
-      // NEVER modify another peer chat's draft or UI within the same session when a late
-      // response for Peer A settles while the user is currently viewing Peer B!
+      // Clear the exact accepted sent draft across main, peer, and read-only stage views
+      // (protected by edit epoch + raw text check; never disturb an active Peer B confirmSend
+      // card or a genuinely newer draft typed in the meantime).
+      const skipForActivePeerConfirm =
+        sameSession && !isSameTargetChat && overlay.isOpen("confirmSend");
       const clearedActiveComposerDraft =
-        isSameTargetChat || !sameSession
+        !alreadyClearedBySnapshot && !skipForActivePeerConfirm
           ? applyAcceptedSendDraftClear({
               targetSessionUri: variables.targetSessionUri,
-              sameSession: isSameTargetChat,
+              sameSession,
               sentRawPrompt: variables.sentRawPrompt,
               sentPromptDraftEpoch: variables.sentPromptDraftEpoch,
               sentPreservedEditEpoch: variables.sentPreservedEditEpoch,
@@ -6382,6 +6771,10 @@ export function ChatDetail({
               preSendFallbackDraft: variables.preSendFallbackDraft,
             })
           : false;
+      if (clearedActiveComposerDraft && sameSession && !isSameTargetChat) {
+        setDraftRestoredNotice(false);
+        setConvertedEditNotice(null);
+      }
       if (
         isSameTargetChat &&
         variables.editingPendingId &&
@@ -6478,6 +6871,7 @@ export function ChatDetail({
       const isSameTargetChat = requestGuard.matchesScope(variables.token, sameChatDetailScope);
       if (isUncertainFollowUpSendError(err)) {
         const subIds = deriveSubmissionIds(variables.requestId);
+        const prevTracked = getTrackedSubmission(variables.targetSessionUri, variables.requestId);
         const nextUncertain: UncertainSendRecord = {
           token: variables.token,
           targetScopeKey: variables.targetScopeKey,
@@ -6498,11 +6892,16 @@ export function ChatDetail({
           optimisticId: variables.optimisticId,
           preSendFallbackDraft: variables.preSendFallbackDraft,
           phase: "checking" as const,
-          startedAtMs: Date.now(),
+          startedAtMs: prevTracked?.startedAtMs ?? Date.now(),
+          ...(prevTracked?.draftCleared ? { draftCleared: true } : {}),
         };
-        // Preserve unresolved uncertain state under its originating target key even if the user
-        // already switched to a peer chat (without mutating the active peer chat's draft or UI).
-        setUncertainSendForTarget(variables.targetScopeKey, nextUncertain);
+        // Persist in module store even if this ChatDetail already unmounted so re-entry
+        // automatically probes `checkSendRequestId` and reconciles accepted drafts cleanly.
+        const { token: _discardToken, ...persistedUncertain } = nextUncertain;
+        recordTrackedSubmission(persistedUncertain);
+        if (requestGuard.isMounted()) {
+          setUncertainSendForTarget(variables.targetScopeKey, nextUncertain);
+        }
         if (isSameTargetChat) {
           dispatchPendingQueue({
             type: "SEND_FAILED",
@@ -6519,6 +6918,7 @@ export function ChatDetail({
         }
         return;
       }
+      removeTrackedSubmission(variables.targetSessionUri, variables.requestId);
       setUncertainSendForTarget(variables.targetScopeKey, null, variables.requestId);
       if (isSameTargetChat) {
         dispatchPendingQueue({
@@ -6562,20 +6962,30 @@ export function ChatDetail({
         reconciledUncertainReqIdsRef.current.delete(oldest);
       }
 
-      const sameSession = requestGuard.matchesScope(target.token, isSameSessionScope);
-      const isSameTargetChat = requestGuard.matchesScope(target.token, sameChatDetailScope);
+      const sameSession = target.token
+        ? requestGuard.matchesScope(target.token, isSameSessionScope)
+        : requestGuard.isMounted() && currentSessionUriRef.current === target.targetSessionUri;
+      const curScope = requestGuard.getScope();
+      const isSameTargetChat = target.token
+        ? requestGuard.matchesScope(target.token, sameChatDetailScope)
+        : requestGuard.isMounted() &&
+          `${curScope.sessionUri}\0${curScope.chatUri ?? ""}` === target.targetScopeKey;
       if (isSameTargetChat) {
         requestGuard.invalidateChannel("uncertainSendProbe");
       }
+      const trackedSub = getTrackedSubmission(target.targetSessionUri, target.requestId);
+      const alreadyClearedBySnapshot = Boolean(trackedSub?.draftCleared || target.draftCleared);
+      removeTrackedSubmission(target.targetSessionUri, target.requestId);
       setUncertainSendForTarget(target.targetScopeKey, null, target.requestId);
       rotateSendRequestIdForTarget(target.targetScopeKey, target.baseRequestId);
 
-      // Never modify a peer chat's active draft/UI when an older peer chat's uncertain send reconciles.
+      const skipForActivePeerConfirm =
+        sameSession && !isSameTargetChat && overlay.isOpen("confirmSend");
       const clearedActiveComposerDraft =
-        isSameTargetChat || !sameSession
+        !alreadyClearedBySnapshot && !skipForActivePeerConfirm
           ? applyAcceptedSendDraftClear({
               targetSessionUri: target.targetSessionUri,
-              sameSession: isSameTargetChat,
+              sameSession,
               sentRawPrompt: target.sentRawPrompt,
               sentPromptDraftEpoch: target.sentPromptDraftEpoch,
               sentPreservedEditEpoch: target.sentPreservedEditEpoch,
@@ -6583,6 +6993,10 @@ export function ChatDetail({
               preSendFallbackDraft: target.preSendFallbackDraft,
             })
           : false;
+      if (clearedActiveComposerDraft && sameSession && !isSameTargetChat) {
+        setDraftRestoredNotice(false);
+        setConvertedEditNotice(null);
+      }
       if (
         isSameTargetChat &&
         target.editingPendingId &&
@@ -6657,6 +7071,7 @@ export function ChatDetail({
 
       reconcileReplacedOriginAfterAcceptedSend({
         token: target.token,
+        targetScopeKey: target.targetScopeKey,
         targetSessionUri: target.targetSessionUri,
         targetChatUri: target.targetChatUri,
         sameSession,
@@ -6703,25 +7118,102 @@ export function ChatDetail({
 
   // Authoritative stream reconciliation: match ONLY exact `clientTurnId` or `clientPendingId`
   // on the exact target session/chat (never foreign turns that happen to share `userText`).
+  // Handles BOTH in-flight submissions (snapshot arriving BEFORE RPC ack, including after
+  // unmount/remount) AND uncertain submissions waiting for confirmation.
   useEffect(() => {
-    if (!uncertainSend || !detail) return;
-    if (detail.resource !== uncertainSend.targetSessionUri) return;
-    const watchChatMatches = uncertainSend.targetChatUri
-      ? detail.chatUri === uncertainSend.targetChatUri
-      : !detail.defaultChat || !detail.chatUri || detail.chatUri === detail.defaultChat;
-    if (!watchChatMatches) {
-      return;
+    if (!detail) return;
+    const trackedList = getTrackedSubmissionsForSession(detail.resource);
+    const candidates: Array<{
+      sub: TrackedFollowUpSubmission;
+      uncertainRecord?: UncertainSendRecord;
+    }> = [];
+    const seenReqIds = new Set<string>();
+    if (uncertainSend && uncertainSend.targetSessionUri === detail.resource) {
+      seenReqIds.add(uncertainSend.requestId);
+      candidates.push({ sub: uncertainSend, uncertainRecord: uncertainSend });
     }
-    const matchedTurn = detail.turns.some((t) => t.id === uncertainSend.clientTurnId);
-    const matchedPending =
-      Array.isArray(detail.pendingMessages) &&
-      detail.pendingMessages.some((pm) => pm.id === uncertainSend.clientPendingId);
-    if (matchedTurn || matchedPending) {
-      reconcileAcceptedUncertainSend(uncertainSend, {
-        authoritativePendingMessages: detail.pendingMessages ?? [],
-      });
+    for (const sub of trackedList) {
+      if (seenReqIds.has(sub.requestId)) continue;
+      seenReqIds.add(sub.requestId);
+      candidates.push({ sub });
     }
-  }, [detail, uncertainSend, reconcileAcceptedUncertainSend]);
+    if (candidates.length === 0) return;
+
+    const curScope = requestGuard.getScope();
+    const curScopeKey = `${curScope.sessionUri}\0${curScope.chatUri ?? ""}`;
+    for (const { sub, uncertainRecord } of candidates) {
+      if (detail.resource !== sub.targetSessionUri) continue;
+      const watchChatMatches = sub.targetChatUri
+        ? detail.chatUri === sub.targetChatUri
+        : !detail.defaultChat || !detail.chatUri || detail.chatUri === detail.defaultChat;
+      if (!watchChatMatches) continue;
+      const matchedTurn = detail.turns.some((t) => t.id === sub.clientTurnId);
+      const matchedPending =
+        Array.isArray(detail.pendingMessages) &&
+        detail.pendingMessages.some((pm) => pm.id === sub.clientPendingId);
+      if (!matchedTurn && !matchedPending) continue;
+
+      if (sub.phase === "checking" || sub.phase === "unconfirmed") {
+        reconcileAcceptedUncertainSend(
+          uncertainRecord ?? (sub as UncertainSendRecord),
+          {
+            authoritativePendingMessages: detail.pendingMessages ?? [],
+          },
+        );
+        continue;
+      }
+
+      // In-flight submission already confirmed by VS Code in an authoritative watch snapshot
+      // BEFORE the RPC ack arrives: clear the exact unchanged draft immediately so leaving
+      // or re-entering right after seeing the queued item never resurrects the sent text.
+      if (!sub.draftCleared) {
+        updateTrackedSubmission(sub.targetSessionUri, sub.requestId, { draftCleared: true });
+        const sameSession =
+          requestGuard.isMounted() && currentSessionUriRef.current === sub.targetSessionUri;
+        const isSameTargetChat = sameSession && curScopeKey === sub.targetScopeKey;
+        const skipForActivePeerConfirm =
+          sameSession && !isSameTargetChat && overlay.isOpen("confirmSend");
+        if (!skipForActivePeerConfirm) {
+          const cleared = applyAcceptedSendDraftClear({
+            targetSessionUri: sub.targetSessionUri,
+            sameSession,
+            sentRawPrompt: sub.sentRawPrompt,
+            sentPromptDraftEpoch: sub.sentPromptDraftEpoch,
+            sentPreservedEditEpoch: sub.sentPreservedEditEpoch,
+            consumedPreservedEditId: sub.consumedPreservedEditId,
+            preSendFallbackDraft: sub.preSendFallbackDraft,
+          });
+          if (cleared && sameSession) {
+            setDraftRestoredNotice(false);
+            setConvertedEditNotice(null);
+            if (isSameTargetChat) {
+              dismissAllOverlays();
+              setDuplicateExecutionWarning(null);
+              setSendError(null);
+              rotateSendRequestIdForTarget(sub.targetScopeKey);
+            }
+          }
+          if (
+            isSameTargetChat &&
+            sub.editingPendingId &&
+            editingPendingRef.current?.id === sub.editingPendingId
+          ) {
+            restorePreEditNormalDraft(sub.targetSessionUri, { closeComposerIfEmpty: true });
+          }
+        }
+      }
+    }
+  }, [
+    detail,
+    uncertainSend,
+    requestGuard,
+    reconcileAcceptedUncertainSend,
+    applyAcceptedSendDraftClear,
+    dismissAllOverlays,
+    rotateSendRequestIdForTarget,
+    restorePreEditNormalDraft,
+    overlay,
+  ]);
 
   // Bounded read-only probe + timeout transition: queries `vsc.session.detail` with
   // `checkSendRequestId` (never resending) on entry and on watch reconnect, and transitions
@@ -6741,6 +7233,7 @@ export function ChatDetail({
           chatUri: target.targetChatUri,
           turns: Math.min(20, maxTurnsRef.current),
           checkSendRequestId: target.requestId,
+          compactToolDetails: true,
         });
         if (!requestGuard.isMounted()) return;
         const receiptMatchesTarget =
@@ -8132,6 +8625,24 @@ export function ChatDetail({
       const st = scrollRestoreRef.current;
       const isUserDriven = isScrollInteractionActiveNow();
       const nowMs = Date.now();
+      const hasActiveProgrammaticScroll = Boolean(
+        programmaticScrollRef.current &&
+          nowMs <= programmaticScrollRef.current.expiresAtMs,
+      );
+
+      if (
+        isIgnorableNativePassiveScrollReset({
+          platform: Platform.OS,
+          phase: st.phase,
+          isUserDriven,
+          contentOffsetY: safeY,
+          lastObservedScrollY: lastObservedScrollYRef.current,
+          topThresholdPx: HEADER_TOP_EXPAND_THRESHOLD_PX,
+          hasActiveProgrammaticScroll,
+        })
+      ) {
+        return;
+      }
 
       // Guard 1b: Consume FIFO native echoes of our own programmatic restore scrollTo calls
       // (and ignore queued maintainVisibleContentPosition prepend shifts arriving before them)
@@ -9247,10 +9758,56 @@ export function ChatDetail({
     toastForQuoteRef.current.show("已引用到追问输入框", { variant: "success", durationMs: 1600 });
   }, []);
 
+  const normalizedSearchQuery = searchOpen ? searchQuery.trim().toLowerCase() : "";
+  const searchChatUri = detail?.chatUri ?? selectedChatUri ?? null;
+  const searchCompactTurnIds = useMemo(
+    () =>
+      normalizedSearchQuery
+        ? (detail?.turns ?? [])
+            .filter((turn) => turn.toolCalls.some((tool) => tool.detailsOmitted))
+            .map((turn) => turn.id)
+        : [],
+    [detail?.turns, normalizedSearchQuery],
+  );
+  const searchToolDetailsQuery = useQuery({
+    queryKey: [
+      "vsc-chat-search-tools",
+      sessionUri,
+      searchChatUri,
+      searchCompactTurnIds.join(","),
+    ],
+    queryFn: async () => {
+      const pairs = await Promise.all(
+        searchCompactTurnIds.map(async (turnId) => {
+          const toolCalls = await fetchToolCalls(sessionUri, searchChatUri, turnId);
+          const toolCount =
+            detail?.turns.find((turn) => turn.id === turnId)?.toolCalls.length ?? toolCalls.length;
+          queryClient.setQueryData(
+            [
+              "vsc-chat-tool-details",
+              sessionUri,
+              searchChatUri,
+              turnId,
+              toolCount,
+            ],
+            toolCalls,
+          );
+          return [turnId, toolCalls] as const;
+        }),
+      );
+      return Object.fromEntries(pairs) as Record<string, ToolCall[]>;
+    },
+    enabled:
+      searchOpen &&
+      Boolean(normalizedSearchQuery) &&
+      searchCompactTurnIds.length > 0,
+    staleTime: 5_000,
+    retry: false,
+  });
   const filteredTurnEntries = useMemo(() => {
     const turns = detail?.turns ?? [];
     const baseOffset = detail?.turnOffset ?? 0;
-    const rawQuery = searchOpen ? searchQuery.trim().toLowerCase() : "";
+    const rawQuery = normalizedSearchQuery;
     const entries = turns.map((turn, idx) => ({
       turn,
       idx,
@@ -9262,8 +9819,10 @@ export function ChatDetail({
       if ((turn.finalAssistantText || "").toLowerCase().includes(rawQuery)) return true;
       if (turn.assistantParts.some((p) => p.toLowerCase().includes(rawQuery))) return true;
       if ((turn.reasoningParts ?? []).some((p) => p.toLowerCase().includes(rawQuery))) return true;
+      const searchableTools =
+        searchToolDetailsQuery.data?.[turn.id] ?? turn.toolCalls;
       if (
-        turn.toolCalls.some(
+        searchableTools.some(
           (tc) =>
             (tc.name || "").toLowerCase().includes(rawQuery) ||
             (tc.displayName || "").toLowerCase().includes(rawQuery) ||
@@ -9276,7 +9835,114 @@ export function ChatDetail({
       }
       return false;
     });
-  }, [detail?.turns, detail?.turnOffset, searchOpen, searchQuery]);
+  }, [
+    detail?.turns,
+    detail?.turnOffset,
+    normalizedSearchQuery,
+    searchToolDetailsQuery.data,
+  ]);
+  const filteredTurnEntriesRef = useRef(filteredTurnEntries);
+  useLayoutEffect(() => {
+    filteredTurnEntriesRef.current = filteredTurnEntries;
+  }, [filteredTurnEntries]);
+  const searchResultKey = useMemo(
+    () =>
+      normalizedSearchQuery
+        ? `${normalizedSearchQuery}\u0000${filteredTurnEntries
+            .map((entry) => entry.turn.id)
+            .join("\u0000")}`
+        : "",
+    [filteredTurnEntries, normalizedSearchQuery],
+  );
+  const scrollToSearchMatch = useCallback(
+    (index: number) => {
+      const next = filteredTurnEntriesRef.current[index];
+      if (!next) return;
+      pendingSearchScrollTurnIdRef.current = next.turn.id;
+      const y = searchTurnLayoutYsRef.current.get(next.turn.id);
+      if (typeof y !== "number") return;
+      pendingSearchScrollTurnIdRef.current = null;
+      scrollRestoreRef.current = {
+        ...scrollRestoreRef.current,
+        phase: "settled",
+        userInteracted: true,
+      };
+      nearBottomRef.current = false;
+      setIsNearBottom(false);
+      pendingScrollModeRef.current = "none";
+      cancelQueuedRafScroll();
+      scrollRef.current?.scrollTo?.({
+        y: Math.max(0, y - 12),
+        animated: true,
+      });
+    },
+    [cancelQueuedRafScroll],
+  );
+  const navigateSearchMatch = useCallback(
+    (direction: -1 | 1) => {
+      const count = filteredTurnEntriesRef.current.length;
+      if (count === 0) return;
+      if (searchScrollTimerRef.current !== null) {
+        clearTimeout(searchScrollTimerRef.current);
+        searchScrollTimerRef.current = null;
+      }
+      const next = count <= 1 ? 0 : (searchMatchIndex + direction + count) % count;
+      setSearchMatchIndex(next);
+      scrollToSearchMatch(next);
+    },
+    [searchMatchIndex, scrollToSearchMatch],
+  );
+  const recordSearchTurnLayout = useCallback(
+    (turnId: string, y: number) => {
+      if (!Number.isFinite(y)) return;
+      searchTurnLayoutYsRef.current.set(turnId, y);
+      if (pendingSearchScrollTurnIdRef.current === turnId) {
+        const index = filteredTurnEntriesRef.current.findIndex(
+          (entry) => entry.turn.id === turnId,
+        );
+        if (index >= 0) scrollToSearchMatch(index);
+      }
+    },
+    [scrollToSearchMatch],
+  );
+
+  useEffect(() => {
+    if (!searchOpen || !searchResultKey) {
+      if (searchScrollTimerRef.current !== null) {
+        clearTimeout(searchScrollTimerRef.current);
+        searchScrollTimerRef.current = null;
+      }
+      pendingSearchScrollTurnIdRef.current = null;
+      return;
+    }
+    const count = filteredTurnEntries.length;
+    if (count === 0) {
+      setSearchMatchIndex(0);
+      pendingSearchScrollTurnIdRef.current = null;
+      return;
+    }
+    const nextIndex = Math.min(searchMatchIndex, count - 1);
+    if (nextIndex !== searchMatchIndex) setSearchMatchIndex(nextIndex);
+    if (searchScrollTimerRef.current !== null) {
+      clearTimeout(searchScrollTimerRef.current);
+    }
+    searchScrollTimerRef.current = setTimeout(() => {
+      searchScrollTimerRef.current = null;
+      scrollToSearchMatch(nextIndex);
+    }, 0);
+    return () => {
+      if (searchScrollTimerRef.current !== null) {
+        clearTimeout(searchScrollTimerRef.current);
+        searchScrollTimerRef.current = null;
+      }
+    };
+  }, [
+    normalizedSearchQuery,
+    searchResultKey,
+    scrollToSearchMatch,
+    searchMatchIndex,
+    searchOpen,
+  ]);
 
   const handleReturnMainChat = useCallback(() => {
     dismissAllOverlays();
@@ -9343,7 +10009,15 @@ export function ChatDetail({
           conflictSnapshots: latest.conflictSnapshots,
         })
       : null;
-    persistChatDraftNow(sessionUri, nextDraft);
+    const unsettledClear = getLatestUnsettledAcceptedSendClear(sessionUri);
+    persistChatDraftNow(
+      sessionUri,
+      nextDraft,
+      undefined,
+      undefined,
+      undefined,
+      unsettledClear ? { acceptedSendClear: unsettledClear } : undefined,
+    );
   }, [sessionUri, buildChatDraft, persistChatDraftNow, dismissFloatingOverlays]);
 
   // Safe non-overwriting conflict resolution: keeps the local active draft 100% untouched
@@ -9628,8 +10302,17 @@ export function ChatDetail({
         ? (streamState.detail.defaultChat ?? (switchingChat ? null : streamState.detail.chatUri))
         : null);
     const sentPromptDraftEpoch = getChatPromptDraftEpoch(sessionUri);
-    const sentPreservedEditEpoch = activePreservedEditId
-      ? getChatPreservedEditEpoch(sessionUri, activePreservedEditId)
+    const latestMemAtSend = getMemoryChatDraft(sessionUri);
+    const editingPendingStoredAsPreserved = Boolean(
+      editingPending &&
+        (latestMemAtSend?.activePreservedEditId === editingPending.id ||
+          (preEditNormalDraftRef.current?.prompt.trim() &&
+            preEditNormalDraftRef.current.prompt.trim() !== rawPrompt.trim())),
+    );
+    const effectiveConsumedPreservedEditId =
+      activePreservedEditId ?? (editingPendingStoredAsPreserved ? editingPending!.id : null);
+    const sentPreservedEditEpoch = effectiveConsumedPreservedEditId
+      ? getChatPreservedEditEpoch(sessionUri, effectiveConsumedPreservedEditId)
       : 0;
     const token = requestGuard.begin("send", { sentRawPrompt: rawPrompt }, { lock: true });
     setSendError(null);
@@ -9731,6 +10414,37 @@ export function ChatDetail({
       });
     }
 
+    const sendSubIds = deriveSubmissionIds(effectiveReqId);
+    const preSendFallbackDraft = {
+      model: followUpModel,
+      thinking: followUpThinking,
+      inputDrafts,
+      preservedEdits,
+      conflictSnapshots,
+    };
+    recordTrackedSubmission({
+      requestId: effectiveReqId,
+      baseRequestId: activeBaseReqId,
+      targetScopeKey: sendTargetKey,
+      targetSessionUri: sessionUri,
+      targetChatUri: resolvedTargetChatUri,
+      clientTurnId: sendSubIds.turnId,
+      clientPendingId: sendSubIds.pendingId,
+      mode,
+      sentRawPrompt: rawPrompt,
+      sentPromptDraftEpoch,
+      sentPreservedEditEpoch,
+      consumedPreservedEditId: effectiveConsumedPreservedEditId,
+      sourcePendingOrigin: activeOrigin,
+      sourcePendingSnapshot,
+      editingPendingId: editingPending?.id ?? null,
+      optimisticId,
+      preSendFallbackDraft,
+      phase: "in_flight",
+      startedAtMs: nowMs,
+      draftCleared: false,
+    });
+
     sendMutation.mutate({
       token,
       targetScopeKey: sendTargetKey,
@@ -9747,18 +10461,12 @@ export function ChatDetail({
       mode,
       baseRequestId: activeBaseReqId,
       requestId: effectiveReqId,
-      consumedPreservedEditId: activePreservedEditId,
+      consumedPreservedEditId: effectiveConsumedPreservedEditId,
       sourcePendingOrigin: activeOrigin,
       sourcePendingSnapshot,
       editingPendingId: editingPending?.id ?? null,
       optimisticId,
-      preSendFallbackDraft: {
-        model: followUpModel,
-        thinking: followUpThinking,
-        inputDrafts,
-        preservedEdits,
-        conflictSnapshots,
-      },
+      preSendFallbackDraft,
     });
   };
   const hasFollowUpContent = Boolean(
@@ -9802,6 +10510,13 @@ export function ChatDetail({
       if (searchOpenRef.current) {
         setSearchOpen(false);
         setSearchQuery("");
+        setSearchMatchIndex(0);
+        if (searchScrollTimerRef.current !== null) {
+          clearTimeout(searchScrollTimerRef.current);
+          searchScrollTimerRef.current = null;
+        }
+        pendingSearchScrollTurnIdRef.current = null;
+        searchTurnLayoutYsRef.current.clear();
         setSearchResetRev((n) => n + 1);
         Keyboard.dismiss();
         return true;
@@ -10131,6 +10846,16 @@ export function ChatDetail({
         color: theme.colors.foregroundMuted,
         fontSize: 11,
         fontWeight: "600" as const,
+      },
+      chatSearchNavBtn: {
+        minHeight: MIN_TOUCH_TARGET,
+        minWidth: MIN_TOUCH_TARGET,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
       },
       btn: {
         minHeight: MIN_TOUCH_TARGET,
@@ -12205,7 +12930,11 @@ export function ChatDetail({
               {chatFileCount > 0 ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={t("detail.filesButton", { count: chatFileCount })}
+                  accessibilityLabel={
+                    chatFilesQuery.data
+                      ? t("detail.filesButton", { count: loadedChatFileCount })
+                      : "查看本对话文件"
+                  }
                   testID="vsc-chat-files-chip"
                   style={[
                     styles.compactToolbarBtn,
@@ -12214,7 +12943,7 @@ export function ChatDetail({
                   onPress={() => setChatFilesSheetOpen(true)}
                 >
                   <Icon name="Paperclip" size={14} color={theme.colors.foreground} />
-                  <Text style={styles.btnText} numberOfLines={1}>{chatFileCount}</Text>
+                  <Text style={styles.btnText} numberOfLines={1}>{chatFileCountLabel}</Text>
                 </Pressable>
               ) : null}
               {!readOnlyDetail && isTurnRunning ? (
@@ -12323,7 +13052,11 @@ export function ChatDetail({
                 {chatFileCount > 0 ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={t("detail.filesButton", { count: chatFileCount })}
+                    accessibilityLabel={
+                      chatFilesQuery.data
+                        ? t("detail.filesButton", { count: loadedChatFileCount })
+                        : "查看本对话文件"
+                    }
                     testID="vsc-chat-files-chip"
                     style={[
                       compact ? styles.compactToolbarBtn : styles.btn,
@@ -12332,7 +13065,7 @@ export function ChatDetail({
                     onPress={() => setChatFilesSheetOpen(true)}
                   >
                     <Icon name="Paperclip" size={14} color={theme.colors.foreground} />
-                    <Text style={styles.btnText} numberOfLines={1}>{chatFileCount}</Text>
+                    <Text style={styles.btnText} numberOfLines={1}>{chatFileCountLabel}</Text>
                   </Pressable>
                 ) : null}
                 {showInlineStagesToggle ? (
@@ -12676,12 +13409,16 @@ export function ChatDetail({
 
             {partitionedChats.peerChats.length > 1 ? (
               <ScrollView
+                ref={peerChatsScrollRef}
                 horizontal
                 keyboardShouldPersistTaps="handled"
                 showsHorizontalScrollIndicator={false}
                 style={styles.nestedScroll}
                 contentContainerStyle={styles.nestedRow}
                 testID="vsc-peer-chats-bar"
+                onLayout={restorePeerChatsScroll}
+                onScroll={handlePeerChatsScroll}
+                scrollEventThrottle={16}
               >
                 {partitionedChats.peerChats.map((c, idx) => {
                   const active = c.resource === detail?.chatUri;
@@ -12972,6 +13709,22 @@ export function ChatDetail({
                   color={searchOpen ? theme.colors.accent : theme.colors.foreground}
                 />
                 <Text style={styles.toolbarMoreItemLabel}>{searchOpen ? "关闭搜索" : "搜索"}</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="查看本对话文件与输出"
+                testID="vsc-toolbar-chat-files"
+                style={styles.toolbarMoreMenuItem}
+                onPress={() => {
+                  overlay.close("toolbarMore");
+                  setChatFilesSheetOpen(true);
+                }}
+              >
+                <Icon name="Paperclip" size={15} color={theme.colors.foreground} />
+                <Text style={styles.toolbarMoreItemLabel}>
+                  文件{chatFilesQuery.data ? ` (${loadedChatFileCount})` : ""}
+                </Text>
               </Pressable>
 
               {partitionedChats.stageChats.length > 0 && (headerCollapsed || !showInlineStagesToggle) ? (
@@ -13467,14 +14220,52 @@ export function ChatDetail({
                   placeholderTextColor={theme.colors.foregroundMuted}
                   initialValue={searchQuery}
                   resetRevision={searchResetRev}
-                  onChangeText={setSearchQuery}
+                  onChangeText={(value) => {
+                    if (searchScrollTimerRef.current !== null) {
+                      clearTimeout(searchScrollTimerRef.current);
+                      searchScrollTimerRef.current = null;
+                    }
+                    setSearchQuery(value);
+                    setSearchMatchIndex(0);
+                    pendingSearchScrollTurnIdRef.current = null;
+                  }}
                   style={styles.chatSearchInput}
                 />
                 {searchQuery.trim() ? (
                   <Text style={styles.chatSearchCount} testID="vsc-chat-search-count">
-                    {filteredTurnEntries.length}/{detail?.turns.length ?? 0}
+                    {filteredTurnEntries.length > 0
+                      ? `${Math.min(searchMatchIndex + 1, filteredTurnEntries.length)}/${filteredTurnEntries.length}`
+                      : "0"}
                   </Text>
                 ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="上一个匹配"
+                  accessibilityState={{ disabled: filteredTurnEntries.length <= 1 }}
+                  testID="vsc-chat-search-prev"
+                  disabled={filteredTurnEntries.length <= 1}
+                  style={[
+                    styles.chatSearchNavBtn,
+                    filteredTurnEntries.length <= 1 ? { opacity: 0.45 } : null,
+                  ]}
+                  onPress={() => navigateSearchMatch(-1)}
+                >
+                  <Icon name="ChevronUp" size={17} color={theme.colors.foreground} />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="下一个匹配"
+                  accessibilityState={{ disabled: filteredTurnEntries.length <= 1 }}
+                  testID="vsc-chat-search-next"
+                  disabled={filteredTurnEntries.length <= 1}
+                  style={[
+                    styles.chatSearchNavBtn,
+                    filteredTurnEntries.length <= 1 ? { opacity: 0.45 } : null,
+                  ]}
+                  onPress={() => navigateSearchMatch(1)}
+                >
+                  <Icon name="ChevronDown" size={17} color={theme.colors.foreground} />
+                </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="关闭对话搜索"
@@ -13488,8 +14279,15 @@ export function ChatDetail({
                     alignItems: "center",
                   }}
                   onPress={() => {
+                    if (searchScrollTimerRef.current !== null) {
+                      clearTimeout(searchScrollTimerRef.current);
+                      searchScrollTimerRef.current = null;
+                    }
                     setSearchOpen(false);
                     setSearchQuery("");
+                    setSearchMatchIndex(0);
+                    pendingSearchScrollTurnIdRef.current = null;
+                    searchTurnLayoutYsRef.current.clear();
                     setSearchResetRev((n) => n + 1);
                     Keyboard.dismiss();
                   }}
@@ -13644,51 +14442,64 @@ export function ChatDetail({
               {detail && detail.turns.length > 0 ? (
                 filteredTurnEntries.length > 0 ? (
                   filteredTurnEntries.map(({ turn, idx, turnNumber }) => (
-                    <TurnCard
+                    <View
                       key={turn.id || `turn-${turnNumber}`}
-                      turn={turn}
-                      idx={idx}
-                      turnNumber={turnNumber}
-                      provider={detail.provider}
-                      fusionRouter={advertisedFusionStatus(composeOptionsQuery.data?.models, turn.requestedModel)}
-                      routingTierLabel={advertisedRoutingTierLabel(
-                        composeOptionsQuery.data?.models,
-                        turn.requestedModel,
-                        turn.requestedThinking || turn.thinking,
-                      )}
-                      viewMode={viewMode}
-                      toolsOpen={Boolean(expandedTools[turn.id])}
-                      promptExpanded={Boolean(expandedPrompts[turn.id])}
-                      reasoningExpanded={Boolean(expandedReasoning[turn.id])}
-                      hasGlobalPendingInput={detail.inputNeeded.length > 0}
-                      runtimeKind={
-                        streamState.disconnectedReason || streamState.fallback
-                          ? "disconnected"
-                          : detail.inputNeeded.length > 0
-                            ? "input"
-                            : detail.health?.state === "tool_running" ||
-                                detail.health?.state === "tool_long_running" ||
-                                detail.health?.state === "stalled_client_tool"
-                              ? "tool"
-                              : detail.health?.state === "background_waiting" ||
-                                  detail.health?.state === "delegated_running" ||
-                                  Boolean(detail.backgroundWork?.length)
-                                ? "background"
-                                : "model"
+                      testID={`vsc-turn-search-layout-${turn.id}`}
+                      onLayout={(event) =>
+                        recordSearchTurnLayout(
+                          turn.id,
+                          event.nativeEvent.layout.y,
+                        )
                       }
-                      liveActivity={turn.state === "running" ? detail.activity : null}
-                      linkedStages={partitionedChats.stagesByTurnId[turn.id] ?? EMPTY_STAGES}
-                      theme={theme}
-                      compact={compact}
-                      onToggleReasoning={toggleReasoning}
-                      onToggleTools={toggleTools}
-                      onTogglePrompt={togglePrompt}
-                      onCopyReply={handleCopy}
-                      onQuoteReply={!isViewingStageChat && !readOnlyDetail ? handleQuoteReply : undefined}
-                      onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
-                      onOpenFileLink={handleOpenFileLink}
-                      onOpenStageChat={handleOpenStageChat}
-                    />
+                    >
+                      <TurnCard
+                        sessionUri={sessionUri}
+                        chatUri={detail.chatUri}
+                        fetchToolCalls={fetchToolCalls}
+                        turn={turn}
+                        idx={idx}
+                        turnNumber={turnNumber}
+                        provider={detail.provider}
+                        fusionRouter={advertisedFusionStatus(composeOptionsQuery.data?.models, turn.requestedModel)}
+                        routingTierLabel={advertisedRoutingTierLabel(
+                          composeOptionsQuery.data?.models,
+                          turn.requestedModel,
+                          turn.requestedThinking || turn.thinking,
+                        )}
+                        viewMode={viewMode}
+                        toolsOpen={Boolean(expandedTools[turn.id])}
+                        promptExpanded={Boolean(expandedPrompts[turn.id])}
+                        reasoningExpanded={Boolean(expandedReasoning[turn.id])}
+                        hasGlobalPendingInput={detail.inputNeeded.length > 0}
+                        runtimeKind={
+                          streamState.disconnectedReason || streamState.fallback
+                            ? "disconnected"
+                            : detail.inputNeeded.length > 0
+                              ? "input"
+                              : detail.health?.state === "tool_running" ||
+                                  detail.health?.state === "tool_long_running" ||
+                                  detail.health?.state === "stalled_client_tool"
+                                ? "tool"
+                                : detail.health?.state === "background_waiting" ||
+                                    detail.health?.state === "delegated_running" ||
+                                    Boolean(detail.backgroundWork?.length)
+                                  ? "background"
+                                  : "model"
+                        }
+                        liveActivity={turn.state === "running" ? detail.activity : null}
+                        linkedStages={partitionedChats.stagesByTurnId[turn.id] ?? EMPTY_STAGES}
+                        theme={theme}
+                        compact={compact}
+                        onToggleReasoning={toggleReasoning}
+                        onToggleTools={toggleTools}
+                        onTogglePrompt={togglePrompt}
+                        onCopyReply={handleCopy}
+                        onQuoteReply={!isViewingStageChat && !readOnlyDetail ? handleQuoteReply : undefined}
+                        onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                        onOpenFileLink={handleOpenFileLink}
+                        onOpenStageChat={handleOpenStageChat}
+                      />
+                    </View>
                   ))
                 ) : (
                   <View style={styles.centerState} testID="vsc-chat-search-empty">

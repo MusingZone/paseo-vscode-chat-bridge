@@ -5,6 +5,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-20
+
+### Fixed
+- **Fast loading for high-volume multi-chat sessions:** Chat detail no longer scans PC files or the full model/folder catalog on first open. The input-attention watcher ignores ordinary stream/tool noise, while mounted list refreshes are bounded for progress events. Long tool histories now use a compact initial frame, paged tool rows, on-demand full parameters, and granular `progressive-v2` turn/tool patches, so one chat with hundreds of tool calls no longer retransmits the entire turn for every update.
+- **Chat search and peer-tab navigation:** In-chat search now shows the current result index and offers Previous/Next actions that scroll to the matching turn, including full tool details restored on demand. The horizontal peer-chat tab strip preserves its position when the header collapses or expands again after Return-to-Top.
+- **Reading position survives native leave/re-entry:** Native iOS/Android layout teardown echoes at `y=0` no longer overwrite the last genuine scroll position. Search navigation is inactive while search is closed or its match set is unchanged, so manual downward scrolling cannot be snapped back to the first match.
+- **Accepted follow-up messages no longer return as restored drafts:** Follow-up submissions now track per-request acceptance and clear fences across unmount/remount, peer/stage chat switches, queue snapshots arriving before or after the RPC receipt, stale `vsc.chat-draft.get` responses, and delayed debounced draft saves with bounded CAS conflict recovery. Newer edits, remote drafts, and rejected or unconfirmed submissions remain preserved. If the origin of identical saved text cannot be established, the draft is preserved rather than cleared automatically.
+
 ## [0.9.1] - 2026-12-18
 
 ### Fixed
@@ -223,6 +231,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
 [Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.1...HEAD
+[0.9.2]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.4...v0.9.0
 [0.8.4]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.3...v0.8.4

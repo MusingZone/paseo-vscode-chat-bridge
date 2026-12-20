@@ -15,7 +15,7 @@ import {
   shortIdFromUri,
   type SessionFilterMode,
 } from "../shared/formatters";
-import { ChatDetail } from "./chat-detail";
+import { ChatDetail, clearPeerTabScrollMemoryForTests } from "./chat-detail";
 import {
   isComposeDraftNonEmpty,
   recordComposeServerAckVersion,
@@ -145,6 +145,7 @@ export function resetShellNavigationStateForTests(): void {
   fallbackNotificationNavSeq = 0;
   clearComposerPreferenceMemoryForTests();
   clearReadingPositionMemoryForTests();
+  clearPeerTabScrollMemoryForTests();
   resetChatListCacheForTests();
   persistedNavState = {
     selectedSessionUri: null,

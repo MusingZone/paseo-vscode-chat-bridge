@@ -20,16 +20,21 @@ import {
   type HeaderScrollAnchorState,
 } from "../client/mobile-motion";
 import {
+  bumpChatPromptDraftEpoch,
   classifyDraftLoadError,
   clearAllMemoryChatDrafts,
   clearComposeDraftStore,
   createChatDraftSnapshot,
   enqueueSerializedChatDraftSave,
   formatDraftLoadErrorMessage,
+  getAcceptedSendClearFences,
   getChatDraftClearSeq,
   getChatDraftStoreStatsForTests,
+  getChatPromptDraftEpoch,
   getComposeDraftEditEpoch,
   getComposeServerAckVersion,
+  getDraftClientId,
+  getLatestUnsettledAcceptedSendClear,
   getMemoryChatDraft,
   getMemoryComposeSaveWarning,
   getMemoryDraftSaveWarning,
@@ -41,6 +46,8 @@ import {
   isDraftUnchangedSinceSubmit,
   mergeConflictingChatDraftsLosslessly,
   nextChatDraftMeta,
+  reconcileDiskDraftAgainstAcceptedSendClears,
+  recordChatDraftClearSeq,
   recordComposeServerAckVersion,
   recordServerAckDraftVersion,
   setMemoryChatDraft,
@@ -63,6 +70,7 @@ import {
   formatPendingQueueSummary,
   getActiveRemovedPendingRecordsForTests,
   getRemovedPendingSessionCountForTests,
+  INITIAL_VISIBLE_TOOL_CALLS,
   MAX_LOADABLE_TURNS,
   mergeStableDetail,
   OPTIMISTIC_PENDING_TTL_MS,
@@ -179,6 +187,7 @@ import {
   enqueuePendingRestoreEcho,
   evaluateScrollRestoreStep,
   hydrateReadingPositionFromServer,
+  isIgnorableNativePassiveScrollReset,
   makeReadingPositionKey,
   matchPendingRestoreEcho,
   mergePendingBottomAck,
@@ -206,6 +215,8 @@ import type {
   SessionDetail,
   SessionSummary,
   SessionsWatchEvent,
+  ToolCall,
+  Turn,
   UsageDashboardSnapshot,
 } from "../shared/contracts";
 
@@ -7150,7 +7161,7 @@ test("progressive chat entry displays a read-only preview, hands off to sequence
     subscribe: (method, input, onEvent) => {
       if (method === "vsc.chat.watch") {
         const { delivery, watchId } = input as { delivery: string; watchId: string };
-        assert.equal(delivery, "progressive-v1");
+        assert.equal(delivery, "progressive-v2");
         assert.ok(watchId);
         handlers.push((event) => onEvent({ ...event, watchId }));
       }
@@ -8897,6 +8908,291 @@ test("Submitting an answer releases a live input selection and flushes the accep
   } finally {
     (Platform as { OS: string }).OS = originalOs;
   }
+});
+
+test("ChatDetail defers files, uses a lightweight model catalog, and hydrates tool details only for search or expansion", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/lazy-detail-data";
+  const chatUri = "ahp-chat:/lazy-detail-data-main";
+  let fileCalls = 0;
+  let composeCalls = 0;
+  let toolDetailCalls = 0;
+  const toolResult = createDeferred<{
+    sessionUri: string;
+    chatUri: string;
+    turnId: string;
+    toolCalls: ToolCall[];
+    updatedAt: string;
+  }>();
+  const turn: Turn = {
+    ...SAMPLE_DETAIL.turns[0],
+    id: "turn-lazy-details",
+    state: "complete",
+    assistantParts: ["完成"],
+    finalAssistantText: "完成",
+    toolCalls: [
+      {
+        id: "tool-lazy",
+        name: "read_file",
+        displayName: "读取文件",
+        arg: "src\\large-file…",
+        status: "completed",
+        filePath: "C:\\demo\\src\\large-file.ts",
+        filePaths: ["C:\\demo\\src\\large-file.ts"],
+        detailsOmitted: true,
+      },
+    ],
+  };
+  const detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: chatUri,
+    chatUri,
+    turns: [turn],
+    totalTurns: 1,
+    pendingMessages: [],
+    inputNeeded: [],
+  };
+
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+      }
+      if (method === "vsc.ui-state.save") return { saved: true };
+      if (method === "vsc.pc-files.list") {
+        fileCalls += 1;
+        return {
+          ok: true,
+          groups: [{
+            sessionUri,
+            title: "惰性数据",
+            items: [{
+              path: "C:\\demo\\src\\large-file.ts",
+              name: "large-file.ts",
+              foldedName: "large-file.ts",
+              extension: "ts",
+              sizeBytes: 10,
+              modifiedAt: "2026-12-18T10:00:00Z",
+              sensitive: false,
+              source: "chat_reference",
+              sessionUri,
+              sessionTitle: "惰性数据",
+            }],
+          }],
+          pinned: [],
+          recentlyOpened: [],
+          quickRoots: [],
+          warning: null,
+        };
+      }
+      if (method === "vsc.compose.options") {
+        composeCalls += 1;
+        assert.equal(
+          (input as { includeFolders?: boolean }).includeFolders,
+          false,
+          "existing-chat composer must not request the full folder catalog",
+        );
+        return {
+          connected: true,
+          defaultModel: "claude-opus-4.6",
+          defaultThinking: "max",
+          models: [{
+            id: "claude-opus-4.6",
+            name: "Claude Opus 4.6",
+            isDefault: true,
+            thinkingLevels: ["max"],
+          }],
+          folders: [],
+        };
+      }
+      if (method === "vsc.chat.tool-details") {
+        toolDetailCalls += 1;
+        assert.equal((input as { turnId: string }).turnId, turn.id);
+        return toolResult.promise;
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-18T10:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+      initialTitle: "惰性详情",
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  assert.equal(fileCalls, 0, "file scanning must not compete with initial chat loading");
+  assert.equal(
+    composeCalls,
+    1,
+    "router labels may load after detail, but must use the lightweight catalog",
+  );
+  assert.equal(toolDetailCalls, 0, "compact tool parameters must not auto-fetch");
+
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
+  });
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-toolbar-search" }).props.onPress();
+  });
+  await act(async () => {
+    findNativeInput(view.renderer.root, "vsc-chat-search-input").props.onChangeText("完整工具输入");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.equal(toolDetailCalls, 1, "searching omitted tool details should hydrate the compact turn on demand");
+  await act(async () => {
+    toolResult.resolve({
+      sessionUri,
+      chatUri,
+      turnId: turn.id,
+      toolCalls: [{
+        ...turn.toolCalls[0],
+        arg: "node tools\\large-runner.mjs --input C:\\demo\\src\\large-file.ts",
+        detail: "完整工具输入：".concat("x".repeat(800)),
+        detailsOmitted: undefined,
+      }],
+      updatedAt: "2026-12-18T10:00:01Z",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(
+    collectNodeText(view.renderer.root.findByProps({ testID: "vsc-chat-search-count" })),
+    "1/1",
+  );
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-chat-search-close" }).props.onPress();
+    view.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.equal(toolDetailCalls, 1, "expanded tools should reuse data hydrated for search");
+  assert.ok(
+    view.renderer.root.findByProps({ testID: "vsc-tool-detail-toggle-0-0" }),
+    "full details should become available after the on-demand RPC",
+  );
+
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-chat-files-chip" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(fileCalls, 1, "opening the known-files chip should start the file scan once");
+  assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet" }));
+
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-close" }).props.onPress();
+    view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(composeCalls, 1, "opening follow-up composer should reuse the lightweight catalog");
+  act(() => view.renderer.unmount());
+});
+
+test("Large tool histories render incrementally when expanded", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/large-tool-window";
+  const turn: Turn = {
+    ...SAMPLE_DETAIL.turns[0],
+    id: "turn-large-tool-window",
+    state: "complete",
+    assistantParts: ["完成"],
+    finalAssistantText: "完成",
+    toolCalls: Array.from({ length: 97 }, (_, index) => ({
+      id: `large-tool-${index}`,
+      name: "read_file",
+      displayName: "读取文件",
+      arg: `file-${index}`,
+      detail: `full file-${index} detail`,
+      status: "completed",
+    })),
+  };
+  const detail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: "ahp-chat:/large-tool-window-main",
+    chatUri: "ahp-chat:/large-tool-window-main",
+    turns: [turn],
+    totalTurns: 1,
+    pendingMessages: [],
+    inputNeeded: [],
+  };
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-18T10:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+      initialTitle: "大量工具调用",
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-tools-toggle-0" }).props.onPress();
+  });
+  const countRenderedTools = () =>
+    view.renderer.root
+      .findAllByType("Pressable" as never)
+      .filter((node) =>
+        typeof node.props?.testID === "string" &&
+        node.props.testID.startsWith("vsc-tool-detail-toggle-0-"),
+      ).length;
+  assert.equal(countRenderedTools(), INITIAL_VISIBLE_TOOL_CALLS);
+  assert.ok(view.renderer.root.findByProps({ testID: "vsc-tools-show-older-0" }));
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-tools-show-older-0" }).props.onPress();
+  });
+  assert.equal(countRenderedTools(), 96);
+  act(() => {
+    view.renderer.unmount();
+  });
 });
 
 test("Accepted follow-up flushes a snapshot trapped behind a stale momentum gesture", async () => {
@@ -11957,6 +12253,141 @@ test("Mobile UI Fix #4: top toolbar stays strictly single-row (flexWrap: nowrap)
   act(() => {
     wideView.renderer.unmount();
   });
+});
+
+test("Peer-chat tab strip preserves its horizontal position across selected-child collapse and return-to-top", async () => {
+  clearAllMemoryChatDrafts();
+  resetShellNavigationStateForTests();
+  const sessionUri = "ahp-session:/peer-tabs-memory";
+  const mainUri = "ahp-chat:/peer-tabs-main";
+  const peerUris = Array.from({ length: 6 }, (_, index) =>
+    index === 0 ? mainUri : `ahp-chat:/peer-tabs-${index + 1}`,
+  );
+  const horizontalScrolls: Array<{ testID?: string; opts?: { x?: number; y?: number } }> = [];
+  const makeDetail = (chatUri: string): SessionDetail => ({
+    ...SAMPLE_DETAIL,
+    resource: sessionUri,
+    defaultChat: mainUri,
+    chatUri,
+    title: "多对话标签位置测试",
+    statusKey: "running",
+    statusLabel: "running",
+    status: 16,
+    inputNeeded: [],
+    pendingMessages: [],
+    chats: peerUris.map((resource, index) => ({
+      resource,
+      title: index === 0 ? "主对话" : `并行子对话 ${index + 1}`,
+      status: 16,
+      statusKey: "running",
+      statusLabel: "running",
+      modifiedAt: "2026-12-19T00:00:00Z",
+      isDefault: index === 0,
+    })),
+    turns: [{
+      ...SAMPLE_DETAIL.turns[0],
+      id: `${chatUri}-turn`,
+      state: "running",
+      assistantParts: [`${chatUri} 当前输出`],
+      finalAssistantText: `${chatUri} 当前输出`,
+    }],
+  });
+
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 800,
+    onScrollTo: (event) => {
+      horizontalScrolls.push(event as { testID?: string; opts?: { x?: number; y?: number } });
+    },
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} };
+      }
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          defaultModel: "claude-opus-4.6",
+          defaultThinking: null,
+          models: [],
+          folders: [],
+        };
+      }
+      return {};
+    },
+    subscribe: (method, input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        const chatUri = (input as { chatUri?: string | null }).chatUri ?? mainUri;
+        onEvent({
+          type: "snapshot",
+          detail: makeDetail(chatUri),
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-19T00:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+      initialTitle: "多对话标签位置测试",
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  const initialBar = view.renderer.root.findByProps({ testID: "vsc-peer-chats-bar" });
+  act(() => {
+    initialBar.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 286, y: 0 },
+        contentSize: { width: 980, height: 54 },
+        layoutMeasurement: { width: 350, height: 54 },
+      },
+    });
+    const peerButtons = initialBar.findAllByType("Pressable" as never);
+    peerButtons[5].props.onPress();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  const detailScroll = view.renderer.root.findByProps({ testID: "vsc-detail-scroll" });
+  act(() => {
+    detailScroll.props.onScrollBeginDrag();
+    for (const y of [10, 40, 90, 150, 230]) {
+      detailScroll.props.onScroll({
+        nativeEvent: {
+          contentOffset: { y },
+          contentSize: { height: 2600 },
+          layoutMeasurement: { height: 600 },
+        },
+      });
+    }
+    detailScroll.props.onScrollEndDrag();
+  });
+  assert.ok(view.renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }));
+
+  act(() => {
+    view.renderer.root.findByProps({ testID: "vsc-header-expand-toggle" }).props.onPress();
+  });
+  const remountedBar = view.renderer.root.findByProps({ testID: "vsc-peer-chats-bar" });
+  act(() => {
+    remountedBar.props.onLayout({ nativeEvent: { layout: { width: 350, height: 54 } } });
+  });
+  assert.equal(
+    horizontalScrolls.filter((entry) => entry.testID === "vsc-peer-chats-bar").at(-1)?.opts?.x,
+    286,
+    "return-to-top must restore the exact peer-tab horizontal position",
+  );
+  act(() => view.renderer.unmount());
 });
 
 test("Rework H1 regression: agyProgressQuery 15s polling survives two-frame touch scroll mid-drag re-render, skips mid-drag RPC with cached response, catches up on release, and polls alive runs during statusKey=input", async () => {
@@ -22368,6 +22799,44 @@ test("New Chat canonicalizes implicit worktree hints and restored drafts before 
 });
 
 test("Reading position Fix-Round-1 pure matrix: classifyNonUserScrollEvent & non-user snapshot hydration guard", () => {
+  assert.equal(
+    isIgnorableNativePassiveScrollReset({
+      platform: "ios",
+      phase: "settled",
+      isUserDriven: false,
+      contentOffsetY: 0,
+      lastObservedScrollY: 1840,
+      topThresholdPx: 4,
+      hasActiveProgrammaticScroll: false,
+    }),
+    true,
+    "native teardown/layout y=0 echo must not replace the last real position",
+  );
+  assert.equal(
+    isIgnorableNativePassiveScrollReset({
+      platform: "web",
+      phase: "settled",
+      isUserDriven: false,
+      contentOffsetY: 0,
+      lastObservedScrollY: 1840,
+      topThresholdPx: 4,
+      hasActiveProgrammaticScroll: false,
+    }),
+    false,
+    "desktop web mouse-wheel events still count without a touch drag callback",
+  );
+  assert.equal(
+    isIgnorableNativePassiveScrollReset({
+      platform: "ios",
+      phase: "settled",
+      isUserDriven: true,
+      contentOffsetY: 0,
+      lastObservedScrollY: 1840,
+      topThresholdPx: 4,
+      hasActiveProgrammaticScroll: false,
+    }),
+    false,
+  );
   clearReadingPositionMemoryForTests();
   try {
     // 1. awaiting_detail ignores non-user mount scroll
@@ -23057,6 +23526,154 @@ test("Reading position Fix-Round-1 end-to-end regressions: cold-start slow ui-st
     if (prevStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
     else process.env.VSC_BRIDGE_STATE_DIR = prevStateDir;
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test("Native passive y=0 teardown echo cannot overwrite a real bottom position across immediate Back and re-entry", async () => {
+  clearReadingPositionMemoryForTests();
+  const originalOs = Platform.OS;
+  (Platform as { OS: string }).OS = "ios";
+  try {
+    const sessionUri = "ahp-session:/native-passive-exit-position";
+    const chatUri = "ahp-chat:/native-passive-exit-position-main";
+    const readingKey = makeReadingPositionKey(sessionUri, null);
+    const scrollToCalls: Array<{ y: number; animated?: boolean }> = [];
+    let scrollToEndCount = 0;
+    const detail: SessionDetail = {
+      ...SAMPLE_DETAIL,
+      resource: sessionUri,
+      defaultChat: chatUri,
+      chatUri,
+      statusKey: "running",
+      status: 16,
+      statusLabel: "running",
+      inputNeeded: [],
+      pendingMessages: [],
+      turns: [{
+        ...SAMPLE_DETAIL.turns[0],
+        id: "native-exit-turn",
+        state: "running",
+        assistantParts: ["持续增长的实时输出"],
+        finalAssistantText: "持续增长的实时输出",
+      }],
+    };
+    setHarness({
+      windowWidth: 390,
+      windowHeight: 844,
+      onScrollToEnd: () => {
+        scrollToEndCount += 1;
+      },
+      onScrollTo: (event) => {
+        if (typeof event.opts?.y === "number") {
+          scrollToCalls.push({ y: event.opts.y, animated: event.opts.animated });
+        }
+      },
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.ui-state.get") {
+          return { ok: true, state: { version: 1 }, readingPosition: null };
+        }
+        if (method === "vsc.ui-state.save") return { saved: true };
+        if (method === "vsc.compose.options") {
+          return {
+            connected: true,
+            defaultModel: "claude-opus-4.6",
+            defaultThinking: null,
+            models: [],
+            folders: [],
+          };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail,
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T01:35:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const visit1 = renderWithQuery(
+      React.createElement(ChatDetail, {
+        theme: DARK_THEME,
+        compact: true,
+        sessionUri,
+        onBack: () => {},
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const scroll1 = visit1.renderer.root.findByProps({ testID: "vsc-detail-scroll" });
+    act(() => {
+      scroll1.props.onLayout({ nativeEvent: { layout: { height: 600 } } });
+      scroll1.props.onContentSizeChange(390, 3200);
+      scroll1.props.onScrollBeginDrag();
+      scroll1.props.onScroll({
+        nativeEvent: {
+          contentOffset: { y: 2600 },
+          contentSize: { height: 3200 },
+          layoutMeasurement: { height: 600 },
+        },
+      });
+      scroll1.props.onScrollEndDrag();
+    });
+    assert.equal(peekMemoryReadingPosition(readingKey)?.mode, "bottom");
+    assert.equal(peekMemoryReadingPosition(readingKey)?.offsetY, 2600);
+
+    act(() => {
+      scroll1.props.onScroll({
+        nativeEvent: {
+          contentOffset: { y: 0 },
+          contentSize: { height: 3200 },
+          layoutMeasurement: { height: 600 },
+        },
+      });
+    });
+    await act(async () => {
+      visit1.renderer.root.findByProps({ testID: "vsc-detail-back" }).props.onPress();
+      visit1.renderer.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const saved = peekMemoryReadingPosition(readingKey);
+    assert.equal(saved?.mode, "bottom");
+    assert.equal(saved?.offsetY, 2600, "native teardown y=0 echo must not overwrite the bottom save");
+
+    const endsBeforeReopen = scrollToEndCount;
+    scrollToCalls.length = 0;
+    const visit2 = renderWithQuery(
+      React.createElement(ChatDetail, {
+        theme: DARK_THEME,
+        compact: true,
+        sessionUri,
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const scroll2 = visit2.renderer.root.findByProps({ testID: "vsc-detail-scroll" });
+    act(() => {
+      scroll2.props.onLayout({ nativeEvent: { layout: { height: 600 } } });
+      scroll2.props.onContentSizeChange(390, 3200);
+    });
+    assert.ok(scrollToEndCount > endsBeforeReopen, "re-entering a bottom visit must restore to bottom");
+    assert.equal(
+      scrollToCalls.at(-1)?.y,
+      undefined,
+      "bottom restoration must not use a stale offset scroll to y=0",
+    );
+    act(() => visit2.renderer.unmount());
+  } finally {
+    (Platform as { OS: string }).OS = originalOs;
+    clearReadingPositionMemoryForTests();
   }
 });
 
@@ -33941,6 +34558,7 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   const copied: string[] = [];
   const previewRequests: Array<Record<string, unknown>> = [];
   const sendCalls: unknown[] = [];
+  const scrollToCalls: Array<{ testID?: string; opts?: { x?: number; y?: number } }> = [];
 
   const sessionUri = "ahp-session:/p2-detail-e2e";
   const chatUri = "ahp-chat:/p2-detail-c1";
@@ -33948,6 +34566,9 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   setHarness({
     windowWidth: 390,
     windowHeight: 844,
+    onScrollTo: (event) => {
+      scrollToCalls.push(event as { testID?: string; opts?: { x?: number; y?: number } });
+    },
     onCopy: (t) => {
       copied.push(t);
     },
@@ -34245,6 +34866,49 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-turn-0" }).length, 0);
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-turn-1" }));
 
+  // Two results: next/previous navigate and scroll to the corresponding turn.
+  act(() => {
+    findNativeInput(shell.renderer.root, "vsc-chat-search-input").props.onChangeText("检查");
+  });
+  assert.equal(
+    collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-chat-search-count" })),
+    "1/2",
+  );
+  act(() => {
+    shell.renderer.root
+      .findByProps({ testID: "vsc-turn-search-layout-t-p2-1" })
+      .props.onLayout({ nativeEvent: { layout: { y: 180 } } });
+    shell.renderer.root
+      .findByProps({ testID: "vsc-turn-search-layout-t-p2-2" })
+      .props.onLayout({ nativeEvent: { layout: { y: 680 } } });
+  });
+  await act(async () => {
+    shell.renderer.root.findByProps({ testID: "vsc-chat-search-next" }).props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  assert.equal(
+    collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-chat-search-count" })),
+    "2/2",
+  );
+  assert.equal(
+    scrollToCalls.at(-1)?.opts?.y,
+    668,
+    "next result must scroll to the matching second turn",
+  );
+  await act(async () => {
+    shell.renderer.root.findByProps({ testID: "vsc-chat-search-prev" }).props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  assert.equal(
+    collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-chat-search-count" })),
+    "1/2",
+  );
+  assert.equal(
+    scrollToCalls.at(-1)?.opts?.y,
+    168,
+    "previous result must wrap/scroll to the first matching turn",
+  );
+
   act(() => {
     findNativeInput(shell.renderer.root, "vsc-chat-search-input").props.onChangeText("不存在的关键词xyz");
   });
@@ -34256,6 +34920,26 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-chat-search-bar" }).length, 0);
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-turn-0" }));
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-turn-1" }));
+
+  scrollToCalls.length = 0;
+  const scrollAfterSearch = shell.renderer.root.findByProps({ testID: "vsc-detail-scroll" });
+  await act(async () => {
+    scrollAfterSearch.props.onScrollBeginDrag();
+    scrollAfterSearch.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 1200 },
+        contentSize: { height: 2400 },
+        layoutMeasurement: { height: 600 },
+      },
+    });
+    scrollAfterSearch.props.onScrollEndDrag();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  assert.equal(
+    scrollToCalls.length,
+    0,
+    "closing search must stop automatic match navigation from yanking a manual scroll upward",
+  );
 
   act(() => {
     shell.renderer.unmount();
@@ -40272,4 +40956,1858 @@ test("Draft read error classification & stale save-warning clearing pure matrix"
     false,
     "conflict warnings must not be silently cleared by stale-error predicate",
   );
+  assert.equal(
+    shouldClearStaleDraftSaveWarningOnAuthoritativeGet({
+      warningKind: "error",
+      hasPendingOrInFlightSave: false,
+      fetchStartClearSeq: 1,
+      currentClearSeq: 1,
+      existingAck: { revision: 1, updatedAt: null },
+      serverRevision: 1,
+      isDiskEmpty: false,
+      isMemoryEmpty: true,
+      isContentEquivalent: false,
+    }),
+    false,
+    "failed-clear error warning MUST NOT be cleared when disk still holds an uncleared draft and memory is empty",
+  );
+});
+
+test("QueueDraftResurrection: accepted queue/steer/send drafts never resurrect across snapshots, unmount/re-entry, stale GETs, delayed saves, peer/stage switches, and uncertain probes", async (t) => {
+  const trackMount = <T extends { renderer: { unmount: () => void } }>(list: Array<{ renderer: { unmount: () => void } }>, view: T): T => {
+    list.push(view);
+    return view;
+  };
+  const unmountAll = (list: Array<{ renderer: { unmount: () => void } }>) => {
+    while (list.length > 0) {
+      const view = list.pop();
+      try {
+        act(() => { view?.renderer.unmount(); });
+      } catch {
+        // already unmounted
+      }
+    }
+  };
+
+  await t.test("T1: accepted queue snapshot arriving BEFORE RPC success clears unchanged draft and survives Back/re-entry", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t1-snap-before-rpc";
+    const mainChat = `${uri}#main`;
+    const sendDef = createDeferred<{
+      resource: string;
+      chatUri: string;
+      turnId: string;
+      pendingId: string;
+      mode: "queued";
+      title: string;
+      model: string;
+      thinking: null;
+      deduplicated: boolean;
+    }>();
+    let capturedClientPendingId = "";
+    let emitWatch: ((ev: ChatWatchEvent) => void) | null = null;
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+    const makeDetail = (pending: NonNullable<SessionDetail["pendingMessages"]>): SessionDetail => ({
+      ...SAMPLE_DETAIL,
+      resource: uri,
+      defaultChat: mainChat,
+      chatUri: mainChat,
+      statusKey: "running",
+      inputNeeded: [],
+      pendingMessages: pending,
+    });
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") {
+          return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+        }
+        if (method === "vsc.chat-draft.save") {
+          const p = input as { draft: Record<string, unknown> | null; expectedRevision?: number | null };
+          if (p.expectedRevision !== undefined && p.expectedRevision !== diskBox.rev) {
+            return { saved: false, reason: "stale", currentRevision: diskBox.rev, currentDraft: diskBox.draft };
+          }
+          diskBox.rev += 1;
+          diskBox.draft = p.draft ? { ...p.draft, revision: diskBox.rev } : null;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        }
+        if (method === "vsc.chat.send") {
+          const p = input as { clientPendingId?: string };
+          capturedClientPendingId = p.clientPendingId ?? "";
+          return sendDef.promise;
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          emitWatch = onEvent as (ev: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: makeDetail(
+              capturedClientPendingId
+                ? [{ id: capturedClientPendingId, kind: "queued", text: "排队先到快照" }]
+                : [],
+            ),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:00:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v1 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v1.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v1.renderer.root, "vsc-followup-input").props.onChangeText("排队先到快照"); });
+    act(() => { v1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    assert.ok(capturedClientPendingId, "T1: send must supply deterministic clientPendingId");
+
+    // Authoritative watch snapshot confirms the item is in VS Code's queue BEFORE RPC resolves!
+    await act(async () => {
+      emitWatch?.({
+        type: "snapshot",
+        detail: makeDetail([{ id: capturedClientPendingId, kind: "queued", text: "排队先到快照" }]),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-19T02:00:01Z",
+      });
+      await new Promise((r) => setTimeout(r, 35));
+    });
+
+    assert.equal(getMemoryChatDraft(uri), null, "T1: accepted queue snapshot MUST clear memory draft immediately before RPC ack");
+    assert.equal(diskBox.draft, null, "T1: accepted queue snapshot MUST clear disk draft");
+    assert.equal(v1.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length, 0, "T1: composer MUST close after queue snapshot proves acceptance");
+
+    // User immediately taps Back (unmount) & re-enters BEFORE RPC ack resolves
+    act(() => { v1.renderer.unmount(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    const v2 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 35)); });
+    assert.equal(v2.renderer.root.findAllByProps({ testID: "vsc-followup-draft-restored" }).length, 0, "T1: re-entry MUST NOT show draft restored");
+    assert.equal(v2.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length, 0, "T1: composer MUST stay closed on re-entry");
+
+    // Now the late RPC resolves -> idempotent, stays clean
+    await act(async () => {
+      sendDef.resolve({
+        resource: uri,
+        chatUri: mainChat,
+        turnId: "",
+        pendingId: capturedClientPendingId,
+        mode: "queued",
+        title: "Test",
+        model: "gpt-4.1",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    assert.equal(getMemoryChatDraft(uri), null, "T1: memory draft stays null after late RPC ack");
+    assert.equal(diskBox.draft, null, "T1: disk draft stays null after late RPC ack");
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T2: RPC success before queue snapshot + immediate unmount/re-entry while save(null) is queued behind in-flight old save never resurrects", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t2-remount-behind-inflight-save";
+    const mainChat = `${uri}#main`;
+    const firstSaveDef = createDeferred<{ saved: true; reason: "ok"; currentRevision: number; currentUpdatedAt: string }>();
+    const clearSaveDef = createDeferred<{ saved: true; reason: "ok"; currentRevision: number; currentUpdatedAt: string }>();
+    let saveIdx = 0;
+    let getIdx = 0;
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") {
+          getIdx += 1;
+          return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: diskBox.draft ? "2026-12-19T02:05:00Z" : null };
+        }
+        if (method === "vsc.chat-draft.save") {
+          saveIdx += 1;
+          const p = input as { draft: Record<string, unknown> | null };
+          if (saveIdx === 1) {
+            // Server persists rev 1 immediately, but response to client is delayed!
+            diskBox.rev = 1;
+            diskBox.draft = p.draft ? { ...p.draft, revision: 1 } : null;
+            return firstSaveDef.promise;
+          }
+          diskBox.rev = 2;
+          diskBox.draft = p.draft ? { ...p.draft, revision: 2 } : null;
+          return clearSaveDef.promise;
+        }
+        if (method === "vsc.compose.options") {
+          return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        }
+        if (method === "vsc.chat.send") {
+          return { resource: uri, chatUri: mainChat, turnId: "", pendingId: "pend-t2", mode: "queued", title: "T2", model: "gpt-4.1", thinking: null, deduplicated: false };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:05:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v1 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v1.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v1.renderer.root, "vsc-followup-input").props.onChangeText("防抖竞态排队内容"); });
+    // Wait for 350ms debounce to start save #1 (now IN FLIGHT; server already wrote rev 1, client ack still 0!)
+    await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+    assert.equal(saveIdx, 1, "T2: debounced save #1 should be in-flight");
+    assert.equal(diskBox.rev, 1, "T2: server already has rev 1 on disk");
+
+    // User taps Queue -> RPC succeeds BEFORE save #1 returns and BEFORE queue snapshot!
+    await act(async () => {
+      v1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getMemoryChatDraft(uri), null, "T2: memory cleared on RPC success");
+
+    // User immediately taps Back (unmount) & re-enters while save #1 is still in-flight (so remount GET sees rev 1!)
+    act(() => { v1.renderer.unmount(); });
+    const v2 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+    assert.ok(getIdx >= 2, "T2: remount GET executed against rev 1 disk");
+    assert.equal(
+      getMemoryChatDraft(uri),
+      null,
+      "T2: remount GET returning rev 1 while save(null) is queued MUST NOT resurrect sent draft into memory",
+    );
+    assert.equal(
+      v2.renderer.root.findAllByProps({ testID: "vsc-followup-draft-restored" }).length,
+      0,
+      "T2: remount GET MUST NOT show draft restored notice",
+    );
+    assert.equal(
+      v2.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length,
+      0,
+      "T2: remount GET MUST NOT reopen composer with sent draft",
+    );
+
+    // Finish save #1 and queued clear save #2
+    await act(async () => {
+      firstSaveDef.resolve({ saved: true, reason: "ok", currentRevision: 1, currentUpdatedAt: "2026-12-19T02:05:00Z" });
+      await new Promise((r) => setTimeout(r, 25));
+      clearSaveDef.resolve({ saved: true, reason: "ok", currentRevision: 2, currentUpdatedAt: "2026-12-19T02:05:01Z" });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    assert.equal(saveIdx, 2, "T2: queued clear save #2 must drain cleanly");
+    assert.equal(diskBox.draft, null, "T2: disk cleared to tombstone rev 2");
+    assert.equal(getMemoryChatDraft(uri), null);
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T3: cold-start stale GET + CAS conflict on identical sent disk draft retries cleanly without resurrecting, while differing remote draft stays protected", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t3-cold-stale-get-cas";
+    const mainChat = `${uri}#main`;
+    const staleGetDef = createDeferred<{ draft: Record<string, unknown> | null; currentRevision: number; currentUpdatedAt: string }>();
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = {
+      draft: {
+        sessionUri: uri,
+        prompt: "冷启动已发草稿",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: getDraftClientId(),
+        updatedAt: "2026-12-19T02:10:00Z",
+      },
+      rev: 2,
+    };
+    let saveAttempts = 0;
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") return staleGetDef.promise;
+        if (method === "vsc.chat-draft.save") {
+          saveAttempts += 1;
+          const p = input as { draft: Record<string, unknown> | null; expectedRevision?: number | null };
+          if (p.expectedRevision !== diskBox.rev) {
+            return {
+              saved: false,
+              reason: "conflict",
+              currentRevision: diskBox.rev,
+              currentUpdatedAt: "2026-12-19T02:10:00Z",
+              currentDraft: diskBox.draft,
+            };
+          }
+          diskBox.rev += 1;
+          diskBox.draft = p.draft ? { ...p.draft, revision: diskBox.rev } : null;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          return { resource: uri, chatUri: mainChat, turnId: "", pendingId: "pend-t3", mode: "queued", title: "T3", model: "gpt-4.1", thinking: null, deduplicated: false };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:10:01Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    // Cold start: memory has the draft, but serverAck is still null (mount GET has not returned yet!)
+    setMemoryChatDraft(uri, diskBox.draft as never);
+    const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+
+    // Send before mount GET resolves! Clear save initially sends expectedRevision=undefined -> server returns conflict(rev 2, same sent text) -> MUST CAS-retry against rev 2!
+    await act(async () => {
+      v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    assert.ok(saveAttempts >= 2, "T3: accepted-send clear hitting CAS conflict on identical sent draft must CAS-retry");
+    assert.equal(diskBox.draft, null, "T3: disk MUST be cleared to tombstone rev 3");
+    assert.equal(diskBox.rev, 3);
+    assert.equal(getMemoryDraftSaveWarning(uri), null, "T3: no false conflict warning after CAS-safe clear");
+
+    // Now the stale cold-start GET resolves with rev 2 ("冷启动已发草稿") -> MUST NOT resurrect!
+    await act(async () => {
+      staleGetDef.resolve({
+        draft: { sessionUri: uri, prompt: "冷启动已发草稿", model: null, thinking: null, revision: 2, clientId: getDraftClientId(), updatedAt: "2026-12-19T02:10:00Z" },
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-19T02:10:00Z",
+      });
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    assert.equal(getMemoryChatDraft(uri), null, "T3: stale cold-start GET MUST NOT resurrect sent draft");
+    assert.equal(v.renderer.root.findAllByProps({ testID: "vsc-followup-draft-restored" }).length, 0);
+    act(() => { v.renderer.unmount(); });
+
+    // Sub-case T3b: if disk holds a DIFFERENT remote draft at rev 2, CAS-retry MUST NOT overwrite it,
+    // and when the cold-start GET resolves with that remote draft it MUST hydrate cleanly and clear
+    // the now-stale conflict banner (since local memory has no unsaved edits after the accepted send).
+    const uriDiff = "ahp-session:/qdr-t3b-diff-remote-protected";
+    const diffGetDef = createDeferred<{
+      draft: Record<string, unknown> | null;
+      currentRevision: number;
+      currentUpdatedAt: string | null;
+    }>();
+    let diffGetCalls = 0;
+    const diffDisk: { draft: Record<string, unknown> | null; rev: number } = {
+      draft: {
+        sessionUri: uriDiff,
+        prompt: "另一台设备刚写的新草稿",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: "other-device-t3b",
+        updatedAt: "2026-12-19T02:11:00Z",
+      },
+      rev: 2,
+    };
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") {
+          diffGetCalls += 1;
+          if (diffGetCalls === 1) return diffGetDef.promise;
+          return {
+            draft: diffDisk.draft,
+            currentRevision: diffDisk.rev,
+            currentUpdatedAt: "2026-12-19T02:11:00Z",
+          };
+        }
+        if (method === "vsc.chat-draft.save") {
+          const p = input as { draft: Record<string, unknown> | null; expectedRevision?: number | null };
+          if (p.expectedRevision !== diffDisk.rev) {
+            return {
+              saved: false,
+              reason: "conflict",
+              currentRevision: diffDisk.rev,
+              currentUpdatedAt: "2026-12-19T02:11:00Z",
+              currentDraft: diffDisk.draft,
+            };
+          }
+          diffDisk.rev += 1;
+          diffDisk.draft = p.draft;
+          return { saved: true, reason: "ok", currentRevision: diffDisk.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          return { resource: uriDiff, chatUri: `${uriDiff}#main`, turnId: "", pendingId: "pend-t3b", mode: "queued", title: "T3b", model: "gpt-4.1", thinking: null, deduplicated: false };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uriDiff, defaultChat: `${uriDiff}#main`, chatUri: `${uriDiff}#main`, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:11:01Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    setMemoryChatDraft(uriDiff, {
+      sessionUri: uriDiff,
+      prompt: "本机发送的旧草稿",
+      model: null,
+      thinking: null,
+      updatedAt: "2026-12-19T02:10:00Z",
+    });
+    const vDiff = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriDiff })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    await act(async () => {
+      vDiff.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    assert.equal(
+      (diffDisk.draft as { prompt?: string } | null)?.prompt,
+      "另一台设备刚写的新草稿",
+      "T3b: differing remote draft on disk MUST NEVER be overwritten by accepted-send CAS clear",
+    );
+    assert.equal(getMemoryDraftSaveWarning(uriDiff)?.kind, "conflict", "T3b: genuine remote conflict MUST stay visible before fresh GET resolves");
+    assert.ok(
+      getAcceptedSendClearFences(uriDiff).every((f) => f.settledRevision === 2),
+      "T3b: clear fence MUST settle at authoritative rev 2 once server proves sent text is absent",
+    );
+
+    // Resolve the superseded first GET and reopen the session so a real authoritative GET runs:
+    await act(async () => {
+      diffGetDef.resolve({
+        draft: diffDisk.draft,
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-19T02:11:00Z",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    act(() => { vDiff.renderer.unmount(); });
+    const vDiffReopen = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriDiff })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 45)); });
+    assert.equal(
+      getMemoryChatDraft(uriDiff)?.prompt,
+      "另一台设备刚写的新草稿",
+      "T3b: authoritative GET must hydrate the differing remote draft into memory",
+    );
+    assert.equal(
+      getServerAckDraftVersion(uriDiff)?.revision,
+      2,
+      "T3b: clean hydration must advance server ACK to rev 2",
+    );
+    assert.equal(
+      getMemoryDraftSaveWarning(uriDiff),
+      null,
+      "T3b: clean hydration of remote draft when local memory was empty MUST clear the stale conflict banner",
+    );
+    const reopenedInput = findNativeInput(vDiffReopen.renderer.root, "vsc-followup-input");
+    assert.equal(
+      reopenedInput.props.defaultValue ?? reopenedInput.props.value,
+      "另一台设备刚写的新草稿",
+      "T3b: composer must display the hydrated remote draft",
+    );
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T4: delayed old debounced save failing with stale/conflict MUST NOT drop queued accepted-send clear", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t4-old-save-conflict-drops-clear";
+    const mainChat = `${uri}#main`;
+    const oldSaveDef = createDeferred<{
+      saved: false;
+      reason: "stale";
+      currentRevision: number;
+      currentUpdatedAt: string;
+      currentDraft: Record<string, unknown>;
+    }>();
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = {
+      draft: {
+        sessionUri: uri,
+        prompt: "旧防抖草稿",
+        model: null,
+        thinking: null,
+        revision: 2,
+        clientId: getDraftClientId(),
+        updatedAt: "2026-12-19T02:12:00Z",
+      },
+      rev: 2,
+    };
+    let saveCalls = 0;
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        if (method === "vsc.chat-draft.save") {
+          saveCalls += 1;
+          if (saveCalls === 1) return oldSaveDef.promise;
+          const p = input as { draft: Record<string, unknown> | null; expectedRevision?: number | null };
+          if (p.expectedRevision !== diskBox.rev) {
+            return { saved: false, reason: "stale", currentRevision: diskBox.rev, currentUpdatedAt: "2026-12-19T02:12:00Z", currentDraft: diskBox.draft };
+          }
+          diskBox.rev += 1;
+          diskBox.draft = p.draft ? { ...p.draft, revision: diskBox.rev } : null;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          return { resource: uri, chatUri: mainChat, turnId: "", pendingId: "pend-t4", mode: "queued", title: "T4", model: "gpt-4.1", thinking: null, deduplicated: false };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:12:01Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("旧防抖草稿"); });
+    // Wait for 350ms debounced save #1 to start (in-flight)
+    await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+    assert.equal(saveCalls, 1);
+
+    // Send succeeds while old save #1 is STILL in-flight -> queues save(null)
+    await act(async () => {
+      v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    // Old save #1 now fails with stale(rev 2, currentDraft = same sent text) -> MUST NOT drop queued clear!
+    await act(async () => {
+      oldSaveDef.resolve({
+        saved: false,
+        reason: "stale",
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-19T02:12:00Z",
+        currentDraft: diskBox.draft!,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    assert.equal(diskBox.draft, null, "T4: queued clear MUST survive old save rejection and clear disk");
+    assert.equal(diskBox.rev, 3);
+    assert.equal(getMemoryChatDraft(uri), null);
+    assert.equal(getMemoryDraftSaveWarning(uri), null);
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T5: newer draft typed while send is in-flight is preserved across both snapshot acceptance and RPC success", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t5-newer-edit-in-flight";
+    const mainChat = `${uri}#main`;
+    const sendDef = createDeferred<{
+      resource: string;
+      chatUri: string;
+      turnId: string;
+      pendingId: string;
+      mode: "queued";
+      title: string;
+      model: string;
+      thinking: null;
+      deduplicated: boolean;
+    }>();
+    let capturedClientPendingId = "";
+    let emitWatch: ((ev: ChatWatchEvent) => void) | null = null;
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+        if (method === "vsc.chat-draft.save") {
+          diskBox.rev += 1;
+          diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          capturedClientPendingId = (input as { clientPendingId?: string }).clientPendingId ?? "";
+          return sendDef.promise;
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          emitWatch = onEvent as (ev: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:15:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("旧排队消息 A"); });
+    act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+
+    // While send A is in-flight, user edits to newer draft B!
+    act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("全新的后续追问 B"); });
+
+    // Watch snapshot confirms A is in queue -> MUST NOT touch B!
+    await act(async () => {
+      emitWatch?.({
+        type: "snapshot",
+        detail: {
+          ...SAMPLE_DETAIL,
+          resource: uri,
+          defaultChat: mainChat,
+          chatUri: mainChat,
+          statusKey: "running",
+          inputNeeded: [],
+          pendingMessages: [{ id: capturedClientPendingId, kind: "queued", text: "旧排队消息 A" }],
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-19T02:15:01Z",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(getMemoryChatDraft(uri)?.prompt, "全新的后续追问 B", "T5: snapshot acceptance of A MUST preserve newer draft B");
+
+    // RPC ack for A resolves -> STILL MUST preserve B!
+    await act(async () => {
+      sendDef.resolve({
+        resource: uri,
+        chatUri: mainChat,
+        turnId: "",
+        pendingId: capturedClientPendingId,
+        mode: "queued",
+        title: "T5",
+        model: "gpt-4.1",
+        thinking: null,
+        deduplicated: false,
+      });
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    assert.equal(getMemoryChatDraft(uri)?.prompt, "全新的后续追问 B", "T5: RPC ack of A MUST preserve newer draft B");
+    assert.ok(v.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length > 0, "T5: composer MUST stay open for newer draft B");
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T6: uncertain send after unmount persists across re-entry and clears draft when probe confirms acceptance (and deduplicated retry clears cleanly)", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t6-uncertain-unmount-probe";
+    const mainChat = `${uri}#main`;
+    const sendDef = createDeferred<never>();
+    let capturedReqId = "";
+    let capturedClientPendingId = "";
+    let probeCheckReqIds: string[] = [];
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+        if (method === "vsc.chat-draft.save") {
+          diskBox.rev += 1;
+          diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          const p = input as { requestId?: string; clientPendingId?: string };
+          capturedReqId = p.requestId ?? "";
+          capturedClientPendingId = p.clientPendingId ?? "";
+          return sendDef.promise;
+        }
+        if (method === "vsc.session.detail") {
+          const p = input as { checkSendRequestId?: string };
+          if (p.checkSendRequestId) probeCheckReqIds.push(p.checkSendRequestId);
+          return {
+            detail: {
+              ...SAMPLE_DETAIL,
+              resource: uri,
+              defaultChat: mainChat,
+              chatUri: mainChat,
+              statusKey: "running",
+              inputNeeded: [],
+              pendingMessages: [{ id: capturedClientPendingId, kind: "queued", text: "失联后已入队消息" }],
+            },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:20:05Z",
+            sendReceipt: {
+              status: "accepted",
+              requestId: capturedReqId,
+              sessionUri: uri,
+              chatUri: mainChat,
+            },
+          };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:20:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v1 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v1.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v1.renderer.root, "vsc-followup-input").props.onChangeText("失联后已入队消息"); });
+    act(() => { v1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+
+    // User immediately taps Back (unmount) while send is in flight!
+    act(() => { v1.renderer.unmount(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+
+    // Send fails with uncertain transport timeout AFTER unmount!
+    await act(async () => {
+      sendDef.reject(Object.assign(new Error("RPC timeout waiting for vsc.chat.send"), { code: "SEND_ACCEPTANCE_UNCERTAIN" }));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    // User re-enters the chat -> remount MUST restore uncertain tracking, probe checkSendRequestId, and clear the accepted draft!
+    const v2 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 70)); });
+    assert.ok(probeCheckReqIds.includes(capturedReqId), "T6: remount MUST probe persisted uncertain requestId");
+    assert.equal(getMemoryChatDraft(uri), null, "T6: probe acceptance MUST clear memory draft");
+    assert.equal(diskBox.draft, null, "T6: probe acceptance MUST clear disk draft");
+    assert.equal(v2.renderer.root.findAllByProps({ testID: "vsc-followup-draft-restored" }).length, 0, "T6: MUST NOT show draft restored after probe confirms acceptance");
+    assert.equal(v2.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length, 0);
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T7: queue, steer, and normal send modes all clear draft cleanly on snapshot-before-RPC and deduplicated ack", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    for (const mode of ["queue", "steer", "send"] as const) {
+      const uri = `ahp-session:/qdr-t7-mode-${mode}`;
+      const mainChat = `${uri}#main`;
+      const sendDef = createDeferred<{
+        resource: string;
+        chatUri: string;
+        turnId: string;
+        pendingId: string | null;
+        mode: "turn" | "queued" | "steering";
+        title: string;
+        model: string;
+        thinking: null;
+        deduplicated: boolean;
+      }>();
+      let clientTurnId = "";
+      let clientPendingId = "";
+      let emitWatch: ((ev: ChatWatchEvent) => void) | null = null;
+      const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+          if (method === "vsc.chat-draft.save") {
+            diskBox.rev += 1;
+            diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+            return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+          }
+          if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+          if (method === "vsc.chat.send") {
+            const p = input as { clientTurnId?: string; clientPendingId?: string };
+            clientTurnId = p.clientTurnId ?? "";
+            clientPendingId = p.clientPendingId ?? "";
+            return sendDef.promise;
+          }
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            emitWatch = onEvent as (ev: ChatWatchEvent) => void;
+            onEvent({
+              type: "snapshot",
+              detail: {
+                ...SAMPLE_DETAIL,
+                resource: uri,
+                defaultChat: mainChat,
+                chatUri: mainChat,
+                statusKey: mode === "send" ? "idle" : "running",
+                inputNeeded: [],
+                pendingMessages: [],
+                turns: [],
+              },
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-19T02:25:00Z",
+            });
+          }
+          return () => {};
+        },
+      });
+
+      const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+      act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText(`模式测试 ${mode}`); });
+      if (mode === "queue") {
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+      } else if (mode === "steer") {
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-steer" }).props.onPress(); });
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
+      } else {
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-next" }).props.onPress(); });
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-confirm-yes" }).props.onPress(); });
+      }
+      await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+
+      // Watch snapshot delivers accepted item before RPC ack
+      await act(async () => {
+        emitWatch?.({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: uri,
+            defaultChat: mainChat,
+            chatUri: mainChat,
+            statusKey: "running",
+            inputNeeded: [],
+            pendingMessages:
+              mode === "send"
+                ? []
+                : [{ id: clientPendingId, kind: mode === "steer" ? "steering" : "queued", text: `模式测试 ${mode}` }],
+            turns:
+              mode === "send"
+                ? [{ ...SAMPLE_DETAIL.turns[0], id: clientTurnId, userText: `模式测试 ${mode}`, state: "running" }]
+                : [],
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-19T02:25:01Z",
+        });
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      assert.equal(getMemoryChatDraft(uri), null, `T7(${mode}): snapshot acceptance MUST clear memory draft`);
+      assert.equal(diskBox.draft, null, `T7(${mode}): snapshot acceptance MUST clear disk draft`);
+
+      await act(async () => {
+        sendDef.resolve({
+          resource: uri,
+          chatUri: mainChat,
+          turnId: mode === "send" ? clientTurnId : "",
+          pendingId: mode === "send" ? null : clientPendingId,
+          mode: mode === "send" ? "turn" : mode === "steer" ? "steering" : "queued",
+          title: "T7",
+          model: "gpt-4.1",
+          thinking: null,
+          deduplicated: true,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      assert.equal(getMemoryChatDraft(uri), null, `T7(${mode}): deduplicated ack keeps draft cleared`);
+      act(() => { v.renderer.unmount(); });
+    }
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T8: switching to read-only stage chat or unedited peer chat while send is in-flight still clears sent draft", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    for (const targetKind of ["stage", "peer"] as const) {
+      const uri = `ahp-session:/qdr-t8-switch-${targetKind}`;
+      const mainChat = `${uri}#main`;
+      const otherChat = `${uri}#${targetKind}`;
+      const sendDef = createDeferred<{
+        resource: string;
+        chatUri: string;
+        turnId: string;
+        pendingId: string;
+        mode: "queued";
+        title: string;
+        model: string;
+        thinking: null;
+        deduplicated: boolean;
+      }>();
+      const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+          if (method === "vsc.chat-draft.save") {
+            diskBox.rev += 1;
+            diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+            return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+          }
+          if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+          if (method === "vsc.chat.send") return sendDef.promise;
+          return {};
+        },
+        subscribe: (method, input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            const curChat = (input as { chatUri?: string | null }).chatUri || mainChat;
+            onEvent({
+              type: "snapshot",
+              detail: {
+                ...SAMPLE_DETAIL,
+                resource: uri,
+                defaultChat: mainChat,
+                chatUri: curChat,
+                statusKey: "running",
+                chats: [
+                  { resource: mainChat, title: "主对话", status: 8, statusKey: "running", statusLabel: "running", isDefault: true },
+                  targetKind === "stage"
+                    ? { resource: otherChat, title: "只读阶段", status: 2, statusKey: "idle", statusLabel: "idle", isDefault: false, originKind: "tool", interactivity: "read-only" }
+                    : { resource: otherChat, title: "Peer B", status: 8, statusKey: "running", statusLabel: "running", isDefault: false },
+                ],
+                inputNeeded: [],
+                pendingMessages: [],
+              },
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-19T02:30:00Z",
+            });
+          }
+          return () => {};
+        },
+      });
+
+      const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+      await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+      act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText(`切子对话前已发 ${targetKind}`); });
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+
+      if (targetKind === "stage") {
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress(); });
+        act(() => { v.renderer.root.findByProps({ testID: "vsc-more-stages" }).props.onPress(); });
+        const stageRow = v.renderer.root.findAllByType("Pressable" as never).find((p) => collectNodeText(p).includes("只读阶段"));
+        assert.ok(stageRow, "T8: stage row expected");
+        await act(async () => {
+          stageRow!.props.onPress();
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      } else {
+        const peerBtn = v.renderer.root
+          .findByProps({ testID: "vsc-peer-chats-bar" })
+          .findAllByType("Pressable" as never)
+          .find((p) => collectNodeText(p).includes("Peer B"));
+        assert.ok(peerBtn, "T8: Peer B button expected");
+        await act(async () => {
+          peerBtn!.props.onPress();
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
+
+      await act(async () => {
+        sendDef.resolve({
+          resource: uri,
+          chatUri: mainChat,
+          turnId: "",
+          pendingId: `pend-t8-${targetKind}`,
+          mode: "queued",
+          title: "T8",
+          model: "gpt-4.1",
+          thinking: null,
+          deduplicated: false,
+        });
+        await new Promise((r) => setTimeout(r, 35));
+      });
+      assert.equal(
+        getMemoryChatDraft(uri),
+        null,
+        `T8(${targetKind}): switching to ${targetKind} without editing MUST still clear already-sent draft in memory`,
+      );
+      assert.equal(
+        diskBox.draft,
+        null,
+        `T8(${targetKind}): switching to ${targetKind} without editing MUST still clear already-sent draft on disk`,
+      );
+      act(() => { v.renderer.unmount(); });
+    }
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T9: rejected or unconfirmed send preserves draft honestly with no success-shaped clear", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+    const uri = "ahp-session:/qdr-t9-rejected-unconfirmed";
+    const mainChat = `${uri}#main`;
+    let sendMode: "reject" | "uncertain" = "reject";
+    const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+    setHarness({
+      rpc: async (method, input) => {
+        if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+        if (method === "vsc.chat-draft.save") {
+          diskBox.rev += 1;
+          diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+          return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+        }
+        if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+        if (method === "vsc.chat.send") {
+          if (sendMode === "reject") {
+            throw Object.assign(new Error("模型策略拒绝该请求"), { code: "POLICY_REJECTED" });
+          }
+          throw Object.assign(new Error("回执超时"), { code: "SEND_ACCEPTANCE_UNCERTAIN" });
+        }
+        if (method === "vsc.session.detail") {
+          return {
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:35:05Z",
+            sendReceipt: { status: "not_found" },
+          };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          onEvent({
+            type: "snapshot",
+            detail: { ...SAMPLE_DETAIL, resource: uri, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-19T02:35:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+    act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("必须保留的草稿"); });
+
+    // Case 1: Definite rejection
+    await act(async () => {
+      v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    assert.equal(getMemoryChatDraft(uri)?.prompt, "必须保留的草稿", "T9: rejected send MUST keep draft in memory");
+    assert.ok(v.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length > 0, "T9: rejected send MUST keep composer open");
+
+    // Case 2: Uncertain / unconfirmed send
+    sendMode = "uncertain";
+    await act(async () => {
+      v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    assert.equal(getMemoryChatDraft(uri)?.prompt, "必须保留的草稿", "T9: unconfirmed send MUST keep draft in memory");
+    assert.ok(v.renderer.root.findAllByProps({ testID: "vsc-send-uncertain-banner" }).length > 0, "T9: unconfirmed send MUST show uncertain banner");
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T10: editingPending with distinct normal draft clears only the sent queued edit and preserves normal draft across unmount", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+      const uri = "ahp-session:/qdr-t10-edit-pending-distinct";
+      const mainChat = `${uri}#main`;
+      const sendDef = createDeferred<{
+        resource: string;
+        chatUri: string;
+        turnId: string;
+        pendingId: string;
+        mode: "queued";
+        title: string;
+        model: string;
+        thinking: null;
+        deduplicated: boolean;
+      }>();
+      const diskBox: { draft: Record<string, unknown> | null; rev: number } = { draft: null, rev: 0 };
+
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: null };
+          if (method === "vsc.chat-draft.save") {
+            diskBox.rev += 1;
+            diskBox.draft = (input as { draft: Record<string, unknown> | null }).draft;
+            return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+          }
+          if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+          if (method === "vsc.chat.send") return sendDef.promise;
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            onEvent({
+              type: "snapshot",
+              detail: {
+                ...SAMPLE_DETAIL,
+                resource: uri,
+                defaultChat: mainChat,
+                chatUri: mainChat,
+                statusKey: "running",
+                inputNeeded: [],
+                pendingMessages: [{ id: "q-orig-10", kind: "queued", text: "原排队内容" }],
+              },
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-19T02:40:00Z",
+            });
+          }
+          return () => {};
+        },
+      });
+
+      const v = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uri })));
+      await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+      // Type distinct normal draft first
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
+      act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("我的独立普通草稿"); });
+      // Open pending-edit on q-orig-10 and modify text -> auto-saves under preservedEdits[q-orig-10]
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-pending-summary-bar" }).props.onPress(); });
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-pending-edit-q-orig-10" }).props.onPress(); });
+      act(() => { findNativeInput(v.renderer.root, "vsc-followup-input").props.onChangeText("修改后的排队内容"); });
+      // Submit edited queued item, then unmount immediately while send is in-flight!
+      act(() => { v.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+      act(() => { v.renderer.unmount(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+
+      // Send succeeds while unmounted -> MUST clear preservedEdits[q-orig-10] and activePreservedEditId while preserving "我的独立普通草稿"!
+      await act(async () => {
+        sendDef.resolve({
+          resource: uri,
+          chatUri: mainChat,
+          turnId: "",
+          pendingId: "q-new-10",
+          mode: "queued",
+          title: "T10",
+          model: "gpt-4.1",
+          thinking: null,
+          deduplicated: false,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      assert.equal(getMemoryChatDraft(uri)?.prompt, "我的独立普通草稿", "T10: distinct normal draft MUST be preserved");
+      assert.equal(getMemoryChatDraft(uri)?.preservedEdits?.length ?? 0, 0, "T10: sent pending edit MUST be removed from preservedEdits");
+      assert.equal(getMemoryChatDraft(uri)?.activePreservedEditId ?? null, null, "T10: activePreservedEditId MUST be cleared");
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T11: newer user edit queued behind in-flight accepted-send clear CAS conflict/stale is saved without leaving sent text on disk", async () => {
+    // T11a: server holds the exact already-sent prompt at rev 2; newer edit B is queued behind clear
+    {
+      const uri = "ahp-session:/qdr-t11a-newer-edit-behind-clear-conflict";
+      const sentEpoch = bumpChatPromptDraftEpoch(uri);
+      const clearSeq = recordChatDraftClearSeq(uri);
+      const firstDef = createDeferred<{
+        saved: false;
+        reason: "conflict";
+        currentRevision: number;
+        currentUpdatedAt: string;
+        currentDraft: ChatDraft;
+      }>();
+      const disk: { draft: ChatDraft | null; rev: number } = {
+        draft: {
+          sessionUri: uri,
+          prompt: "已发旧草稿 A",
+          model: null,
+          thinking: null,
+          revision: 2,
+          clientId: getDraftClientId(),
+          updatedAt: "2026-12-20T01:00:00Z",
+        },
+        rev: 2,
+      };
+      let calls = 0;
+      const saveRpc = async (payload: {
+        sessionUri: string;
+        draft: ChatDraft | null;
+        expectedRevision?: number | null;
+      }) => {
+        calls += 1;
+        if (calls === 1) return firstDef.promise;
+        if (payload.expectedRevision !== disk.rev) {
+          return {
+            saved: false,
+            reason: "conflict" as const,
+            currentRevision: disk.rev,
+            currentUpdatedAt: "2026-12-20T01:00:00Z",
+            currentDraft: disk.draft,
+          };
+        }
+        disk.rev += 1;
+        disk.draft = payload.draft ? { ...payload.draft, revision: disk.rev } : null;
+        return {
+          saved: true,
+          reason: "ok" as const,
+          currentRevision: disk.rev,
+          currentUpdatedAt: "2026-12-20T01:00:05Z",
+        };
+      };
+
+      setMemoryChatDraft(uri, null);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: {
+          kind: "prompt",
+          sentRawPrompt: "已发旧草稿 A",
+          sentEditEpoch: sentEpoch,
+          clearSeq,
+        },
+        saveRpc,
+      });
+
+      // While clear is in-flight, user types newer draft B (bumping edit epoch) and queues save(B)
+      bumpChatPromptDraftEpoch(uri);
+      const newerDraftB: ChatDraft = {
+        sessionUri: uri,
+        prompt: "新输入的追问 B",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-12-20T01:00:02Z",
+      };
+      setMemoryChatDraft(uri, newerDraftB);
+      let bOutcome: { saved: boolean } | null = null;
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: newerDraftB,
+        saveRpc,
+        onSettled: (res) => { bOutcome = res; },
+      });
+
+      firstDef.resolve({
+        saved: false,
+        reason: "conflict",
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-20T01:00:00Z",
+        currentDraft: disk.draft!,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(disk.draft?.prompt, "新输入的追问 B", "T11a: disk MUST hold newer draft B instead of already-sent A");
+      assert.equal(disk.rev, 3);
+      assert.equal(getMemoryChatDraft(uri)?.prompt, "新输入的追问 B");
+      assert.equal(getMemoryDraftSaveWarning(uri), null, "T11a: no false conflict banner");
+      assert.equal((bOutcome as { saved?: boolean } | null)?.saved, true, "T11a: queued draft B callback must settle saved:true");
+      assert.ok(
+        getAcceptedSendClearFences(uri).every((f) => f.settledRevision === 3),
+        "T11a: accepted-send clear fence must settle at rev 3",
+      );
+    }
+
+    // T11b: server is already empty at rev 2; newer edit C is queued behind clear -> MUST drain C against rev 2
+    {
+      const uri = "ahp-session:/qdr-t11b-newer-edit-behind-empty-stale";
+      const sentEpoch = bumpChatPromptDraftEpoch(uri);
+      const clearSeq = recordChatDraftClearSeq(uri);
+      const firstDef = createDeferred<{
+        saved: false;
+        reason: "stale";
+        currentRevision: number;
+        currentUpdatedAt: string;
+        currentDraft: null;
+      }>();
+      const disk: { draft: ChatDraft | null; rev: number } = { draft: null, rev: 2 };
+      let calls = 0;
+      const saveRpc = async (payload: {
+        sessionUri: string;
+        draft: ChatDraft | null;
+        expectedRevision?: number | null;
+      }) => {
+        calls += 1;
+        if (calls === 1) return firstDef.promise;
+        if (payload.expectedRevision !== disk.rev) {
+          return {
+            saved: false,
+            reason: "stale" as const,
+            currentRevision: disk.rev,
+            currentUpdatedAt: "2026-12-20T01:01:00Z",
+            currentDraft: disk.draft,
+          };
+        }
+        disk.rev += 1;
+        disk.draft = payload.draft ? { ...payload.draft, revision: disk.rev } : null;
+        return {
+          saved: true,
+          reason: "ok" as const,
+          currentRevision: disk.rev,
+          currentUpdatedAt: "2026-12-20T01:01:05Z",
+        };
+      };
+
+      setMemoryChatDraft(uri, null);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: {
+          kind: "prompt",
+          sentRawPrompt: "已发旧草稿 A",
+          sentEditEpoch: sentEpoch,
+          clearSeq,
+        },
+        saveRpc,
+      });
+
+      bumpChatPromptDraftEpoch(uri);
+      const newerDraftC: ChatDraft = {
+        sessionUri: uri,
+        prompt: "空服务端后的新草稿 C",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-12-20T01:01:02Z",
+      };
+      setMemoryChatDraft(uri, newerDraftC);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: newerDraftC,
+        saveRpc,
+      });
+
+      firstDef.resolve({
+        saved: false,
+        reason: "stale",
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-20T01:01:00Z",
+        currentDraft: null,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(disk.draft?.prompt, "空服务端后的新草稿 C", "T11b: newer draft C MUST drain and persist after empty server stale");
+      assert.equal(disk.rev, 3);
+      assert.equal(getMemoryDraftSaveWarning(uri), null, "T11b: no false stale banner");
+      assert.ok(
+        getAcceptedSendClearFences(uri).every((f) => f.settledRevision === 2),
+        "T11b: clear fence must settle at empty server rev 2",
+      );
+    }
+  });
+
+  await t.test("T12: coalesced non-send writes behind in-flight save preserve acceptedSendClear and settle fences cleanly", async () => {
+    // T12a: in-flight pre-send save hits stale(rev 2, exact sent text) after inputDrafts + snapshot discard coalesced over queued clear
+    {
+      const uri = "ahp-session:/qdr-t12a-coalesced-clear-stale-recovery";
+      const sentEpoch = bumpChatPromptDraftEpoch(uri);
+      const firstDef = createDeferred<{
+        saved: false;
+        reason: "stale";
+        currentRevision: number;
+        currentUpdatedAt: string;
+        currentDraft: ChatDraft;
+      }>();
+      const disk: { draft: ChatDraft | null; rev: number } = {
+        draft: {
+          sessionUri: uri,
+          prompt: "待清旧草稿",
+          model: null,
+          thinking: null,
+          conflictSnapshots: [
+            {
+              id: "snap-discard-1",
+              prompt: "旧冲突快照",
+              model: null,
+              thinking: null,
+              savedAt: "2026-12-20T01:02:00Z",
+            },
+          ],
+          revision: 2,
+          clientId: getDraftClientId(),
+          updatedAt: "2026-12-20T01:02:00Z",
+        },
+        rev: 2,
+      };
+      let lastDiscardIds: string[] | undefined;
+      let calls = 0;
+      const saveRpc = async (payload: {
+        sessionUri: string;
+        draft: ChatDraft | null;
+        expectedRevision?: number | null;
+        discardRecoverySnapshotIds?: string[];
+      }) => {
+        calls += 1;
+        if (calls === 1) return firstDef.promise;
+        lastDiscardIds = payload.discardRecoverySnapshotIds;
+        if (payload.expectedRevision !== disk.rev) {
+          return {
+            saved: false,
+            reason: "stale" as const,
+            currentRevision: disk.rev,
+            currentUpdatedAt: "2026-12-20T01:02:00Z",
+            currentDraft: disk.draft,
+          };
+        }
+        disk.rev += 1;
+        disk.draft = payload.draft ? { ...payload.draft, revision: disk.rev } : null;
+        return {
+          saved: true,
+          reason: "ok" as const,
+          currentRevision: disk.rev,
+          currentUpdatedAt: "2026-12-20T01:02:05Z",
+        };
+      };
+
+      // Pre-send save starts in-flight
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: { sessionUri: uri, prompt: "待清旧草稿", model: null, thinking: null, updatedAt: "2026-12-20T01:02:00Z" },
+        saveRpc,
+      });
+      // Accepted-send clear queued into state.pending
+      const clearSeq = recordChatDraftClearSeq(uri);
+      setMemoryChatDraft(uri, null);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: {
+          kind: "prompt",
+          sentRawPrompt: "待清旧草稿",
+          sentEditEpoch: sentEpoch,
+          clearSeq,
+        },
+        saveRpc,
+      });
+      // Coalesced non-send write (ask_user answer + snapshot discard) runs before in-flight save settles
+      const coalescedDraft: ChatDraft = {
+        sessionUri: uri,
+        prompt: "",
+        model: null,
+        thinking: null,
+        inputDrafts: { "req-1": { q1: { text: "选择项 A" } } },
+        updatedAt: "2026-12-20T01:02:02Z",
+      };
+      setMemoryChatDraft(uri, coalescedDraft);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: coalescedDraft,
+        discardRecoverySnapshotIds: ["snap-discard-1"],
+        skipSessionClearSeq: true,
+        saveRpc,
+      });
+
+      firstDef.resolve({
+        saved: false,
+        reason: "stale",
+        currentRevision: 2,
+        currentUpdatedAt: "2026-12-20T01:02:00Z",
+        currentDraft: disk.draft!,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(disk.draft?.prompt ?? "", "", "T12a: sent prompt MUST still be cleared despite coalesced write");
+      assert.equal(disk.draft?.inputDrafts?.["req-1"]?.q1?.text, "选择项 A", "T12a: coalesced inputDrafts MUST be preserved");
+      assert.equal(disk.draft?.conflictSnapshots?.length ?? 0, 0, "T12a: discarded conflict snapshot MUST NOT reappear");
+      assert.deepEqual(lastDiscardIds, ["snap-discard-1"]);
+      assert.equal(disk.rev, 3);
+      assert.equal(getMemoryDraftSaveWarning(uri), null);
+      assert.ok(
+        getAcceptedSendClearFences(uri).every((f) => f.settledRevision === 3),
+        "T12a: fence MUST be settled at rev 3",
+      );
+    }
+
+    // T12b: in-flight pre-send save succeeds, coalesced write drains and succeeds -> fence MUST be settled (not left null)
+    {
+      const uri = "ahp-session:/qdr-t12b-coalesced-clear-success-settles-fence";
+      const sentEpoch = bumpChatPromptDraftEpoch(uri);
+      const firstDef = createDeferred<{
+        saved: true;
+        reason: "ok";
+        currentRevision: number;
+        currentUpdatedAt: string;
+      }>();
+      let rev = 1;
+      let calls = 0;
+      const saveRpc = async () => {
+        calls += 1;
+        if (calls === 1) return firstDef.promise;
+        rev += 1;
+        return { saved: true, reason: "ok" as const, currentRevision: rev, currentUpdatedAt: "2026-12-20T01:03:05Z" };
+      };
+
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: { sessionUri: uri, prompt: "旧消息", model: null, thinking: null, updatedAt: "2026-12-20T01:03:00Z" },
+        saveRpc,
+      });
+      const clearSeq = recordChatDraftClearSeq(uri);
+      setMemoryChatDraft(uri, null);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: {
+          kind: "prompt",
+          sentRawPrompt: "旧消息",
+          sentEditEpoch: sentEpoch,
+          clearSeq,
+        },
+        saveRpc,
+      });
+      const followOnDraft: ChatDraft = {
+        sessionUri: uri,
+        prompt: "",
+        model: null,
+        thinking: null,
+        inputDrafts: { "req-2": { q1: { text: "已填写" } } },
+        updatedAt: "2026-12-20T01:03:02Z",
+      };
+      setMemoryChatDraft(uri, followOnDraft);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: followOnDraft,
+        skipSessionClearSeq: true,
+        saveRpc,
+      });
+
+      firstDef.resolve({ saved: true, reason: "ok", currentRevision: 1, currentUpdatedAt: "2026-12-20T01:03:01Z" });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(calls, 2);
+      assert.ok(
+        getAcceptedSendClearFences(uri).every((f) => f.settledRevision === 2),
+        "T12b: coalesced write succeeding MUST settle queued accepted-send clear fence at rev 2",
+      );
+    }
+  });
+
+  await t.test("T13: unsettled fences respect edit epochs, baseAckRevision, and clientId — never deleting legitimate later same-text drafts", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    try {
+      // T13a: Transient failed clear of "继续" at rev 2, then ANOTHER client writes "继续" at rev 3 -> fresh GET must NOT delete rev 3!
+      const uriRemote = "ahp-session:/qdr-t13a-other-client-same-text";
+      const mainChat = `${uriRemote}#main`;
+      const diskBox: { draft: Record<string, unknown> | null; rev: number } = {
+        draft: {
+          sessionUri: uriRemote,
+          prompt: "继续",
+          model: null,
+          thinking: null,
+          revision: 2,
+          clientId: "prev-session-client",
+          updatedAt: "2026-12-20T01:10:00Z",
+        },
+        rev: 2,
+      };
+      let failClearOnce = true;
+      let saveCallsAfterRemoteWrite = 0;
+      let remoteWroteRev3 = false;
+
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") {
+            return { draft: diskBox.draft, currentRevision: diskBox.rev, currentUpdatedAt: "2026-12-20T01:10:00Z" };
+          }
+          if (method === "vsc.chat-draft.save") {
+            if (remoteWroteRev3) saveCallsAfterRemoteWrite += 1;
+            if (failClearOnce) {
+              failClearOnce = false;
+              throw new Error("socket hang up");
+            }
+            const p = input as { draft: Record<string, unknown> | null };
+            diskBox.rev += 1;
+            diskBox.draft = p.draft ? { ...p.draft, revision: diskBox.rev } : null;
+            return { saved: true, reason: "ok", currentRevision: diskBox.rev, currentUpdatedAt: new Date().toISOString() };
+          }
+          if (method === "vsc.compose.options") return { connected: true, defaultModel: "gpt-4.1", models: [], folders: [] };
+          if (method === "vsc.chat.send") {
+            return { resource: uriRemote, chatUri: mainChat, turnId: "", pendingId: "pend-t13a", mode: "queued", title: "T13a", model: "gpt-4.1", thinking: null, deduplicated: false };
+          }
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            onEvent({
+              type: "snapshot",
+              detail: { ...SAMPLE_DETAIL, resource: uriRemote, defaultChat: mainChat, chatUri: mainChat, statusKey: "running", inputNeeded: [], pendingMessages: [] },
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-20T01:10:01Z",
+            });
+          }
+          return () => {};
+        },
+      });
+
+      const v1 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriRemote })));
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      assert.equal(getServerAckDraftVersion(uriRemote)?.revision, 2, "T13a: hydrated rev 2");
+
+      // Send "继续" -> clear fails transiently (leaving unsettled fence with baseAckRevision=2)
+      await act(async () => {
+        v1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+        await new Promise((r) => setTimeout(r, 45));
+      });
+      assert.equal(getMemoryDraftSaveWarning(uriRemote)?.kind, "error", "T13a: transient clear error recorded");
+      assert.equal(getAcceptedSendClearFences(uriRemote)[0]?.settledRevision, null);
+      act(() => { v1.renderer.unmount(); });
+
+      // Another client writes a brand-new "继续" at rev 3!
+      diskBox.rev = 3;
+      diskBox.draft = {
+        sessionUri: uriRemote,
+        prompt: "继续",
+        model: null,
+        thinking: null,
+        revision: 3,
+        clientId: "other-device-brand-new",
+        updatedAt: "2026-12-20T01:12:00Z",
+      };
+      remoteWroteRev3 = true;
+
+      // Reopen session -> fresh GET returns rev 3 from other-device-brand-new
+      const v2 = trackMount(mounted, renderWithQuery(React.createElement(ChatDetail, { theme: DARK_THEME, compact: true, sessionUri: uriRemote })));
+      await act(async () => { await new Promise((r) => setTimeout(r, 45)); });
+
+      assert.equal(saveCallsAfterRemoteWrite, 0, "T13a: MUST NOT overwrite another client's rev 3 '继续' with null");
+      assert.equal((diskBox.draft as { prompt?: string } | null)?.prompt, "继续", "T13a: remote rev 3 '继续' MUST remain intact on disk");
+      assert.equal(getMemoryChatDraft(uriRemote)?.prompt, "继续", "T13a: remote rev 3 '继续' MUST hydrate cleanly");
+      assert.equal(getServerAckDraftVersion(uriRemote)?.revision, 3);
+      assert.ok(
+        getAcceptedSendClearFences(uriRemote).every((f) => f.settledRevision === 3),
+        "T13a: superseded unsettled fence must settle at rev 3",
+      );
+      act(() => { v2.renderer.unmount(); });
+
+      // T13b: Transient failed clear of "继续" (epoch 1), then local user types "继续" again (epoch 2) and saves without acceptedSendClear
+      const uriLocal = "ahp-session:/qdr-t13b-local-retype-same-text";
+      recordServerAckDraftVersion(uriLocal, { revision: 2, updatedAt: "2026-12-20T01:20:00Z" });
+      const epoch1 = bumpChatPromptDraftEpoch(uriLocal);
+      const clearSeq1 = recordChatDraftClearSeq(uriLocal);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uriLocal,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: {
+          kind: "prompt",
+          sentRawPrompt: "继续",
+          sentEditEpoch: epoch1,
+          clearSeq: clearSeq1,
+        },
+        saveRpc: async () => { throw new Error("socket hang up"); },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getAcceptedSendClearFences(uriLocal)[0]?.settledRevision, null);
+
+      // User types "继续" again -> bumps edit epoch -> immediately invalidates unsettled fence
+      const epoch2 = bumpChatPromptDraftEpoch(uriLocal);
+      assert.ok(epoch2 > epoch1);
+      assert.equal(getAcceptedSendClearFences(uriLocal)[0]?.invalidatedByNewerEdit, true);
+      assert.equal(getLatestUnsettledAcceptedSendClear(uriLocal), undefined);
+
+      // Fresh GET of rev 3 "继续" MUST NOT be stripped even before save settles
+      const recheckBeforeSave = reconcileDiskDraftAgainstAcceptedSendClears({
+        disk: {
+          sessionUri: uriLocal,
+          prompt: "继续",
+          model: null,
+          thinking: null,
+          revision: 3,
+          clientId: getAcceptedSendClearFences(uriLocal)[0]!.clientId,
+          updatedAt: "2026-12-20T01:21:00Z",
+        },
+        serverRevision: 3,
+        fetchStartClearSeq: clearSeq1,
+        currentClearSeq: clearSeq1,
+        fences: getAcceptedSendClearFences(uriLocal),
+        currentPromptEditEpoch: getChatPromptDraftEpoch(uriLocal),
+      });
+      assert.equal(recheckBeforeSave.stripped, false, "T13b: invalidated fence MUST NOT strip a newer epoch's '继续'");
+      assert.equal(recheckBeforeSave.matchedUnsettledFence, null);
+
+      // Subsequent normal save without acceptedSendClear settles the previously unsettled fence at rev 3
+      const draftAgain: ChatDraft = {
+        sessionUri: uriLocal,
+        prompt: "继续",
+        model: null,
+        thinking: null,
+        updatedAt: "2026-12-20T01:21:00Z",
+      };
+      setMemoryChatDraft(uriLocal, draftAgain);
+      enqueueSerializedChatDraftSave({
+        sessionUri: uriLocal,
+        draft: draftAgain,
+        saveRpc: async () => ({ saved: true, reason: "ok", currentRevision: 3, currentUpdatedAt: "2026-12-20T01:21:01Z" }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(getAcceptedSendClearFences(uriLocal)[0]?.settledRevision, 3, "T13b: normal save settles prior unsettled fence at rev 3");
+    } finally { unmountAll(mounted); }
+  });
+
+  await t.test("an unhydrated accepted clear preserves identical drafts of uncertain origin", async () => {
+    for (const clientId of ["other-client", undefined]) {
+      const uri = `ahp-session:/qdr-unhydrated-identical-draft-${clientId ?? "legacy"}`;
+      const epoch = bumpChatPromptDraftEpoch(uri);
+      const clearSeq = recordChatDraftClearSeq(uri);
+      const remote: ChatDraft = {
+        sessionUri: uri,
+        prompt: "continue",
+        model: null,
+        thinking: null,
+        revision: 3,
+        ...(clientId ? { clientId } : {}),
+        updatedAt: "2026-12-20T01:20:00Z",
+      };
+      const reconciled = reconcileDiskDraftAgainstAcceptedSendClears({
+        disk: remote,
+        serverRevision: 3,
+        fetchStartClearSeq: clearSeq - 1,
+        currentClearSeq: clearSeq,
+        fences: [{
+          kind: "prompt",
+          sentRawPrompt: "continue",
+          sentEditEpoch: epoch,
+          clearSeq,
+          clientId: "our-client",
+          baseAckRevision: null,
+          settledRevision: null,
+        }],
+        currentPromptEditEpoch: epoch,
+      });
+      assert.equal(reconciled.stripped, false, "an older GET can still contain an unrelated draft");
+      const afterConflict = reconcileDiskDraftAgainstAcceptedSendClears({
+        disk: remote,
+        serverRevision: 3,
+        fetchStartClearSeq: clearSeq - 1,
+        currentClearSeq: clearSeq,
+        fences: [{
+          kind: "prompt",
+          sentRawPrompt: "continue",
+          sentEditEpoch: epoch,
+          clearSeq,
+          clientId: "our-client",
+          baseAckRevision: null,
+          settledRevision: 3,
+        }],
+        currentPromptEditEpoch: epoch,
+      });
+      assert.equal(afterConflict.stripped, false, "settling a conflict must not hide that revision");
+      let calls = 0;
+      await new Promise<void>((resolve) => {
+        enqueueSerializedChatDraftSave({
+          sessionUri: uri,
+          draft: null,
+          skipSessionClearSeq: true,
+          acceptedSendClear: {
+            kind: "prompt",
+            sentRawPrompt: "continue",
+            sentEditEpoch: epoch,
+            clearSeq,
+            clientId: "our-client",
+            baseAckRevision: null,
+          },
+          saveRpc: async () => {
+            calls += 1;
+            return calls === 1
+              ? {
+                  saved: false,
+                  reason: "conflict",
+                  currentRevision: 3,
+                  currentUpdatedAt: remote.updatedAt,
+                  currentDraft: remote,
+                }
+              : { saved: true, reason: "ok", currentRevision: 4 };
+          },
+          onSettled: () => resolve(),
+        });
+      });
+      assert.equal(calls, 1, "an ambiguous foreign draft must not be overwritten");
+      assert.equal(getMemoryDraftSaveWarning(uri)?.kind, "conflict");
+      assert.equal(getMemoryDraftSaveWarning(uri)?.serverDraft?.prompt, "continue");
+    }
+  });
+
+  await t.test("an unhydrated clear preserves a same-text remote queue edit", async () => {
+    const uri = "ahp-session:/qdr-unhydrated-foreign-queue-edit";
+    const clearSeq = recordChatDraftClearSeq(uri);
+    const remote: ChatDraft = {
+      sessionUri: uri,
+      prompt: "",
+      model: null,
+      thinking: null,
+      clientId: "other-client",
+      revision: 3,
+      updatedAt: "2026-12-20T01:20:00Z",
+      preservedEdits: [{
+        id: "edit-1",
+        kind: "queued",
+        text: "continue",
+        model: null,
+        thinking: null,
+        savedAt: "2026-12-20T01:20:00Z",
+      }],
+    };
+    const clear = {
+      kind: "preserved_edit" as const,
+      preservedEditId: "edit-1",
+      sentRawPrompt: "continue",
+      sentEditEpoch: 0,
+      clearSeq,
+      clientId: "our-client",
+      baseAckRevision: null,
+    };
+    const reconciled = reconcileDiskDraftAgainstAcceptedSendClears({
+      disk: remote,
+      serverRevision: 3,
+      fetchStartClearSeq: clearSeq - 1,
+      currentClearSeq: clearSeq,
+      fences: [{ ...clear, settledRevision: null }],
+      currentPreservedEditEpochs: {},
+    });
+    assert.equal(reconciled.stripped, false);
+    let calls = 0;
+    await new Promise<void>((resolve) => {
+      enqueueSerializedChatDraftSave({
+        sessionUri: uri,
+        draft: null,
+        skipSessionClearSeq: true,
+        acceptedSendClear: clear,
+        saveRpc: async () => {
+          calls += 1;
+          return calls === 1
+            ? {
+                saved: false,
+                reason: "conflict",
+                currentRevision: 3,
+                currentUpdatedAt: remote.updatedAt,
+                currentDraft: remote,
+              }
+            : { saved: true, reason: "ok", currentRevision: 4 };
+        },
+        onSettled: () => resolve(),
+      });
+    });
+    assert.equal(calls, 1);
+    assert.equal(getMemoryDraftSaveWarning(uri)?.serverDraft?.preservedEdits?.[0]?.text, "continue");
+  });
 });

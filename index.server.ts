@@ -9,6 +9,7 @@ import {
   handleGetAgyRunProgress,
   handleGetBridgeSettings,
   handleGetChatDraft,
+  handleGetChatToolDetails,
   handleGetComposeDraft,
   handleGetComposeOptions,
   handleGetSessionDetail,
@@ -36,6 +37,7 @@ import {
 } from "./server/pc-files";
 import { listAttachments, selectAttachment } from "./server/attachments";
 import { handleLaunchVscode } from "./server/vscode-launch";
+import { clearLiveChatDetailCache } from "./server/live-detail-cache";
 import {
   clearHealthMonitorState,
   setPaseoPluginNotificationSender,
@@ -67,6 +69,7 @@ import {
   getAgyRunProgressRpc,
   getBridgeSettingsRpc,
   getChatDraftRpc,
+  getChatToolDetailsRpc,
   getComposeDraftRpc,
   getComposeOptionsRpc,
   getSessionDetailRpc,
@@ -159,6 +162,8 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("vscode.launch", () => handleLaunchVscode()));
   server.handle(getSessionDetailRpc, (input) =>
     instrumentRpc("session.detail", () => handleGetSessionDetail(input)));
+  server.handle(getChatToolDetailsRpc, (input) =>
+    instrumentRpc("chat.tool_details", () => handleGetChatToolDetails(input)));
   server.handle(getAgyRunProgressRpc, (input) =>
     instrumentRpc("agy.progress", () => handleGetAgyRunProgress(input)));
   server.handle(getComposeOptionsRpc, (input) =>
@@ -241,6 +246,7 @@ export default function contribute(server: PluginServerContext) {
     closeAllActiveSubscriptions();
     clearServerDedupeState();
     clearHealthMonitorState();
+    clearLiveChatDetailCache();
     clearUsageDashboardCache();
   };
 }
