@@ -33,6 +33,7 @@
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "images/*.png",
+    "images/*.svg",
     "index.client.ts",
     "index.client.tsx",
     "index.server.ts",

@@ -15,9 +15,9 @@
 
 | Attention-First Chat List | Question & Tool Approval |
 | :---: | :---: |
-| <picture><img src="images/chat-list.png" alt="Chat list with needs-input banner" width="340"></picture> | <picture><img src="images/input-approval.png" alt="Answering a question and approving a tool call" width="340"></picture> |
+| <picture><img src="images/chat-list.en.png" alt="English-localized chat list with needs-input banner" width="340"></picture> | <picture><img src="images/input-approval.en.png" alt="English-localized question and tool approval" width="340"></picture> |
 
-> **Interface language:** Paseo navigation labels (sidebar entries, workspace tabs, Command Center actions, list header controls, and the plugin Settings screen) localize automatically via Paseo's native translations (**VS Code Chats**, **Usage & Allowance**, **VS Code Chat Bridge** in English; **VS Code 对话**, **用量与额度**, **VS Code 对话设置** in Chinese). Inside the chat list cards, chat detail, usage dashboard body, and composers, controls are currently Simplified Chinese; those labels below are shown truthfully as they appear in the app, with English translations. Screenshots are generated from the plugin's real component tree with synthetic demo data ([`tools/render-screenshots.mjs`](tools/render-screenshots.mjs)); the outer phone frame is a mock-up, not Paseo's own chrome. Not affiliated with or endorsed by Microsoft, GitHub, or Paseo.
+> **Interface language:** Paseo navigation labels (sidebar entries, workspace tabs, Command Center actions, list header controls, and the plugin Settings screen) localize automatically via Paseo's native translations (**VS Code Chats**, **Usage & Allowance**, **VS Code Chat Bridge** in English; **VS Code 对话**, **用量与额度**, **VS Code 对话设置** in Chinese). The English README uses a dedicated English-localized demo render, while the Chinese README uses the Chinese render; both are generated from the same real component tree and synthetic fixtures ([`tools/render-screenshots.mjs`](tools/render-screenshots.mjs)). The in-app i18n rollout is still broader for navigation and settings than for older hard-coded chat controls, so the screenshots are intentionally labeled as localized demos rather than literal captures of every host locale. The outer phone frame is a mock-up, not Paseo's own chrome. Not affiliated with or endorsed by Microsoft, GitHub, or Paseo.
 
 ## Quick start
 
@@ -52,7 +52,7 @@
 
 | Streaming Detail & Delegated Progress | Draft-Safe New Chat |
 | :---: | :---: |
-| <picture><img src="images/chat-detail.png" alt="Chat detail with Markdown table, credits, and delegated task progress" width="340"></picture> | <picture><img src="images/new-chat.png" alt="Draft-safe new chat screen" width="340"></picture> |
+| <picture><img src="images/chat-detail.en.png" alt="English-localized chat detail with Markdown table, credits, and delegated task progress" width="340"></picture> | <picture><img src="images/new-chat.en.png" alt="English-localized draft-safe new chat screen" width="340"></picture> |
 
 ## How it works
 

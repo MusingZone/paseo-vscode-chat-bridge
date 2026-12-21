@@ -17,7 +17,7 @@
 | :---: | :---: |
 | <picture><img src="images/chat-list.png" alt="对话列表与置顶需输入横幅" width="340"></picture> | <picture><img src="images/input-approval.png" alt="手机端回答问题与工具调用确认" width="340"></picture> |
 
-> **界面语言说明：** Paseo 导航入口（侧边栏、工作区标签页、命令中心、列表标题操作与插件设置页）已通过 Paseo 原生插件翻译自动适配简体中文（**VS Code 对话**、**用量与额度**、**VS Code 对话设置**）与英文（**VS Code Chats**、**Usage & Allowance**、**VS Code Chat Bridge**）；对话卡片、详情页、用量看板主体与输入框内部控件目前仍为简体中文。上方与下方截图由插件真实的组件树配合虚构演示数据生成（[`tools/render-screenshots.mjs`](tools/render-screenshots.mjs)），外层手机边框只是示意，并非 Paseo 的实际界面。本项目与 Microsoft、GitHub 及 Paseo 官方无任何关联，也未获其背书。
+> **界面语言说明：** Paseo 导航入口（侧边栏、工作区标签页、命令中心、列表标题操作与插件设置页）已通过 Paseo 原生插件翻译自动适配简体中文（**VS Code 对话**、**用量与额度**、**VS Code 对话设置**）与英文（**VS Code Chats**、**Usage & Allowance**、**VS Code Chat Bridge**）。中文版 README 使用中文演示图，英文版 README 使用独立英文演示图；两套图片来自同一真实组件树与虚构数据（[`tools/render-screenshots.mjs`](tools/render-screenshots.mjs)），并会在生成时拒绝英文图片残留中文。插件内部分旧控件仍以简体中文为主，因此文档截图明确标注为语言化演示渲染，而非每个宿主语言的逐像素抓屏。外层手机边框只是示意，并非 Paseo 的实际界面。本项目与 Microsoft、GitHub 及 Paseo 官方无任何关联，也未获其背书。
 
 ## 快速开始
 
@@ -56,7 +56,7 @@
 
 ## 工作原理
 
-<picture><img src="images/architecture.svg" alt="VS Code Chat Bridge 架构与数据流" width="100%"></picture>
+<picture><img src="images/architecture.zh-CN.svg" alt="VS Code Chat Bridge 中文架构与数据流" width="100%"></picture>
 
 1. **Paseo 客户端（`index.client.tsx` + `client/`）**：使用 React Native 原生组件与 Paseo 主题色构建，支持 iOS、Android、电脑与网页端，通过两端都做 Zod 校验的 RPC 和按需订阅经 Paseo 端到端加密通道与守护进程通信。
 2. **Paseo 守护进程插件（`index.server.ts` + `server/`）与 CLI（`cli/vsc.mjs`）**：共享 `server/lib/` 零依赖核心，在电脑本机通过命名管道或 UNIX 套接字连接 VS Code 的本地 Agent Host Protocol（AHP 1.0–1.2），退出页面或命令结束时立即关闭连接。

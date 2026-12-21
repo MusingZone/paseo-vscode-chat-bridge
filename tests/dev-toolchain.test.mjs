@@ -576,6 +576,56 @@ test("workspace tsdk tsserver shim resolves local-cache types, hover, definition
   }
 });
 
+test("README screenshots and manifest media use language-matched assets", async () => {
+  const englishReadme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+  const chineseReadme = fs.readFileSync(path.join(REPO_ROOT, "README.zh-CN.md"), "utf8");
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "paseo-plugin.json"), "utf8"),
+  );
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  );
+  const imageRefs = (text) =>
+    [...text.matchAll(/src="(images\/[^"]+\.(?:png|svg))"/g)].map((match) => match[1]);
+  const englishImages = imageRefs(englishReadme);
+  const chineseImages = imageRefs(chineseReadme);
+
+  assert.equal(englishImages.filter((file) => file.endsWith(".png")).length, 4);
+  assert.ok(
+    englishImages
+      .filter((file) => file.endsWith(".png"))
+      .every((file) => file.endsWith(".en.png")),
+    "English README must only use dedicated English screenshot renders",
+  );
+  assert.ok(
+    chineseImages
+      .filter((file) => file.endsWith(".png"))
+      .every((file) => !file.endsWith(".en.png")),
+    "Chinese README must not reuse English screenshot renders",
+  );
+  assert.ok(chineseImages.includes("images/architecture.zh-CN.svg"));
+  for (const file of [...englishImages, ...chineseImages]) {
+    assert.ok(fs.existsSync(path.join(REPO_ROOT, ...file.split("/"))), `missing ${file}`);
+  }
+
+  assert.ok(manifest.media.every((file) => file.endsWith(".en.png")));
+  assert.ok(packageJson.files.includes("images/*.svg"));
+  for (const file of manifest.media) {
+    assert.ok(fs.existsSync(path.join(REPO_ROOT, ...file.split("/"))), `missing manifest media ${file}`);
+  }
+
+  const { findUnlocalizedScreenshotText, localizeScreenshotText } =
+    await import("../tools/screenshot-localization.mjs");
+  const localized = localizeScreenshotText(
+    "VS Code 对话 · 需要输入（1 个对话等待处理） · API 鉴权中间件重构",
+    "en",
+  );
+  assert.equal(findUnlocalizedScreenshotText(localized).length, 0);
+  assert.match(localized, /VS Code Chats/);
+  assert.match(localized, /Needs input/);
+  assert.match(localized, /API auth refactor/);
+});
+
 test("isDirectEntryInvocation matches canonicalized and symlinked entry paths", () => {
   const realEntry = path.join(REPO_ROOT, "tools", "dev-toolchain.mjs");
   const entryUrl = pathToFileURL(realEntry).href;

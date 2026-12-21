@@ -3,10 +3,10 @@
   "name": "VS Code Chat Bridge",
   "description": "Mobile-first Paseo UI for browsing, live-streaming, answering, and starting native VS Code Copilot chats.",
   "media": [
-    "images/chat-list.png",
-    "images/input-approval.png",
-    "images/chat-detail.png",
-    "images/new-chat.png"
+    "images/chat-list.en.png",
+    "images/input-approval.en.png",
+    "images/chat-detail.en.png",
+    "images/new-chat.en.png"
   ],
   "requirements": {
     "paseo": ">=0.17.4"

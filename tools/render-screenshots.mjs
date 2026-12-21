@@ -3,10 +3,13 @@
  * Renders real React Native Paseo plugin components (`VscodeChatsShell` and children)
  * against 100% synthetic demo RPC payloads via `tests/mock-env.mjs` + `react-test-renderer`,
  * maps the live React Native Flexbox tree to HTML/CSS inside a mock phone frame,
- * and captures uniform 2x Retina PNG screenshots (`840x1720`) via headless Chrome/Edge.
+ * and captures uniform 2x Retina PNG screenshots (`840x1800`) via headless Chrome/Edge.
+ * Default output includes both Chinese (`*.png`) and English (`*.en.png`) renders;
+ * English rendering fails closed if any visible Chinese text remains untranslated.
  *
  * Usage:
  *   npm run screenshots
+ *   npm run screenshots -- --locale=en
  */
 
 import { execFileSync } from "node:child_process";
@@ -18,6 +21,10 @@ import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { resolveDevPaths } from "./dev-toolchain.mjs";
+import {
+  findUnlocalizedScreenshotText,
+  localizeScreenshotText,
+} from "./screenshot-localization.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMPILED_DIR = resolveDevPaths().compiledDir;
@@ -291,9 +298,18 @@ function renderSimpleMarkdown(md) {
   return `<div class="md-root">${html.join("")}</div>`;
 }
 
-function nodeToHtml(node, ctx = { scrollOffsetApplied: false, scrollOffsetY: 0 }) {
+function screenshotText(value, ctx) {
+  return localizeScreenshotText(value, ctx.locale);
+}
+
+function nodeToHtml(
+  node,
+  ctx = { locale: "zh", scrollOffsetApplied: false, scrollOffsetY: 0 },
+) {
   if (node === null || node === undefined || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return esc(String(node));
+  if (typeof node === "string" || typeof node === "number") {
+    return esc(screenshotText(node, ctx));
+  }
   if (Array.isArray(node)) return node.map((child) => nodeToHtml(child, ctx)).join("");
 
   const { type, props = {} } = node;
@@ -307,13 +323,13 @@ function nodeToHtml(node, ctx = { scrollOffsetApplied: false, scrollOffsetY: 0 }
   }
 
   if (type === "HostMarkdown") {
-    return renderSimpleMarkdown(props.markdown || kids.join(""));
+    return renderSimpleMarkdown(screenshotText(props.markdown || kids.join(""), ctx));
   }
 
   if (type === "TextInput") {
     const css = rnStyleToCss(props.style, false);
-    const val = props.defaultValue ?? props.value ?? "";
-    const placeholder = props.placeholder ?? "";
+    const val = screenshotText(props.defaultValue ?? props.value ?? "", ctx);
+    const placeholder = screenshotText(props.placeholder ?? "", ctx);
     const text = val
       ? esc(val)
       : `<span style="color:${esc(props.placeholderTextColor || "#9aa3b2")}">${esc(placeholder)}</span>`;
@@ -349,9 +365,10 @@ function nodeToHtml(node, ctx = { scrollOffsetApplied: false, scrollOffsetY: 0 }
   return `<div style="${css}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div>`;
 }
 
-function buildPhoneDocument(bodyHtml, height = 860) {
+function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
+  const htmlLang = locale === "en" ? "en" : "zh-CN";
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${htmlLang}">
 <head>
 <meta charset="utf-8" />
 <style>
@@ -457,14 +474,14 @@ function buildPhoneDocument(bodyHtml, height = 860) {
     <div class="phone">
       <div class="statusbar">
         <span>09:41</span>
-        <span class="statusbar-icons">端到端加密</span>
+        <span class="statusbar-icons">${screenshotText("端到端加密", { locale })}</span>
       </div>
       <div class="app-host-bar">
         <div class="app-host-title">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4c8dff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${LUCIDE_SVGS.MessageSquareCode}</svg>
-          <span>VS Code 对话</span>
+          <span>${screenshotText("VS Code 对话", { locale })}</span>
         </div>
-        <span class="host-pill">● 本地电脑</span>
+        <span class="host-pill">● ${screenshotText("本地电脑", { locale })}</span>
       </div>
       <div class="screen-body">${bodyHtml}</div>
     </div>
@@ -900,12 +917,21 @@ async function flush() {
   }
 }
 
-async function renderScene({ shellProps, rpcHandler, subscribeHandler, tall = 860, scrollOffsetY = 0, dismissInputPrompt = false }) {
+async function renderScene({
+  shellProps,
+  rpcHandler,
+  subscribeHandler,
+  tall = 860,
+  scrollOffsetY = 0,
+  dismissInputPrompt = false,
+  locale = "zh",
+}) {
   resetShellNavigationStateForTests();
   clearMemoryComposeDraft();
   clearAllMemoryChatDrafts();
   clearComposeDraftStore();
   globalThis.__VSC_TEST_HARNESS__ = {
+    locale,
     rpc: rpcHandler,
     subscribe:
       subscribeHandler ||
@@ -973,8 +999,23 @@ async function renderScene({ shellProps, rpcHandler, subscribeHandler, tall = 86
   });
   qc.clear();
 
-  const bodyHtml = nodeToHtml(json, { scrollOffsetApplied: false, scrollOffsetY });
-  return buildPhoneDocument(bodyHtml, tall);
+  const bodyHtml = nodeToHtml(json, {
+    locale,
+    scrollOffsetApplied: false,
+    scrollOffsetY,
+  });
+  const documentHtml = buildPhoneDocument(bodyHtml, tall, locale);
+  if (locale === "en") {
+    const untranslated = findUnlocalizedScreenshotText(documentHtml);
+    if (untranslated.length > 0) {
+      throw new Error(
+        `English screenshots still contain untranslated Chinese text:\n${untranslated
+          .map((line) => `- ${line}`)
+          .join("\n")}`,
+      );
+    }
+  }
+  return documentHtml;
 }
 
 function makeRpc(overrides = {}) {
@@ -1169,21 +1210,37 @@ const browserBin = findBrowserBinary();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-bridge-shots-"));
 const imagesDir = path.join(REPO_ROOT, "images");
 fs.mkdirSync(imagesDir, { recursive: true });
+const requestedLocale = process.argv.find((arg) => arg.startsWith("--locale="))?.split("=")[1] ?? "all";
+const locales =
+  requestedLocale === "en"
+    ? [{ id: "en", suffix: ".en" }]
+    : requestedLocale === "zh"
+      ? [{ id: "zh", suffix: "" }]
+      : [
+          { id: "zh", suffix: "" },
+          { id: "en", suffix: ".en" },
+        ];
 
 try {
   const jobs = [];
-  for (const scene of scenes) {
-    const html = await renderScene(scene);
-    const htmlPath = path.join(tmpDir, scene.outName.replace(/\.png$/, ".html"));
-    const outPng = path.join(imagesDir, scene.outName);
-    fs.writeFileSync(htmlPath, html, "utf8");
-    jobs.push({
-      url: pathToFileURL(htmlPath).href,
-      outPng,
-      outName: scene.outName,
-      width: 420,
-      height: scene.tall || UNIFORM_HEIGHT,
-    });
+  for (const locale of locales) {
+    for (const scene of scenes) {
+      const outName = scene.outName.replace(/\.png$/, `${locale.suffix}.png`);
+      const html = await renderScene({ ...scene, locale: locale.id });
+      const htmlPath = path.join(
+        tmpDir,
+        outName.replace(/\.png$/, ".html"),
+      );
+      const outPng = path.join(imagesDir, outName);
+      fs.writeFileSync(htmlPath, html, "utf8");
+      jobs.push({
+        url: pathToFileURL(htmlPath).href,
+        outPng,
+        outName,
+        width: 420,
+        height: scene.tall || UNIFORM_HEIGHT,
+      });
+    }
   }
 
   const capturedDirectly = captureWithDirectBrowserCli(browserBin, jobs, tmpDir);
