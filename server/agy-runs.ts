@@ -13,7 +13,11 @@ import {
 } from "#bridge/format";
 import { normalizeDirKey } from "#bridge/protocol";
 import { getDelegatedRunsDir } from "#bridge/runtime";
-import { clearSessionIdentityAliasCache, lookupSessionIdentityAliasesSync } from "#bridge/store";
+import {
+  clearSessionIdentityAliasCache,
+  lookupBatchSessionIdentityAliasesSync,
+  lookupSessionIdentityAliasesSync,
+} from "#bridge/store";
 import type {
   AgyConversationState,
   AgyProgressEntry,
@@ -2522,6 +2526,23 @@ export function resolveSessionIdentityIds(
   return [...seen];
 }
 
+export function resolveBatchSessionIdentityIds(
+  sessionUris: readonly string[],
+  agentHostDbPath?: string,
+): Map<string, string[]> {
+  const batch = lookupBatchSessionIdentityAliasesSync(
+    sessionUris,
+    agentHostDbPath !== undefined ? { dbPath: agentHostDbPath } : undefined,
+  );
+  for (const sessionUri of sessionUris) {
+    const seen = new Set<string>(batch.get(sessionUri) ?? []);
+    const primary = extractSessionOriginChatId(sessionUri);
+    if (primary) seen.add(primary);
+    batch.set(sessionUri, [...seen]);
+  }
+  return batch;
+}
+
 export function extractOriginCwdChatId(originCwd: string | null | undefined): string | null {
   if (!originCwd || typeof originCwd !== "string") return null;
   const normalized = originCwd.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -2882,6 +2903,7 @@ export interface MatchAgyRunOptions {
   excludedRunIds?: ReadonlySet<string>;
   sameFolderActiveSessionCount?: number;
   agentHostDbPath?: string;
+  sessionIdentityIds?: readonly string[];
 }
 
 function runLastActivityMs(r: AgyRunStatus): number {
@@ -3255,7 +3277,10 @@ export function matchAgyRunForSession(
   const hasActiveAgyBgWork = activeBgWork.some((bw) => classifyBackgroundWorkAgy(bw) === "agy");
   const allBgExplicitlyNonAgy =
     hasActiveBgWork && activeBgWork.every((bw) => classifyBackgroundWorkAgy(bw) === "non_agy");
-  const sessionIdList = resolveSessionIdentityIds(opts.sessionUri, matchOpts.agentHostDbPath);
+  const sessionIdList =
+    matchOpts.sessionIdentityIds !== undefined
+      ? [...new Set(matchOpts.sessionIdentityIds.filter(Boolean))]
+      : resolveSessionIdentityIds(opts.sessionUri, matchOpts.agentHostDbPath);
   const sessionId = sessionIdList[0] ?? null;
   const sessionIds = new Set(sessionIdList);
   const folder = !opts.workspaceless && opts.folder && opts.folder !== "(workspaceless)" ? opts.folder : null;

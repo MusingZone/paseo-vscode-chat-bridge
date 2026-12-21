@@ -45,6 +45,7 @@ export function enrichSessionSummaryModels(
   sessions: SerializedSessionSummary[],
   opts?: {
     dbPath?: string;
+    allowPythonFallback?: boolean;
     rowsBySession?: ReadonlyMap<string, readonly {
       chatUri: string;
       chatOrder: number | null;

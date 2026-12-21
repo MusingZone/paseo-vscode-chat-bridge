@@ -21,6 +21,9 @@ export interface AttachmentPickerProps {
   onChange: (attachments: MessageAttachment[]) => void;
   theme: PluginTheme;
   compact: boolean;
+  onInputInteractionActivity?: () => void;
+  onInputInteractionEnd?: () => void;
+  onInputCompositionActiveChange?: (active: boolean) => void;
 }
 
 /** Default prompt used when the user sends attachments without typing anything. */
@@ -59,6 +62,9 @@ export function AttachmentPicker({
   onChange,
   theme,
   compact,
+  onInputInteractionActivity,
+  onInputInteractionEnd,
+  onInputCompositionActiveChange,
 }: AttachmentPickerProps) {
   const toast = useToast();
   const listEntries = useRpc(listAttachmentsRpc);
@@ -398,6 +404,9 @@ export function AttachmentPicker({
             <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
               <View style={{ flex: 1 }}>
                 <ImeSafeTextInput
+                  onInteractionActivity={onInputInteractionActivity}
+                  onInteractionEnd={onInputInteractionEnd}
+                  onCompositionActiveChange={onInputCompositionActiveChange}
                   accessibilityLabel="按文件名筛选附件"
                   testID="vsc-attachment-search"
                   style={styles.search}

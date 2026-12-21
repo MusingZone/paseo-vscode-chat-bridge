@@ -57,9 +57,13 @@ export function readVscodeAgentPinnedSessionsReadOnly(opts?: {
 export function lookupSessionChatsReadOnly(sessionUri: string, opts?: { dbPath?: string }): Promise<ChatDbRow[]>;
 export function lookupBatchSessionChatsReadOnly(
   sessionUris: readonly string[],
-  opts?: { dbPath?: string },
+  opts?: { dbPath?: string; allowPythonFallback?: boolean },
 ): Promise<Map<string, ChatDbRow[]>>;
 export function lookupSessionIdentityAliasesSync(sessionUri: string | null | undefined, opts?: { dbPath?: string }): string[];
+export function lookupBatchSessionIdentityAliasesSync(
+  sessionUris: readonly string[],
+  opts?: { dbPath?: string },
+): Map<string, string[]>;
 export function clearSessionIdentityAliasCache(): void;
 export function clearTranscriptTelemetryCache(): void;
 export function getInFlightTranscriptScanCount(): number;

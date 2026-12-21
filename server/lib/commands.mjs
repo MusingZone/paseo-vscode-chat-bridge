@@ -466,12 +466,15 @@ export function serializeSessionSummary(s, index = 0, uiState = null, { authorit
   };
 }
 
-export async function enrichSessionSummaryModels(sessions, { rowsBySession, dbPath } = {}) {
+export async function enrichSessionSummaryModels(
+  sessions,
+  { rowsBySession, dbPath, allowPythonFallback = true } = {},
+) {
   const missing = sessions.filter((session) => !session.model);
   if (missing.length === 0) return sessions;
   const rows = rowsBySession || await lookupBatchSessionChatsReadOnly(
     missing.map((session) => session.resource),
-    dbPath ? { dbPath } : undefined,
+    { ...(dbPath ? { dbPath } : {}), allowPythonFallback },
   );
   return sessions.map((session) => {
     if (session.model) return session;

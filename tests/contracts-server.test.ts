@@ -60,6 +60,7 @@ import {
   clearSessionIdentityAliasCache,
   clearTranscriptTelemetryCache,
   getInFlightTranscriptScanCount,
+  lookupBatchSessionIdentityAliasesSync,
   lookupSessionIdentityAliasesSync,
   readVscodeAgentPinnedSessionsReadOnly,
   readVscodeModelPreferencesReadOnly,
@@ -161,7 +162,21 @@ import {
   sessionListRefreshDelayForNotification,
   shouldRefreshSessionsWatchForNotification,
 } from "../server/subscriptions";
-import { collectSessionPreviewContextFromDetail, handleFilePreview } from "../server/file-preview";
+import {
+  collectSessionPreviewContextFromDetail,
+  handleFilePreview,
+  handleOpenLocalHtmlFile,
+} from "../server/file-preview";
+import {
+  rankSessionSearchDocuments,
+  resetSessionSearchIndexForTests,
+  searchSessionContent,
+  updateSessionSearchCatalog,
+} from "../server/session-search-index";
+import {
+  rememberInputAttentionWatchEvent,
+  resetCachedInputAttentionListForTests,
+} from "../server/input-attention-cache";
 import {
   foldPcFileVersions,
   groupPcFilesBySession,
@@ -935,6 +950,239 @@ test("filterSessionSummaries and model policy helpers behave accurately", () => 
   );
 });
 
+test("session prompt search ranks CJK, typo, metadata, and recency matches with useful snippets", () => {
+  const nowMs = Date.parse("2026-12-21T00:00:00Z");
+  const matches = rankSessionSearchDocuments(
+    "lab 断网 机器失控",
+    [
+      {
+        resource: "ahp-session:/target",
+        title: "自动恢复脚本",
+        folder: "C:\\lab\\recovery",
+        model: "mai-code-2",
+        modifiedAt: "2026-12-20T12:00:00Z",
+        prompts: [
+          {
+            text: "昨天 lab 遇到网络断开后，机器失控到处报错，请帮我定位并恢复到安全状态。",
+            startedAt: "2026-12-20T10:00:00Z",
+          },
+        ],
+      },
+      {
+        resource: "ahp-session:/other",
+        title: "机器失控",
+        folder: "C:\\work\\other",
+        model: "mai-code-2",
+        modifiedAt: "2026-12-01T00:00:00Z",
+        prompts: [{ text: "普通单元测试计划", startedAt: null }],
+      },
+    ],
+    10,
+    nowMs,
+  );
+  assert.equal(matches[0].sessionUri, "ahp-session:/target");
+  assert.equal(matches[0].field, "prompt");
+  assert.match(matches[0].snippet, /机器失控|网络断开|lab/);
+
+  const typo = rankSessionSearchDocuments(
+    "netwrok",
+    [
+      {
+        resource: "ahp-session:/network",
+        title: "Network recovery",
+        folder: null,
+        model: null,
+        modifiedAt: "2026-12-20T00:00:00Z",
+        prompts: [{ text: "The network bridge disconnected unexpectedly.", startedAt: null }],
+      },
+    ],
+    10,
+    nowMs,
+  );
+  assert.equal(typo[0].sessionUri, "ahp-session:/network");
+  assert.ok(typo[0].score > 0);
+
+  const cjkTypo = rankSessionSearchDocuments(
+    "实验室断线",
+    [{
+      resource: "ahp-session:/cjk",
+      title: "故障复盘",
+      folder: null,
+      model: null,
+      modifiedAt: "2026-12-20T00:00:00Z",
+      prompts: [{ text: "实验室断网后机器无法控制", startedAt: null }],
+    }],
+    10,
+    nowMs,
+  );
+  assert.equal(cjkTypo[0].sessionUri, "ahp-session:/cjk");
+
+  const weakNgramOnly = rankSessionSearchDocuments(
+    "机器失控",
+    [{
+      resource: "ahp-session:/ngram-only",
+      title: "控制器重启",
+      folder: null,
+      model: null,
+      modifiedAt: "2026-12-20T00:00:00Z",
+      prompts: [{ text: "需要重新启动控制机器", startedAt: null }],
+    }],
+    10,
+    nowMs,
+  );
+  assert.equal(
+    weakNgramOnly.length,
+    0,
+    "internal CJK n-grams must not admit low-relevance results without any core query term match",
+  );
+
+  const multiTermNoise = rankSessionSearchDocuments(
+    "lab 断网 机器失控",
+    [{
+      resource: "ahp-session:/single-term-noise",
+      title: "实验室记忆设置",
+      folder: "C:\\lab\\memory",
+      model: null,
+      modifiedAt: "2026-12-20T00:00:00Z",
+      prompts: [{ text: "在 lab 上调整记忆规则与搜索设置", startedAt: null }],
+    }],
+    10,
+    nowMs,
+  );
+  assert.equal(
+    multiTermNoise.length,
+    0,
+    "broad single-token metadata matches must not outrank multi-term prompt intent",
+  );
+});
+
+test("session prompt search streams events logs incrementally and preserves full prompt matches", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-session-search-"));
+  const stateDir = path.join(tmp, "search-state");
+  const copilotStateDir = path.join(tmp, "copilot-state");
+  const dbPath = path.join(tmp, "agent-host.db");
+  const sdkId = "00000000-0000-0000-0000-0000000000a1";
+  const sessionUri = "ahp-session:/00000000-0000-0000-0000-0000000000a0";
+  const chatUri = "ahp-chat:/session-search-ab00";
+  const eventsPath = path.join(copilotStateDir, sdkId, "events.jsonl");
+  fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
+  fs.writeFileSync(
+    eventsPath,
+    [
+      JSON.stringify({ type: "session.start", data: { selectedModel: "mai-code-2" } }),
+      JSON.stringify({
+        id: "turn-1",
+        type: "user.message",
+        timestamp: "2026-12-20T10:00:00Z",
+        data: { content: "昨天 lab 断网以后机器失控，请帮我找回安全的恢复路径。" },
+      }),
+      JSON.stringify({
+        id: "tool-large",
+        type: "tool.execution_complete",
+        data: { output: "x".repeat(9 * 1024 * 1024) },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(
+      "CREATE TABLE chats_v2 (chat_uri TEXT PRIMARY KEY, owner_session_uri TEXT, chat_order INTEGER, parent_chat TEXT, provider_data TEXT, tombstoned INTEGER DEFAULT 0);",
+    );
+    db.prepare(
+      "INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, parent_chat, provider_data, tombstoned) VALUES (?, ?, 0, NULL, ?, 0)",
+    ).run(chatUri, sessionUri, JSON.stringify({ sdkSessionId: sdkId }));
+  } finally {
+    db.close();
+  }
+
+  const previousDb = process.env.VSC_BRIDGE_AGENT_HOST_DB;
+  process.env.VSC_BRIDGE_AGENT_HOST_DB = dbPath;
+  resetSessionSearchIndexForTests({ stateDir, copilotStateDir });
+  const summary: SessionSummary = {
+    resource: sessionUri,
+    defaultChat: chatUri,
+    title: "昨天实验室故障",
+    provider: "copilotcli",
+    status: SessionStatus.Idle,
+    statusKey: "idle",
+    statusLabel: "空闲",
+    active: false,
+    isRead: true,
+    isArchived: false,
+    folder: "C:\\lab\\recovery",
+    folderName: "recovery",
+    workspaceless: false,
+    workingDirectories: ["C:\\lab\\recovery"],
+    chatCount: 1,
+    chats: [{
+      resource: chatUri,
+      title: "昨天实验室故障",
+      isDefault: true,
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "空闲",
+      modifiedAt: "2026-12-20T10:00:00Z",
+    }],
+    model: "mai-code-2",
+    external: false,
+    createdAt: "2026-12-20T09:00:00Z",
+    modifiedAt: "2026-12-20T10:00:00Z",
+  };
+  try {
+    updateSessionSearchCatalog([summary]);
+    const deadline = Date.now() + 8_000;
+    let result = await searchSessionContent("lab 断网 机器失控");
+    while (
+      !result.matches.some((match) =>
+        match.sessionUri === sessionUri && match.field === "prompt",
+      ) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      result = await searchSessionContent("lab 断网 机器失控");
+    }
+    assert.equal(result.matches[0].sessionUri, sessionUri);
+    assert.equal(result.matches[0].field, "prompt");
+    assert.equal(result.indexedSessions, 1);
+
+    fs.appendFileSync(
+      eventsPath,
+      JSON.stringify({
+        id: "turn-2",
+        type: "user.message",
+        timestamp: "2026-12-20T10:30:00Z",
+        data: { content: "第二次网络恢复后，请重新检查控制机和拼音输入状态。" },
+      }) + "\n",
+      "utf8",
+    );
+    updateSessionSearchCatalog([{
+      ...summary,
+      modifiedAt: "2026-12-20T10:30:00Z",
+    }]);
+    const incrementalDeadline = Date.now() + 4_000;
+    let incremental = await searchSessionContent("控制机 拼音输入");
+    while (
+      !incremental.matches.some((match) =>
+        match.sessionUri === sessionUri && match.field === "prompt",
+      ) &&
+      Date.now() < incrementalDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      incremental = await searchSessionContent("控制机 拼音输入");
+    }
+    assert.equal(incremental.matches[0].sessionUri, sessionUri);
+    assert.equal(incremental.matches[0].field, "prompt");
+  } finally {
+    resetSessionSearchIndexForTests();
+    clearSessionIdentityAliasCache();
+    if (previousDb === undefined) delete process.env.VSC_BRIDGE_AGENT_HOST_DB;
+    else process.env.VSC_BRIDGE_AGENT_HOST_DB = previousDb;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("VS Code delete transport only reports a native confirmation request", async () => {
   const captured: Array<{
     operation: "delete";
@@ -1121,7 +1369,7 @@ test("session delete uses exact AHP disposal and verifies the host outcome", asy
 });
 
 test("session list input transition diff detects only newly waiting live chats", () => {
-  const waiting = {
+  const waiting: SessionSummary = {
     resource: "ahp-session:/input-background",
     status: SessionStatus.InputNeeded,
     statusKey: "input",
@@ -1142,6 +1390,74 @@ test("session list input transition diff detects only newly waiting live chats",
     diffSessionInputTransitions(first.next, [{ ...waiting, isArchived: true }]).changed,
     [],
   );
+});
+
+test("active-only session attention polls reuse the long-lived watcher cache", async () => {
+  resetCachedInputAttentionListForTests();
+  try {
+    const waiting: SessionSummary = {
+      resource: "ahp-session:/cached-input",
+      defaultChat: "ahp-chat:/cached-input-main",
+      title: "Cached waiting chat",
+      provider: "copilotcli",
+      status: SessionStatus.InputNeeded,
+      statusKey: "input",
+      statusLabel: "needs input",
+      active: true,
+      folder: "C:\\repo",
+      folderName: "repo",
+      workspaceless: false,
+      isArchived: false,
+      modifiedAt: "2026-12-21T03:00:00Z",
+      workingDirectories: [],
+      chatCount: 0,
+      chats: [],
+      model: null,
+      external: false,
+      createdAt: "2026-12-21T02:59:00Z",
+    };
+    const idle: SessionSummary = {
+      ...waiting,
+      resource: "ahp-session:/cached-idle",
+      defaultChat: "ahp-chat:/cached-idle-main",
+      title: "Cached idle chat",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      active: false,
+    };
+    rememberInputAttentionWatchEvent({
+      type: "snapshot",
+      codeVersion: "1.2.3",
+      protocolVersion: "1.2.0",
+      fallback: false,
+      versionWarning: null,
+      totalCount: 2,
+      sessions: [waiting, idle],
+      updatedAt: "2026-12-21T03:00:01Z",
+    });
+
+    const cached = await handleListSessions(
+      { active: true },
+      { entriesDir: "C:\\deliberately-missing-endpoint-dir" },
+    );
+    assert.equal(cached.connected, true);
+    assert.deepEqual(cached.sessions.map((session) => session.resource), [waiting.resource]);
+    assert.equal(cached.updatedAt, "2026-12-21T03:00:01Z");
+
+    rememberInputAttentionWatchEvent({
+      type: "disconnected",
+      reason: "Agent Host offline",
+      reconnecting: true,
+      updatedAt: "2026-12-21T03:00:02Z",
+    });
+    const disconnected = await handleListSessions({ active: true });
+    assert.equal(disconnected.connected, false);
+    assert.equal(disconnected.hostError, "Agent Host offline");
+    assert.deepEqual(disconnected.sessions, []);
+  } finally {
+    resetCachedInputAttentionListForTests();
+  }
 });
 
 test("input-attention session watch pushes fresh waiting input without a mounted UI and retries probe/delivery failures", async () => {
@@ -1434,7 +1750,7 @@ test("input-attention session watch pushes fresh waiting input without a mounted
   }
 });
 
-test("input-attention watcher ignores high-volume text/tool noise but refreshes for input state", () => {
+test("session list watchers ignore text/tool-delta noise and refresh only for state transitions", () => {
   const action = (type: string) => ({
     method: "action",
     params: {
@@ -1498,13 +1814,26 @@ test("input-attention watcher ignores high-volume text/tool noise but refreshes 
   );
   assert.equal(
     shouldRefreshSessionsWatchForNotification(action(ActionType.ChatDelta), false),
+    false,
+    "normal list watcher must not rescan the full catalog for each streamed text delta",
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatReasoning), false),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatToolCallDelta), false),
+    false,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(action(ActionType.ChatToolCallStart), false),
     true,
-    "normal mounted list watcher must retain its broad live catalog behavior",
+    "tool lifecycle transitions still update list-level active-tool badges",
   );
   assert.equal(
     sessionListRefreshDelayForNotification(action(ActionType.ChatDelta), false),
-    3000,
-    "normal list watcher may throttle stream noise without dropping final transitions",
+    null,
+    "normal list watcher must drop output-only refreshes instead of queuing expensive list calls",
   );
   assert.equal(
     sessionListRefreshDelayForNotification(action(ActionType.ChatTurnComplete), false),
@@ -1514,6 +1843,165 @@ test("input-attention watcher ignores high-volume text/tool noise but refreshes 
     sessionListRefreshDelayForNotification(action(ActionType.ChatDelta), true),
     null,
   );
+});
+
+test("mounted session list watcher serializes slow scans and coalesces state transitions", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-list-serial-"));
+  const entriesDir = path.join(tmp, "entries");
+  const pipePath = `\\\\.\\pipe\\vsc-list-serial-${process.pid}-${Date.now()}`;
+  const token = "synthetic-list-serial-token";
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(entriesDir, "list-serial.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "list-serial",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const previousEndpointDir = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = path.join(tmp, "state");
+  const sessionUri = "ahp-session:/00000000-0000-0000-0000-0000000000aa";
+  const chatUri = "ahp-chat:/list-serial-chat";
+  let listCalls = 0;
+  let activeListCalls = 0;
+  let maxActiveListCalls = 0;
+  const activeApi: { current: MockClientApi | null } = { current: null };
+  const server = createMockAhpServer(token, (api) => {
+    activeApi.current = api;
+    api.onText = (text) => {
+      const message = JSON.parse(text) as {
+        id?: number;
+        method: string;
+      };
+      if (message.method === "initialize") {
+        api.sendText(JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+        }));
+        return;
+      }
+      if (message.method === "listSessions") {
+        listCalls += 1;
+        activeListCalls += 1;
+        maxActiveListCalls = Math.max(maxActiveListCalls, activeListCalls);
+        setTimeout(() => {
+          activeListCalls -= 1;
+          try {
+            api.sendText(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                items: [{
+                  resource: sessionUri,
+                  defaultChat: chatUri,
+                  provider: "copilotcli",
+                  title: "Slow list",
+                  status: SessionStatus.Idle,
+                  modifiedAt: "2026-12-21T00:00:00.000Z",
+                  chats: [{
+                    resource: chatUri,
+                    title: "Slow list",
+                    status: SessionStatus.Idle,
+                  }],
+                }],
+              },
+            }));
+          } catch {
+            // The abort may race the delayed synthetic reply during teardown.
+          }
+        }, 800);
+        return;
+      }
+    };
+  });
+  const abort = new AbortController();
+  const snapshots: unknown[] = [];
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    const watchPromise = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abort.signal,
+        push: async (event) => {
+          snapshots.push(event);
+        },
+      },
+      {
+        endpointOptions: { entriesDir },
+        pinSyncTickMs: 10_000,
+      },
+    );
+    const initialDeadline = Date.now() + 3_000;
+    while (snapshots.length === 0 && Date.now() < initialDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(listCalls, 1);
+    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    activeApi.current?.sendText(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "action",
+      params: {
+        channel: chatUri,
+        action: { type: ActionType.ChatTurnComplete },
+      },
+    }));
+    const firstRefreshDeadline = Date.now() + 2_000;
+    while (listCalls < 2 && Date.now() < firstRefreshDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(listCalls, 2);
+    for (let index = 0; index < 8; index += 1) {
+      activeApi.current?.sendText(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: chatUri,
+          action: { type: ActionType.ChatTurnComplete, index },
+        },
+      }));
+      activeApi.current?.sendText(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "action",
+        params: {
+          channel: chatUri,
+          action: { type: ActionType.ChatDelta, content: "x" },
+        },
+      }));
+    }
+    const settleDeadline = Date.now() + 3_000;
+    while (listCalls < 3 && Date.now() < settleDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(maxActiveListCalls, 1, "slow list requests must never overlap");
+    assert.equal(
+      listCalls,
+      3,
+      "state transitions must collapse into exactly one serialized follow-up host scan",
+    );
+    assert.ok(snapshots.length >= 1);
+    abort.abort();
+    await watchPromise;
+  } finally {
+    abort.abort();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (previousEndpointDir === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = previousEndpointDir;
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("multi-tool single-turn snapshots compact initial transport and ship granular patches", async () => {
@@ -2625,14 +3113,22 @@ test("subscriptions auto-reconnect with bounded backoff while mounted, refresh s
       "sliding 4-turn window of 12 turns must preserve real turn numbers 9..12",
     );
 
-    // Drop the active socket mid-subscription -> should emit disconnected + reconnect with Gen 2 snapshot
+    // Drop the active socket mid-subscription -> fast recovery stays silent and restores Gen 2.
     serverGeneration = 2;
+    const disconnectsBeforeFastRecovery = chatEvents.filter(
+      (event) => event.type === "disconnected",
+    ).length;
     for (const c of [...activeClients]) c.close();
     await new Promise((r) => setTimeout(r, 180));
     const snapshots = chatEvents.filter((e) => e.type === "snapshot");
     assert.ok(snapshots.length >= 2, "should receive fresh snapshot after mid-stream socket close");
     const lastSnap = snapshots[snapshots.length - 1];
     assert.equal(lastSnap.type === "snapshot" && lastSnap.detail.title, "Reconnected Gen 2");
+    assert.equal(
+      chatEvents.filter((event) => event.type === "disconnected").length,
+      disconnectsBeforeFastRecovery,
+      "one transient socket close after a healthy snapshot must recover silently before advertising an outage",
+    );
 
     // Abort cleanly tears down sockets & timers
     chatAbort.abort();
@@ -14706,6 +15202,19 @@ test("Acceptance Fix-Round-1 server regressions: CJS undefined import.meta.url s
 
     const aliasesDirect = lookupSessionIdentityAliasesSync(`ahp-session:/${cjsAhpId}`, { dbPath });
     assert.ok(aliasesDirect.includes(cjsSdkId), "lookupSessionIdentityAliasesSync resolves sdkSessionId");
+    const aliasesBatch = lookupBatchSessionIdentityAliasesSync([
+      `ahp-session:/${cjsAhpId}`,
+      `ahp-session:/00000000-0000-0000-0000-0000000000ff`,
+    ], { dbPath });
+    assert.ok(
+      aliasesBatch.get(`ahp-session:/${cjsAhpId}`)?.includes(cjsSdkId),
+      "batch alias resolution must preserve SDK UUIDs",
+    );
+    assert.deepEqual(
+      aliasesBatch.get("ahp-session:/00000000-0000-0000-0000-0000000000ff"),
+      ["00000000-0000-0000-0000-0000000000ff"],
+      "unknown batch aliases retain the exact AHP identity",
+    );
 
     // Also evaluate `server/lib/store.mjs` with `import.meta.url` replaced by `undefined` inside a CJS function wrapper
     const storeUrl = new URL("../../server/lib/store.mjs", import.meta.url);
@@ -18432,6 +18941,39 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       0,
       "a tapped workspace-relative path must resolve from the already-known session folder",
     );
+    const browserLaunches: Array<{ command: string; args: string[] }> = [];
+    const rOpenHtml = await handleOpenLocalHtmlFile(
+      {
+        sessionUri: "ahp-session:/fp-1",
+        rawPath: path.join(workspaceDir, "docs", "guide.html"),
+        workspaceHint: workspaceDir,
+        allowExternalAbsolute: true,
+      },
+      {
+        launch: async (command, args) => {
+          browserLaunches.push({ command, args });
+        },
+      },
+    );
+    assert.equal(rOpenHtml.opened, true);
+    assert.equal(browserLaunches.length, 1);
+    assert.equal(browserLaunches[0].args.at(-1), path.join(workspaceDir, "docs", "guide.html"));
+    const rRejectNonHtml = await handleOpenLocalHtmlFile(
+      {
+        sessionUri: "ahp-session:/fp-1",
+        rawPath: guidePath,
+        workspaceHint: workspaceDir,
+        allowExternalAbsolute: true,
+      },
+      {
+        launch: async () => {
+          browserLaunches.push({ command: "unexpected", args: [] });
+        },
+      },
+    );
+    assert.equal(rRejectNonHtml.opened, false);
+    assert.equal(rRejectNonHtml.errorCode, "HTML_ONLY");
+    assert.equal(browserLaunches.length, 1, "non-HTML files must never be handed to the browser launcher");
 
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
     //    Use `pathToFileURL` so POSIX paths produce canonical `file:///tmp/...` (3 slashes),

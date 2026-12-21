@@ -96,6 +96,8 @@ import {
   rememberChatPreview,
   restoreChatPreviewFromSdk,
 } from "./chat-preview";
+import { rememberInputAttentionWatchEvent } from "./input-attention-cache";
+import { updateSessionSearchCatalog } from "./session-search-index";
 import {
   compactChatDetailForTransport,
   rememberLiveChatDetail,
@@ -160,9 +162,69 @@ const HIGH_VOLUME_LIST_ACTION_TYPES = new Set<string>([
   ActionType.ChatToolCallReady,
   ActionType.ChatToolCallComplete,
 ]);
+const LIST_OUTPUT_ONLY_ACTION_TYPES = new Set<string>([
+  ActionType.ChatDelta,
+  ActionType.ChatResponsePart,
+  ActionType.ChatReasoning,
+  ActionType.ChatUsage,
+  ActionType.ChatActivityChanged,
+  ActionType.ChatToolCallDelta,
+]);
 const LIST_PROGRESS_REFRESH_MS = 3_000;
+const SLOW_LIST_PHASE_WARN_MS = 500;
 export const DEFAULT_RECONNECT_BACKOFF_MS: readonly number[] = [1500, 3000, 6000, 12000, 20000, 30000];
 export const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
+const FAST_RECOVERY_RETRY_MS = 250;
+const sharedSessionsListCache = new Map<
+  string,
+  {
+    inFlight: Promise<AhpSessionSummary[]> | null;
+  }
+>();
+
+function sharedSessionsListKey(endpointOptions?: Record<string, unknown>): string {
+  try {
+    return JSON.stringify(endpointOptions ?? {});
+  } catch {
+    return "unkeyed";
+  }
+}
+
+async function listSessionsShared(
+  client: AhpClient,
+  endpointOptions?: Record<string, unknown>,
+): Promise<AhpSessionSummary[]> {
+  const key = sharedSessionsListKey(endpointOptions);
+  let entry = sharedSessionsListCache.get(key);
+  if (!entry) {
+    entry = { inFlight: null };
+    sharedSessionsListCache.set(key, entry);
+    if (sharedSessionsListCache.size > 8) {
+      const disposable = [...sharedSessionsListCache].find(
+        ([entryKey, candidate]) => entryKey !== key && !candidate.inFlight,
+      );
+      if (disposable) sharedSessionsListCache.delete(disposable[0]);
+    }
+  }
+  if (entry.inFlight) return entry.inFlight;
+  const request = client.listSessions()
+    .finally(() => {
+      if (entry?.inFlight === request) {
+        sharedSessionsListCache.delete(key);
+      }
+    });
+  entry.inFlight = request;
+  return request;
+}
+
+function reportSlowListPhase(phase: string, startedAtMs: number): void {
+  const durationMs = Math.max(0, Date.now() - startedAtMs);
+  if (durationMs >= SLOW_LIST_PHASE_WARN_MS) {
+    console.warn(
+      `[vscode-chat-bridge] list_watch_slow phase=${phase} duration_ms=${durationMs}`,
+    );
+  }
+}
 
 export interface WatchRuntimeOptions {
   endpointOptions?: Record<string, unknown>;
@@ -243,6 +305,10 @@ export function shouldRefreshSessionsWatchForNotification(
   const method = typeof message.method === "string" ? message.method : "";
   if (!method) return false;
   if (!inputAttentionOnly) {
+    if (method === "action") {
+      const actionType = asAhpActionEnvelope(message.params)?.action?.type;
+      if (actionType && LIST_OUTPUT_ONLY_ACTION_TYPES.has(actionType)) return false;
+    }
     return method.startsWith("root/") ||
       method === "action" ||
       method.startsWith("session");
@@ -2615,6 +2681,7 @@ export async function handleSessionsWatch(
   signal.addEventListener("abort", abortAll, { once: true });
 
   let consecutiveFailures = 0;
+  let hasEmittedInitialSnapshot = false;
 
   try {
     while (!signal.aborted) {
@@ -2644,6 +2711,14 @@ export async function handleSessionsWatch(
           return;
         }
         const delayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+        if (hasEmittedInitialSnapshot && consecutiveFailures === 1) {
+          const slept = await sleepWithAbort(
+            Math.min(FAST_RECOVERY_RETRY_MS, delayMs),
+            signal,
+          );
+          if (!slept) return;
+          continue;
+        }
         await push({
           type: "disconnected",
           reason: safeErrorMessage(err),
@@ -2675,6 +2750,13 @@ export async function handleSessionsWatch(
         if (!signal.aborted) {
           const nowMs = options?.now ? options.now() : Date.now();
           const agyRuns = scanRecentAgyRuns(nowMs);
+          const sessions = mapSessionSummariesWithClaims(
+            res.sessions,
+            agyRuns,
+            nowMs,
+            { authoritativeHost: false },
+          );
+          updateSessionSearchCatalog(sessions);
           await push({
             type: "snapshot",
             codeVersion: res.codeVersion,
@@ -2682,9 +2764,7 @@ export async function handleSessionsWatch(
             fallback: true,
             versionWarning: res.versionWarning,
             totalCount: res.totalCount,
-            sessions: mapSessionSummariesWithClaims(res.sessions, agyRuns, nowMs, {
-              authoritativeHost: false,
-            }),
+            sessions,
             updatedAt: new Date().toISOString(),
           });
         }
@@ -2700,6 +2780,8 @@ export async function handleSessionsWatch(
       let pinSyncTimer: ReturnType<typeof setInterval> | null = null;
       let attemptClosed = false;
       let listFetchSeq = 0;
+      let listRefreshInFlight = false;
+      let listRefreshQueued = false;
       let lastPushedFingerprint: string | null = null;
       let lastPinFingerprint: string | null = null;
       const inputPushCoordinators = new Map<string, InputPushRetryCoordinator>();
@@ -2731,10 +2813,15 @@ export async function handleSessionsWatch(
       const pushFreshList = async (force = false): Promise<boolean> => {
         if (attemptClosed || signal.aborted) return false;
         const seq = ++listFetchSeq;
-        const raw = await client.listSessions();
+        let phaseStartedAtMs = Date.now();
+        const raw = await listSessionsShared(client, endpointOptions);
+        reportSlowListPhase("ahp", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
+        phaseStartedAtMs = Date.now();
         const hostPinnedSessions = readVscodeAgentPinnedSessionsReadOnly();
+        reportSlowListPhase("pins", phaseStartedAtMs);
         reconcileHostPinStateOverrides(hostPinnedSessions);
+        phaseStartedAtMs = Date.now();
         const uiState = readUiState();
         lastPinFingerprint = pinStateFingerprint(uiState, hostPinnedSessions);
         const ordered = orderSessionsForList(
@@ -2752,21 +2839,31 @@ export async function handleSessionsWatch(
           }),
           { prioritizePinned: false },
         );
+        reportSlowListPhase("serialize-order", phaseStartedAtMs);
         const nowMs = nowFn();
+        phaseStartedAtMs = Date.now();
         const agyRuns = options?.inputAttentionOnly ? [] : scanRecentAgyRuns(nowMs);
+        reportSlowListPhase("agy-scan", phaseStartedAtMs);
         const serialized = ordered.map((s, i) =>
           serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
         );
+        phaseStartedAtMs = Date.now();
         const withModels = options?.inputAttentionOnly
           ? serialized
-          : await enrichSessionSummaryModels(serialized);
+          : await enrichSessionSummaryModels(serialized, {
+              allowPythonFallback: false,
+            });
+        reportSlowListPhase("models", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
+        phaseStartedAtMs = Date.now();
         const baseMapped = mapSessionSummariesWithClaims(
           withModels,
           agyRuns,
           nowMs,
           { authoritativeHost: true },
         );
+        reportSlowListPhase("map-claims", phaseStartedAtMs);
+        phaseStartedAtMs = Date.now();
         const mapped = options?.inputAttentionOnly
           ? baseMapped
           : await enrichRunningSessionsHealthOnClient(client, baseMapped, agyRuns, {
@@ -2774,7 +2871,9 @@ export async function handleSessionsWatch(
               ...(typeof options?.clientToolStallMs === "number" ? { clientToolStallMs: options.clientToolStallMs } : {}),
               nowMs,
             });
+        reportSlowListPhase("health", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
+        updateSessionSearchCatalog(mapped);
         const inputDiff = diffSessionInputTransitions(lastInputStateBySession, mapped);
         if (inputBaselineEstablished || options?.inputAttentionOnly) {
           for (const sessionUri of inputDiff.changed) {
@@ -2839,6 +2938,27 @@ export async function handleSessionsWatch(
         return true;
       };
 
+      const requestFreshList = async (force = false): Promise<boolean> => {
+        if (attemptClosed || signal.aborted) return false;
+        if (listRefreshInFlight) {
+          listRefreshQueued = true;
+          return true;
+        }
+        listRefreshInFlight = true;
+        try {
+          let shouldForce = force;
+          do {
+            listRefreshQueued = false;
+            const pushed = await pushFreshList(shouldForce);
+            shouldForce = false;
+            if (!pushed || attemptClosed || signal.aborted) return false;
+          } while (listRefreshQueued);
+          return true;
+        } finally {
+          listRefreshInFlight = false;
+        }
+      };
+
       let disconnectReason: string | null = null;
       let closedEarly = false;
       const offEarlyClose = client.onClose(() => {
@@ -2849,12 +2969,13 @@ export async function handleSessionsWatch(
           inputBaselineEstablished = false;
           lastInputStateBySession = new Map();
         }
-        const pushed = await pushFreshList(true);
+        const pushed = await requestFreshList(true);
         if (!pushed || signal.aborted) {
           closeAttempt();
           return;
         }
         consecutiveFailures = 0;
+        hasEmittedInitialSnapshot = true;
 
         disconnectReason = await new Promise<string | null>((resolve) => {
           if (attemptClosed || signal.aborted) {
@@ -2887,7 +3008,7 @@ export async function handleSessionsWatch(
             debounceTimer = setTimeout(() => {
               debounceTimer = null;
               debounceDueAtMs = 0;
-              void pushFreshList(false).catch((err) => {
+              void requestFreshList(false).catch((err) => {
                 if (!attemptClosed && !signal.aborted) {
                   finish(safeErrorMessage(err));
                 }
@@ -2896,7 +3017,7 @@ export async function handleSessionsWatch(
           };
           const offAck = subscribeFailureAckChanges(() => {
             if (attemptClosed || signal.aborted) return;
-            void pushFreshList(false).catch((err) => {
+            void requestFreshList(false).catch((err) => {
               if (!attemptClosed && !signal.aborted) {
                 finish(safeErrorMessage(err));
               }
@@ -2904,7 +3025,7 @@ export async function handleSessionsWatch(
           });
           const offRead = subscribeReadStateChanges(() => {
             if (attemptClosed || signal.aborted) return;
-            void pushFreshList(false).catch((err) => {
+            void requestFreshList(false).catch((err) => {
               if (!attemptClosed && !signal.aborted) {
                 finish(safeErrorMessage(err));
               }
@@ -2912,7 +3033,7 @@ export async function handleSessionsWatch(
           });
           const offPin = subscribePinStateChanges(() => {
             if (attemptClosed || signal.aborted) return;
-            void pushFreshList(false).catch((err) => {
+            void requestFreshList(false).catch((err) => {
               if (!attemptClosed && !signal.aborted) {
                 finish(safeErrorMessage(err));
               }
@@ -2963,6 +3084,15 @@ export async function handleSessionsWatch(
 
       consecutiveFailures += 1;
       const reason = disconnectReason || "与 VS Code Agent Host 的连接已断开";
+      const nextDelayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+      if (hasEmittedInitialSnapshot && consecutiveFailures === 1) {
+        const slept = await sleepWithAbort(
+          Math.min(FAST_RECOVERY_RETRY_MS, nextDelayMs),
+          signal,
+        );
+        if (!slept) return;
+        continue;
+      }
       if (consecutiveFailures > maxAttempts) {
         await push({
           type: "disconnected",
@@ -2975,7 +3105,7 @@ export async function handleSessionsWatch(
         await waitForAbort(signal);
         return;
       }
-      const delayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+      const delayMs = nextDelayMs;
       await push({
         type: "disconnected",
         reason,
@@ -3012,7 +3142,9 @@ export function startInputAttentionWatch(
     {
       paseo: {} as never,
       signal: controller.signal,
-      push: async () => {},
+      push: async (event) => {
+        rememberInputAttentionWatchEvent(event);
+      },
     },
     {
       ...options,
@@ -3408,6 +3540,18 @@ export async function handleChatWatch(
           return;
         }
         const delayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+        if (
+          hasEmittedInitialSnapshot &&
+          consecutiveFailures === 1 &&
+          maxAttempts >= 1
+        ) {
+          const slept = await sleepWithAbort(
+            Math.min(FAST_RECOVERY_RETRY_MS, delayMs),
+            signal,
+          );
+          if (!slept) return;
+          continue;
+        }
         await push({
           type: "disconnected",
           reason: safeErrorMessage(err),
@@ -4341,6 +4485,19 @@ export async function handleChatWatch(
 
       consecutiveFailures += 1;
       const reason = disconnectReason || "与 VS Code Agent Host 的连接已断开";
+      const nextDelayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+      if (
+        hasEmittedInitialSnapshot &&
+        consecutiveFailures === 1 &&
+        maxAttempts >= 1
+      ) {
+        const slept = await sleepWithAbort(
+          Math.min(FAST_RECOVERY_RETRY_MS, nextDelayMs),
+          signal,
+        );
+        if (!slept) return;
+        continue;
+      }
       if (consecutiveFailures > maxAttempts) {
         await push({
           type: "disconnected",
@@ -4353,7 +4510,7 @@ export async function handleChatWatch(
         await waitForAbort(signal);
         return;
       }
-      const delayMs = backoffMs[Math.min(consecutiveFailures - 1, backoffMs.length - 1)];
+      const delayMs = nextDelayMs;
       await push({
         type: "disconnected",
         reason,

@@ -22,13 +22,14 @@ import {
   handleSaveChatDraft,
   handleSaveComposeDraft,
   handleSaveUiState,
+  handleSearchSessions,
   handleSendFollowUp,
   handleSetSessionArchived,
   handleSetSessionPinned,
   handleSetSessionRead,
   handleStopChat,
 } from "./server/bridge-handlers";
-import { handleFilePreview } from "./server/file-preview";
+import { handleFilePreview, handleOpenLocalHtmlFile } from "./server/file-preview";
 import {
   handleListPcDirectory,
   handleListPcFiles,
@@ -38,6 +39,7 @@ import {
 import { listAttachments, selectAttachment } from "./server/attachments";
 import { handleLaunchVscode } from "./server/vscode-launch";
 import { clearLiveChatDetailCache } from "./server/live-detail-cache";
+import { stopSessionSearchIndex } from "./server/session-search-index";
 import {
   clearHealthMonitorState,
   setPaseoPluginNotificationSender,
@@ -64,6 +66,7 @@ import {
   filePreviewRpc,
   listPcDirectoryRpc,
   listPcFilesRpc,
+  openLocalFileRpc,
   previewPcFileRpc,
   resolvePcPathRpc,
   getAgyRunProgressRpc,
@@ -85,6 +88,7 @@ import {
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
+  searchSessionsRpc,
   sendFollowUpRpc,
   sessionsWatchSub,
   setSessionArchivedRpc,
@@ -158,6 +162,8 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listSessionsRpc, (input) =>
     instrumentRpc("sessions.list", () => handleListSessions(input)));
+  server.handle(searchSessionsRpc, (input) =>
+    instrumentRpc("sessions.search", () => handleSearchSessions(input)));
   server.handle(launchVscodeRpc, () =>
     instrumentRpc("vscode.launch", () => handleLaunchVscode()));
   server.handle(getSessionDetailRpc, (input) =>
@@ -212,6 +218,8 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("settings.save", () => handleSaveBridgeSettings(input)));
   server.handle(filePreviewRpc, (input) =>
     instrumentRpc("file.preview", () => handleFilePreview(input)));
+  server.handle(openLocalFileRpc, (input) =>
+    instrumentRpc("file.open_local", () => handleOpenLocalHtmlFile(input)));
   server.handle(listPcFilesRpc, (input) =>
     instrumentRpc("pc_files.list", () => handleListPcFiles(input)));
   server.handle(resolvePcPathRpc, (input) =>
@@ -241,6 +249,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     stopInputAttentionWatch();
+    stopSessionSearchIndex();
     stopEventLoopLagMonitor();
     restoreNotificationSender();
     closeAllActiveSubscriptions();

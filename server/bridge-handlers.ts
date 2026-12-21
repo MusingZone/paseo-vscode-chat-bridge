@@ -98,6 +98,7 @@ import {
   saveChatDraftRpc,
   saveComposeDraftRpc,
   saveUiStateRpc,
+  searchSessionsRpc,
   sendFollowUpRpc,
   setSessionReadRpc,
   setSessionArchivedRpc,
@@ -130,6 +131,7 @@ import {
   resolveEffectiveSessionReadState,
 } from "../shared/formatters";
 import {
+  buildSameFolderActiveSessionCounts,
   cancelTurnWatchdog,
   collectListExactAgyClaims,
   computeNextWatchdogDelayMs,
@@ -159,16 +161,27 @@ import {
   type TurnWatchdogOptions,
   type TurnWatchdogStepOutcome,
 } from "./health-monitor";
-import type { AgyReadOptions } from "./agy-runs";
+import { resolveBatchSessionIdentityIds, type AgyReadOptions } from "./agy-runs";
 import {
   clearLiveChatDetailCache,
   compactChatDetailForTransport,
   rememberLiveChatDetail,
   readCachedTurnToolCalls,
 } from "./live-detail-cache";
+import { getCachedInputAttentionList } from "./input-attention-cache";
+import { searchSessionContent } from "./session-search-index";
 
 const DEDUPE_TTL_MS = 90_000;
 const DEDUPE_MAX_ENTRIES = 100;
+
+function reportSlowSummaryMapPhase(phase: string, startedAtMs: number): void {
+  const durationMs = Math.max(0, Date.now() - startedAtMs);
+  if (durationMs >= 500) {
+    console.warn(
+      `[vscode-chat-bridge] summary_map_slow phase=${phase} duration_ms=${durationMs}`,
+    );
+  }
+}
 
 interface DedupeEntry<T> {
   createdAtMs: number;
@@ -870,17 +883,41 @@ export function mapSessionSummariesWithClaims(
   nowMs = Date.now(),
   opts?: { authoritativeHost?: boolean },
 ): SessionSummary[] {
+  let phaseStartedAtMs = Date.now();
   const uiState = readUiState();
+  reportSlowSummaryMapPhase("ui-state", phaseStartedAtMs);
+  phaseStartedAtMs = Date.now();
   const bases = rawSessions.map((s) => buildBaseSessionSummary(s, uiState, opts));
-  const claims = collectListExactAgyClaims(bases, agyRuns, nowMs);
-  return bases.map((base) => {
+  reportSlowSummaryMapPhase("base", phaseStartedAtMs);
+  phaseStartedAtMs = Date.now();
+  const sessionIdsByUri = resolveBatchSessionIdentityIds(
+    bases.map((base) => base.resource),
+  );
+  reportSlowSummaryMapPhase("identity", phaseStartedAtMs);
+  phaseStartedAtMs = Date.now();
+  const claims = collectListExactAgyClaims(bases, agyRuns, nowMs, {
+    sessionIdsByUri,
+  });
+  reportSlowSummaryMapPhase("claims", phaseStartedAtMs);
+  phaseStartedAtMs = Date.now();
+  const sameFolderActiveCounts = buildSameFolderActiveSessionCounts(bases, nowMs);
+  reportSlowSummaryMapPhase("folder-counts", phaseStartedAtMs);
+  phaseStartedAtMs = Date.now();
+  const mapped = bases.map((base) => {
     const excludedAgyRunIds = getExcludedAgyRunIdsFromClaims(claims, base.resource);
-    const sameFolderActiveSessionCount = countSameFolderActiveSessions(bases, base);
+    const sameFolderKey =
+      base.workspaceless || !base.folder || base.folder === "(workspaceless)"
+        ? ""
+        : normalizeDirKey(base.folder);
+    const sameFolderActiveSessionCount = sameFolderKey
+      ? sameFolderActiveCounts.get(sameFolderKey) ?? 1
+      : 1;
     const health = evaluateSummaryHealth(base, {
       agyRuns,
       nowMs,
       excludedAgyRunIds,
       sameFolderActiveSessionCount,
+      sessionIdentityIds: sessionIdsByUri.get(base.resource) ?? [],
     });
     const active = computeSessionOngoing({
       statusKey: base.statusKey,
@@ -889,6 +926,8 @@ export function mapSessionSummariesWithClaims(
     });
     return health ? { ...base, active, health } : { ...base, active };
   });
+  reportSlowSummaryMapPhase("health-map", phaseStartedAtMs);
+  return mapped;
 }
 
 export function reconcileListWeakAgyMatches(
@@ -1502,10 +1541,41 @@ export function armPhoneWatchdog(
 
 // ─── RPC Handlers ───────────────────────────────────────────────────────────
 
+export async function handleSearchSessions(
+  input: RpcInput<typeof searchSessionsRpc>,
+): Promise<RpcOutput<typeof searchSessionsRpc>> {
+  const result = await searchSessionContent(input.query, input.limit);
+  return {
+    query: input.query.trim(),
+    matches: result.matches,
+    indexedSessions: result.indexedSessions,
+    totalSessions: result.totalSessions,
+    warming: result.warming,
+    tookMs: result.tookMs,
+  };
+}
+
 export async function handleListSessions(
   input: RpcInput<typeof listSessionsRpc>,
   endpointOptions?: Record<string, unknown>,
 ): Promise<RpcOutput<typeof listSessionsRpc>> {
+  const cachedAttention = input.active ? getCachedInputAttentionList() : null;
+  if (cachedAttention) {
+    const sessions = cachedAttention.sessions.filter(
+      (session) => session.active && !session.isArchived,
+    );
+    return {
+      connected: cachedAttention.connected,
+      hostError: cachedAttention.hostError,
+      codeVersion: cachedAttention.codeVersion,
+      protocolVersion: cachedAttention.protocolVersion,
+      fallback: cachedAttention.fallback,
+      versionWarning: cachedAttention.versionWarning,
+      totalCount: sessions.length,
+      sessions,
+      updatedAt: cachedAttention.updatedAt,
+    };
+  }
   const updatedAt = new Date().toISOString();
   try {
     const res = await fetchBridgeSessions({

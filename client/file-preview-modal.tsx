@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { type PluginScreenProps, openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import * as PaseoClientUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -11,17 +11,20 @@ import {
   useState,
   type ComponentType,
 } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { Image, Platform, Pressable, Text, View } from "react-native";
 import {
   filePreviewRpc,
+  openLocalFileRpc,
   previewPcFileRpc,
   type PcFileItem,
   type FilePreviewDirectoryEntry,
   type FilePreviewResult,
 } from "../shared/contracts";
 import {
+  fileExtensionLower,
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
+  parseFileLinkTarget,
   resolveFileLinkPathFromBase,
   type ParsedFileLinkRef,
 } from "../shared/file-links";
@@ -35,6 +38,11 @@ import {
   useOutputTextScrollFreeze,
 } from "./selectable-output-text";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
+import {
+  PC_HTML_LINK_BRIDGE,
+  PC_HTML_LINK_MESSAGE_TYPE,
+  WebHtmlFrame,
+} from "./web";
 
 type PreviewNavigation = PluginScreenProps["navigation"];
 
@@ -59,8 +67,6 @@ export interface FilePreviewModalProps {
 const DEFAULT_WINDOW_LINES = 120;
 const DEFAULT_WINDOW_BYTES = 32 * 1024;
 const PC_HTML_FRAME_CSP = { resourceDomains: [], connectDomains: [] };
-const PC_HTML_DOCUMENT_CSP =
-  `<meta http-equiv="Content-Security-Policy" content="script-src 'none'; base-uri 'none'; form-action 'none'">`;
 
 type HtmlFrameComponent = ComponentType<{
   html: string;
@@ -70,6 +76,8 @@ type HtmlFrameComponent = ComponentType<{
   fill?: boolean;
   scrollEnabled?: boolean;
   onError?: (error: unknown) => void;
+  onMessage?: (value: unknown) => void;
+  testID?: string;
 }>;
 
 export function runtimeHtmlFrameComponent(
@@ -95,25 +103,39 @@ export function selectPcHtmlInitialMode(
 }
 
 export function prepareHtmlForPcFrame(html: string): string {
-  const viewport = /<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*>/i.test(html)
+  const inertHtml = html.replace(
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,
+    "",
+  );
+  const viewport = /<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*>/i.test(inertHtml)
     ? ""
     : '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">';
   const documentDefaults =
     '<style data-pc-files-defaults="1">html{color-scheme:light;background-color:#fff;color:#000}</style>';
+  const securityPolicy =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; frame-src \'none\'; object-src \'none\'; base-uri \'none\'; form-action \'none\'">';
   const css =
     '<style data-pc-files-frame="1">html,body{max-width:100%;box-sizing:border-box}img,video,canvas{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto}pre{max-width:100%;overflow-x:auto}body{overflow-wrap:anywhere}</style>';
   const addition = `${viewport}${css}`;
-  if (/<head\b[^>]*>/i.test(html)) {
-    const withDefaults = html.replace(/<head\b[^>]*>/i, (head) => `${head}${documentDefaults}`);
-    const prepared = /<\/head>/i.test(withDefaults)
-      ? withDefaults.replace(/<\/head>/i, `${addition}</head>`)
-      : withDefaults.replace(/<head\b[^>]*>/i, (head) => `${head}${addition}`);
-    return `${PC_HTML_DOCUMENT_CSP}${prepared}`;
+  const headAddition = `${securityPolicy}${documentDefaults}${viewport}${css}`;
+  const withLinkBridge = (value: string) =>
+    /<\/body\b/i.test(value)
+      ? value.replace(/<\/body\b[^>]*>/i, (bodyClose) => `${PC_HTML_LINK_BRIDGE}${bodyClose}`)
+      : `${value}${PC_HTML_LINK_BRIDGE}`;
+  if (/<head\b[^>]*>/i.test(inertHtml)) {
+    return withLinkBridge(
+      inertHtml.replace(/<head\b[^>]*>/i, (head) => `${head}${headAddition}`),
+    );
   }
-  if (/<html\b[^>]*>/i.test(html)) {
-    return `${PC_HTML_DOCUMENT_CSP}${html.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${documentDefaults}${addition}</head>`)}`;
+  if (/<html\b[^>]*>/i.test(inertHtml)) {
+    return withLinkBridge(
+      inertHtml.replace(
+        /<html\b[^>]*>/i,
+        (tag) => `${tag}<head>${securityPolicy}${documentDefaults}${addition}</head>`,
+      ),
+    );
   }
-  return `${PC_HTML_DOCUMENT_CSP}<!doctype html><html><head>${documentDefaults}${addition}</head><body>${html}</body></html>`;
+  return `<!doctype html><html><head>${securityPolicy}${documentDefaults}${addition}</head><body>${inertHtml}${PC_HTML_LINK_BRIDGE}</body></html>`;
 }
 
 interface PreviewNavFrame {
@@ -143,6 +165,7 @@ export function FilePreviewModal({
   const { t } = useBridgeTranslation();
   const fetchPreview = useRpc(filePreviewRpc);
   const fetchPcPreview = useRpc(previewPcFileRpc);
+  const openLocalFile = useRpc(openLocalFileRpc);
   const fetchPreviewRef = useRef(fetchPreview);
   const fetchPcPreviewRef = useRef(fetchPcPreview);
   useLayoutEffect(() => {
@@ -153,7 +176,13 @@ export function FilePreviewModal({
   const [navStack, setNavStack] = useState<PreviewNavFrame[]>([]);
   const [windowStartLine, setWindowStartLine] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
-  const HtmlFrame = useMemo(() => runtimeHtmlFrameComponent(), []);
+  const HostHtmlFrame = useMemo(() => runtimeHtmlFrameComponent(), []);
+  const HtmlFrame = useMemo(
+    () => Platform.OS === "web"
+      ? WebHtmlFrame as HtmlFrameComponent
+      : HostHtmlFrame,
+    [HostHtmlFrame],
+  );
   const [pcHtmlMode, setPcHtmlMode] = useState<"raw" | "read">(
     selectPcHtmlInitialMode(HtmlFrame !== null),
   );
@@ -162,6 +191,8 @@ export function FilePreviewModal({
   const [readerMode, setReaderMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
+  const [openingInBrowser, setOpeningInBrowser] = useState(false);
+  const [frameReloadNonce, setFrameReloadNonce] = useState(0);
   const [data, setData] = useState<FilePreviewResult | null>(null);
   const requestSeqRef = useRef(0);
   const outputScrollFreeze = useOutputTextScrollFreeze();
@@ -212,6 +243,7 @@ export function FilePreviewModal({
     // Reading documents always starts in rendered Preview mode. Source remains one tap
     // away for line-level inspection/highlighting.
     setViewMode("preview");
+    setFrameReloadNonce(0);
   }, [
     open,
     target?.raw,
@@ -246,8 +278,18 @@ export function FilePreviewModal({
             lineStart: frame.lineStart,
             lineEnd: frame.lineEnd,
             windowStartLine: explicitStartLine,
-            maxLines: DEFAULT_WINDOW_LINES,
-            maxBytes: DEFAULT_WINDOW_BYTES,
+            maxLines:
+              fileExtensionLower(frame.rawPath) === "html" ||
+              fileExtensionLower(frame.rawPath) === "htm" ||
+              fileExtensionLower(frame.rawPath) === "xhtml"
+                ? 2_000
+                : DEFAULT_WINDOW_LINES,
+            maxBytes:
+              fileExtensionLower(frame.rawPath) === "html" ||
+              fileExtensionLower(frame.rawPath) === "htm" ||
+              fileExtensionLower(frame.rawPath) === "xhtml"
+                ? 1_048_576
+                : DEFAULT_WINDOW_BYTES,
             workspaceHint: workspaceFolder,
             allowExternalAbsolute: true,
           });
@@ -275,7 +317,15 @@ export function FilePreviewModal({
   useEffect(() => {
     if (!open || !activeFrame) return;
     loadPreview(activeFrame, windowStartLine);
-  }, [open, activeFrame?.rawPath, activeFrame?.lineStart, activeFrame?.lineEnd, windowStartLine, loadPreview]);
+  }, [
+    open,
+    activeFrame?.rawPath,
+    activeFrame?.lineStart,
+    activeFrame?.lineEnd,
+    windowStartLine,
+    frameReloadNonce,
+    loadPreview,
+  ]);
 
   const handleCopy = useCallback(
     (text: string, label: string) => {
@@ -285,6 +335,46 @@ export function FilePreviewModal({
     },
     [toast],
   );
+
+  const handleOpenInBrowser = useCallback(async () => {
+    const path = data?.resolvedPath ?? activeFrame?.rawPath ?? pcFile?.path ?? "";
+    if (!data?.ok || data.kind !== "html" || !path || openingInBrowser) return;
+    setOpeningInBrowser(true);
+    try {
+      const result = await openLocalFile({
+        sessionUri,
+        chatUri,
+        rawPath: path,
+        workspaceHint: workspaceFolder,
+        allowExternalAbsolute: true,
+        globalAccess: Boolean(pcFile),
+        confirmSensitive,
+      });
+      if (result.opened) {
+        toast.show(t("files.openBrowserSuccess"), { variant: "success" });
+      } else {
+        toast.error(result.message);
+      }
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setOpeningInBrowser(false);
+    }
+  }, [
+    activeFrame?.rawPath,
+    chatUri,
+    confirmSensitive,
+    data?.kind,
+    data?.ok,
+    data?.resolvedPath,
+    openLocalFile,
+    openingInBrowser,
+    pcFile,
+    sessionUri,
+    t,
+    toast,
+    workspaceFolder,
+  ]);
 
   const handleInsertRef = useCallback(() => {
     if (!onInsertToComposer || !data) return;
@@ -335,6 +425,51 @@ export function FilePreviewModal({
     [data?.resolvedPath],
   );
 
+  const handleHtmlFrameMessage = useCallback(
+    (message: unknown) => {
+      if (!message || typeof message !== "object") return;
+      const record = message as {
+        type?: unknown;
+        href?: unknown;
+        label?: unknown;
+      };
+      if (
+        record.type !== PC_HTML_LINK_MESSAGE_TYPE ||
+        typeof record.href !== "string"
+      ) {
+        return;
+      }
+      const href = record.href.trim();
+      if (!href || href.startsWith("#")) return;
+      if (/^https?:\/\//i.test(href)) {
+        void openExternalUrl(href).catch(() => {
+          toast.error("无法打开外部链接");
+        });
+        return;
+      }
+      const ref = parseFileLinkTarget(href, { explicitLink: true });
+      if (!ref) {
+        toast.show("此链接仅适合在系统浏览器中打开。", { variant: "info" });
+        return;
+      }
+      const relativeToCurrent =
+        !ref.isAbsolute && !ref.isHomeRelative && data?.resolvedPath
+          ? resolveFileLinkPathFromBase(data.resolvedPath, ref.path)
+          : null;
+      const targetPath = relativeToCurrent || ref.path;
+      const sameDocument =
+        data?.resolvedPath &&
+        data.resolvedPath.replaceAll("\\", "/").toLowerCase() ===
+          targetPath.replaceAll("\\", "/").toLowerCase();
+      if (sameDocument) {
+        setFrameReloadNonce((value) => value + 1);
+        return;
+      }
+      handleOpenInlineFileLink(ref);
+    },
+    [data?.resolvedPath, handleOpenInlineFileLink, toast],
+  );
+
   const title = data?.fileName || activeFrame?.displayLabel || "文件预览";
   const lineBadge = formatLineRangeBadge(
     data?.highlightStartLine ?? activeFrame?.lineStart,
@@ -373,9 +508,9 @@ export function FilePreviewModal({
     if (data.kind === "html") return htmlToSafeMarkdown(data.content);
     return "";
   }, [data?.kind, data?.content]);
-  const preparedPcHtml = useMemo(
-    () => (pcFile && data?.kind === "html" && data.content ? prepareHtmlForPcFrame(data.content) : ""),
-    [pcFile, data?.kind, data?.content],
+  const preparedHtml = useMemo(
+    () => (data?.kind === "html" && data.content ? prepareHtmlForPcFrame(data.content) : ""),
+    [data?.kind, data?.content],
   );
   const activePcPath = data?.resolvedPath ?? activeFrame?.rawPath ?? pcFile?.path ?? "";
   const activePcPinned = useMemo(() => {
@@ -794,7 +929,7 @@ export function FilePreviewModal({
                 <Text style={[styles.badgeText, { color: theme.colors.accent }]}>定位 {lineBadge}</Text>
               </View>
             ) : null}
-            {pcFile && data?.ok && data.kind === "html" ? (
+            {data?.ok && data.kind === "html" ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={t("files.previewMode")}
@@ -809,9 +944,27 @@ export function FilePreviewModal({
                 <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
               </Pressable>
             ) : null}
+            {data?.ok && data.kind === "html" && data.resolvedPath ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("files.openBrowser")}
+                accessibilityState={{ disabled: openingInBrowser, busy: openingInBrowser }}
+                testID="vsc-file-preview-open-browser"
+                style={[styles.modeTrigger, openingInBrowser ? { opacity: 0.55 } : null]}
+                disabled={openingInBrowser}
+                onPress={() => {
+                  void handleOpenInBrowser();
+                }}
+              >
+                <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
+                <Text style={[styles.badgeText, { color: theme.colors.accent }]}>
+                  {openingInBrowser ? t("files.openingBrowser") : t("files.openBrowser")}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
 
-          {pcFile && data?.ok && data.kind === "html" && pcModeMenuOpen ? (
+          {data?.ok && data.kind === "html" && pcModeMenuOpen ? (
             <View style={styles.modeMenu} testID="vsc-pc-file-mode-control">
               {([
                 ...(HtmlFrame ? [{ key: "raw" as const, label: t("files.modeOriginal") }] : []),
@@ -1105,23 +1258,25 @@ export function FilePreviewModal({
                 />
               </ScrollView>
             </View>
-          ) : pcFile &&
-            data.kind === "html" &&
+          ) : data.kind === "html" &&
             viewMode === "preview" &&
             pcHtmlMode === "raw" &&
             HtmlFrame ? (
             <View style={{ minHeight: 520, gap: 8, backgroundColor: "#fff" }} testID="vsc-pc-file-html-frame">
               <HtmlFrame
-                html={preparedPcHtml}
+                html={preparedHtml}
                 csp={PC_HTML_FRAME_CSP}
                 autoHeight={{ min: 80, max: 1400 }}
                 height={620}
                 scrollEnabled
+                testID="vsc-pc-file-html-document"
+                onMessage={handleHtmlFrameMessage}
                 onError={(err) => {
                   const event = err && typeof err === "object" ? err as { type?: unknown; message?: unknown } : null;
                   const message = typeof event?.message === "string" ? event.message : err instanceof Error ? err.message : String(err);
+                  if (event?.type === "navigation") return;
                   toast.error(t("files.originalError", { message }));
-                  if (event?.type !== "script" && event?.type !== "csp" && event?.type !== "message") {
+                  if (event?.type === "load") {
                     setPcHtmlMode("read");
                   }
                 }}

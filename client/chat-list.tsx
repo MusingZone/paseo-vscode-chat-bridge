@@ -17,11 +17,13 @@ import {
 import {
   deleteSessionRpc,
   saveUiStateRpc,
+  searchSessionsRpc,
   renameSessionRpc,
   setSessionArchivedRpc,
   sessionsWatchSub,
   setSessionPinnedRpc,
   setSessionReadRpc,
+  type SessionSearchMatch,
   type SessionSummary,
   type SessionsWatchEvent,
 } from "../shared/contracts";
@@ -56,7 +58,7 @@ import {
   type CachedListSnapshot,
   type ClientLocalAckOverride,
 } from "./chat-list-sync";
-import { ImeSafeTextInput } from "./ime-text-input";
+import { ImeSafeTextInput, useTextInputInteractionFence } from "./ime-text-input";
 import { useBridgeTranslation } from "./i18n";
 import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
@@ -100,6 +102,24 @@ const INITIAL_STATE: SnapshotState = {
   retryMaxAttempts: null,
   receivedOnce: false,
 };
+
+interface ContentSearchState {
+  query: string;
+  matches: SessionSearchMatch[];
+  indexedSessions: number;
+  totalSessions: number;
+  warming: boolean;
+  error: boolean;
+}
+
+export function shouldSearchSessionPromptHistory(query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(trimmed)) {
+    return [...trimmed].length >= 1;
+  }
+  return [...trimmed].length >= 2;
+}
 
 export function resetChatListCacheForTests(): void {
   resetCachedListSnapshotForTests();
@@ -202,6 +222,7 @@ interface SessionRowProps {
   hasChatDraft: boolean;
   locallyAcknowledged?: boolean;
   locallyIsRead?: boolean;
+  searchMatch?: SessionSearchMatch;
   theme: PluginTheme;
   compact: boolean;
   onSelect: (session: SessionSummary) => void;
@@ -218,6 +239,7 @@ const SessionRow = memo(function SessionRow({
   hasChatDraft,
   locallyAcknowledged,
   locallyIsRead,
+  searchMatch,
   theme,
   compact,
   onSelect,
@@ -423,6 +445,20 @@ const SessionRow = memo(function SessionRow({
           </Text>
         ) : null}
       </View>
+
+      {searchMatch?.field === "prompt" ? (
+        <Text
+          testID={`vsc-session-search-snippet-${shortId}`}
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            lineHeight: 17,
+          }}
+          numberOfLines={2}
+        >
+          {`提问 · ${searchMatch.snippet}`}
+        </Text>
+      ) : null}
 
       <View
         style={{
@@ -678,6 +714,7 @@ export function ChatList({
   const setSessionArchived = useRpc(setSessionArchivedRpc);
   const deleteSession = useRpc(deleteSessionRpc);
   const renameSession = useRpc(renameSessionRpc);
+  const searchSessions = useRpc(searchSessionsRpc);
   const setSessionReadRef = useRef(setSessionRead);
   const setSessionPinnedRef = useRef(setSessionPinned);
   useLayoutEffect(() => {
@@ -689,6 +726,10 @@ export function ChatList({
   const [searchResetRev, setSearchResetRev] = useState(0);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
   const [localOnlyWorkspaceFolder, setLocalOnlyWorkspaceFolder] = useState(false);
+  const [contentSearch, setContentSearch] = useState<ContentSearchState | null>(null);
+  const [contentSearchPending, setContentSearchPending] = useState(false);
+  const searchRequestSeqRef = useRef(0);
+  const searchSessionsRef = useRef(searchSessions);
 
   const query = controlledQuery ?? localQuery;
   const setQuery = onQueryChange ?? setLocalQuery;
@@ -696,6 +737,70 @@ export function ChatList({
   const setFilter = onFilterChange ?? setLocalFilter;
   const onlyWorkspaceFolder = controlledOnlyWorkspaceFolder ?? localOnlyWorkspaceFolder;
   const setOnlyWorkspaceFolder = onOnlyWorkspaceFolderChange ?? setLocalOnlyWorkspaceFolder;
+  const promptSearchEnabled = shouldSearchSessionPromptHistory(query);
+  useLayoutEffect(() => {
+    searchSessionsRef.current = searchSessions;
+  }, [searchSessions]);
+
+  useEffect(() => {
+    const normalized = query.trim();
+    const sequence = searchRequestSeqRef.current + 1;
+    searchRequestSeqRef.current = sequence;
+    if (!shouldSearchSessionPromptHistory(normalized)) {
+      setContentSearch(null);
+      setContentSearchPending(false);
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    setContentSearch((current) => current?.query === normalized ? current : null);
+    setContentSearchPending(true);
+    const run = async (attempt: number) => {
+      if (cancelled || searchRequestSeqRef.current !== sequence) return;
+      try {
+        const result = await searchSessionsRef.current({
+          query: normalized,
+          limit: 80,
+        });
+        if (cancelled || searchRequestSeqRef.current !== sequence) return;
+        setContentSearch({
+          query: normalized,
+          matches: Array.isArray(result.matches) ? result.matches : [],
+          indexedSessions: Number(result.indexedSessions) || 0,
+          totalSessions: Number(result.totalSessions) || 0,
+          warming: result.warming === true,
+          error: false,
+        });
+        setContentSearchPending(result.warming === true && attempt < 120);
+        if (result.warming === true && attempt < 120) {
+          pollTimer = setTimeout(() => {
+            void run(attempt + 1);
+          }, attempt < 10 ? 900 : 1_500);
+        }
+      } catch {
+        if (cancelled || searchRequestSeqRef.current !== sequence) return;
+        setContentSearch({
+          query: normalized,
+          matches: [],
+          indexedSessions: 0,
+          totalSessions: 0,
+          warming: false,
+          error: true,
+        });
+        setContentSearchPending(false);
+      }
+    };
+    debounceTimer = setTimeout(() => {
+      void run(0);
+    }, 180);
+    return () => {
+      cancelled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [query]);
 
   const clearSearch = useCallback(() => {
     setQuery("");
@@ -703,6 +808,33 @@ export function ChatList({
   }, [setQuery]);
 
   const requestGuard = useLatestRequestGuard(refreshNonce);
+  const deferredSessionsEventRef = useRef<SessionsWatchEvent | null>(null);
+  const handleSessionsEventRef = useRef<(event: SessionsWatchEvent) => void>(() => {});
+  const {
+    isActiveNow: isTextInputInteractionActiveNow,
+    markActivity: markTextInputInteractionActivity,
+    endInteraction: endTextInputInteraction,
+    setCompositionActive: setTextInputCompositionActive,
+  } = useTextInputInteractionFence({
+    onRelease: () => {
+      const deferred = deferredSessionsEventRef.current;
+      if (!deferred) return;
+      deferredSessionsEventRef.current = null;
+      handleSessionsEventRef.current(deferred);
+    },
+  });
+  const textInputInteractionProps = useMemo(
+    () => ({
+      onInteractionActivity: markTextInputInteractionActivity,
+      onInteractionEnd: endTextInputInteraction,
+      onCompositionActiveChange: setTextInputCompositionActive,
+    }),
+    [
+      endTextInputInteraction,
+      markTextInputInteractionActivity,
+      setTextInputCompositionActive,
+    ],
+  );
 
   useEffect(() => {
     if (state.receivedOnce && state.disconnectedReason === null && !state.reconnecting) {
@@ -768,6 +900,11 @@ export function ChatList({
 
   const handleEvent = useCallback((event: SessionsWatchEvent) => {
     if (!requestGuard.isMounted()) return;
+    if (isTextInputInteractionActiveNow()) {
+      deferredSessionsEventRef.current = event;
+      return;
+    }
+    deferredSessionsEventRef.current = null;
     setIsWarmCachePendingLive(false);
     if (event.type === "snapshot") {
       clearCachedConnectionFailures(failureScopeKey);
@@ -867,7 +1004,10 @@ export function ChatList({
         receivedOnce: true,
       }));
     }
-  }, [failureScopeKey, requestGuard]);
+  }, [failureScopeKey, isTextInputInteractionActiveNow, requestGuard]);
+  useLayoutEffect(() => {
+    handleSessionsEventRef.current = handleEvent;
+  }, [handleEvent]);
 
   const safeRefreshNonce =
     typeof refreshNonce === "number" && Number.isFinite(refreshNonce) && refreshNonce >= 0
@@ -902,6 +1042,7 @@ export function ChatList({
     const onHide = () => {
       if (!requestGuard.isMounted()) return;
       searchFocusedRef.current = false;
+      endTextInputInteraction();
     };
     const subs = [
       ...(Platform.OS === "ios" ? [Keyboard.addListener("keyboardWillHide", onHide)] : []),
@@ -912,7 +1053,7 @@ export function ChatList({
         sub?.remove?.();
       }
     };
-  }, [requestGuard]);
+  }, [endTextInputInteraction, requestGuard]);
   const queryRef = useRef(query);
   const listScrollOffsetYRef = useRef(0);
   const lastAutoScrolledInputKeyRef = useRef<string | null>(null);
@@ -1104,12 +1245,47 @@ export function ChatList({
 
   // Keep actionable needs-input sessions first, but do not promote Starred sessions:
   // Star is a filter/state in Paseo, while VS Code Agents retains its native pin behavior.
+  const searchMatchByResource = useMemo(() => {
+    if (!contentSearch || contentSearch.query !== query.trim()) return new Map<string, SessionSearchMatch>();
+    return new Map(contentSearch.matches.map((match) => [match.sessionUri, match]));
+  }, [contentSearch, query]);
+
   const filteredSessions = useMemo(() => {
-    const base = filterSessionSummaries(sessionsWithLocalRead, {
-      query,
+    const structuralBase = filterSessionSummaries(sessionsWithLocalRead, {
+      query: "",
       filter,
       folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
     });
+    const normalizedQuery = query.trim();
+    const localMatches = normalizedQuery
+      ? new Set(
+          filterSessionSummaries(sessionsWithLocalRead, {
+            query: normalizedQuery,
+            filter,
+            folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
+          }).map((session) => session.resource),
+        )
+      : null;
+    const base = normalizedQuery
+      ? structuralBase.filter(
+          (session) =>
+            localMatches?.has(session.resource) ||
+            searchMatchByResource.has(session.resource),
+        )
+      : structuralBase;
+    if (normalizedQuery) {
+      return [...base].sort((left, right) => {
+        const leftScore = searchMatchByResource.get(left.resource)?.score ?? 0;
+        const rightScore = searchMatchByResource.get(right.resource)?.score ?? 0;
+        if (rightScore !== leftScore) return rightScore - leftScore;
+        if (left.statusKey === "input" && right.statusKey !== "input") return -1;
+        if (right.statusKey === "input" && left.statusKey !== "input") return 1;
+        return (
+          (Date.parse(right.modifiedAt ?? "") || 0) -
+          (Date.parse(left.modifiedAt ?? "") || 0)
+        );
+      });
+    }
     const pinnedInput: SessionSummary[] = [];
     const rest: SessionSummary[] = [];
     for (const s of base) {
@@ -1117,7 +1293,14 @@ export function ChatList({
       else rest.push(s);
     }
     return [...pinnedInput, ...rest];
-  }, [sessionsWithLocalRead, query, filter, onlyWorkspaceFolder, workspaceDirectory]);
+  }, [
+    sessionsWithLocalRead,
+    query,
+    filter,
+    onlyWorkspaceFolder,
+    workspaceDirectory,
+    searchMatchByResource,
+  ]);
 
   const styles = useMemo(() => {
     const pad = compact ? 12 : 16;
@@ -1917,6 +2100,7 @@ export function ChatList({
           selected={item.resource === selectedSessionUri}
           emphasized={item.resource === focusedInputUri}
           hasChatDraft={hasMemoryChatDraft(item.resource)}
+          searchMatch={searchMatchByResource.get(item.resource)}
           locallyAcknowledged={locallyAcknowledged}
           locallyIsRead={localReadBySession[item.resource]?.isRead}
           theme={theme}
@@ -1943,6 +2127,7 @@ export function ChatList({
       handleToggleSessionPinnedRow,
       openSessionActions,
       pinInFlightBySession,
+      searchMatchByResource,
     ],
   );
 
@@ -2080,6 +2265,7 @@ export function ChatList({
                   <Text style={styles.actionSheetMeta}>返回对话操作</Text>
                 </Pressable>
                 <ImeSafeTextInput
+                  {...textInputInteractionProps}
                   accessibilityLabel="重命名对话"
                   testID="vsc-session-action-rename-input"
                   style={{
@@ -2347,10 +2533,11 @@ export function ChatList({
         <View style={styles.searchRow}>
           <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
           <ImeSafeTextInput
-            accessibilityLabel="搜索对话标题、目录或 ID"
+            {...textInputInteractionProps}
+            accessibilityLabel="搜索对话、历史提问、目录和模型"
             testID="vsc-list-search"
             style={styles.searchInput}
-            placeholder="搜索标题、目录、模型或 ID…"
+            placeholder="搜索对话和历史提问…"
             placeholderTextColor={theme.colors.foregroundMuted}
             initialValue={query}
             resetRevision={searchResetRev}
@@ -2374,6 +2561,35 @@ export function ChatList({
             </Pressable>
           ) : null}
         </View>
+        {promptSearchEnabled && contentSearch ? (
+          <Text
+            testID="vsc-list-search-status"
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11,
+              lineHeight: 16,
+              marginTop: -4,
+            }}
+          >
+            {contentSearch.error
+              ? "历史提问搜索暂时不可用；标题、目录和模型搜索仍可用。"
+              : contentSearchPending || contentSearch.warming
+                ? `正在搜索历史提问 · ${contentSearch.indexedSessions}/${contentSearch.totalSessions} 个对话`
+                : `已搜索全部 ${contentSearch.totalSessions} 个对话`}
+          </Text>
+        ) : promptSearchEnabled && contentSearchPending ? (
+          <Text
+            testID="vsc-list-search-status"
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11,
+              lineHeight: 16,
+              marginTop: -4,
+            }}
+          >
+            正在搜索历史提问…
+          </Text>
+        ) : null}
 
         <ScrollView
           horizontal
@@ -2647,7 +2863,9 @@ export function ChatList({
             <Text style={styles.centerTitle}>没有匹配的对话</Text>
             <Text style={styles.centerBody}>
               {query || filter !== "all" || onlyWorkspaceFolder
-                ? "尝试清空搜索词或切换筛选条件。"
+                ? contentSearchPending || contentSearch?.warming
+                  ? "正在继续搜索历史提问，已有匹配会即时显示。"
+                  : "尝试换个关键词，或清空搜索和筛选条件。"
                 : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
             </Text>
             {query || filter !== "all" || onlyWorkspaceFolder ? (

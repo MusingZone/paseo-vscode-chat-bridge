@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
   AppState,
@@ -189,7 +189,11 @@ import {
   computeTopDrawerMaxHeight,
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
-import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
+import {
+  ImeSafeTextInput,
+  type ImeSafeTextInputHandle,
+  useTextInputInteractionFence,
+} from "./ime-text-input";
 import { useInlineActionConfirmation } from "./inline-action-confirmation";
 import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
 import { FilePreviewModal } from "./file-preview-modal";
@@ -319,6 +323,7 @@ export interface ChatDetailProps {
 }
 
 const DEFAULT_TURNS = 8;
+const TRANSIENT_CONNECTION_ERROR_GRACE_MS = 1_200;
 export const MAX_LOADABLE_TURNS = 50;
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const MOMENTUM_HANDOFF_GRACE_MS = 120;
@@ -1080,6 +1085,52 @@ export function mergeStableDetail(
     health,
     sessionUsage,
   };
+}
+
+export function isStableControlSurfaceDuringTextInput(
+  previous: SessionDetail,
+  next: SessionDetail,
+): boolean {
+  if (
+    previous.resource !== next.resource ||
+    previous.chatUri !== next.chatUri ||
+    previous.status !== next.status ||
+    previous.statusKey !== next.statusKey ||
+    previous.statusLabel !== next.statusLabel ||
+    Boolean(previous.active) !== Boolean(next.active) ||
+    (previous.isRead !== false) !== (next.isRead !== false) ||
+    Boolean(previous.isArchived) !== Boolean(next.isArchived) ||
+    Boolean(previous.isPinned) !== Boolean(next.isPinned) ||
+    previous.title !== next.title ||
+    previous.totalTurns !== next.totalTurns ||
+    previous.turnOffset !== next.turnOffset ||
+    previous.turns.length !== next.turns.length ||
+    !areChatsEqual(previous.chats, next.chats) ||
+    !areInputNeededEqual(previous.inputNeeded, next.inputNeeded) ||
+    !arePendingMessagesEqual(previous.pendingMessages, next.pendingMessages) ||
+    !areBackgroundWorkEqual(previous.backgroundWork, next.backgroundWork) ||
+    !areActiveClientsEqual(previous.activeClients, next.activeClients) ||
+    stripVolatileHealthTimestamps(previous.health) !==
+      stripVolatileHealthTimestamps(next.health) ||
+    !areSessionUsageEqual(previous.sessionUsage, next.sessionUsage)
+  ) {
+    return false;
+  }
+  for (let index = 0; index < previous.turns.length; index += 1) {
+    const before = previous.turns[index];
+    const after = next.turns[index];
+    if (
+      before.id !== after.id ||
+      before.turnNumber !== after.turnNumber ||
+      before.state !== after.state ||
+      before.errors.length !== after.errors.length ||
+      before.inputRequests.length !== after.inputRequests.length ||
+      Boolean(before.completedAt) !== Boolean(after.completedAt)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function agyProgressVisualFingerprint(p: AgyRunProgress | null): string {
@@ -2738,6 +2789,16 @@ export function ChatDetail({
         initialMemDraft?.prompt?.trim(),
     ),
   );
+  const composerOpenRef = useRef(false);
+  const composerMountId = useId();
+  const composerInteractionEpochRef = useRef(0);
+  const followUpCompositionActiveRef = useRef(false);
+  useLayoutEffect(() => {
+    if (composerOpen && !composerOpenRef.current) {
+      composerInteractionEpochRef.current += 1;
+    }
+    composerOpenRef.current = composerOpen;
+  }, [composerOpen]);
   const [followUpPrompt, setFollowUpPrompt] = useState(
     () => initialActivePreserved?.text ?? initialMemDraft?.prompt ?? "",
   );
@@ -3172,6 +3233,62 @@ export function ChatDetail({
     },
     [recomputeTextSelectingRef],
   );
+  const {
+    isActiveNow: isTextInputInteractionActiveNow,
+    markActivity: markTextInputInteractionActivity,
+    endInteraction: endTextInputInteraction,
+    setCompositionActive: setTextInputCompositionActive,
+  } = useTextInputInteractionFence({
+    onRelease: () => {
+      flushDeferredAfterGestureRef.current();
+    },
+  });
+  const textInputInteractionProps = useMemo(
+    () => ({
+      onInteractionActivity: markTextInputInteractionActivity,
+      onInteractionEnd: endTextInputInteraction,
+      onCompositionActiveChange: setTextInputCompositionActive,
+    }),
+    [
+      endTextInputInteraction,
+      markTextInputInteractionActivity,
+      setTextInputCompositionActive,
+    ],
+  );
+  const markFollowUpInputActivity = useCallback(() => {
+    composerInteractionEpochRef.current += 1;
+    markTextInputInteractionActivity();
+  }, [markTextInputInteractionActivity]);
+  const markFollowUpCompositionActive = useCallback(
+    (active: boolean) => {
+      followUpCompositionActiveRef.current = active;
+      if (active) {
+        composerInteractionEpochRef.current += 1;
+      }
+      setTextInputCompositionActive(active);
+    },
+    [setTextInputCompositionActive],
+  );
+  const followUpTextInputInteractionProps = useMemo(
+    () => ({
+      ...textInputInteractionProps,
+      onInteractionActivity: markFollowUpInputActivity,
+      onCompositionActiveChange: markFollowUpCompositionActive,
+    }),
+    [
+      markFollowUpInputActivity,
+      markFollowUpCompositionActive,
+      textInputInteractionProps,
+    ],
+  );
+  const isTextInputScrollGuardActiveNow = useCallback(
+    () =>
+      isTextInputInteractionActiveNow() ||
+      inputFocusedRef.current ||
+      answerInputFocusedRef.current ||
+      modelSearchFocusedRef.current,
+    [isTextInputInteractionActiveNow],
+  );
   const clearScrollGestureHandoffTimer = useCallback(() => {
     if (scrollGestureHandoffTimerRef.current !== null) {
       clearTimeout(scrollGestureHandoffTimerRef.current);
@@ -3219,8 +3336,9 @@ export function ChatDetail({
       setInputFocused(false);
       setAnswerInputFocused(false);
       setModelSearchFocused(false);
+      endTextInputInteraction();
     }
-  }, [keyboardVisible]);
+  }, [endTextInputInteraction, keyboardVisible]);
   const anyInputFocused = inputFocused || answerInputFocused || modelSearchFocused;
   const isKeyboardActive = resolveSoftKeyboardActive({
     keyboardVisible,
@@ -3237,13 +3355,14 @@ export function ChatDetail({
         !nearBottomRef.current ||
         answerInputFocusedRef.current ||
         textSelectingRef.current ||
-        isScrollInteractionActiveNow()
+        isScrollInteractionActiveNow() ||
+        isTextInputScrollGuardActiveNow()
       ) {
         return;
       }
       scrollRef.current?.scrollToEnd?.({ animated: true });
     }, Math.max(0, delayMs));
-  }, [isScrollInteractionActiveNow]);
+  }, [isScrollInteractionActiveNow, isTextInputScrollGuardActiveNow]);
   useEffect(() => {
     if (isKeyboardActive && inputFocused && composerOpen) {
       scheduleKeepRecentOutputVisible(120);
@@ -3838,6 +3957,7 @@ export function ChatDetail({
     clearAcceptedMutationFlushTimer();
     setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
+    endTextInputInteraction();
     agyProgressCacheRef.current = null;
     agyProgressDeferredDuringScrollRef.current = false;
     agyManualRefreshRef.current = false;
@@ -3952,6 +4072,7 @@ export function ChatDetail({
     rotateSendRequestIdForTarget,
     clearScrollGestureHandoffTimer,
     clearAcceptedMutationFlushTimer,
+    endTextInputInteraction,
     setScrollGestureActiveNow,
   ]);
 
@@ -4024,6 +4145,7 @@ export function ChatDetail({
     clearAcceptedMutationFlushTimer();
     setScrollGestureActiveNow(false);
     deferredSnapshotRef.current = null;
+    endTextInputInteraction();
     answerInputFocusedRef.current = false;
     focusedAnswerInputRef.current = null;
     modelSearchFocusedRef.current = false;
@@ -4066,6 +4188,7 @@ export function ChatDetail({
     recomputeTextSelectingRef,
     clearScrollGestureHandoffTimer,
     clearAcceptedMutationFlushTimer,
+    endTextInputInteraction,
     setScrollGestureActiveNow,
   ]);
 
@@ -4576,8 +4699,45 @@ export function ChatDetail({
       forcePruneOptimistic = false,
       arrivedWithoutInFlightRead = false,
     ) => {
-      const nowMs = Date.now();
       const cur = streamStateRef.current;
+      const controlStable = Boolean(
+        cur.detail &&
+        next.detail &&
+        isStableControlSurfaceDuringTextInput(cur.detail, next.detail),
+      );
+      if (
+        isTextInputInteractionActiveNow() &&
+        (Boolean(next.disconnectedReason) ||
+          (controlStable &&
+            cur.fallback === next.fallback &&
+            (cur.versionWarning ?? null) === (next.versionWarning ?? null)))
+      ) {
+        deferredSnapshotRef.current = { state: next, arrivedWithoutInFlightRead };
+        return;
+      }
+      const nowMs = Date.now();
+      if (
+        next.disconnectedReason &&
+        (
+          cur.disconnectedReason !== next.disconnectedReason ||
+          cur.reconnecting !== next.reconnecting ||
+          cur.retryAttempt !== next.retryAttempt ||
+          cur.retryMaxAttempts !== next.retryMaxAttempts
+        )
+      ) {
+        lastAppliedSnapshotMetaRef.current = null;
+        deferredSnapshotRef.current = null;
+        if (switchingChatRef.current) {
+          switchingChatRef.current = false;
+          setSwitchingChat(false);
+        }
+        if (loadingOlderRef.current) {
+          loadingOlderRef.current = null;
+          setLoadingOlderTurns(false);
+          setLoadOlderFailed(true);
+        }
+        dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
+      }
       const wasDisconnected = forcePruneOptimistic || Boolean(cur.disconnectedReason);
       const recoveredConnection = Boolean(cur.disconnectedReason) && !next.fallback && Boolean(next.detail);
 
@@ -4760,9 +4920,13 @@ export function ChatDetail({
         cur.fallback === next.fallback &&
         cur.versionWarning === next.versionWarning &&
         cur.disconnectedReason === null &&
+        next.disconnectedReason === null &&
         !cur.reconnecting &&
+        !next.reconnecting &&
         cur.retryAttempt === null &&
-        cur.retryMaxAttempts === null
+        cur.retryMaxAttempts === null &&
+        next.retryAttempt === null &&
+        next.retryMaxAttempts === null
       ) {
         // Semantically identical snapshot — skip enqueuing any React state update
         // so ChatDetail, TurnCard, MarkdownView, and InputRequestPanel do 0 work.
@@ -4775,7 +4939,12 @@ export function ChatDetail({
       streamStateRef.current = resolved;
       setStreamState(resolved);
     },
-    [dispatchPendingQueue, persistChatDraftNow, sessionUri],
+    [
+      dispatchPendingQueue,
+      persistChatDraftNow,
+      sessionUri,
+      isTextInputInteractionActiveNow,
+    ],
   );
 
   const subInput = useMemo(
@@ -4867,23 +5036,12 @@ export function ChatDetail({
         applyDetailSnapshot(next, false, arrivedWithoutInFlightRead);
       } else {
         wireSnapshotRef.current = null;
-        // Discard any stale pre-disconnect deferred snapshot so drag-end can never
-        // overwrite the live disconnected status banner.
-        deferredSnapshotRef.current = null;
-        lastAppliedSnapshotMetaRef.current = null;
-        if (switchingChatRef.current) {
-          switchingChatRef.current = false;
-          setSwitchingChat(false);
-        }
-        if (loadingOlderRef.current) {
-          loadingOlderRef.current = null;
-          setLoadingOlderTurns(false);
-          setLoadOlderFailed(true);
-        }
-        // Clear already-confirmed optimistic placeholders on stream drop while preserving
-        // genuinely `inFlight === true` RPCs until those RPCs explicitly resolve or reject.
-        dispatchPendingQueue({ type: "CLEAR_CONFIRMED" });
-        const prev = streamStateRef.current;
+        const deferredState = deferredSnapshotRef.current?.state;
+        const prev =
+          deferredState?.detail &&
+          deferredState.detail.resource === sessionUri
+            ? deferredState
+            : streamStateRef.current;
         const nextReconnecting = Boolean(event.reconnecting);
         const nextAttempt = typeof event.attempt === "number" ? event.attempt : null;
         const nextMax = typeof event.maxAttempts === "number" ? event.maxAttempts : null;
@@ -4905,11 +5063,20 @@ export function ChatDetail({
           updatedAt: event.updatedAt,
           receivedOnce: true,
         };
-        streamStateRef.current = resolved;
-        setStreamState(resolved);
+        applyDetailSnapshot(resolved, false, false);
       }
     },
-    [applyDetailSnapshot, bumpNonce, dispatchPendingQueue, isScrollInteractionActiveNow, requestGuard, selectedChatUri, sessionUri, subInput.watchId],
+    [
+      applyDetailSnapshot,
+      bumpNonce,
+      dispatchPendingQueue,
+      isScrollInteractionActiveNow,
+      isTextInputInteractionActiveNow,
+      requestGuard,
+      selectedChatUri,
+      sessionUri,
+      subInput.watchId,
+    ],
   );
   // Keep `activeSubMaxTurnsRef` synchronized strictly at the passive-effect boundary
   // immediately before `useSubscription` re-subscribes so every snapshot carries the exact
@@ -5899,7 +6066,11 @@ export function ChatDetail({
   // `useExclusiveOverlay`'s `isEntryValid` guard (no delayed band-aid effect needed).
 
   const flushDeferredAfterGesture = useCallback(() => {
-    if (isScrollInteractionActiveNow() || textSelectingRef.current) {
+    if (
+      isScrollInteractionActiveNow() ||
+      textSelectingRef.current ||
+      isTextInputInteractionActiveNow()
+    ) {
       return;
     }
     const deferred = deferredSnapshotRef.current;
@@ -5911,7 +6082,11 @@ export function ChatDetail({
       agyProgressDeferredDuringScrollRef.current = false;
       void agyProgressRefetchRef.current?.();
     }
-  }, [applyDetailSnapshot, isScrollInteractionActiveNow]);
+  }, [
+    applyDetailSnapshot,
+    isScrollInteractionActiveNow,
+    isTextInputInteractionActiveNow,
+  ]);
 
   useLayoutEffect(() => {
     flushDeferredAfterGestureRef.current = flushDeferredAfterGesture;
@@ -5928,6 +6103,7 @@ export function ChatDetail({
       setIsInnerInputSelecting(false);
     }
     recomputeTextSelectingRef();
+    endTextInputInteraction();
 
     const settle = () => {
       clearAcceptedMutationFlushTimer();
@@ -5960,6 +6136,7 @@ export function ChatDetail({
     settle();
   }, [
     clearAcceptedMutationFlushTimer,
+    endTextInputInteraction,
     recomputeTextSelectingRef,
     setScrollGestureActiveNow,
   ]);
@@ -6269,6 +6446,8 @@ export function ChatDetail({
       sentRawPrompt: string;
       sentPromptDraftEpoch: number;
       sentPreservedEditEpoch: number;
+      sentComposerMountId?: string;
+      sentComposerInteractionEpoch?: number;
       consumedPreservedEditId?: string | null;
       preSendFallbackDraft?: {
         model: string | null;
@@ -6285,6 +6464,16 @@ export function ChatDetail({
       const latestForTarget = getMemoryChatDraft(params.targetSessionUri);
       const fallbackMeta = params.preSendFallbackDraft;
       let clearedActiveComposerDraft = false;
+      const composerUiStillOwnedBySend =
+        (
+          params.sentComposerMountId !== undefined &&
+          params.sentComposerMountId !== composerMountId
+        ) ||
+        ((
+          params.sentComposerInteractionEpoch === undefined ||
+          params.sentComposerInteractionEpoch === composerInteractionEpochRef.current
+        ) &&
+        !followUpCompositionActiveRef.current);
 
       if (params.consumedPreservedEditId) {
         const peId = params.consumedPreservedEditId;
@@ -6362,7 +6551,7 @@ export function ChatDetail({
                 preservedEdits: preEditNormalDraftRef.current.preservedEdits.filter((p) => p.id !== peId),
               };
             }
-            if (editingSamePeInUi) {
+            if (editingSamePeInUi && composerUiStillOwnedBySend) {
               clearedActiveComposerDraft = true;
               activePreservedEditIdRef.current = null;
               followUpPromptRef.current = untouchedNormalPrompt;
@@ -6459,31 +6648,33 @@ export function ChatDetail({
             },
           );
           if (params.sameSession && !editingOtherModeInUi) {
-            clearedActiveComposerDraft = true;
-            followUpPromptRef.current = "";
-            activePreservedEditIdRef.current = null;
-            userTouchedFollowUpRef.current = false;
-            userTouchedThinkingRef.current = false;
-            inputFocusedRef.current = false;
-            setInputFocused(false);
-            if (followUpSelectingRef.current) {
-              followUpSelectingRef.current = false;
-              setIsFollowUpSelecting(false);
+            if (composerUiStillOwnedBySend) {
+              clearedActiveComposerDraft = true;
+              followUpPromptRef.current = "";
+              activePreservedEditIdRef.current = null;
+              userTouchedFollowUpRef.current = false;
+              userTouchedThinkingRef.current = false;
+              inputFocusedRef.current = false;
+              setInputFocused(false);
+              if (followUpSelectingRef.current) {
+                followUpSelectingRef.current = false;
+                setIsFollowUpSelecting(false);
+              }
+              recomputeTextSelectingRef();
+              setComposerOpen(false);
+              setDraftRestoredNotice(false);
+              flushDeferredAfterGestureRef.current();
+              setFollowUpPrompt("");
+              setFollowUpImageAttachments([]);
+              setFollowUpModel(null);
+              setFollowUpModelExplicit(false);
+              setFollowUpThinking(null);
+              setFollowUpThinkingExplicit(false);
+              setSourcePending(null);
+              setActivePreservedEditId(null);
+              setFollowUpResetRev((n) => n + 1);
             }
-            recomputeTextSelectingRef();
-            setComposerOpen(false);
-            setDraftRestoredNotice(false);
-            flushDeferredAfterGestureRef.current();
-            setFollowUpPrompt("");
-            setFollowUpImageAttachments([]);
-            setFollowUpModel(null);
-            setFollowUpModelExplicit(false);
-            setFollowUpThinking(null);
-            setFollowUpThinkingExplicit(false);
-            setSourcePending(null);
-            setActivePreservedEditId(null);
-            setFollowUpResetRev((n) => n + 1);
-          } else if (params.sameSession && editingOtherModeInUi) {
+          } else if (params.sameSession) {
             // Medium-3 (B5): User entered pending-edit mode while send A was in-flight;
             // clear sent draft A from `preEditNormalDraftRef` without disrupting the active edit!
             if (
@@ -6695,6 +6886,8 @@ export function ChatDetail({
       sentRawPrompt: string;
       sentPromptDraftEpoch: number;
       sentPreservedEditEpoch: number;
+      sentComposerMountId: string;
+      sentComposerInteractionEpoch: number;
       model?: string;
       thinking?: string | null;
       thinkingExplicit?: boolean;
@@ -6767,6 +6960,8 @@ export function ChatDetail({
               sentRawPrompt: variables.sentRawPrompt,
               sentPromptDraftEpoch: variables.sentPromptDraftEpoch,
               sentPreservedEditEpoch: variables.sentPreservedEditEpoch,
+              sentComposerMountId: variables.sentComposerMountId,
+              sentComposerInteractionEpoch: variables.sentComposerInteractionEpoch,
               consumedPreservedEditId: variables.consumedPreservedEditId,
               preSendFallbackDraft: variables.preSendFallbackDraft,
             })
@@ -6885,6 +7080,8 @@ export function ChatDetail({
           sentRawPrompt: variables.sentRawPrompt,
           sentPromptDraftEpoch: variables.sentPromptDraftEpoch,
           sentPreservedEditEpoch: variables.sentPreservedEditEpoch,
+          composerMountId: variables.sentComposerMountId,
+          composerInteractionEpoch: variables.sentComposerInteractionEpoch,
           consumedPreservedEditId: variables.consumedPreservedEditId,
           sourcePendingOrigin: variables.sourcePendingOrigin,
           sourcePendingSnapshot: variables.sourcePendingSnapshot ?? null,
@@ -6989,6 +7186,8 @@ export function ChatDetail({
               sentRawPrompt: target.sentRawPrompt,
               sentPromptDraftEpoch: target.sentPromptDraftEpoch,
               sentPreservedEditEpoch: target.sentPreservedEditEpoch,
+              sentComposerMountId: target.composerMountId,
+              sentComposerInteractionEpoch: target.composerInteractionEpoch,
               consumedPreservedEditId: target.consumedPreservedEditId,
               preSendFallbackDraft: target.preSendFallbackDraft,
             })
@@ -7180,6 +7379,8 @@ export function ChatDetail({
             sentRawPrompt: sub.sentRawPrompt,
             sentPromptDraftEpoch: sub.sentPromptDraftEpoch,
             sentPreservedEditEpoch: sub.sentPreservedEditEpoch,
+            sentComposerMountId: sub.composerMountId,
+            sentComposerInteractionEpoch: sub.composerInteractionEpoch,
             consumedPreservedEditId: sub.consumedPreservedEditId,
             preSendFallbackDraft: sub.preSendFallbackDraft,
           });
@@ -7640,6 +7841,7 @@ export function ChatDetail({
   const scheduleRafScrollToEnd = useCallback(() => {
     if (
       textSelectingRef.current ||
+      isTextInputScrollGuardActiveNow() ||
       answerInputFocusedRef.current ||
       isScrollInteractionActiveNow() ||
       !nearBottomRef.current
@@ -7693,6 +7895,7 @@ export function ChatDetail({
       }
       if (
         textSelectingRef.current ||
+        isTextInputScrollGuardActiveNow() ||
         answerInputFocusedRef.current ||
         isScrollInteractionActiveNow() ||
         !nearBottomRef.current
@@ -7734,7 +7937,11 @@ export function ChatDetail({
       }
       scrollRef.current?.scrollToEnd({ animated: false });
     });
-  }, [requestGuard, isScrollInteractionActiveNow]);
+  }, [
+    requestGuard,
+    isScrollInteractionActiveNow,
+    isTextInputScrollGuardActiveNow,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -7945,7 +8152,8 @@ export function ChatDetail({
       layoutHeight: lastLayoutHeightRef.current,
       canScrollTo: typeof scrollRef.current?.scrollTo === "function",
       canScrollToEnd: typeof scrollRef.current?.scrollToEnd === "function",
-      textSelecting: textSelectingRef.current,
+      textSelecting:
+        textSelectingRef.current || isTextInputScrollGuardActiveNow(),
       userDragging: userDraggingRef.current,
       momentumScrolling:
         momentumScrollingRef.current ||
@@ -8015,7 +8223,7 @@ export function ChatDetail({
       );
       scrollRef.current?.scrollTo({ y: res.command.y, animated: false });
     }
-  }, []);
+  }, [isTextInputScrollGuardActiveNow]);
 
   const armExpandedLayoutFallback = useCallback(() => {
     cancelExpandedLayoutFallback();
@@ -8333,7 +8541,8 @@ export function ChatDetail({
       } else if (
         nearBottomRef.current &&
         !isScrollInteractionActiveNow() &&
-        !textSelectingRef.current
+        !textSelectingRef.current &&
+        !isTextInputScrollGuardActiveNow()
       ) {
         if (
           lastMeasuredHeightRef.current > 0 &&
@@ -8358,6 +8567,7 @@ export function ChatDetail({
     scheduleRafScrollToEnd,
     runScrollRestoreStep,
     isScrollInteractionActiveNow,
+    isTextInputScrollGuardActiveNow,
   ]);
 
   // Collapse header by default whenever the keyboard opens or composer focuses,
@@ -9465,6 +9675,7 @@ export function ChatDetail({
           nearBottomRef.current &&
           !isScrollInteractionActiveNow() &&
           !textSelectingRef.current &&
+          !isTextInputScrollGuardActiveNow() &&
           (height > prevHeight || height > lastScrolledHeightRef.current)
         ) {
           scheduleRafScrollToEnd();
@@ -9479,6 +9690,7 @@ export function ChatDetail({
       scheduleRafScrollToEnd,
       ensureShortContentExpanded,
       runScrollRestoreStep,
+      isTextInputScrollGuardActiveNow,
     ],
   );
 
@@ -10434,6 +10646,8 @@ export function ChatDetail({
       sentRawPrompt: rawPrompt,
       sentPromptDraftEpoch,
       sentPreservedEditEpoch,
+      composerMountId,
+      composerInteractionEpoch: composerInteractionEpochRef.current,
       consumedPreservedEditId: effectiveConsumedPreservedEditId,
       sourcePendingOrigin: activeOrigin,
       sourcePendingSnapshot,
@@ -10454,6 +10668,8 @@ export function ChatDetail({
       sentRawPrompt: rawPrompt,
       sentPromptDraftEpoch,
       sentPreservedEditEpoch,
+      sentComposerMountId: composerMountId,
+      sentComposerInteractionEpoch: composerInteractionEpochRef.current,
       model: chosenModel,
       thinking: chosenThinking,
       thinkingExplicit: chosenThinkingExplicit,
@@ -11574,9 +11790,33 @@ export function ChatDetail({
   const shortId = shortIdFromUri(sessionUri);
   const subError = subscription.status === "error" ? subscription.error.message
     : subscription.status === "closed" ? "实时订阅已关闭。" : null;
+  const rawConnectionError = streamState.disconnectedReason || subError;
+  const [visibleConnectionError, setVisibleConnectionError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!rawConnectionError) {
+      setVisibleConnectionError(null);
+      return;
+    }
+    if (!isTextInputScrollGuardActiveNow()) {
+      setVisibleConnectionError(rawConnectionError);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (isTextInputScrollGuardActiveNow()) return;
+      setVisibleConnectionError(rawConnectionError);
+    }, TRANSIENT_CONNECTION_ERROR_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [
+    isTextInputScrollGuardActiveNow,
+    rawConnectionError,
+  ]);
+  const displayConnectionError =
+    rawConnectionError && visibleConnectionError === rawConnectionError
+      ? visibleConnectionError
+      : null;
   const isDetailScrollMounted =
     !(!detail && !streamState.receivedOnce && subscription.status === "connecting") &&
-    !(!detail && (streamState.disconnectedReason || subError));
+    !(!detail && displayConnectionError);
   useEffect(() => {
     if (!isDetailScrollMounted) {
       cancelExpandedLayoutFallback();
@@ -11629,7 +11869,11 @@ export function ChatDetail({
         !agyManualRefreshRef.current &&
         cached &&
         cached.runId === runId &&
-        (isScrollInteractionActiveNow() || textSelectingRef.current)
+        (
+          isScrollInteractionActiveNow() ||
+          textSelectingRef.current ||
+          isTextInputInteractionActiveNow()
+        )
       ) {
         agyProgressDeferredDuringScrollRef.current = true;
         return cached.response;
@@ -13829,6 +14073,7 @@ export function ChatDetail({
               >
                 <Text style={styles.metaText}>名称会直接同步到 VS Code Agents 窗口。</Text>
                 <ImeSafeTextInput
+                  {...textInputInteractionProps}
                   testID="vsc-session-rename-input"
                   accessibilityLabel="对话新名称"
                   style={[
@@ -13929,6 +14174,7 @@ export function ChatDetail({
               >
                 <Text style={styles.metaText}>{t("detail.aliasHint")}</Text>
                 <ImeSafeTextInput
+                  {...textInputInteractionProps}
                   testID="vsc-push-alias-input"
                   accessibilityLabel={t("detail.aliasTitle")}
                   style={[
@@ -14181,7 +14427,7 @@ export function ChatDetail({
               </ScrollView>
             )}
           </View>
-        ) : !detail && (streamState.disconnectedReason || subError) ? (
+        ) : !detail && displayConnectionError ? (
           <View style={styles.bodyWrap}>
             <View style={styles.centerState} testID="vsc-detail-error">
               <Icon name="WifiOff" size={28} color={theme.colors.statusWarning} />
@@ -14189,7 +14435,7 @@ export function ChatDetail({
                 {streamState.reconnecting ? "连接已断开 · 正在自动重连…" : "无法读取该对话"}
               </Text>
               <Text style={styles.centerBody}>
-                {streamState.disconnectedReason || subError}
+                {displayConnectionError}
                 {streamState.reconnecting && streamState.retryAttempt && streamState.retryMaxAttempts
                   ? `\n正在退避重连（第 ${streamState.retryAttempt}/${streamState.retryMaxAttempts} 次），也可手动立即重试。`
                   : ""}
@@ -14214,6 +14460,7 @@ export function ChatDetail({
               <View style={styles.chatSearchBar} testID="vsc-chat-search-bar">
                 <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
                 <ImeSafeTextInput
+                  {...textInputInteractionProps}
                   testID="vsc-chat-search-input"
                   accessibilityLabel="在当前对话轮次中搜索关键词"
                   placeholder="搜索已加载轮次（提问 / 回复 / 文件 / 工具）…"
@@ -14339,13 +14586,13 @@ export function ChatDetail({
                 </View>
               ) : null}
 
-              {streamState.disconnectedReason || subError ? (
+              {displayConnectionError ? (
                 <View style={styles.alertCard} testID="vsc-detail-disconnected-banner" accessibilityRole="alert">
                   <Text style={styles.alertTitle}>
                     {streamState.reconnecting ? "实时订阅已断开 · 正在自动重连" : "实时订阅已断开"}
                   </Text>
                   <Text style={styles.alertText}>
-                    {streamState.disconnectedReason || subError}
+                    {displayConnectionError}
                     {streamState.reconnecting && streamState.retryAttempt && streamState.retryMaxAttempts
                       ? `（第 ${streamState.retryAttempt}/${streamState.retryMaxAttempts} 次退避重试）`
                       : !streamState.reconnecting && !subError
@@ -14687,6 +14934,9 @@ export function ChatDetail({
                   onInputDraftChange={handleInputDraftChange}
                   onInputSelectionActiveChange={handleInnerInputSelectionActiveChange}
                   onOutputSelectionActiveChange={handleInnerOutputSelectionActiveChange}
+                  onInputInteractionActivity={markTextInputInteractionActivity}
+                  onInputInteractionEnd={endTextInputInteraction}
+                  onInputCompositionActiveChange={setTextInputCompositionActive}
                   onInputFocus={handleAnswerInputFocus}
                   onInputBlur={handleAnswerInputBlur}
                   onInputLayoutChange={handleAnswerInputLayoutChange}
@@ -16289,6 +16539,7 @@ export function ChatDetail({
 
                 <View style={styles.composerInputWrap} testID="vsc-followup-input-wrap">
                   <ImeSafeTextInput
+                    {...followUpTextInputInteractionProps}
                     accessibilityLabel="输入追问内容"
                     testID="vsc-followup-input"
                     style={styles.composerInput}
@@ -16393,6 +16644,9 @@ export function ChatDetail({
                     }}
                     theme={theme}
                     compact={compact}
+                    onInputInteractionActivity={markTextInputInteractionActivity}
+                    onInputInteractionEnd={endTextInputInteraction}
+                    onInputCompositionActiveChange={setTextInputCompositionActive}
                   />
                 ) : null}
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
@@ -16858,6 +17112,7 @@ export function ChatDetail({
               ) : null}
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
                 <ImeSafeTextInput
+                  {...textInputInteractionProps}
                   accessibilityLabel="搜索追问模型"
                   testID="vsc-followup-model-search"
                   style={[styles.modelSearchInput, { flex: 1, minWidth: 0 }]}

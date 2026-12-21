@@ -51,6 +51,9 @@ export interface InputRequestPanelProps {
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
   onOutputSelectionActiveChange?: (active: boolean) => void;
+  onInputInteractionActivity?: () => void;
+  onInputInteractionEnd?: () => void;
+  onInputCompositionActiveChange?: (active: boolean) => void;
   onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
   onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
   onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
@@ -128,6 +131,9 @@ interface ChatInputCardProps {
   ) => void;
   onInputSelectionActiveChange?: (active: boolean) => void;
   onOutputSelectionActiveChange?: (active: boolean) => void;
+  onInputInteractionActivity?: () => void;
+  onInputInteractionEnd?: () => void;
+  onInputCompositionActiveChange?: (active: boolean) => void;
   onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
   onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
   onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
@@ -149,6 +155,9 @@ const ChatInputCard = memo(function ChatInputCard({
   onDraftChange,
   onInputSelectionActiveChange,
   onOutputSelectionActiveChange,
+  onInputInteractionActivity,
+  onInputInteractionEnd,
+  onInputCompositionActiveChange,
   onInputFocus,
   onInputBlur,
   onInputLayoutChange,
@@ -1116,6 +1125,9 @@ const ChatInputCard = memo(function ChatInputCard({
                 })}
                 {allowFreeform ? (
                   <ImeSafeTextInput
+                    onInteractionActivity={onInputInteractionActivity}
+                    onInteractionEnd={onInputInteractionEnd}
+                    onCompositionActiveChange={onInputCompositionActiveChange}
                     ref={(input) => {
                       const id = `single:${q.id}`;
                       if (input) inputRefs.current.set(id, input);
@@ -1195,6 +1207,9 @@ const ChatInputCard = memo(function ChatInputCard({
                 })}
                 {allowFreeform ? (
                   <ImeSafeTextInput
+                    onInteractionActivity={onInputInteractionActivity}
+                    onInteractionEnd={onInputInteractionEnd}
+                    onCompositionActiveChange={onInputCompositionActiveChange}
                     ref={(input) => {
                       const id = `multi:${q.id}`;
                       if (input) inputRefs.current.set(id, input);
@@ -1246,6 +1261,9 @@ const ChatInputCard = memo(function ChatInputCard({
               </View>
             ) : (
               <ImeSafeTextInput
+                onInteractionActivity={onInputInteractionActivity}
+                onInteractionEnd={onInputInteractionEnd}
+                onCompositionActiveChange={onInputCompositionActiveChange}
                 ref={(input) => {
                   const id = `text:${q.id}`;
                   if (input) inputRefs.current.set(id, input);
@@ -2025,6 +2043,9 @@ export const InputRequestPanel = memo(function InputRequestPanel({
   onInputDraftChange,
   onInputSelectionActiveChange,
   onOutputSelectionActiveChange,
+  onInputInteractionActivity,
+  onInputInteractionEnd,
+  onInputCompositionActiveChange,
   onInputFocus,
   onInputBlur,
   onInputLayoutChange,
@@ -2115,6 +2136,9 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               onDraftChange={onInputDraftChange}
               onInputSelectionActiveChange={onInputSelectionActiveChange}
               onOutputSelectionActiveChange={onOutputSelectionActiveChange}
+              onInputInteractionActivity={onInputInteractionActivity}
+              onInputInteractionEnd={onInputInteractionEnd}
+              onInputCompositionActiveChange={onInputCompositionActiveChange}
               onInputFocus={onInputFocus}
               onInputBlur={onInputBlur}
               onInputLayoutChange={onInputLayoutChange}

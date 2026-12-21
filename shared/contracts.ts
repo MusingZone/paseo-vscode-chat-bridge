@@ -638,6 +638,31 @@ export const listSessionsRpc = defineRpc({
   }),
 });
 
+export const SessionSearchMatchSchema = z.object({
+  sessionUri: z.string(),
+  score: z.number(),
+  field: z.enum(["prompt", "title", "folder", "model", "id"]),
+  snippet: z.string(),
+  matchedAt: z.string().nullable(),
+});
+export type SessionSearchMatch = z.infer<typeof SessionSearchMatchSchema>;
+
+export const searchSessionsRpc = defineRpc({
+  name: "vsc.sessions.search",
+  input: z.object({
+    query: z.string().trim().min(1).max(160),
+    limit: z.number().int().min(1).max(100).optional(),
+  }),
+  output: z.object({
+    query: z.string(),
+    matches: z.array(SessionSearchMatchSchema),
+    indexedSessions: z.number().int().nonnegative(),
+    totalSessions: z.number().int().nonnegative(),
+    warming: z.boolean(),
+    tookMs: z.number().nonnegative(),
+  }),
+});
+
 export const SendReceiptSchema = z.object({
   status: z.enum(["accepted", "in_flight", "uncertain", "not_found"]),
   requestId: z.string().optional(),
@@ -1306,6 +1331,25 @@ export const filePreviewRpc = defineRpc({
     allowExternalAbsolute: z.boolean().optional(),
   }),
   output: FilePreviewResultSchema,
+});
+
+export const openLocalFileRpc = defineRpc({
+  name: "vsc.file.open-local",
+  input: z.object({
+    sessionUri: z.string().min(1).max(512).optional(),
+    chatUri: z.string().min(1).max(512).nullable().optional(),
+    rawPath: z.string().min(1).max(2048),
+    workspaceHint: z.string().max(1024).nullable().optional(),
+    allowExternalAbsolute: z.boolean().optional(),
+    globalAccess: z.boolean().optional(),
+    confirmSensitive: z.boolean().optional(),
+  }),
+  output: z.object({
+    opened: z.boolean(),
+    path: z.string().nullable(),
+    message: z.string(),
+    errorCode: z.string().nullable().optional(),
+  }),
 });
 
 export const PcFileVersionSchema = z.object({

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -113,6 +114,20 @@ export interface FilePreviewOptions {
     sessionUri: string,
     chatUri?: string | null,
   ) => Promise<SessionPreviewContext>;
+}
+
+export interface OpenLocalFileInput {
+  sessionUri?: string;
+  chatUri?: string | null;
+  rawPath: string;
+  workspaceHint?: string | null;
+  allowExternalAbsolute?: boolean;
+  globalAccess?: boolean;
+  confirmSensitive?: boolean;
+}
+
+export interface OpenLocalFileOptions {
+  launch?: (command: string, args: string[]) => Promise<void>;
 }
 
 export function isSensitiveFilePath(targetPath: string): boolean {
@@ -591,6 +606,7 @@ export async function handleFilePreview(
         sourceType: "bare",
       };
     }
+
   }
   if (!parsed || !parsed.path) {
     return buildErrorResult({
@@ -1250,6 +1266,89 @@ export async function handleFilePreview(
     imageDataUrl: null,
     scope,
     error: null,
+    errorCode: null,
+  };
+}
+
+export async function handleOpenLocalHtmlFile(
+  input: OpenLocalFileInput,
+  options: OpenLocalFileOptions = {},
+): Promise<{
+  opened: boolean;
+  path: string | null;
+  message: string;
+  errorCode?: string | null;
+}> {
+  if (!input.sessionUri && !input.globalAccess) {
+    return {
+      opened: false,
+      path: null,
+      message: "缺少文件所属的对话上下文。",
+      errorCode: "MISSING_SESSION",
+    };
+  }
+  const preview = await handleFilePreview(
+    {
+      sessionUri: input.sessionUri ?? "pc-files:global",
+      chatUri: input.chatUri,
+      rawPath: input.rawPath,
+      workspaceHint: input.workspaceHint,
+      allowExternalAbsolute: input.allowExternalAbsolute,
+      maxLines: 1,
+      maxBytes: 1_024,
+    },
+    {
+      globalAccess: input.globalAccess,
+      confirmSensitive: input.confirmSensitive,
+    },
+  );
+  if (!preview.ok || !preview.resolvedPath) {
+    return {
+      opened: false,
+      path: null,
+      message: preview.error ?? "无法打开该文件。",
+      errorCode: preview.errorCode ?? "OPEN_BLOCKED",
+    };
+  }
+  if (preview.kind !== "html") {
+    return {
+      opened: false,
+      path: preview.resolvedPath,
+      message: "仅 HTML 文件允许从文件查看器交给系统浏览器打开。",
+      errorCode: "HTML_ONLY",
+    };
+  }
+
+  const command =
+    process.platform === "win32"
+      ? "rundll32.exe"
+      : process.platform === "darwin"
+        ? "open"
+        : "xdg-open";
+  const args =
+    process.platform === "win32"
+      ? ["url.dll,FileProtocolHandler", preview.resolvedPath]
+      : [preview.resolvedPath];
+  if (options.launch) {
+    await options.launch(command, args);
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(command, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.once("error", reject);
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    });
+  }
+  return {
+    opened: true,
+    path: preview.resolvedPath,
+    message: "已在系统默认浏览器中打开。",
     errorCode: null,
   };
 }

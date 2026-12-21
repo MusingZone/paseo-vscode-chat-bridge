@@ -38,8 +38,8 @@ import {
   originCwdMatchesSessionId,
   readAgyRunProgressById,
   readAgyRunStatusById,
+  resolveBatchSessionIdentityIds,
   resolveSafeAgyRunDir,
-  resolveSessionIdentityIds,
   scanRecentAgyRuns,
 } from "./agy-runs";
 
@@ -75,6 +75,7 @@ export interface HealthEvalOptions {
   excludedAgyRunIds?: ReadonlySet<string>;
   sameFolderActiveSessionCount?: number;
   agentHostDbPath?: string;
+  sessionIdentityIds?: readonly string[];
   allowDirectDiskLookup?: boolean;
   agyRunsDir?: string;
   agyHeartbeatStallMs?: number;
@@ -999,21 +1000,37 @@ export function countSameFolderActiveSessions(
   }
   const targetKey = normalizeDirKey(target.folder);
   if (!targetKey) return 1;
-  const activeUris = new Set<string>();
+  return buildSameFolderActiveSessionCounts(sessions, nowMs).get(targetKey) ?? 1;
+}
+
+export function buildSameFolderActiveSessionCounts(
+  sessions: readonly Pick<SessionSummary, "resource" | "folder" | "workspaceless" | "statusKey">[],
+  nowMs = Date.now(),
+): ReadonlyMap<string, number> {
+  const activeByFolder = new Map<string, Set<string>>();
   for (const s of sessions) {
     if (s.workspaceless || !s.folder || s.folder === "(workspaceless)") continue;
-    if (s.statusKey !== "running") continue;
-    if (normalizeDirKey(s.folder) === targetKey) {
-      activeUris.add(s.resource);
+    const key = normalizeDirKey(s.folder);
+    if (!key) continue;
+    let activeUris = activeByFolder.get(key);
+    if (!activeUris) {
+      activeUris = new Set();
+      activeByFolder.set(key, activeUris);
     }
+    if (s.statusKey === "running") activeUris.add(s.resource);
   }
-  const count = Math.max(1, activeUris.size);
-  observedSameFolderActiveMap.set(targetKey, { count, updatedAtMs: nowMs });
-  if (observedSameFolderActiveMap.size > 120) {
+  const counts = new Map<string, number>();
+  for (const [key, activeUris] of activeByFolder) {
+    const count = Math.max(1, activeUris.size);
+    counts.set(key, count);
+    observedSameFolderActiveMap.set(key, { count, updatedAtMs: nowMs });
+  }
+  while (observedSameFolderActiveMap.size > 120) {
     const oldest = observedSameFolderActiveMap.keys().next().value;
-    if (oldest) observedSameFolderActiveMap.delete(oldest);
+    if (!oldest) break;
+    observedSameFolderActiveMap.delete(oldest);
   }
-  return count;
+  return counts;
 }
 
 export function getObservedSameFolderActiveCount(
@@ -1088,9 +1105,18 @@ export function collectListExactAgyClaims(
   sessions: readonly Pick<SessionSummary, "resource" | "health">[],
   agyRuns: readonly AgyRunStatus[],
   nowMs = Date.now(),
-  opts?: { runsDir?: string; agentHostDbPath?: string },
+  opts?: {
+    runsDir?: string;
+    agentHostDbPath?: string;
+    sessionIdsByUri?: ReadonlyMap<string, readonly string[]>;
+  },
 ): Map<string, Set<string>> {
   const claims = new Map<string, Set<string>>();
+  const sessionIdsByUri = opts?.sessionIdsByUri ??
+    resolveBatchSessionIdentityIds(
+      sessions.map((session) => session.resource),
+      opts?.agentHostDbPath,
+    );
   const addClaimFamily = (
     run: Pick<AgyRunStatus, "runId" | "parentRunId" | "activeChildRunId">,
     uri: string,
@@ -1119,7 +1145,7 @@ export function collectListExactAgyClaims(
     if (run && isAuthoritativeExactAgyMatch(run)) {
       addClaimFamily(run, s.resource);
     }
-    const sessionIds = resolveSessionIdentityIds(s.resource, opts?.agentHostDbPath);
+    const sessionIds = sessionIdsByUri.get(s.resource) ?? [];
     if (sessionIds.length > 0 && agyRuns.length > 0) {
       for (const r of agyRuns) {
         if (originCwdMatchesSessionId(r.originCwd, sessionIds)) {
@@ -1442,6 +1468,7 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       excludedRunIds,
       sameFolderActiveSessionCount: opts.sameFolderActiveSessionCount,
       agentHostDbPath: opts.agentHostDbPath,
+      sessionIdentityIds: opts.sessionIdentityIds,
     },
   );
   const pendingExplicitRunId = !matchedAgy
@@ -1968,6 +1995,7 @@ export function evaluateSummaryHealth(summary: SessionSummary, opts: HealthEvalO
       excludedRunIds,
       sameFolderActiveSessionCount: opts.sameFolderActiveSessionCount,
       agentHostDbPath: opts.agentHostDbPath,
+      sessionIdentityIds: opts.sessionIdentityIds,
     },
   );
   const agyLiveHealthy = Boolean(matchedAgy?.alive && (matchedAgy.healthState ?? "running") === "running");

@@ -106,8 +106,10 @@ import {
   ChatList,
   resetChatListCacheForTests,
   resolveChatRowSwipe,
+  shouldSearchSessionPromptHistory,
 } from "../client/chat-list";
 import {
+  DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS,
   computeMultilineAutoGrowState,
   computeMultilineCaretRevealDecision,
   ImeSafeTextInput,
@@ -121,6 +123,7 @@ import {
   runtimeHtmlFrameComponent,
   selectPcHtmlInitialMode,
 } from "../client/file-preview-modal";
+import { WebHtmlFrame } from "../client/web";
 import { AttachmentPicker } from "../client/attachment-picker";
 import {
   computeFocusedInputRevealScrollY,
@@ -2728,6 +2731,94 @@ test("full-screen New Chat composer prevents accidental loss, persists draft, su
   act(() => {
     cold.renderer.unmount();
   });
+});
+
+test("ChatList searches prompt history asynchronously, ranks content hits, and keeps the native search input mounted", async () => {
+  assert.equal(shouldSearchSessionPromptHistory("a"), false);
+  assert.equal(shouldSearchSessionPromptHistory("la"), true);
+  assert.equal(shouldSearchSessionPromptHistory("断"), true);
+  assert.equal(shouldSearchSessionPromptHistory("  "), false);
+  const searchCalls: Array<{ query: string; limit?: number }> = [];
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.sessions.search") {
+        const request = input as { query: string; limit?: number };
+        searchCalls.push(request);
+        return {
+          query: request.query,
+          matches: [
+            {
+              sessionUri: SAMPLE_SESSIONS[1].resource,
+              score: 180,
+              field: "prompt",
+              snippet: "昨天 lab 断网后机器失控，需要重新接管控制机。",
+              matchedAt: "2026-11-24T10:00:00Z",
+            },
+          ],
+          indexedSessions: 2,
+          totalSessions: 2,
+          warming: false,
+          tookMs: 12,
+        };
+      }
+      throw new Error(`unexpected RPC ${method}`);
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.sessions.watch") {
+        onEvent({
+          type: "snapshot",
+          codeVersion: "1.147.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: SAMPLE_SESSIONS.length,
+          sessions: SAMPLE_SESSIONS,
+          updatedAt: "2026-11-25T12:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(React.createElement(ChatList, {
+    theme: DARK_THEME,
+    compact: false,
+    selectedSessionUri: null,
+    refreshNonce: 0,
+    onRequestRefresh: () => {},
+    onSelectSession: () => {},
+    onOpenNewChat: () => {},
+  }));
+  try {
+    const originalInput = findNativeInput(view.renderer.root, "vsc-list-search");
+    act(() => {
+      originalInput.props.onFocus?.({});
+      originalInput.props.onChangeText("lab 断网 机器失控");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    assert.equal(searchCalls.length, 1);
+    assert.ok(view.renderer.root.findByProps({
+      testID: "vsc-session-row-2222bbbb",
+    }));
+    assert.equal(
+      view.renderer.root.findByProps({
+        testID: "vsc-session-search-snippet-2222bbbb",
+      }).props.children,
+      "提问 · 昨天 lab 断网后机器失控，需要重新接管控制机。",
+    );
+    const afterSearchInput = findNativeInput(view.renderer.root, "vsc-list-search");
+    assert.equal(afterSearchInput, originalInput, "search results must not remount the active native input");
+    assert.equal(
+      view.renderer.root.findAllByProps({
+        testID: "vsc-session-row-1111aaaa",
+      }).length,
+      0,
+      "content search must filter unrelated sessions by server-ranked matches",
+    );
+  } finally {
+    act(() => view.renderer.unmount());
+  }
 });
 
 test("ChatDetail keyboard avoidance, live scroll auto-follow / no-jump-on-old-read / load-older, real turn numbering, stale stop-confirm clearing, legacy fallback copy, compact filter preservation, and AppState resume retry", async () => {
@@ -33356,8 +33447,14 @@ test("PC file HTML reader feature-detects HtmlFrame, falls back to reading mode,
   const prepared = prepareHtmlForPcFrame("<html><head><style>table{width:1200px}</style></head><body><table><tr><td>x</td></tr></table></body></html>");
   assert.match(prepared, /name="viewport"/);
   assert.match(prepared, /data-pc-files-frame="1"/);
-  assert.ok(prepared.startsWith('<meta http-equiv="Content-Security-Policy"'));
-  assert.match(prepared, /script-src 'none'/);
+  assert.doesNotMatch(prepared, /script-src 'none'/);
+  assert.match(prepared, /data-vsc-file-preview-link-bridge="1"/);
+  assert.ok(
+    prepared.indexOf("data-vsc-file-preview-link-bridge") <
+      prepared.toLowerCase().indexOf("</body>"),
+    "the HtmlFrame link bridge must register before the document finishes loading",
+  );
+  assert.match(prepared, /vsc-file-preview-link/);
   assert.match(prepared, /overflow-x:auto/);
   assert.match(prepared, /html\{color-scheme:light;background-color:#fff;color:#000\}/);
   assert.ok(prepared.indexOf('data-pc-files-defaults="1"') < prepared.indexOf("table{width:1200px}"),
@@ -33366,6 +33463,12 @@ test("PC file HTML reader feature-detects HtmlFrame, falls back to reading mode,
   assert.ok(darkDocument.indexOf('data-pc-files-defaults="1"') < darkDocument.indexOf("background:#121212"));
   const headlessDocument = prepareHtmlForPcFrame("<!doctype html><html><body>Document</body></html>");
   assert.equal((headlessDocument.match(/<!doctype html>/gi) ?? []).length, 1);
+  const inertDocument = prepareHtmlForPcFrame(
+    '<html><head><script>window.alert("no")</script><style>.ok{color:green}</style></head><body class="ok"><a href="report.html">Report</a></body></html>',
+  );
+  assert.doesNotMatch(inertDocument, /window\.alert/);
+  assert.match(inertDocument, /\.ok\{color:green\}/);
+  assert.match(inertDocument, /data-vsc-file-preview-link-bridge="1"/);
   assert.match(headlessDocument, /<html><head>.*<\/head><body>Document/s);
   assert.equal(
     prepareHtmlForPcFrame('<html><head><meta name="viewport" content="width=device-width"></head><body>x</body></html>')
@@ -33373,6 +33476,102 @@ test("PC file HTML reader feature-detects HtmlFrame, falls back to reading mode,
     1,
     "existing viewport must not be duplicated",
   );
+});
+
+test("PC HTML desktop preview bypasses host HtmlFrame navigation detection while preserving links and styles", async () => {
+  const previousOs = Platform.OS;
+  (Platform as { OS: string }).OS = "web";
+  let previewRequests = 0;
+  setHarness({
+    onToast: () => {},
+    rpc: async (_name, input) => {
+      previewRequests += 1;
+      return {
+        ok: true,
+        kind: "html",
+        resolvedPath: (input as { path: string }).path,
+        displayPath: (input as { path: string }).path,
+        relativePath: null,
+        fileName: "styled-report.html",
+        extension: "html",
+        mimeType: "text/html",
+        sizeBytes: 120,
+        modifiedAt: null,
+        encoding: "utf-8",
+        totalLines: 1,
+        startLine: 1,
+        endLine: 1,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated: false,
+        content: '<html><head><style>.hero{background:linear-gradient(red,blue)}</style></head><body><a href="styled-report.html">主全景 HTML</a></body></html>',
+        imageDataUrl: null,
+        scope: "external",
+        error: null,
+        errorCode: null,
+      };
+    },
+  });
+  const path = "C:\\reports\\styled-report.html";
+  const modal = renderWithQuery(React.createElement(FilePreviewModal, {
+    open: true,
+    onClose: () => {},
+    sessionUri: "",
+    theme: DARK_THEME,
+    compact: false,
+    target: {
+      raw: path,
+      path,
+      displayLabel: "styled-report.html",
+      lineStart: null,
+      lineEnd: null,
+      isAbsolute: true,
+      isFileUrl: false,
+      isHomeRelative: false,
+      sourceType: "link",
+    },
+    pcFile: {
+      path,
+      name: "styled-report.html",
+      foldedName: "styled-report.html",
+      extension: "html",
+      sizeBytes: 120,
+      modifiedAt: "2026-12-21T00:00:00Z",
+      sensitive: false,
+      source: "session_output",
+      sessionUri: null,
+      sessionTitle: null,
+      versions: [],
+    },
+  }));
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const webFrame = modal.renderer.root.findByType(WebHtmlFrame);
+    const iframe = modal.renderer.root.findByType("iframe" as never);
+    assert.equal(iframe.type, "iframe");
+    assert.equal(iframe.props["data-testid"], "vsc-pc-file-html-document");
+    assert.equal(iframe.props.sandbox, "allow-scripts");
+    assert.equal(iframe.props.scrolling, "yes");
+    assert.match(iframe.props.srcDoc, /\.hero\{background:linear-gradient\(red,blue\)\}/);
+    assert.match(iframe.props.srcDoc, /data-vsc-file-preview-link-bridge="1"/);
+    assert.match(iframe.props.srcDoc, /script-src 'unsafe-inline'/);
+    assert.equal(modal.renderer.root.findAllByType("HtmlFrame" as never).length, 0);
+    await act(async () => {
+      webFrame.props.onMessage?.({
+        type: "vsc-file-preview-link",
+        href: "styled-report.html",
+        label: "主全景 HTML",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.ok(previewRequests >= 2, "clicking a same-document HTML link must reload through the preview RPC");
+    assert.ok(modal.renderer.root.findByType(WebHtmlFrame));
+  } finally {
+    act(() => modal.renderer.unmount());
+    (Platform as { OS: string }).OS = previousOs;
+  }
 });
 
 test("PC HTML preview keeps mode choices hidden until requested and preserves the chosen mode across versions", async () => {
@@ -33423,6 +33622,14 @@ test("PC HTML preview keeps mode choices hidden until requested and preserves th
     act(() => exit.props.onPress());
     assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-titlebar" }));
     assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-footer" }));
+    act(() => modal.renderer.root.findByType("HtmlFrame" as never).props.onError({
+      type: "navigation",
+      message: "The page tried to navigate and was stopped",
+    }));
+    assert.ok(
+      modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }),
+      "HtmlFrame navigation guard must stay in raw mode; it must not downgrade styled HTML",
+    );
     act(() => modal.renderer.root.findByType("HtmlFrame" as never).props.onError({ type: "script", message: "Page script error" }));
     assert.ok(modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }), "nonfatal frame errors must not switch modes");
     act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress());
@@ -33441,6 +33648,20 @@ test("PC HTML preview keeps mode choices hidden until requested and preserves th
     act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-raw" }).props.onPress());
     act(() => modal.renderer.root.findByType("HtmlFrame" as never).props.onError({ type: "load", message: "Load failed" }));
     assert.ok(modal.renderer.root.findByProps({ testID: "vsc-file-preview-html" }), "load errors fall back to reading");
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress());
+    act(() => modal.renderer.root.findByProps({ testID: "vsc-pc-file-mode-raw" }).props.onPress());
+    await act(async () => {
+      modal.renderer.root.findByType("HtmlFrame" as never).props.onMessage?.({
+        type: "vsc-file-preview-link",
+        href: "report_v3.html",
+        label: "主全景 HTML",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.ok(
+      modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }),
+      "local HTML links reported by HtmlFrame must remain actionable without using a blocked iframe navigation",
+    );
   } finally {
     act(() => modal.renderer.unmount());
   }
@@ -34557,6 +34778,7 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
   const emitBack = (globalThis as Record<string, unknown>).__VSC_EMIT_BACK__ as () => boolean;
   const copied: string[] = [];
   const previewRequests: Array<Record<string, unknown>> = [];
+  const openBrowserRequests: Array<Record<string, unknown>> = [];
   const sendCalls: unknown[] = [];
   const scrollToCalls: Array<{ testID?: string; opts?: { x?: number; y?: number } }> = [];
 
@@ -34592,6 +34814,15 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
         sendCalls.push(input);
         throw new Error("must never auto-send on quote/insert");
       }
+      if (method === "vsc.file.open-local") {
+        openBrowserRequests.push(input as Record<string, unknown>);
+        return {
+          opened: true,
+          path: (input as { rawPath: string }).rawPath,
+          message: "已在默认浏览器打开",
+          errorCode: null,
+        };
+      }
       if (method === "vsc.file.preview") {
         const inp = input as Record<string, unknown>;
         previewRequests.push(inp);
@@ -34614,7 +34845,7 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
             highlightStartLine: null,
             highlightEndLine: null,
             truncated: false,
-            content: "<!doctype html><main><h1>手机报告</h1></main>",
+            content: '<!doctype html><html><head><style>.report-title{color:#155bd7}</style></head><body><main><h1 class="report-title">手机报告</h1></main></body></html>',
             imageDataUrl: null,
             scope: "workspace",
             error: null,
@@ -34809,6 +35040,25 @@ test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool
     await new Promise((r) => setTimeout(r, 25));
   });
   assert.equal(previewRequests.at(-1)?.rawPath, "reports/phone-report.html");
+  assert.equal(previewRequests.at(-1)?.maxLines, 2_000);
+  assert.equal(previewRequests.at(-1)?.maxBytes, 1_048_576);
+  assert.ok(shell.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }));
+  assert.match(
+    shell.renderer.root.findByType("HtmlFrame" as never).props.html,
+    /\.report-title\{color:#155bd7\}/,
+    "chat-linked HTML must preserve authored styles instead of stripping them through Markdown",
+  );
+  await act(async () => {
+    shell.renderer.root.findByProps({ testID: "vsc-file-preview-open-browser" }).props.onPress();
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  assert.equal(openBrowserRequests.at(-1)?.rawPath, "C:\\repo\\reports\\phone-report.html");
+  act(() => {
+    shell.renderer.root.findByProps({ testID: "vsc-pc-file-mode-trigger" }).props.onPress();
+  });
+  act(() => {
+    shell.renderer.root.findByProps({ testID: "vsc-pc-file-mode-read" }).props.onPress();
+  });
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-file-preview-html" }));
   assert.match(
     collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-html-document" })),
@@ -35525,6 +35775,7 @@ test("Desktop input/selection/caret regression: resolveSoftKeyboardActive, Overl
           testID: "web-ime-input",
           multiline: true,
           initialValue: "Line 1 alpha beta\nLine 2 gamma delta",
+          placeholder: "输入内容",
           onChangeText: (t) => emittedTexts.push(t),
           onSelectionActiveChange: (active) => selectionStates.push(active),
         }),
@@ -35532,6 +35783,47 @@ test("Desktop input/selection/caret regression: resolveSoftKeyboardActive, Overl
     });
     const nativeInput = findNativeInput(imeTree.root, "web-ime-input");
     assert.equal(flattenStyle(nativeInput.props.style).userSelect, "text");
+    assert.equal(nativeInput.props.blurOnSubmit, false);
+    assert.equal(nativeInput.props.submitBehavior, "newline");
+    let enterPropagationStopped = 0;
+    act(() => {
+      nativeInput.props.onKeyPress?.({
+        nativeEvent: { key: "Enter", shiftKey: true },
+        stopPropagation: () => {
+          enterPropagationStopped += 1;
+        },
+      });
+    });
+    assert.equal(
+      enterPropagationStopped,
+      1,
+      "multiline Enter/Shift+Enter must stay inside the focused text input and not bubble into host shortcuts",
+    );
+    act(() => {
+      nativeInput.props.onFocus?.({});
+    });
+    act(() => {
+      imeTree.update(
+        React.createElement(ImeSafeTextInput, {
+          testID: "web-ime-input",
+          multiline: true,
+          initialValue: "Line 1 alpha beta\nLine 2 gamma delta",
+          placeholder: "模型刷新后的占位符",
+          onChangeText: (t) => emittedTexts.push(t),
+          onSelectionActiveChange: (active) => selectionStates.push(active),
+        }),
+      );
+    });
+    assert.equal(
+      findNativeInput(imeTree.root, "web-ime-input").props.placeholder,
+      "模型刷新后的占位符",
+      "ordinary prop updates must reach the stable native textarea without remounting it",
+    );
+    assert.strictEqual(
+      findNativeInput(imeTree.root, "web-ime-input").props.onChangeText,
+      nativeInput.props.onChangeText,
+      "stable event handlers must preserve the live RN Web composition surface",
+    );
     act(() => {
       nativeInput.props.onSelectionChange?.({ nativeEvent: { selection: { start: 2, end: 11 } } });
     });
@@ -35544,6 +35836,34 @@ test("Desktop input/selection/caret regression: resolveSoftKeyboardActive, Overl
       nativeInput.props.onChangeText?.("Line 1 你好\nLine 2 gamma delta");
     });
     assert.equal(emittedTexts[emittedTexts.length - 1], "Line 1 你好\nLine 2 gamma delta");
+    act(() => {
+      nativeInput.props.onBlur?.({});
+    });
+    const openedFileLinks: ParsedFileLinkRef[] = [];
+    let webMarkdown!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      webMarkdown = TestRenderer.create(
+        <MarkdownView
+          markdown="[① 主全景 HTML](TDX_ONLY_WEEKEND_CLOSEOUT_20261220.html)"
+          mode="preview"
+          theme={DARK_THEME}
+          compact={false}
+          onOpenFileLink={(ref) => openedFileLinks.push(ref)}
+          testID="desktop-html-link"
+        />,
+      );
+    });
+    const directWebFileLink = webMarkdown.root.findByProps({
+      testID: "desktop-html-link-filelink-0",
+    });
+    assert.equal(directWebFileLink.type, Pressable, "desktop file links must not be nested in selectable Text");
+    act(() => {
+      directWebFileLink.props.onPress();
+    });
+    assert.equal(openedFileLinks[0]?.path, "TDX_ONLY_WEEKEND_CLOSEOUT_20261220.html");
+    act(() => {
+      webMarkdown.unmount();
+    });
     act(() => {
       imeTree.unmount();
     });
@@ -35676,6 +35996,370 @@ test("Desktop input/selection/caret regression: resolveSoftKeyboardActive, Overl
     });
   } finally {
     (Platform as { OS: string }).OS = origOs;
+  }
+});
+
+test("Desktop live-refresh fence keeps IME, follow-up drafts, and chat-list search stable until editing settles", async () => {
+  clearAllMemoryChatDrafts();
+  resetShellNavigationStateForTests();
+  resetChatListCacheForTests();
+  clearRemovedPendingRecoveryForTests();
+
+  const originalOs = Platform.OS;
+  (Platform as { OS: string }).OS = "web";
+  try {
+    const sessionUri = "ahp-session:/desktop-live-input";
+    const chatUri = "ahp-chat:/desktop-live-input-c1";
+    let emitChatEvent: ((event: ChatWatchEvent) => void) | null = null;
+    let subscriptionStatusError: Error | null = null;
+    let detailScrollToEndCalls = 0;
+    const makeRunningDetail = (reply: string, updatedAt: string): SessionDetail => ({
+      ...SAMPLE_DETAIL,
+      resource: sessionUri,
+      defaultChat: chatUri,
+      chatUri,
+      status: SessionStatus.InProgress,
+      statusKey: "running",
+      statusLabel: "running",
+      inputNeeded: [],
+      pendingMessages: [],
+      modifiedAt: updatedAt,
+      turns: [
+        {
+          ...SAMPLE_DETAIL.turns[0],
+          id: "turn-live-input",
+          state: "running",
+          toolCalls: [],
+          assistantParts: [reply],
+          finalAssistantText: reply,
+        },
+      ],
+    });
+
+    setHarness({
+      windowWidth: 1280,
+      windowHeight: 860,
+      onScrollToEnd: (event) => {
+        if (event.testID === "vsc-detail-scroll") {
+          detailScrollToEndCalls += 1;
+        }
+      },
+      getSubscriptionState: () =>
+        subscriptionStatusError
+          ? { status: "error", error: subscriptionStatusError }
+          : { status: "live" },
+      rpc: async (method) => {
+        if (method === "vsc.chat-draft.get") {
+          return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+        }
+        if (method === "vsc.chat-draft.save") {
+          return { saved: true, reason: "ok", currentRevision: 1 };
+        }
+        if (method === "vsc.ui-state.get") {
+          return {
+            ok: true,
+            state: { version: 1, lastComposerSelection: null, thinkingByModel: {}, readingPositions: {} },
+            readingPosition: null,
+          };
+        }
+        if (method === "vsc.ui-state.save") return { saved: true };
+        if (method === "vsc.session.read") return { ok: true, isRead: true };
+        if (method === "vsc.compose.options") {
+          return {
+            connected: true,
+            hostError: null,
+            provider: "copilotcli",
+            defaultModel: "claude-opus-4.5",
+            defaultThinking: null,
+            blockedModels: [],
+            models: [
+              {
+                id: "claude-opus-4.5",
+                name: "Claude",
+                policyState: "enabled",
+                thinkingLevels: [],
+                isDefault: true,
+              },
+            ],
+            folders: [],
+          };
+        }
+        return {};
+      },
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.chat.watch") {
+          emitChatEvent = onEvent as (event: ChatWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            detail: makeRunningDetail("LIVE-DESKTOP-INITIAL", "2026-12-21T00:00:00Z"),
+            fallback: false,
+            versionWarning: null,
+            updatedAt: "2026-12-21T00:00:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+
+    const detailView = renderWithQuery(
+      React.createElement(ChatDetail, {
+        theme: DARK_THEME,
+        compact: false,
+        sessionUri,
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    act(() => {
+      detailView.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+
+    const firstNativeInput = findNativeInput(detailView.renderer.root, "vsc-followup-input");
+    const stableChangeHandler = firstNativeInput.props.onChangeText;
+    assert.equal(firstNativeInput.props.value, undefined);
+    assert.equal(firstNativeInput.props.defaultValue, "");
+
+    act(() => {
+      firstNativeInput.props.onFocus?.({});
+      firstNativeInput.props.onCompositionStart?.({ nativeEvent: { isComposing: true } });
+      firstNativeInput.props.onChangeText?.("nihao ");
+    });
+    const composingInput = findNativeInput(detailView.renderer.root, "vsc-followup-input");
+    assert.strictEqual(
+      composingInput.props.onChangeText,
+      stableChangeHandler,
+      "unrelated live updates must not replace the native input callback while typing",
+    );
+    assert.equal(
+      composingInput.props.defaultValue,
+      "",
+      "parent typing state must never turn the uncontrolled desktop textarea into a controlled value",
+    );
+    act(() => {
+      subscriptionStatusError = new Error("subscriptions briefly resubscribing");
+      composingInput.props.onChangeText?.("nihao n");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    assert.equal(
+      detailView.renderer.root.findAllByProps({ testID: "vsc-detail-disconnected-banner" }).length,
+      0,
+      "sub-second SDK subscription errors must stay below the visual disconnect grace",
+    );
+    act(() => {
+      subscriptionStatusError = null;
+      findNativeInput(detailView.renderer.root, "vsc-followup-input").props.onChangeText?.("nihao ni");
+    });
+
+    act(() => {
+      emitChatEvent?.({
+        type: "snapshot",
+        detail: makeRunningDetail(
+          "LIVE-DESKTOP-COMPOSING-OUTPUT-MUST-STAY-DEFERRED",
+          "2026-12-21T00:00:01Z",
+        ),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-21T00:00:01Z",
+      });
+    });
+    assert.match(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /LIVE-DESKTOP-INITIAL/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /COMPOSING-OUTPUT/,
+      "composition must hold streaming output even when the idle grace expires",
+    );
+
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS + 80),
+      );
+    });
+    const scrollCallsWhileComposing = detailScrollToEndCalls;
+    act(() => {
+      emitChatEvent?.({
+        type: "disconnected",
+        reason: "短暂传输断开",
+        reconnecting: true,
+        retryInMs: 250,
+        attempt: 1,
+        maxAttempts: 3,
+        updatedAt: "2026-12-21T00:00:01.500Z",
+      });
+      emitChatEvent?.({
+        type: "snapshot",
+        detail: makeRunningDetail(
+          "LIVE-DESKTOP-COMPOSING-OUTPUT-MUST-STAY-DEFERRED",
+          "2026-12-21T00:00:01.600Z",
+        ),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-21T00:00:01.600Z",
+      });
+    });
+    assert.doesNotMatch(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /COMPOSING-OUTPUT/,
+    );
+    assert.doesNotMatch(
+      collectNodeText(detailView.renderer.root),
+      /短暂传输断开|实时订阅已断开/,
+      "sub-second reconnects must not flash a layout-shifting disconnect banner during IME",
+    );
+    assert.equal(
+      detailScrollToEndCalls,
+      scrollCallsWhileComposing,
+      "content/reconnect refreshes must not auto-scroll while an input owns focus/composition",
+    );
+
+    act(() => {
+      const activeInput = findNativeInput(detailView.renderer.root, "vsc-followup-input");
+      activeInput.props.onCompositionEnd?.({ nativeEvent: { isComposing: false } });
+      activeInput.props.onBlur?.({});
+    });
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS + 80),
+      );
+    });
+    assert.match(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /LIVE-DESKTOP-COMPOSING-OUTPUT-MUST-STAY-DEFERRED/,
+      "blur must release the most recent deferred stream snapshot after the click/selection handoff grace",
+    );
+
+    act(() => {
+      const activeInput = findNativeInput(detailView.renderer.root, "vsc-followup-input");
+      activeInput.props.onFocus?.({});
+      activeInput.props.onChangeText?.("nihao 你好");
+      emitChatEvent?.({
+        type: "snapshot",
+        detail: makeRunningDetail(
+          "LIVE-DESKTOP-QUIET-CATCHUP",
+          "2026-12-21T00:00:02Z",
+        ),
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-21T00:00:02Z",
+      });
+    });
+    assert.doesNotMatch(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /LIVE-DESKTOP-QUIET-CATCHUP/,
+      "ordinary desktop typing must also defer a fresh stream chunk",
+    );
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS + 80),
+      );
+    });
+    assert.match(
+      collectNodeText(detailView.renderer.root.findByProps({ testID: "vsc-detail-scroll" })),
+      /LIVE-DESKTOP-QUIET-CATCHUP/,
+      "output may catch up after recent typing settles while the frozen native input keeps focus and caret",
+    );
+    act(() => {
+      findNativeInput(detailView.renderer.root, "vsc-followup-input").props.onBlur?.({});
+    });
+    act(() => {
+      detailView.renderer.unmount();
+    });
+
+    let emitSessionsEvent: ((event: SessionsWatchEvent) => void) | null = null;
+    const makeSession = (title: string, modifiedAt: string): SessionSummary => ({
+      ...SAMPLE_SESSIONS[0],
+      resource: "ahp-session:/desktop-list-live-input",
+      defaultChat: "ahp-chat:/desktop-list-live-input-c1",
+      title,
+      modifiedAt,
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      active: false,
+    });
+    setHarness({
+      windowWidth: 1280,
+      windowHeight: 860,
+      rpc: async () => ({}),
+      subscribe: (method, _input, onEvent) => {
+        if (method === "vsc.sessions.watch") {
+          emitSessionsEvent = onEvent as (event: SessionsWatchEvent) => void;
+          onEvent({
+            type: "snapshot",
+            codeVersion: "1.147.0",
+            protocolVersion: "1.2.0",
+            fallback: false,
+            versionWarning: null,
+            totalCount: 1,
+            sessions: [makeSession("Desktop live row", "2026-12-21T01:00:00Z")],
+            updatedAt: "2026-12-21T01:00:00Z",
+          });
+        }
+        return () => {};
+      },
+    });
+    const listView = renderWithQuery(
+      React.createElement(ChatList, {
+        theme: DARK_THEME,
+        compact: false,
+        selectedSessionUri: null,
+        refreshNonce: 0,
+        onRequestRefresh: () => {},
+        onSelectSession: () => {},
+        onOpenNewChat: () => {},
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const listSearch = findNativeInput(listView.renderer.root, "vsc-list-search");
+    act(() => {
+      listSearch.props.onFocus?.({});
+      listSearch.props.onChangeText?.("Desktop");
+      emitSessionsEvent?.({
+        type: "snapshot",
+        codeVersion: "1.147.0",
+        protocolVersion: "1.2.0",
+        fallback: false,
+        versionWarning: null,
+        totalCount: 1,
+        sessions: [makeSession("Desktop live row refreshed", "2026-12-21T01:00:01Z")],
+        updatedAt: "2026-12-21T01:00:01Z",
+      });
+    });
+    const listBeforeBlur = collectNodeText(
+      listView.renderer.root.findByProps({ testID: "vsc-chat-list" }),
+    );
+    assert.match(listBeforeBlur, /Desktop live row/);
+    assert.doesNotMatch(
+      listBeforeBlur,
+      /Desktop live row refreshed/,
+      "session-list refreshes must not re-render the list beneath an active desktop search edit",
+    );
+    act(() => {
+      findNativeInput(listView.renderer.root, "vsc-list-search").props.onBlur?.({});
+    });
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS + 80),
+      );
+    });
+    assert.match(
+      collectNodeText(listView.renderer.root.findByProps({ testID: "vsc-chat-list" })),
+      /Desktop live row refreshed/,
+      "the newest deferred list snapshot must apply after the blur handoff grace",
+    );
+    act(() => {
+      listView.renderer.unmount();
+    });
+  } finally {
+    (Platform as { OS: string }).OS = originalOs;
   }
 });
 
@@ -41112,6 +41796,161 @@ test("QueueDraftResurrection: accepted queue/steer/send drafts never resurrect a
     assert.equal(getMemoryChatDraft(uri), null, "T1: memory draft stays null after late RPC ack");
     assert.equal(diskBox.draft, null, "T1: disk draft stays null after late RPC ack");
     } finally { unmountAll(mounted); }
+  });
+
+  await t.test("T14: a new IME composition owns the composer and cannot be closed by an older accepted-send clear", async () => {
+    const mounted: Array<{ renderer: { unmount: () => void } }> = [];
+    const previousOs = Platform.OS;
+    (Platform as { OS: string }).OS = "web";
+    try {
+      const uri = "ahp-session:/qdr-t14-ime-old-clear";
+      const mainChat = `${uri}#main`;
+      const sendDef = createDeferred<{
+        resource: string;
+        chatUri: string;
+        turnId: string;
+        pendingId: string;
+        mode: "queued";
+        title: string;
+        model: string;
+        thinking: null;
+        deduplicated: boolean;
+      }>();
+      let clientPendingId = "";
+      let emitWatch: ((event: ChatWatchEvent) => void) | null = null;
+      const diskBox: { draft: Record<string, unknown> | null; rev: number } = {
+        draft: null,
+        rev: 0,
+      };
+      const makeDetail = (
+        pending: NonNullable<SessionDetail["pendingMessages"]>,
+      ): SessionDetail => ({
+        ...SAMPLE_DETAIL,
+        resource: uri,
+        defaultChat: mainChat,
+        chatUri: mainChat,
+        statusKey: "running",
+        inputNeeded: [],
+        pendingMessages: pending,
+      });
+      setHarness({
+        rpc: async (method, input) => {
+          if (method === "vsc.chat-draft.get") {
+            return {
+              draft: diskBox.draft,
+              currentRevision: diskBox.rev,
+              currentUpdatedAt: null,
+            };
+          }
+          if (method === "vsc.chat-draft.save") {
+            const payload = input as { draft: Record<string, unknown> | null };
+            diskBox.rev += 1;
+            diskBox.draft = payload.draft
+              ? { ...payload.draft, revision: diskBox.rev }
+              : null;
+            return {
+              saved: true,
+              reason: "ok",
+              currentRevision: diskBox.rev,
+              currentUpdatedAt: new Date().toISOString(),
+            };
+          }
+          if (method === "vsc.compose.options") {
+            return {
+              connected: true,
+              defaultModel: "gpt-4.1",
+              models: [],
+              folders: [],
+            };
+          }
+          if (method === "vsc.chat.send") {
+            clientPendingId = String((input as { clientPendingId?: string }).clientPendingId || "");
+            return sendDef.promise;
+          }
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            emitWatch = onEvent as (event: ChatWatchEvent) => void;
+            onEvent({
+              type: "snapshot",
+              detail: makeDetail([]),
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-21T04:00:00Z",
+            });
+          }
+          return () => {};
+        },
+      });
+
+      const view = trackMount(
+        mounted,
+        renderWithQuery(
+          React.createElement(ChatDetail, {
+            theme: DARK_THEME,
+            compact: false,
+            sessionUri: uri,
+          }),
+        ),
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      act(() => {
+        view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+      });
+      const sentInput = findNativeInput(view.renderer.root, "vsc-followup-input");
+      act(() => {
+        sentInput.props.onChangeText?.("旧消息");
+      });
+      act(() => {
+        view.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      const composingInput = findNativeInput(view.renderer.root, "vsc-followup-input");
+      act(() => {
+        composingInput.props.onFocus?.({});
+        composingInput.props.onCompositionStart?.({
+          nativeEvent: { isComposing: true },
+        });
+      });
+      const nativeTextInputBeforeClear = composingInput;
+
+      await act(async () => {
+        emitWatch?.({
+          type: "snapshot",
+          detail: makeDetail([
+            { id: clientPendingId, kind: "queued", text: "旧消息" },
+          ]),
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-21T04:00:01Z",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 35));
+      });
+
+      assert.ok(
+        view.renderer.root.findAllByProps({ testID: "vsc-followup-input" }).length > 0,
+        "an older accepted send clear must not unmount the composer after a newer IME composition starts",
+      );
+      assert.strictEqual(
+        findNativeInput(view.renderer.root, "vsc-followup-input"),
+        nativeTextInputBeforeClear,
+        "the same native input instance must survive the stale accepted-send clear",
+      );
+      assert.equal(
+        getMemoryChatDraft(uri),
+        null,
+        "the old sent draft may clear from storage without destroying the new composition",
+      );
+    } finally {
+      (Platform as { OS: string }).OS = previousOs;
+      unmountAll(mounted);
+    }
   });
 
   await t.test("T2: RPC success before queue snapshot + immediate unmount/re-entry while save(null) is queued behind in-flight old save never resurrects", async () => {

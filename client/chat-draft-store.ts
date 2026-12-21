@@ -274,6 +274,8 @@ export interface TrackedFollowUpSubmission {
   sentRawPrompt: string;
   sentPromptDraftEpoch: number;
   sentPreservedEditEpoch: number;
+  composerMountId?: string;
+  composerInteractionEpoch?: number;
   consumedPreservedEditId?: string | null;
   sourcePendingOrigin?: PendingMessageOrigin | null;
   sourcePendingSnapshot?: PendingMessage | null;

@@ -17,6 +17,129 @@ export interface ImeSafeTextInputHandle {
   ): void;
 }
 
+export const DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS = 1_000;
+
+export interface TextInputInteractionFence {
+  isActiveNow(): boolean;
+  markActivity(): void;
+  endInteraction(): void;
+  setCompositionActive(active: boolean): void;
+}
+
+/**
+ * Protects text-entry gestures from unrelated live UI commits.
+ *
+ * The fence is deliberately ref/timer based so marking activity never adds a
+ * parent render during the browser/native IME event itself. The most recent
+ * deferred update is released after the quiet period or immediately on blur.
+ */
+export function useTextInputInteractionFence({
+  graceMs = DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS,
+  onRelease,
+}: {
+  graceMs?: number;
+  onRelease: () => void;
+}): TextInputInteractionFence {
+  const compositionCountRef = useRef(0);
+  const protectedUntilRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onReleaseRef = useRef(onRelease);
+  const mountedRef = useRef(true);
+  const releaseWhenQuietRef = useRef<() => void>(() => {});
+
+  useLayoutEffect(() => {
+    onReleaseRef.current = onRelease;
+  }, [onRelease]);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current === null) return;
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+  }, []);
+
+  const releaseWhenQuiet = useCallback(() => {
+    timerRef.current = null;
+    if (
+      !mountedRef.current ||
+      compositionCountRef.current > 0
+    ) {
+      return;
+    }
+    const remainingMs = protectedUntilRef.current - Date.now();
+    if (remainingMs > 0) {
+      timerRef.current = setTimeout(() => releaseWhenQuietRef.current(), remainingMs + 1);
+      return;
+    }
+    onReleaseRef.current();
+  }, []);
+  useLayoutEffect(() => {
+    releaseWhenQuietRef.current = releaseWhenQuiet;
+  }, [releaseWhenQuiet]);
+
+  const armRelease = useCallback(() => {
+    clearTimer();
+    if (compositionCountRef.current > 0) return;
+    const remainingMs = Math.max(0, protectedUntilRef.current - Date.now()) + 1;
+    timerRef.current = setTimeout(releaseWhenQuiet, remainingMs);
+  }, [clearTimer, releaseWhenQuiet]);
+
+  const markActivity = useCallback(() => {
+    const safeGraceMs =
+      Number.isFinite(graceMs) && graceMs >= 0 ? Math.round(graceMs) : DEFAULT_TEXT_INPUT_ACTIVITY_GRACE_MS;
+    protectedUntilRef.current = Date.now() + safeGraceMs;
+    armRelease();
+  }, [armRelease, graceMs]);
+
+  const endInteraction = useCallback(() => {
+    protectedUntilRef.current = 0;
+    compositionCountRef.current = 0;
+    clearTimer();
+    if (mountedRef.current) {
+      onReleaseRef.current();
+    }
+  }, [clearTimer]);
+
+  const setCompositionActive = useCallback(
+    (active: boolean) => {
+      if (active) {
+        compositionCountRef.current += 1;
+        clearTimer();
+        return;
+      }
+      compositionCountRef.current = Math.max(0, compositionCountRef.current - 1);
+      markActivity();
+    },
+    [clearTimer, markActivity],
+  );
+
+  const isActiveNow = useCallback(
+    () =>
+      compositionCountRef.current > 0 ||
+      Date.now() < protectedUntilRef.current,
+    [],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+      compositionCountRef.current = 0;
+      protectedUntilRef.current = 0;
+    };
+  }, [clearTimer]);
+
+  return useMemo(
+    () => ({
+      isActiveNow,
+      markActivity,
+      endInteraction,
+      setCompositionActive,
+    }),
+    [endInteraction, isActiveNow, markActivity, setCompositionActive],
+  );
+}
+
 export interface MultilineAutoGrowInput {
   text: string;
   measuredContentHeight?: number | null;
@@ -75,6 +198,12 @@ export interface ImeSafeTextInputProps
    * state transitions (never fires redundantly on same-line keystrokes).
    */
   onAutoGrowMetricsChange?: (state: MultilineAutoGrowState) => void;
+  /** Marks focus, typing, caret movement, and input scrolling without causing a parent render. */
+  onInteractionActivity?: () => void;
+  /** Releases any pending live-output deferral on an explicit reset or unmount. */
+  onInteractionEnd?: () => void;
+  /** Reports native/web marked-text composition transitions. */
+  onCompositionActiveChange?: (active: boolean) => void;
 }
 
 interface ExtractedMultilineStyleMetrics {
@@ -623,12 +752,20 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
       onSelectionActiveChange,
       onCaretEdgeChange,
       onAutoGrowMetricsChange,
+      onInteractionActivity,
+      onInteractionEnd,
+      onCompositionActiveChange,
       onSelectionChange,
       onContentSizeChange,
       onLayout,
       onScroll: onScrollProp,
       onFocus,
       onBlur,
+      onKeyPress,
+      onPressIn,
+      onPressOut,
+      blurOnSubmit,
+      submitBehavior,
       multiline,
       scrollEnabled: scrollEnabledProp,
       style,
@@ -652,9 +789,53 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
     );
     const caretRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const onCaretEdgeChangeRef = useRef(onCaretEdgeChange);
+    const onChangeRef = useRef(onChange);
+    const onChangeTextRef = useRef(onChangeText);
+    const onSelectionChangeRef = useRef(onSelectionChange);
+    const onContentSizeChangeRef = useRef(onContentSizeChange);
+    const onLayoutRef = useRef(onLayout);
+    const onScrollRef = useRef(onScrollProp);
+    const onFocusRef = useRef(onFocus);
+    const onBlurRef = useRef(onBlur);
+    const onKeyPressRef = useRef(onKeyPress);
+    const onPressInRef = useRef(onPressIn);
+    const onPressOutRef = useRef(onPressOut);
+    const onInteractionActivityRef = useRef(onInteractionActivity);
+    const onInteractionEndRef = useRef(onInteractionEnd);
+    const onCompositionActiveChangeRef = useRef(onCompositionActiveChange);
     useLayoutEffect(() => {
       onCaretEdgeChangeRef.current = onCaretEdgeChange;
-    }, [onCaretEdgeChange]);
+      onChangeRef.current = onChange;
+      onChangeTextRef.current = onChangeText;
+      onSelectionChangeRef.current = onSelectionChange;
+      onContentSizeChangeRef.current = onContentSizeChange;
+      onLayoutRef.current = onLayout;
+      onScrollRef.current = onScrollProp;
+      onFocusRef.current = onFocus;
+      onBlurRef.current = onBlur;
+      onKeyPressRef.current = onKeyPress;
+      onPressInRef.current = onPressIn;
+      onPressOutRef.current = onPressOut;
+      onInteractionActivityRef.current = onInteractionActivity;
+      onInteractionEndRef.current = onInteractionEnd;
+      onCompositionActiveChangeRef.current = onCompositionActiveChange;
+    }, [
+      onBlur,
+      onCaretEdgeChange,
+      onChange,
+      onChangeText,
+      onCompositionActiveChange,
+      onContentSizeChange,
+      onFocus,
+      onInteractionActivity,
+      onInteractionEnd,
+      onKeyPress,
+      onLayout,
+      onPressIn,
+      onPressOut,
+      onScrollProp,
+      onSelectionChange,
+    ]);
 
     const cancelPendingCaretReveal = useCallback(() => {
       if (caretRevealTimerRef.current !== null) {
@@ -667,6 +848,7 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
     // eslint-disable-next-line react-hooks/exhaustive-deps
     const defaultValueForRevision = useMemo(() => initialValue, [resetRevision]);
     const initialValueRef = useRef(initialValue);
+    const previousResetRevisionRef = useRef(resetRevision);
 
     const metrics = useMemo(
       () => (multiline ? extractMultilineStyleMetrics(style) : null),
@@ -754,27 +936,41 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
       onSelectionActiveChangeRef.current?.(next);
     }, []);
 
+    const updateCompositionActive = useCallback((active: boolean) => {
+      if (imeComposingRef.current === active) return;
+      imeComposingRef.current = active;
+      onCompositionActiveChangeRef.current?.(active);
+    }, []);
+
     useEffect(() => {
       return () => {
         cancelPendingCaretReveal();
         isFocusedRef.current = false;
-        imeComposingRef.current = false;
+        if (imeComposingRef.current) {
+          imeComposingRef.current = false;
+          onCompositionActiveChangeRef.current?.(false);
+        }
         lastEditedLineIndexRef.current = null;
         if (selectionActiveRef.current) {
           selectionActiveRef.current = false;
           onSelectionActiveChangeRef.current?.(false);
         }
+        onInteractionEndRef.current?.();
       };
     }, [cancelPendingCaretReveal]);
 
     useEffect(() => {
+      const resetChanged = previousResetRevisionRef.current !== resetRevision;
+      previousResetRevisionRef.current = resetRevision;
       // When `resetRevision` changes, the inner `<TextInput key={resetRevision}>`
       // remounts without firing `onBlur` or `onSelectionChange` on real RN 0.81
       // Fabric. Always release active selection state so enclosing ScrollViews
       // and streaming snapshots never remain locked.
       cancelPendingCaretReveal();
       isFocusedRef.current = false;
-      imeComposingRef.current = false;
+      if (imeComposingRef.current) {
+        updateCompositionActive(false);
+      }
       lastEditedLineIndexRef.current = null;
       if (selectionActiveRef.current) {
         selectionActiveRef.current = false;
@@ -786,7 +982,10 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
       lastSyntheticRevealRef.current = null;
       latestTextRef.current = initialValueRef.current;
       syncAutoGrowMetrics();
-    }, [resetRevision, syncAutoGrowMetrics, cancelPendingCaretReveal]);
+      if (resetChanged) {
+        onInteractionEndRef.current?.();
+      }
+    }, [resetRevision, syncAutoGrowMetrics, cancelPendingCaretReveal, updateCompositionActive]);
 
     const evaluateCaretReveal = useCallback(
       (selStart: number, selEnd: number): MultilineCaretRevealDecision | null => {
@@ -830,23 +1029,24 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
         (typeof ne.markedText === "string" && ne.markedText.length > 0) ||
         (ne.markedTextRange !== null && ne.markedTextRange !== undefined && ne.markedTextRange !== false)
       ) {
-        imeComposingRef.current = true;
+        updateCompositionActive(true);
       } else if (
         ne.isComposing === false ||
         ne.markedText === "" ||
         ne.markedTextRange === null
       ) {
-        imeComposingRef.current = false;
+        updateCompositionActive(false);
       }
       return imeComposingRef.current;
-    }, []);
+    }, [updateCompositionActive]);
 
     const handleNativeChange = useCallback<NonNullable<TextInputProps["onChange"]>>(
       (e) => {
         syncNativeCompositionFlags(e);
-        onChange?.(e);
+        onInteractionActivityRef.current?.();
+        onChangeRef.current?.(e);
       },
-      [onChange, syncNativeCompositionFlags],
+      [syncNativeCompositionFlags],
     );
 
     const handleChangeText = useCallback(
@@ -861,11 +1061,12 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           return;
         }
         lastTextEditAtRef.current = Date.now();
+        onInteractionActivityRef.current?.();
         cancelPendingCaretReveal();
         // iOS Pinyin inserts U+2006 (SIX-PER-EM SPACE) between uncommitted syllables
         // while `markedTextRange` is active, removing it when the candidate commits.
         if (text.includes("\u2006")) {
-          imeComposingRef.current = true;
+          updateCompositionActive(true);
         } else if (imeComposingRef.current && !prevText.includes("\u2006")) {
           // Preserve explicit `markedTextRange` / `isComposing` flag if set via nativeEvent,
           // unless CJK characters just replaced uncommitted ASCII Pinyin syllables.
@@ -883,10 +1084,10 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           }
           const inserted = text.slice(p, text.length - s);
           if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(inserted)) {
-            imeComposingRef.current = false;
+            updateCompositionActive(false);
           }
         } else {
-          imeComposingRef.current = false;
+          updateCompositionActive(false);
         }
         let p = 0;
         while (p < prevText.length && p < text.length && prevText.charCodeAt(p) === text.charCodeAt(p)) {
@@ -910,10 +1111,16 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           const editDecision = evaluateCaretReveal(editEndOffset, editEndOffset);
           lastEditedLineIndexRef.current = editDecision ? editDecision.caretLineIndex : null;
         }
-        onChangeText?.(text);
+        onChangeTextRef.current?.(text);
         syncAutoGrowMetrics();
       },
-      [onChangeText, multiline, evaluateCaretReveal, syncAutoGrowMetrics, cancelPendingCaretReveal],
+      [
+        multiline,
+        evaluateCaretReveal,
+        syncAutoGrowMetrics,
+        cancelPendingCaretReveal,
+        updateCompositionActive,
+      ],
     );
 
     const effectiveScrollEnabled =
@@ -948,6 +1155,9 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           const prevSel = lastSelectionRef.current;
           lastSelectionRef.current = { start: sel.start, end: sel.end };
           const selMoved = !prevSel || prevSel.start !== sel.start || prevSel.end !== sel.end;
+          if (selMoved) {
+            onInteractionActivityRef.current?.();
+          }
 
           if (selMoved && !isRange && isFocusedRef.current && !composingNow) {
             const edgeDecision = evaluateCaretReveal(sel.start, sel.end);
@@ -1036,10 +1246,9 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
             }
           }
         }
-        onSelectionChange?.(e);
+        onSelectionChangeRef.current?.(e);
       },
       [
-        onSelectionChange,
         syncNativeCompositionFlags,
         updateSelectionActive,
         cancelPendingCaretReveal,
@@ -1052,38 +1261,65 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
     const handleFocus = useCallback<NonNullable<TextInputProps["onFocus"]>>(
       (e) => {
         isFocusedRef.current = true;
-        onFocus?.(e);
+        onFocusRef.current?.(e);
       },
-      [onFocus],
+      [],
     );
 
     const handleBlur = useCallback<NonNullable<TextInputProps["onBlur"]>>(
       (e) => {
         isFocusedRef.current = false;
-        imeComposingRef.current = false;
+        updateCompositionActive(false);
         lastEditedLineIndexRef.current = null;
         cancelPendingCaretReveal();
         updateSelectionActive(false);
-        onBlur?.(e);
+        onBlurRef.current?.(e);
+        onInteractionActivityRef.current?.();
       },
-      [onBlur, updateSelectionActive, cancelPendingCaretReveal],
+      [updateSelectionActive, updateCompositionActive, cancelPendingCaretReveal],
+    );
+
+    const handleKeyPress = useCallback<NonNullable<TextInputProps["onKeyPress"]>>(
+      (e) => {
+        const key = (e?.nativeEvent as { key?: unknown } | undefined)?.key;
+        if (multiline && (key === "Enter" || key === "Return")) {
+          e.stopPropagation?.();
+        }
+        onInteractionActivityRef.current?.();
+        onKeyPressRef.current?.(e);
+      },
+      [multiline],
+    );
+    const handlePressIn = useCallback<NonNullable<TextInputProps["onPressIn"]>>(
+      (e) => {
+        onInteractionActivityRef.current?.();
+        onPressInRef.current?.(e);
+      },
+      [],
+    );
+    const handlePressOut = useCallback<NonNullable<TextInputProps["onPressOut"]>>(
+      (e) => {
+        onInteractionActivityRef.current?.();
+        onPressOutRef.current?.(e);
+      },
+      [],
     );
 
     const handleContentSizeChange = useCallback<NonNullable<TextInputProps["onContentSizeChange"]>>(
       (e) => {
-        onContentSizeChange?.(e);
+        onContentSizeChangeRef.current?.(e);
         const h = e?.nativeEvent?.contentSize?.height;
         if (typeof h === "number" && Number.isFinite(h) && h > 0) {
           latestContentHeightRef.current = h;
           syncAutoGrowMetrics();
         }
       },
-      [onContentSizeChange, syncAutoGrowMetrics],
+      [syncAutoGrowMetrics],
     );
 
     const handleScroll = useCallback<NonNullable<TextInputProps["onScroll"]>>(
       (e) => {
-        onScrollProp?.(e);
+        onScrollRef.current?.(e);
         const ne = e?.nativeEvent as
           | {
               contentOffset?: { y?: number };
@@ -1095,6 +1331,7 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
         if (typeof y === "number" && Number.isFinite(y)) {
           const clampedY = Math.max(0, y);
           if (Math.abs(clampedY - scrollOffsetYRef.current) > 2) {
+            onInteractionActivityRef.current?.();
             lastEditedLineIndexRef.current = null;
           }
           scrollOffsetYRef.current = clampedY;
@@ -1108,12 +1345,12 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           measuredHeightRef.current = lh;
         }
       },
-      [onScrollProp],
+      [],
     );
 
     const handleLayout = useCallback<NonNullable<TextInputProps["onLayout"]>>(
       (e) => {
-        onLayout?.(e);
+        onLayoutRef.current?.(e);
         const h = e?.nativeEvent?.layout?.height;
         if (typeof h === "number" && Number.isFinite(h) && h > 0) {
           measuredHeightRef.current = h;
@@ -1124,7 +1361,29 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           syncAutoGrowMetrics();
         }
       },
-      [onLayout, syncAutoGrowMetrics],
+      [syncAutoGrowMetrics],
+    );
+
+    const handleWebCompositionStart = useCallback(
+      (_event: unknown) => {
+        updateCompositionActive(true);
+        onInteractionActivityRef.current?.();
+      },
+      [updateCompositionActive],
+    );
+    const handleWebCompositionUpdate = useCallback(
+      (_event: unknown) => {
+        updateCompositionActive(true);
+        onInteractionActivityRef.current?.();
+      },
+      [updateCompositionActive],
+    );
+    const handleWebCompositionEnd = useCallback(
+      (_event: unknown) => {
+        updateCompositionActive(false);
+        onInteractionActivityRef.current?.();
+      },
+      [updateCompositionActive],
     );
 
     const isNonEditable = rest.editable === false;
@@ -1142,14 +1401,15 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
         },
         blur: () => {
           isFocusedRef.current = false;
-          imeComposingRef.current = false;
+          updateCompositionActive(false);
           lastEditedLineIndexRef.current = null;
           cancelPendingCaretReveal();
           inputRef.current?.blur?.();
+          onInteractionEndRef.current?.();
         },
         clear: () => {
           cancelPendingCaretReveal();
-          imeComposingRef.current = false;
+          updateCompositionActive(false);
           lastEditedLineIndexRef.current = null;
           inputRef.current?.clear?.();
           latestContentHeightRef.current = null;
@@ -1162,6 +1422,9 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
             onSelectionActiveChangeRef.current?.(false);
           }
           syncAutoGrowMetrics();
+          if (!isFocusedRef.current) {
+            onInteractionEndRef.current?.();
+          }
         },
         measureInWindow: (callback) => {
           (
@@ -1173,11 +1436,10 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
           )?.measureInWindow?.(callback);
         },
       }),
-      [syncAutoGrowMetrics, cancelPendingCaretReveal],
+      [syncAutoGrowMetrics, cancelPendingCaretReveal, updateCompositionActive],
     );
 
     const isWeb = Platform.OS === "web";
-
     const effectiveStyle = useMemo(() => {
       if (!multiline) {
         return isWeb ? [{ userSelect: "text" as const }, style] : style;
@@ -1220,13 +1482,37 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
         onSelectionChange={isNonEditable ? undefined : handleSelectionChange}
         onFocus={isNonEditable ? undefined : handleFocus}
         onBlur={isNonEditable ? undefined : handleBlur}
+        onKeyPress={isNonEditable ? undefined : handleKeyPress}
+        onPressIn={isNonEditable ? undefined : handlePressIn}
+        onPressOut={isNonEditable ? undefined : handlePressOut}
         onContentSizeChange={handleContentSizeChange}
         onLayout={handleLayout}
         {...(multiline || onScrollProp ? { onScroll: handleScroll } : {})}
         multiline={multiline}
+        {...(
+          blurOnSubmit !== undefined
+            ? { blurOnSubmit }
+            : multiline
+              ? { blurOnSubmit: false }
+              : {}
+        )}
+        {...(
+          submitBehavior !== undefined
+            ? { submitBehavior }
+            : multiline
+              ? { submitBehavior: "newline" as const }
+              : {}
+        )}
         style={effectiveStyle}
         {...(effectiveScrollEnabled !== undefined ? { scrollEnabled: effectiveScrollEnabled } : {})}
         {...rest}
+        {...(isWeb
+          ? {
+              onCompositionStart: handleWebCompositionStart,
+              onCompositionUpdate: handleWebCompositionUpdate,
+              onCompositionEnd: handleWebCompositionEnd,
+            }
+          : {})}
       />
     );
 

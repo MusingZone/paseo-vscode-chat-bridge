@@ -3,7 +3,16 @@
 All notable changes to **VS Code Chat Bridge** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.3] - 2026-12-21
+
+### Added
+- **Chat list search understands prompts, not only labels:** The search box now combines immediate title/folder/model/ID filtering with ranked fuzzy matches from sent user messages and concise standard result snippets. A 256 KiB incremental JSONL scanner extracts only `user.message` records, resumes from persisted offsets, skips oversized non-user lines, maintains an in-memory n-gram posting index, and stores per-session cache files under local application state; live text/tool deltas never trigger a full list scan.
+
+### Fixed
+- **Desktop typing, IME composition, and Shift+Enter survive live refreshes and reconnects:** Inputs stay as the same uncontrolled RN Web node with stable callbacks instead of a focus-freezing wrapper. Old accepted-send clears are ownership-bound to the exact mounted composer cycle, so they cannot close an editor after focus/composition starts; multiline inputs explicitly keep `blurOnSubmit=false` / newline submit behavior and consume Enter-key bubbling. Sub-second stream/RPC disconnects are visually coalesced, and the server silently performs one 250 ms fast recovery before reporting a real outage.
+- **Accepted state snapshots still reconcile immediately:** Status, queue, input-request, error, fallback, completion, and navigation transitions bypass the live-output deferral so confirmations and draft-clears cannot lag behind typing protection.
+- **Session attention polling no longer blocks the plugin event loop:** The 5-second foreground “needs input” check reuses the long-lived AHP attention watcher cache instead of repeatedly enumerating every session and probing running chats, avoiding 1–3 second `sessions.list` stalls and reconnect churn.
+- **Styled HTML and its links work on desktop and mobile:** Desktop web previews now use a direct sandboxed iframe, avoiding Paseo HtmlFrame's 50 ms duplicate-load/ready race that blanked large documents. Authored inline CSS is preserved, original page scripts are inert in the sandbox while local/external links are bridged back to the preview or system browser, and **Open in browser** preserves the untouched interactive document. Mobile retains the host HtmlFrame when available, with Reading/Source fallbacks and the 1 MiB preview cap.
 
 ## [0.9.2] - 2026-12-20
 

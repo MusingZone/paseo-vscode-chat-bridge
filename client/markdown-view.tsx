@@ -10,7 +10,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+  type StyleProp,
+  type TextStyle,
+} from "react-native";
 import {
   fileBasenameCrossPlatform,
   formatLineRangeBadge,
@@ -429,6 +437,22 @@ export const MarkdownView = memo(function MarkdownView({
       richBlock: {
         gap: 5,
       },
+      richInteractiveLine: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        alignItems: "baseline" as const,
+        minWidth: 0,
+      },
+      richInteractiveText: {
+        color: theme.colors.foreground,
+        flexShrink: 1,
+        fontSize: compact ? 14 : 15,
+        lineHeight: compact ? 21 : 22,
+      },
+      richInteractiveLink: {
+        minHeight: 22,
+        justifyContent: "center" as const,
+      },
       richParagraph: {
         color: theme.colors.foreground,
         fontSize: compact ? 14 : 15,
@@ -646,6 +670,77 @@ export const MarkdownView = memo(function MarkdownView({
       }
     });
 
+  const renderWebInteractiveSegments = (
+    segments: InlineRichSegment[],
+    keyPrefix: string,
+    textStyle: StyleProp<TextStyle>,
+  ) =>
+    segments.map((seg, sIdx) => {
+      const k = `${keyPrefix}-web-${sIdx}`;
+      if (seg.kind === "file-link") {
+        const lineBadge = formatLineRangeBadge(seg.ref.lineStart, seg.ref.lineEnd);
+        return (
+          <Pressable
+            key={k}
+            accessibilityRole="link"
+            accessibilityLabel={`预览文件 ${seg.ref.displayLabel}`}
+            testID={testID ? `${testID}-filelink-${sIdx}` : undefined}
+            style={styles.richInteractiveLink}
+            onPress={() => onOpenFileLink?.(seg.ref)}
+          >
+            <Text
+              style={[
+                textStyle,
+                styles.inlineFileLink,
+                seg.bold ? { fontWeight: "700" as const } : null,
+                seg.italic ? { fontStyle: "italic" as const } : null,
+                seg.strike ? { textDecorationLine: "underline line-through" as const } : null,
+              ]}
+            >
+              {seg.label}
+              {lineBadge ? ` (${lineBadge})` : ""}
+            </Text>
+          </Pressable>
+        );
+      }
+      if (seg.kind === "external-link" && isSafeExternalHref(seg.url)) {
+        return (
+          <Pressable
+            key={k}
+            accessibilityRole="link"
+            accessibilityLabel={`打开外部链接 ${seg.label}`}
+            testID={testID ? `${testID}-ext-${sIdx}` : undefined}
+            style={styles.richInteractiveLink}
+            onPress={() => handleOpenExternalUrl(seg.url)}
+          >
+            <Text
+              style={[
+                textStyle,
+                styles.inlineExternalLink,
+                seg.bold ? { fontWeight: "700" as const } : null,
+                seg.italic ? { fontStyle: "italic" as const } : null,
+                seg.strike ? { textDecorationLine: "underline line-through" as const } : null,
+              ]}
+            >
+              {seg.label}
+            </Text>
+          </Pressable>
+        );
+      }
+      return (
+        <Text key={k} style={[textStyle, styles.richInteractiveText]}>
+          {seg.kind === "text"
+            ? seg.text
+            : seg.kind === "bold" ||
+                seg.kind === "italic" ||
+                seg.kind === "strike" ||
+                seg.kind === "code"
+              ? seg.text
+              : ""}
+        </Text>
+      );
+    });
+
   const renderIosRichActions = (segments: InlineRichSegment[], keyPrefix: string) => {
     if (Platform.OS !== "ios") return null;
     const actions = segments.flatMap((segment, sIdx) => {
@@ -691,6 +786,11 @@ export const MarkdownView = memo(function MarkdownView({
 
   const renderRichLine = (line: RichMarkdownLine, bIdx: number, lIdx: number) => {
     const k = `rb-${bIdx}-l-${lIdx}`;
+    const renderWebLinks =
+      Platform.OS === "web" &&
+      line.segments.some(
+        (segment) => segment.kind === "file-link" || segment.kind === "external-link",
+      );
     if (line.kind === "blank") return null;
     if (line.kind === "hr") return <View key={k} style={styles.richHr} />;
     if (line.kind === "heading") {
@@ -699,6 +799,15 @@ export const MarkdownView = memo(function MarkdownView({
         level === 1 ? (compact ? 18 : 20) : level === 2 ? (compact ? 16 : 18) : compact ? 15 : 16;
       return (
         <View key={k} style={{ gap: 4 }}>
+        {renderWebLinks ? (
+          <View style={styles.richInteractiveLine}>
+            {renderWebInteractiveSegments(
+              line.segments,
+              k,
+              { color: theme.colors.foreground, fontSize, lineHeight: fontSize + 7, fontWeight: "700" },
+            )}
+          </View>
+        ) : (
         <SelectableOutputText
           text={inlineSegmentsToSelectionText(line.segments)}
           selectionColor={theme.colors.accent}
@@ -716,6 +825,7 @@ export const MarkdownView = memo(function MarkdownView({
             ? undefined
             : renderInlineSegments(line.segments, k, theme.colors.foreground)}
         </SelectableOutputText>
+        )}
         {renderIosRichActions(line.segments, k)}
         </View>
       );
@@ -723,6 +833,11 @@ export const MarkdownView = memo(function MarkdownView({
     if (line.kind === "quote") {
       return (
         <View key={k} style={styles.richQuoteBox}>
+          {renderWebLinks ? (
+            <View style={styles.richInteractiveLine}>
+              {renderWebInteractiveSegments(line.segments, k, styles.richQuoteText)}
+            </View>
+          ) : (
           <SelectableOutputText
             text={inlineSegmentsToSelectionText(line.segments)}
             selectionColor={theme.colors.accent}
@@ -735,6 +850,7 @@ export const MarkdownView = memo(function MarkdownView({
               ? undefined
               : renderInlineSegments(line.segments, k, theme.colors.foregroundMuted)}
           </SelectableOutputText>
+          )}
           {renderIosRichActions(line.segments, k)}
         </View>
       );
@@ -747,6 +863,11 @@ export const MarkdownView = memo(function MarkdownView({
             <Text style={styles.richListMarker}>{line.marker || "•"}</Text>
           )}
           <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            {renderWebLinks ? (
+              <View style={styles.richInteractiveLine}>
+                {renderWebInteractiveSegments(line.segments, k, styles.richParagraph)}
+              </View>
+            ) : (
             <SelectableOutputText
               text={`${Platform.OS === "ios" ? `${line.marker || "•"} ` : ""}${inlineSegmentsToSelectionText(line.segments)}`}
               selectionColor={theme.colors.accent}
@@ -759,6 +880,7 @@ export const MarkdownView = memo(function MarkdownView({
                 ? undefined
                 : renderInlineSegments(line.segments, k, theme.colors.foreground)}
             </SelectableOutputText>
+            )}
             {renderIosRichActions(line.segments, k)}
           </View>
         </View>
@@ -766,6 +888,11 @@ export const MarkdownView = memo(function MarkdownView({
     }
     return (
       <View key={k} style={{ gap: 4 }}>
+      {renderWebLinks ? (
+        <View style={styles.richInteractiveLine}>
+          {renderWebInteractiveSegments(line.segments, k, styles.richParagraph)}
+        </View>
+      ) : (
       <SelectableOutputText
         text={inlineSegmentsToSelectionText(line.segments)}
         selectionColor={theme.colors.accent}
@@ -778,6 +905,7 @@ export const MarkdownView = memo(function MarkdownView({
           ? undefined
           : renderInlineSegments(line.segments, k, theme.colors.foreground)}
       </SelectableOutputText>
+      )}
       {renderIosRichActions(line.segments, k)}
       </View>
     );

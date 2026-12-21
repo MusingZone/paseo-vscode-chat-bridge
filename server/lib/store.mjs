@@ -486,6 +486,12 @@ let sessionIdentityAliasCache = {
   sig: '',
   map: new Map(),
 };
+let sessionIdentityAliasBatchCache = {
+  dbPath: '',
+  sig: '',
+  aliasesByToken: new Map(),
+};
+let sessionIdentityAliasBatchWarningSignature = '';
 let sessionChatsBatchCache = {
   dbPath: '',
   sig: '',
@@ -748,6 +754,12 @@ export function clearSessionIdentityAliasCache() {
     sig: '',
     map: new Map(),
   };
+  sessionIdentityAliasBatchCache = {
+    dbPath: '',
+    sig: '',
+    aliasesByToken: new Map(),
+  };
+  sessionIdentityAliasBatchWarningSignature = '';
   sessionChatsBatchCache = {
     dbPath: '',
     sig: '',
@@ -951,6 +963,117 @@ export function lookupSessionIdentityAliasesSync(sessionUri, { dbPath = defaultA
   return resolved;
 }
 
+export function lookupBatchSessionIdentityAliasesSync(
+  sessionUris,
+  { dbPath = defaultAgentHostDbPath() } = {},
+) {
+  const baseByUri = new Map();
+  for (const rawUri of Array.isArray(sessionUris) ? sessionUris : []) {
+    if (typeof rawUri !== 'string' || !rawUri.trim()) continue;
+    const primary = extractSessionId(rawUri).trim().toLowerCase();
+    baseByUri.set(
+      rawUri,
+      primary && SESSION_ID_TOKEN_RE.test(primary) ? [primary] : [],
+    );
+  }
+  if (!dbPath || baseByUri.size === 0) return baseByUri;
+
+  const sig = computeSqliteDbSignature(dbPath);
+  if (!sig) return baseByUri;
+  if (
+    sessionIdentityAliasBatchCache.dbPath !== dbPath ||
+    sessionIdentityAliasBatchCache.sig !== sig
+  ) {
+    const parent = new Map();
+    const find = (value) => {
+      let root = value;
+      while (parent.get(root) && parent.get(root) !== root) root = parent.get(root);
+      let current = value;
+      while (current !== root) {
+        const next = parent.get(current);
+        parent.set(current, root);
+        current = next || root;
+      }
+      return root;
+    };
+    const union = (left, right) => {
+      const leftRoot = find(left);
+      const rightRoot = find(right);
+      if (leftRoot !== rightRoot) parent.set(rightRoot, leftRoot);
+    };
+    const addToken = (raw, rowTokens) => {
+      if (typeof raw !== 'string') return;
+      const token = extractSessionId(raw).trim().toLowerCase();
+      if (!token || !SESSION_ID_TOKEN_RE.test(token)) return;
+      rowTokens.add(token);
+      if (!parent.has(token)) parent.set(token, token);
+    };
+
+    const sqlite = getSyncSqliteModule();
+    if (!sqlite?.DatabaseSync) return baseByUri;
+    try {
+      const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare(
+          'SELECT chat_uri, owner_session_uri, provider_data FROM chats_v2 WHERE tombstoned = 0',
+        ).all();
+        for (const row of rows) {
+          const rowTokens = new Set();
+          addToken(row.owner_session_uri, rowTokens);
+          addToken(row.chat_uri, rowTokens);
+          const parsed = parseChatRow(row);
+          addToken(parsed.sdkSessionId, rowTokens);
+          if (typeof parsed.providerData?.sessionId === 'string') {
+            addToken(parsed.providerData.sessionId, rowTokens);
+          }
+          const tokens = [...rowTokens];
+          for (let index = 1; index < tokens.length; index += 1) {
+            union(tokens[0], tokens[index]);
+          }
+        }
+      } finally {
+        db.close();
+      }
+      const grouped = new Map();
+      for (const token of parent.keys()) {
+        const root = find(token);
+        let group = grouped.get(root);
+        if (!group) {
+          group = [];
+          grouped.set(root, group);
+        }
+        group.push(token);
+      }
+      const aliasesByToken = new Map();
+      for (const group of grouped.values()) {
+        const stable = [...new Set(group)];
+        for (const token of stable) aliasesByToken.set(token, stable);
+      }
+      sessionIdentityAliasBatchCache = {
+        dbPath,
+        sig,
+        aliasesByToken,
+      };
+    } catch (error) {
+      if (sessionIdentityAliasBatchWarningSignature !== sig) {
+        sessionIdentityAliasBatchWarningSignature = sig;
+        const code = String(error?.code || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '');
+        console.warn(`[vscode-chat-bridge] session_alias_batch_unavailable code=${code}`);
+      }
+      return baseByUri;
+    }
+  }
+
+  for (const [uri, baseIds] of baseByUri) {
+    const aliases = baseIds.length > 0
+      ? sessionIdentityAliasBatchCache.aliasesByToken.get(baseIds[0]) ?? []
+      : [];
+    const merged = [...new Set([...baseIds, ...aliases])];
+    baseByUri.set(uri, merged);
+  }
+  return baseByUri;
+}
+
 function buildSessionChatsIndex(rawRows, dbPath, sig) {
   const byUuid = new Map();
   const byOwnerUri = new Map();
@@ -1020,7 +1143,7 @@ function lookupFromSessionChatsIndex(index, sessionUri) {
  */
 export async function lookupBatchSessionChatsReadOnly(
   sessionUris,
-  { dbPath = defaultAgentHostDbPath() } = {},
+  { dbPath = defaultAgentHostDbPath(), allowPythonFallback = true } = {},
 ) {
   const out = new Map();
   if (!Array.isArray(sessionUris) || sessionUris.length === 0) return out;
@@ -1051,7 +1174,7 @@ export async function lookupBatchSessionChatsReadOnly(
       }
     }
 
-    if (!loadedIndex) {
+    if (!loadedIndex && allowPythonFallback) {
       const python = locatePython();
       if (python) {
         const pyScript = [
