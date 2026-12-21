@@ -18957,7 +18957,11 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     );
     assert.equal(rOpenHtml.opened, true);
     assert.equal(browserLaunches.length, 1);
-    assert.equal(browserLaunches[0].args.at(-1), path.join(workspaceDir, "docs", "guide.html"));
+    assert.equal(
+      browserLaunches[0].args.at(-1),
+      fs.realpathSync.native(path.join(workspaceDir, "docs", "guide.html")),
+      "browser-open must compare canonical paths across Windows 8.3 and macOS /var aliases",
+    );
     const rRejectNonHtml = await handleOpenLocalHtmlFile(
       {
         sessionUri: "ahp-session:/fp-1",
