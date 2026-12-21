@@ -5,8 +5,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-21
+
 ### Changed
 - **README and registry media now match their language:** English docs and the plugin manifest use dedicated `.en.png` renders, while the Chinese README keeps Chinese screenshots and a localized architecture SVG. The screenshot generator renders both locales, fails the English run if any CJK text remains, re-measures multiline controls, and can run a Playwright layout audit that rejects text/control overflow and off-canvas compact metadata. Package contents and README image references are covered by a toolchain regression test.
+- **Search results now read like standard email/chat search:** Prompt matches use an unlabelled body snippet beneath the conversation title instead of a role-like “提问 ·” prefix, and the search field/status copy consistently says “消息内容” rather than treating the user's message as a question.
+
+### Fixed
+- **Mark Unread no longer bounces back to Read while the chat is open:** Explicit unread intent is now sticky for the current conversation revision across the immediate VS Code `isRead:true` echo, list/detail watcher snapshots, long-press actions, and split-view updates. A genuinely newer session revision or an explicit mark-read still takes authority, and reopening the chat continues to auto-mark it read.
 
 ## [0.9.3] - 2026-12-21
 
@@ -244,7 +250,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.3...v0.9.4
+[0.9.3]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.8.4...v0.9.0

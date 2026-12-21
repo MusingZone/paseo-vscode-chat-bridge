@@ -456,7 +456,7 @@ const SessionRow = memo(function SessionRow({
           }}
           numberOfLines={2}
         >
-          {`提问 · ${searchMatch.snippet}`}
+          {searchMatch.snippet}
         </Text>
       ) : null}
 
@@ -694,7 +694,7 @@ export function ChatList({
     Record<string, ClientLocalAckOverride>
   >({});
   const [localReadBySession, setLocalReadBySession] = useState<
-    Record<string, { isRead: boolean; inFlight: boolean }>
+    Record<string, { isRead: boolean; inFlight: boolean; modifiedAt: string | null }>
   >({});
   const [pinInFlightBySession, setPinInFlightBySession] = useState<Record<string, boolean>>({});
   const [actionMenuSession, setActionMenuSession] = useState<SessionSummary | null>(null);
@@ -879,10 +879,19 @@ export function ChatList({
         const nextInFlight = ev.rollback ? false : ev.inFlight !== false;
         setLocalReadBySession((prev) => {
           const cur = prev[ev.sessionUri];
-          if (cur && cur.isRead === ev.isRead && cur.inFlight === nextInFlight) return prev;
+          if (
+            cur &&
+            cur.isRead === ev.isRead &&
+            cur.inFlight === nextInFlight &&
+            cur.modifiedAt === (ev.modifiedAt ?? null)
+          ) return prev;
           return {
             ...prev,
-            [ev.sessionUri]: { isRead: ev.isRead, inFlight: nextInFlight },
+            [ev.sessionUri]: {
+              isRead: ev.isRead,
+              inFlight: nextInFlight,
+              modifiedAt: ev.modifiedAt ?? cur?.modifiedAt ?? null,
+            },
           };
         });
         setState((prev) => {
@@ -944,14 +953,28 @@ export function ChatList({
         if (keys.length === 0) return prev;
         const byUri = new Map(event.sessions.map((s) => [s.resource, s]));
         let changed = false;
-        const next: Record<string, { isRead: boolean; inFlight: boolean }> = {};
+        const next: Record<string, { isRead: boolean; inFlight: boolean; modifiedAt: string | null }> = {};
         for (const uri of keys) {
           const entry = prev[uri];
           const row = byUri.get(uri);
-          // Once a local read mutation has settled (`!entry.inFlight`), any fresh server
-          // snapshot is authoritative (including native VS Code `SessionIsReadChanged`
-          // toggles with unchanged `modifiedAt`), so clear the local override cleanly.
-          if (!row || !entry.inFlight || !isSessionUnread(row) === entry.isRead) {
+          if (!row) {
+            changed = true;
+            continue;
+          }
+          const rowIsRead = !isSessionUnread(row);
+          const rowRevisionMs = Date.parse(row.modifiedAt ?? "");
+          const overrideRevisionMs = Date.parse(entry.modifiedAt ?? "");
+          const revisionAdvanced =
+            Number.isFinite(rowRevisionMs) &&
+            Number.isFinite(overrideRevisionMs) &&
+            rowRevisionMs > overrideRevisionMs + 1000;
+          const sameRevisionHostReadEcho =
+            !entry.isRead && rowIsRead && !revisionAdvanced;
+          if (sameRevisionHostReadEcho) {
+            next[uri] = entry;
+            continue;
+          }
+          if (!entry.inFlight || rowIsRead === entry.isRead) {
             changed = true;
             continue;
           }
@@ -1815,7 +1838,11 @@ export function ChatList({
 
       setLocalReadBySession((prev) => ({
         ...prev,
-        [targetUri]: { isRead: nextIsRead, inFlight: true },
+        [targetUri]: {
+          isRead: nextIsRead,
+          inFlight: true,
+          modifiedAt: session.modifiedAt ?? null,
+        },
       }));
       emittingOwnReadSyncRef.current = true;
       try {
@@ -1844,7 +1871,11 @@ export function ChatList({
           if (!res || !res.ok) {
             setLocalReadBySession((prev) => ({
               ...prev,
-              [targetUri]: { isRead: prevIsRead, inFlight: false },
+              [targetUri]: {
+                isRead: prevIsRead,
+                inFlight: false,
+                modifiedAt: session.modifiedAt ?? null,
+              },
             }));
             emittingOwnReadSyncRef.current = true;
             try {
@@ -1867,7 +1898,11 @@ export function ChatList({
             if (!cur || !cur.inFlight) return prev;
             return {
               ...prev,
-              [targetUri]: { isRead: nextIsRead, inFlight: false },
+              [targetUri]: {
+                isRead: nextIsRead,
+                inFlight: false,
+                modifiedAt: session.modifiedAt ?? null,
+              },
             };
           });
           emittingOwnReadSyncRef.current = true;
@@ -1892,7 +1927,11 @@ export function ChatList({
           if (readMutSeqBySessionRef.current[targetUri] !== seq) return;
           setLocalReadBySession((prev) => ({
             ...prev,
-            [targetUri]: { isRead: prevIsRead, inFlight: false },
+            [targetUri]: {
+              isRead: prevIsRead,
+              inFlight: false,
+              modifiedAt: session.modifiedAt ?? null,
+            },
           }));
           emittingOwnReadSyncRef.current = true;
           try {
@@ -2534,10 +2573,10 @@ export function ChatList({
           <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
           <ImeSafeTextInput
             {...textInputInteractionProps}
-            accessibilityLabel="搜索对话、历史提问、目录和模型"
+            accessibilityLabel="搜索对话、消息、目录或模型"
             testID="vsc-list-search"
             style={styles.searchInput}
-            placeholder="搜索对话和历史提问…"
+            placeholder="搜索对话、消息、目录或模型…"
             placeholderTextColor={theme.colors.foregroundMuted}
             initialValue={query}
             resetRevision={searchResetRev}
@@ -2572,9 +2611,9 @@ export function ChatList({
             }}
           >
             {contentSearch.error
-              ? "历史提问搜索暂时不可用；标题、目录和模型搜索仍可用。"
+              ? "消息内容搜索暂时不可用；仍可搜索标题、目录和模型。"
               : contentSearchPending || contentSearch.warming
-                ? `正在搜索历史提问 · ${contentSearch.indexedSessions}/${contentSearch.totalSessions} 个对话`
+                ? `正在搜索消息内容 · ${contentSearch.indexedSessions}/${contentSearch.totalSessions} 个对话`
                 : `已搜索全部 ${contentSearch.totalSessions} 个对话`}
           </Text>
         ) : promptSearchEnabled && contentSearchPending ? (
@@ -2587,7 +2626,7 @@ export function ChatList({
               marginTop: -4,
             }}
           >
-            正在搜索历史提问…
+            正在搜索消息内容…
           </Text>
         ) : null}
 
@@ -2864,7 +2903,7 @@ export function ChatList({
             <Text style={styles.centerBody}>
               {query || filter !== "all" || onlyWorkspaceFolder
                 ? contentSearchPending || contentSearch?.warming
-                  ? "正在继续搜索历史提问，已有匹配会即时显示。"
+                  ? "正在继续搜索消息内容，已有匹配会即时显示。"
                   : "尝试换个关键词，或清空搜索和筛选条件。"
                 : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
             </Text>

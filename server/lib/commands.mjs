@@ -363,14 +363,22 @@ function resolveStoredSessionIsRead(
   const ov = overrides && typeof sessionUri === 'string' ? overrides[sessionUri] : null;
   if (!ov) return hostIsRead;
   if (hostIsRead === ov.isRead) return ov.isRead;
+  const modMs = modifiedAt ? Date.parse(modifiedAt) : NaN;
+  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
+  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
+  const revisionRefs = [refHostMs, ovUpdatedMs].filter(Number.isFinite);
+  const revisionAdvanced =
+    Number.isFinite(modMs) &&
+    revisionRefs.length > 0 &&
+    modMs > Math.max(...revisionRefs) + 1000;
+  if (ov.isRead === false && hostIsRead === true && !revisionAdvanced) {
+    return false;
+  }
   if (authoritativeHost && ov.hostAcked === true) {
     reconcileHostReadStateOverride(sessionUri, hostIsRead, modifiedAt);
     return hostIsRead;
   }
-  const modMs = modifiedAt ? Date.parse(modifiedAt) : NaN;
   if (!Number.isFinite(modMs)) return ov.isRead;
-  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
-  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
   if (Number.isFinite(refHostMs) && modMs <= refHostMs + 1000) return ov.isRead;
   if (Number.isFinite(ovUpdatedMs) && modMs <= ovUpdatedMs + 1000) return ov.isRead;
   if (authoritativeHost) {

@@ -22872,6 +22872,7 @@ test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconci
 
   let statusA = SessionStatus.Idle | SessionStatus.IsRead;
   let statusB = SessionStatus.Idle | SessionStatus.IsRead;
+  let modifiedAtA = fixedModAt;
   // sPassive simulates an adoptable/passive host session that echoes dispatchAction without flipping its summary status bit
   const statusPassive = SessionStatus.Idle | SessionStatus.IsRead;
   const connectedApis = new Set<MockClientApi>();
@@ -22884,9 +22885,9 @@ test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconci
       provider: "copilotcli",
       status: statusA,
       workingDirectories: ["file:///workspace/alpha"],
-      chats: [{ resource: cA, title: "(默认对话)", status: statusA, modifiedAt: fixedModAt }],
+      chats: [{ resource: cA, title: "(默认对话)", status: statusA, modifiedAt: modifiedAtA }],
       createdAt: fixedModAt,
-      modifiedAt: fixedModAt,
+      modifiedAt: modifiedAtA,
     },
     {
       resource: sB,
@@ -22967,7 +22968,7 @@ test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconci
                 serverSeq: 1,
                 snapshot: {
                   resource: resUri,
-                  state: { status: statusA, modifiedAt: fixedModAt, turns: [] },
+                  state: { status: statusA, modifiedAt: modifiedAtA, turns: [] },
                 },
               },
             }),
@@ -23046,7 +23047,7 @@ test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconci
     assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
     assert.equal(readUiState().readStateOverrides?.[sB]?.hostAcked, true);
 
-    // 2. Direction 1 (Paseo Unread -> Native VS Code Read WITHOUT advancing modifiedAt):
+    // 2. Direction 1 (Paseo Unread -> immediate VS Code auto-read echo WITHOUT advancing modifiedAt):
     statusA = SessionStatus.Idle | SessionStatus.IsRead;
     for (const api of connectedApis) {
       api.sendText(
@@ -23065,21 +23066,34 @@ test("Round-2 Fix #2: bidirectional native VS Code and Paseo read/unread reconci
     await new Promise((r) => setTimeout(r, 180));
 
     const latestDetailA = (watchChatEvents[watchChatEvents.length - 1] as { detail?: { isRead?: boolean } })?.detail;
-    assert.equal(latestDetailA?.isRead, true, "handleChatWatch must immediately reconcile native VS Code Read");
+    assert.equal(
+      latestDetailA?.isRead,
+      false,
+      "an immediate host read echo must not undo explicit Unread for the same conversation revision",
+    );
     const latestList1 = (watchListEvents[watchListEvents.length - 1] as { sessions?: Array<{ resource: string; isRead?: boolean }> })?.sessions || [];
     assert.equal(
       latestList1.find((s) => s.resource === sA)?.isRead,
-      true,
-      "handleSessionsWatch must immediately reconcile sA to Read via emitReadStateChange",
+      false,
+      "list watch must preserve explicit Unread against the immediate same-revision host read echo",
     );
     assert.equal(
       latestList1.find((s) => s.resource === sB)?.isRead,
       false,
       "unrelated session sB must keep its Unread state untouched",
     );
-    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, true, "sA override must sync to host Read");
+    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, false, "same-revision host echo must not replace Unread intent");
     assert.equal(readUiState().readStateOverrides?.[sA]?.hostAcked, true);
     assert.equal(readUiState().readStateOverrides?.[sB]?.isRead, false, "sB override must remain intact");
+
+    modifiedAtA = new Date(Date.now() + 60_000).toISOString();
+    const advancedList = await handleListSessions({});
+    assert.equal(
+      advancedList.sessions.find((s) => s.resource === sA)?.isRead,
+      true,
+      "new session activity revision must release the stale Unread override",
+    );
+    assert.equal(readUiState().readStateOverrides?.[sA]?.isRead, true);
 
     // 3. Direction 2 (Paseo Read -> Native VS Code Unread WITHOUT advancing modifiedAt, cold reopen RPC):
     await handleSetSessionRead({ sessionUri: sA, isRead: true });
@@ -25454,15 +25468,14 @@ test("Fix-Round-2 Finding #2: Fallback vs live authoritativeHost propagation acr
       endInFlightS1();
     }
 
-    // B2. Once in-flight mutation ends, native VS Code reading `s1` (`s1LiveStatus = Idle | IsRead`)
-    //     WITHOUT advancing `modifiedAt` reconciles `s1` to `true`, while keeping `s2` (`true`)
-    //     and `s3` (`hostAcked: false` offline intent -> stays `false`!) completely isolated!
+    // B2. Once the in-flight mutation ends, an immediate host "read" echo on `s1`
+    //     WITHOUT advancing `modifiedAt` must NOT erase explicit same-revision Unread.
     const liveTel = await collectLocalSessionTelemetry("30d", null, Date.now());
     assert.equal(liveTel.fallbackMode, false);
     assert.equal(
       readUiState().readStateOverrides?.[s1Uri]?.isRead,
-      true,
-      "live authoritative host read transition without modifiedAt advance must reconcile s1",
+      false,
+      "live host auto-read echo must preserve explicit same-revision Unread",
     );
     assert.equal(readUiState().readStateOverrides?.[s2Uri]?.isRead, true, "s2 must remain isolated");
     assert.equal(
@@ -25477,7 +25490,7 @@ test("Fix-Round-2 Finding #2: Fallback vs live authoritativeHost propagation acr
     assert.equal(s2DetailRes.fallback, false);
     assert.equal(s2DetailRes.detail.isRead, false);
     assert.equal(readUiState().readStateOverrides?.[s2Uri]?.isRead, false);
-    assert.equal(readUiState().readStateOverrides?.[s1Uri]?.isRead, true, "s1 must remain isolated from s2");
+    assert.equal(readUiState().readStateOverrides?.[s1Uri]?.isRead, false, "s1 Unread must remain isolated from s2");
     assert.equal(readUiState().readStateOverrides?.[s3OfflineUri]?.isRead, false, "s3 must remain isolated");
 
     // B4. Once `s3` receives a genuinely newer unread/read host update (`s3LiveModAt` strictly advances),

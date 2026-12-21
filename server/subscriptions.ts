@@ -3804,6 +3804,35 @@ export async function handleChatWatch(
           return observed ?? liveSameFolderActiveCount;
         };
 
+        const resolveEffectiveReadAfterHostEvent = (
+          detail: SessionDetail,
+          hostIsRead: boolean,
+        ): boolean => {
+          const uiState = readUiState();
+          const inFlight = getInFlightReadMutation(detail.resource);
+          const hostStatus = hostIsRead
+            ? (detail.status | SessionStatus.IsRead)
+            : (detail.status & ~SessionStatus.IsRead);
+          return resolveEffectiveSessionReadState({
+            hostStatusBits: hostStatus,
+            modifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
+            override: uiState?.readStateOverrides?.[detail.resource] ?? null,
+            authoritativeHost: detail.source === "ahp",
+            inFlightIsRead: inFlight ? inFlight.targetIsRead : null,
+          });
+        };
+
+        const withEffectiveReadState = (
+          detail: SessionDetail,
+          isRead: boolean,
+        ): SessionDetail => ({
+          ...detail,
+          isRead,
+          status: isRead
+            ? detail.status | SessionStatus.IsRead
+            : detail.status & ~SessionStatus.IsRead,
+        });
+
         // Replay any action notifications that arrived while building the initial snapshot,
         // skipping envelopes already incorporated in the snapshot's serverSeq so text deltas
         // cannot be duplicated on connect.
@@ -3837,7 +3866,16 @@ export async function handleChatWatch(
               liveDetail.sessionModifiedAt ?? liveDetail.modifiedAt ?? null,
             );
           }
-          const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
+          const { detail: appliedDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
+          const nextDetail =
+            env.channel === liveDetail.resource &&
+            env.action?.type === ActionType.SessionIsReadChanged &&
+            typeof env.action.isRead === "boolean"
+              ? withEffectiveReadState(
+                  appliedDetail,
+                  resolveEffectiveReadAfterHostEvent(liveDetail, env.action.isRead),
+                )
+              : appliedDetail;
           if (outcome.changed) {
             liveDetail = nextDetail;
           }
@@ -4014,6 +4052,7 @@ export async function handleChatWatch(
             authoritativeHost: liveDetail.source === "ahp",
             inFlightIsRead: inFlightRead ? inFlightRead.targetIsRead : null,
           });
+          liveDetail = withEffectiveReadState(liveDetail, effectiveIsRead);
           if (reevalHealth) {
             const evalNowMs = nowFn();
             const nextHealth = evaluateDetailHealth(liveDetail, {
@@ -4043,7 +4082,6 @@ export async function handleChatWatch(
             });
             liveDetail = {
               ...liveDetail,
-              isRead: effectiveIsRead,
               active: nextActive,
               health: nextHealth,
             };
@@ -4275,7 +4313,17 @@ export async function handleChatWatch(
               liveDetail.sessionModifiedAt ?? liveDetail.modifiedAt ?? null,
             );
           }
-          const { detail: nextDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
+          const { detail: appliedDetail, outcome } = applyAhpActionToDetail(liveDetail, env);
+          const nextDetail =
+            hostReadChanged !== null
+              ? withEffectiveReadState(
+                  appliedDetail,
+                  (hostReadChanged = resolveEffectiveReadAfterHostEvent(
+                    liveDetail,
+                    hostReadChanged,
+                  )),
+                )
+              : appliedDetail;
           if (hostReadChanged !== null) {
             emitReadStateChange({
               sessionUri: liveDetail.resource,
@@ -4285,7 +4333,7 @@ export async function handleChatWatch(
           }
           if (!outcome.changed) {
             if (hostReadChanged !== null && liveDetail.isRead !== hostReadChanged) {
-              liveDetail = { ...liveDetail, isRead: hostReadChanged };
+              liveDetail = withEffectiveReadState(liveDetail, hostReadChanged);
               emitSnapshot(false, true, true);
             }
             if (outcome.needsResync) {

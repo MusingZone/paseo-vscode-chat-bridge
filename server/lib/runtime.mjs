@@ -802,6 +802,24 @@ export function reconcileHostReadStateOverride(sessionUri, hostIsRead, hostModif
     const readRes = readUiStateWithStatus();
     if (!readRes.ok) return false;
     const existing = readRes.state.readStateOverrides?.[key];
+    const modMs =
+      typeof hostModifiedAt === 'string' && hostModifiedAt.trim()
+        ? Date.parse(hostModifiedAt)
+        : NaN;
+    const refHostMs = existing?.hostModifiedAt ? Date.parse(existing.hostModifiedAt) : NaN;
+    const overrideUpdatedMs = existing?.updatedAt ? Date.parse(existing.updatedAt) : NaN;
+    const revisionRefs = [refHostMs, overrideUpdatedMs].filter(Number.isFinite);
+    const revisionAdvanced =
+      Number.isFinite(modMs) &&
+      revisionRefs.length > 0 &&
+      modMs > Math.max(...revisionRefs) + 1000;
+    if (
+      existing?.isRead === false &&
+      targetRead === true &&
+      !revisionAdvanced
+    ) {
+      return false;
+    }
     if (existing && existing.isRead === targetRead && existing.hostAcked === true) {
       return false;
     }

@@ -1076,6 +1076,23 @@ export function resolveEffectiveSessionReadState(params: {
     return ov.isRead;
   }
 
+  const modMs = params.modifiedAt ? Date.parse(params.modifiedAt) : NaN;
+  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
+  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
+  const revisionRefs = [refHostMs, ovUpdatedMs].filter(Number.isFinite);
+  const revisionAdvanced =
+    Number.isFinite(modMs) &&
+    revisionRefs.length > 0 &&
+    modMs > Math.max(...revisionRefs) + 1000;
+
+  // A host "read" echo is commonly emitted by VS Code immediately after the
+  // bridge marks an already-open chat unread. Treat explicit unread as
+  // authoritative for the current conversation revision; a genuinely newer
+  // session update may still advance the revision and restore host authority.
+  if (ov.isRead === false && derivedHostIsRead === true && !revisionAdvanced) {
+    return false;
+  }
+
   // If the live authoritative AHP host previously acknowledged and reflected `ov.isRead`
   // (`ov.hostAcked === true`) and no local mutation is in flight, a subsequent disagreement
   // (`derivedHostIsRead !== ov.isRead`) proves the host changed `IsRead` natively after our
@@ -1087,12 +1104,9 @@ export function resolveEffectiveSessionReadState(params: {
   // Unacknowledged / offline / passive-session override: keep `ov.isRead` at its recorded
   // snapshot, and yield to the host once `modifiedAt` advances strictly past both
   // `ov.hostModifiedAt` and `ov.updatedAt`.
-  const modMs = params.modifiedAt ? Date.parse(params.modifiedAt) : NaN;
   if (!Number.isFinite(modMs)) {
     return ov.isRead;
   }
-  const refHostMs = ov.hostModifiedAt ? Date.parse(ov.hostModifiedAt) : NaN;
-  const ovUpdatedMs = ov.updatedAt ? Date.parse(ov.updatedAt) : NaN;
   if (Number.isFinite(refHostMs) && modMs <= refHostMs + 1000) {
     return ov.isRead;
   }

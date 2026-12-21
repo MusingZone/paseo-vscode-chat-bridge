@@ -2805,10 +2805,18 @@ test("ChatList searches prompt history asynchronously, ranks content hits, and k
       view.renderer.root.findByProps({
         testID: "vsc-session-search-snippet-2222bbbb",
       }).props.children,
-      "提问 · 昨天 lab 断网后机器失控，需要重新接管控制机。",
+      "昨天 lab 断网后机器失控，需要重新接管控制机。",
     );
     const afterSearchInput = findNativeInput(view.renderer.root, "vsc-list-search");
     assert.equal(afterSearchInput, originalInput, "search results must not remount the active native input");
+    assert.equal(
+      afterSearchInput.props.placeholder,
+      "搜索对话、消息、目录或模型…",
+    );
+    assert.equal(
+      view.renderer.root.findByProps({ testID: "vsc-list-search-status" }).props.children,
+      "已搜索全部 2 个对话",
+    );
     assert.equal(
       view.renderer.root.findAllByProps({
         testID: "vsc-session-row-1111aaaa",
@@ -37464,6 +37472,44 @@ test("Workstreams 1 & 2 UI: ended acknowledged/unacknowledged errors never appea
     });
     assert.equal(readMap[sUnreadIdle], false);
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-detail-unread-badge" }), "detail must display Unread badge when marked unread");
+
+    const staleHostReadSessions = makeSessions().map((session) =>
+      session.resource === sUnreadIdle
+        ? {
+            ...session,
+            isRead: true,
+            status: session.status | SessionStatus.IsRead,
+          }
+        : session,
+    );
+    await act(async () => {
+      emitSessionsEvent?.({
+        type: "snapshot",
+        codeVersion: "1.147.0",
+        protocolVersion: "1.2.0",
+        fallback: false,
+        versionWarning: null,
+        totalCount: staleHostReadSessions.length,
+        sessions: staleHostReadSessions,
+        updatedAt: "2026-12-01T12:05:30Z",
+      });
+      emitDetailEvent?.({
+        type: "snapshot",
+        detail: {
+          ...makeDetail(sUnreadIdle),
+          isRead: true,
+          status: SessionStatus.Idle | SessionStatus.IsRead,
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-01T12:05:30Z",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(
+      shell.renderer.root.findByProps({ testID: "vsc-detail-unread-badge" }),
+      "same-revision host Read echo must not clear an explicit Unread while the detail remains open",
+    );
 
     // Navigate Back to ChatList -> MUST remain unread (no auto-read re-fire on exit)!
     act(() => {

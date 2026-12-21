@@ -2624,12 +2624,15 @@ export function ChatDetail({
   const [localReadOverrideState, setLocalReadOverrideState] = useState<{
     sessionUri: string;
     isRead: boolean;
+    modifiedAt: string | null;
   } | null>(null);
   const localReadOverrideStateRef = useRef<{
     sessionUri: string;
     isRead: boolean;
+    modifiedAt: string | null;
   } | null>(null);
   const explicitUnreadInVisitRef = useRef<Set<string>>(new Set());
+  const explicitUnreadRevisionRef = useRef<Map<string, string | null>>(new Map());
   const initialReadCheckedVisitRef = useRef<Set<string>>(new Set());
   const autoMarkedReadVisitRef = useRef<Set<string>>(new Set());
   const autoReadFailedVisitRef = useRef<Set<string>>(new Set());
@@ -4899,10 +4902,34 @@ export function ChatDetail({
         !inFlightReadToggleSeqRef.current[next.detail.resource]
       ) {
         const incomingUri = next.detail.resource;
-        if (next.detail.isRead !== false) {
+        const incomingRevisionMs = Date.parse(
+          next.detail.sessionModifiedAt ?? next.detail.modifiedAt ?? "",
+        );
+        const unreadRevisionMs = Date.parse(
+          explicitUnreadRevisionRef.current.get(incomingUri) ?? "",
+        );
+        const revisionAdvanced =
+          Number.isFinite(incomingRevisionMs) &&
+          Number.isFinite(unreadRevisionMs) &&
+          incomingRevisionMs > unreadRevisionMs + 1000;
+        const preserveExplicitUnread =
+          next.detail.isRead !== false &&
+          explicitUnreadInVisitRef.current.has(incomingUri) &&
+          !revisionAdvanced;
+        if (preserveExplicitUnread) {
+          setVisitLocalReadOverride(
+            incomingUri,
+            false,
+            explicitUnreadRevisionRef.current.get(incomingUri) ?? null,
+          );
+        } else if (next.detail.isRead !== false) {
           explicitUnreadInVisitRef.current.delete(incomingUri);
+          explicitUnreadRevisionRef.current.delete(incomingUri);
         }
-        if (localReadOverrideStateRef.current?.sessionUri === incomingUri) {
+        if (
+          !preserveExplicitUnread &&
+          localReadOverrideStateRef.current?.sessionUri === incomingUri
+        ) {
           localReadOverrideStateRef.current = null;
           setLocalReadOverrideState(null);
         }
@@ -12119,23 +12146,32 @@ export function ChatDetail({
     [],
   );
 
-  const setVisitLocalReadOverride = useCallback((targetUri: string, isRead: boolean | null) => {
-    const prev = localReadOverrideStateRef.current;
-    let next: { sessionUri: string; isRead: boolean } | null;
-    if (currentSessionUriRef.current !== targetUri || isRead === null) {
-      next = prev && prev.sessionUri === targetUri ? null : prev;
-    } else if (prev && prev.sessionUri === targetUri && prev.isRead === isRead) {
-      next = prev;
-    } else {
-      next = { sessionUri: targetUri, isRead };
-    }
-    if (next === prev) return;
-    localReadOverrideStateRef.current = next;
-    setLocalReadOverrideState(next);
-  }, []);
+  const setVisitLocalReadOverride = useCallback(
+    (targetUri: string, isRead: boolean | null, modifiedAt: string | null = null) => {
+      const prev = localReadOverrideStateRef.current;
+      let next: { sessionUri: string; isRead: boolean; modifiedAt: string | null } | null;
+      if (currentSessionUriRef.current !== targetUri || isRead === null) {
+        next = prev && prev.sessionUri === targetUri ? null : prev;
+      } else if (
+        prev &&
+        prev.sessionUri === targetUri &&
+        prev.isRead === isRead &&
+        prev.modifiedAt === modifiedAt
+      ) {
+        next = prev;
+      } else {
+        next = { sessionUri: targetUri, isRead, modifiedAt };
+      }
+      if (next === prev) return;
+      localReadOverrideStateRef.current = next;
+      setLocalReadOverrideState(next);
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     explicitUnreadInVisitRef.current.clear();
+    explicitUnreadRevisionRef.current.clear();
     initialReadCheckedVisitRef.current.clear();
     autoMarkedReadVisitRef.current.clear();
     autoReadFailedVisitRef.current.clear();
@@ -12185,10 +12221,7 @@ export function ChatDetail({
     activeLocalReadOverride !== undefined
       ? {
           isRead: activeLocalReadOverride,
-          modifiedAt:
-            detail && detail.resource === sessionUri
-              ? (detail.sessionModifiedAt ?? detail.modifiedAt ?? null)
-              : null,
+          modifiedAt: localReadOverrideState?.modifiedAt ?? null,
         }
       : null;
 
@@ -12201,8 +12234,29 @@ export function ChatDetail({
 
     if (detail.isRead !== false) {
       initialReadCheckedVisitRef.current.add(sessionUri);
+      if (
+        explicitUnreadInVisitRef.current.has(sessionUri) &&
+        explicitUnreadRevisionRef.current.has(sessionUri)
+      ) {
+        const currentRevisionMs = Date.parse(
+          detail.sessionModifiedAt ?? detail.modifiedAt ?? "",
+        );
+        const unreadRevisionMs = Date.parse(
+          explicitUnreadRevisionRef.current.get(sessionUri) ?? "",
+        );
+        const revisionAdvanced =
+          Number.isFinite(currentRevisionMs) &&
+          Number.isFinite(unreadRevisionMs) &&
+          currentRevisionMs > unreadRevisionMs + 1000;
+        if (!revisionAdvanced) {
+          return;
+        }
+        explicitUnreadInVisitRef.current.delete(sessionUri);
+        explicitUnreadRevisionRef.current.delete(sessionUri);
+      }
       if (!hasInFlightToggle) {
         explicitUnreadInVisitRef.current.delete(sessionUri);
+        explicitUnreadRevisionRef.current.delete(sessionUri);
         if (localReadOverrideStateRef.current?.sessionUri === sessionUri) {
           localReadOverrideStateRef.current = null;
           setLocalReadOverrideState(null);
@@ -12238,7 +12292,7 @@ export function ChatDetail({
     const seq = (readToggleSeqRef.current[targetUri] ?? 0) + 1;
     readToggleSeqRef.current[targetUri] = seq;
     inFlightReadToggleSeqRef.current[targetUri] = seq;
-    setVisitLocalReadOverride(targetUri, true);
+    setVisitLocalReadOverride(targetUri, true, modAt);
     emitDetailReadSync({
       kind: "read_state",
       sessionUri: targetUri,
@@ -12326,14 +12380,16 @@ export function ChatDetail({
 
     if (!nextIsRead) {
       explicitUnreadInVisitRef.current.add(targetUri);
+      explicitUnreadRevisionRef.current.set(targetUri, modAt);
       autoReadFailedVisitRef.current.delete(targetUri);
     } else {
       explicitUnreadInVisitRef.current.delete(targetUri);
+      explicitUnreadRevisionRef.current.delete(targetUri);
       autoMarkedReadVisitRef.current.add(targetUri);
       autoReadFailedVisitRef.current.delete(targetUri);
     }
 
-    setVisitLocalReadOverride(targetUri, nextIsRead);
+    setVisitLocalReadOverride(targetUri, nextIsRead, modAt);
     emitDetailReadSync({
       kind: "read_state",
       sessionUri: targetUri,
@@ -12351,12 +12407,13 @@ export function ChatDetail({
       if (currentSessionUriRef.current === targetUri) {
         if (!nextIsRead) {
           explicitUnreadInVisitRef.current.delete(targetUri);
+          explicitUnreadRevisionRef.current.delete(targetUri);
         } else if (!prevIsRead) {
           autoMarkedReadVisitRef.current.delete(targetUri);
           autoReadFailedVisitRef.current.add(targetUri);
         }
       }
-      setVisitLocalReadOverride(targetUri, prevIsRead);
+      setVisitLocalReadOverride(targetUri, prevIsRead, modAt);
       emitDetailReadSync({
         kind: "read_state",
         sessionUri: targetUri,
@@ -12578,6 +12635,7 @@ export function ChatDetail({
         if (emittingOwnReadSyncRef.current) return;
         if (ev.sessionUri !== currentSessionUriRef.current) {
           explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+          explicitUnreadRevisionRef.current.delete(ev.sessionUri);
           initialReadCheckedVisitRef.current.delete(ev.sessionUri);
           autoMarkedReadVisitRef.current.delete(ev.sessionUri);
           autoReadFailedVisitRef.current.delete(ev.sessionUri);
@@ -12609,22 +12667,25 @@ export function ChatDetail({
         if (ev.rollback) {
           if (ev.isRead) {
             explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+            explicitUnreadRevisionRef.current.delete(ev.sessionUri);
           } else {
             autoMarkedReadVisitRef.current.delete(ev.sessionUri);
             autoReadFailedVisitRef.current.add(ev.sessionUri);
           }
-          setVisitLocalReadOverride(ev.sessionUri, ev.isRead);
+          setVisitLocalReadOverride(ev.sessionUri, ev.isRead, ev.modifiedAt ?? null);
           return;
         }
         if (!ev.isRead) {
           explicitUnreadInVisitRef.current.add(ev.sessionUri);
+          explicitUnreadRevisionRef.current.set(ev.sessionUri, ev.modifiedAt ?? null);
           autoReadFailedVisitRef.current.delete(ev.sessionUri);
         } else {
           explicitUnreadInVisitRef.current.delete(ev.sessionUri);
+          explicitUnreadRevisionRef.current.delete(ev.sessionUri);
           autoMarkedReadVisitRef.current.add(ev.sessionUri);
           autoReadFailedVisitRef.current.delete(ev.sessionUri);
         }
-        setVisitLocalReadOverride(ev.sessionUri, ev.isRead);
+        setVisitLocalReadOverride(ev.sessionUri, ev.isRead, ev.modifiedAt ?? null);
         return;
       }
       if (ev.sessionUri !== currentSessionUriRef.current) return;
