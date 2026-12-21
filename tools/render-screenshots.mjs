@@ -22,6 +22,7 @@ import TestRenderer, { act } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { resolveDevPaths } from "./dev-toolchain.mjs";
 import {
+  buildScreenshotInputLayoutCss,
   findUnlocalizedScreenshotText,
   localizeScreenshotText,
 } from "./screenshot-localization.mjs";
@@ -299,7 +300,11 @@ function renderSimpleMarkdown(md) {
 }
 
 function screenshotText(value, ctx) {
-  return localizeScreenshotText(value, ctx.locale);
+  const normalized = String(value ?? "")
+    .replaceAll("claude-sonnet-4.5", "Sonnet 4.5")
+    .replaceAll("gemini-2.5-pro", "Gemini 2.5 Pro")
+    .replaceAll("demo-run-20260115-a1b2c3", "demo-run-a1b2c3");
+  return localizeScreenshotText(normalized, ctx.locale);
 }
 
 function nodeToHtml(
@@ -314,6 +319,13 @@ function nodeToHtml(
 
   const { type, props = {} } = node;
   const kids = Array.isArray(node.children) ? node.children : [];
+  const nodeType = typeof type === "string" ? type : "component";
+  const auditAttrs = [
+    `data-shot-node="${esc(nodeType)}"`,
+    props.testID ? `data-shot-testid="${esc(props.testID)}"` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   if (type === "Icon") {
     const size = props.size || 16;
@@ -327,13 +339,19 @@ function nodeToHtml(
   }
 
   if (type === "TextInput") {
-    const css = rnStyleToCss(props.style, false);
+    const css = rnStyleToCss(props.style, true);
     const val = screenshotText(props.defaultValue ?? props.value ?? "", ctx);
     const placeholder = screenshotText(props.placeholder ?? "", ctx);
     const text = val
       ? esc(val)
       : `<span style="color:${esc(props.placeholderTextColor || "#9aa3b2")}">${esc(placeholder)}</span>`;
-    return `<div style="${css};white-space:pre-wrap;word-break:break-word;font-family:inherit">${text}</div>`;
+    const fontSize = Number(flattenStyle(props.style).fontSize) || 14;
+    const inputLayoutCss = buildScreenshotInputLayoutCss({
+      multiline: Boolean(props.multiline),
+      fontSize,
+      minHeight: Number(flattenStyle(props.style).minHeight) || 0,
+    });
+    return `<div ${auditAttrs} data-shot-control="input" data-shot-multiline="${props.multiline ? "1" : "0"}" style="${css};${inputLayoutCss};font-family:inherit;max-width:100%">${text}</div>`;
   }
 
   if (type === "Text") {
@@ -344,7 +362,7 @@ function nodeToHtml(
           ? ";white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%"
           : `;display:-webkit-box;-webkit-line-clamp:${props.numberOfLines};-webkit-box-orient:vertical;overflow:hidden`
         : ";white-space:pre-wrap;word-break:break-word";
-    return `<span style="${css}${clamp}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</span>`;
+    return `<span ${auditAttrs} data-shot-text="1" data-shot-lines="${props.numberOfLines || 0}" style="${css}${clamp}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</span>`;
   }
 
   if (type === "ScrollView" || type === "FlatList") {
@@ -358,15 +376,30 @@ function nodeToHtml(
       offsetCss = `;margin-top:-${ctx.scrollOffsetY}px`;
     }
     const horizontalCss = isHorizontal ? ";width:max-content;flex-shrink:0" : "";
-    return `<div style="${outerCss};overflow:hidden"><div style="display:flex;flex-direction:${dir};box-sizing:border-box;${contentCss}${horizontalCss}${offsetCss}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div></div>`;
+    const visibleKids =
+      props.testID === "vsc-header-meta-row"
+        ? kids.filter(
+            (child) =>
+              child?.props?.testID !== "vsc-detail-folder" &&
+              child?.props?.testID !== "vsc-detail-modified" &&
+              child?.props?.testID !== "vsc-session-id" &&
+              child?.props?.testID !== "vsc-session-usage",
+          )
+        : kids;
+    return `<div ${auditAttrs} style="${outerCss};overflow:hidden"><div style="display:flex;flex-direction:${dir};box-sizing:border-box;${contentCss}${horizontalCss}${offsetCss}">${visibleKids.map((child) => nodeToHtml(child, ctx)).join("")}</div></div>`;
   }
 
   const css = rnStyleToCss(props.style, false);
-  return `<div style="${css}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div>`;
+  const controlAttr = type === "Pressable" ? ' data-shot-control="button"' : "";
+  return `<div ${auditAttrs}${controlAttr} style="${css}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div>`;
 }
 
 function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
   const htmlLang = locale === "en" ? "en" : "zh-CN";
+  const bodyFont =
+    locale === "en"
+      ? '"Segoe UI Variable Text", "Segoe UI", Inter, Arial, sans-serif'
+      : '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", sans-serif';
   return `<!doctype html>
 <html lang="${htmlLang}">
 <head>
@@ -379,8 +412,10 @@ function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
     width: 420px;
     height: ${height}px;
     background: #090d16;
-    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: ${bodyFont};
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    font-kerning: normal;
     overflow: hidden;
   }
   .outer {
@@ -1115,7 +1150,7 @@ function captureWithDirectBrowserCli(browserBin, jobs, tmpDir) {
   return true;
 }
 
-function captureWithPlaywrightFallback(browserBin, jobs, tmpDir) {
+function captureWithPlaywrightFallback(browserBin, jobs, tmpDir, auditLayout = false) {
   const pyRunner = path.join(tmpDir, "capture.py");
   const jobsPath = path.join(tmpDir, "jobs.json");
   fs.writeFileSync(jobsPath, JSON.stringify({ browserBin, jobs }, null, 2), "utf8");
@@ -1130,6 +1165,34 @@ function captureWithPlaywrightFallback(browserBin, jobs, tmpDir) {
       "    for job in cfg['jobs']:",
       "        page = b.new_page(viewport={'width': job['width'], 'height': job['height']}, device_scale_factor=2)",
       "        page.goto(job['url'], wait_until='load')",
+      "        if cfg.get('audit'):\n" +
+      "          issues = page.evaluate('''() => {\n" +
+      "            const issues = [];\n" +
+      "            const phoneRect = document.querySelector('.phone').getBoundingClientRect();\n" +
+      "            for (const control of document.querySelectorAll('[data-shot-control]')) {\n" +
+      "              const rect = control.getBoundingClientRect();\n" +
+      "              const style = getComputedStyle(control);\n" +
+      "              const label = control.getAttribute('data-shot-testid') || control.getAttribute('data-shot-control');\n" +
+      "              if (control.getAttribute('data-shot-control') === 'input' && (rect.left < phoneRect.left - 1 || rect.right > phoneRect.right + 1)) {\n" +
+      "                issues.push({ kind: 'control-outside-phone', label, text: control.textContent.trim().slice(0, 120), left: rect.left, right: rect.right });\n" +
+      "              }\n" +
+      "              if (control.scrollWidth > Math.ceil(control.clientWidth) + 2 && style.overflowX !== 'hidden') {\n" +
+      "                issues.push({ kind: 'horizontal-overflow', label, width: control.clientWidth, scrollWidth: control.scrollWidth });\n" +
+      "              }\n" +
+      "              if (control.scrollHeight > Math.ceil(control.clientHeight) + 2 && control.getAttribute('data-shot-control') === 'input') {\n" +
+      "                issues.push({ kind: 'vertical-overflow', label, text: control.textContent.trim().slice(0, 120), multiline: control.getAttribute('data-shot-multiline'), height: control.clientHeight, scrollHeight: control.scrollHeight, style: control.getAttribute('style') });\n" +
+      "              }\n" +
+      "              for (const text of control.querySelectorAll('[data-shot-text]')) {\n" +
+      "                const textRect = text.getBoundingClientRect();\n" +
+      "                if (textRect.left < rect.left - 1 || textRect.right > rect.right + 1 || textRect.top < rect.top - 1 || textRect.bottom > rect.bottom + 1) {\n" +
+      "                  issues.push({ kind: 'text-outside-control', label, text: text.textContent.trim().slice(0, 80) });\n" +
+      "                }\n" +
+      "              }\n" +
+      "            }\n" +
+      "            return issues;\n" +
+      "          }''')\n" +
+      "          if issues:\n" +
+      "            raise RuntimeError(job['outName'] + ': ' + json.dumps(issues, ensure_ascii=False))\n" +
       "        page.screenshot(path=job['outPng'])",
       "        page.close()",
       "    b.close()",
@@ -1137,7 +1200,10 @@ function captureWithPlaywrightFallback(browserBin, jobs, tmpDir) {
     "utf8",
   );
   const pyBin = process.platform === "win32" ? "python" : "python3";
-  execFileSync(pyBin, [pyRunner, jobsPath], { stdio: "inherit", timeout: 45_000, windowsHide: true });
+  const config = JSON.parse(fs.readFileSync(jobsPath, "utf8"));
+  config.audit = auditLayout;
+  fs.writeFileSync(jobsPath, JSON.stringify(config, null, 2), "utf8");
+  execFileSync(pyBin, [pyRunner, jobsPath], { stdio: "inherit", timeout: 90_000, windowsHide: true });
 }
 
 const UNIFORM_HEIGHT = 900; // 420x900 CSS px @ 2x = 840x1800 PNG across all 4 scenes
@@ -1154,8 +1220,8 @@ const scenes = [
   {
     outName: "chat-detail.png",
     tall: UNIFORM_HEIGHT,
-    // Scroll slightly past the prompt box so the tool call, GFM table, credits bar, and full delegated task card fit cleanly
-    scrollOffsetY: 146,
+    // Move fully past the prompt box so neither locale shows a clipped half-line at the scene boundary.
+    scrollOffsetY: 220,
     shellProps: {
       initialSessionUri: SESS_E2E_URI,
       initialNavigationKey: "shot-detail",
@@ -1173,8 +1239,8 @@ const scenes = [
   {
     outName: "input-approval.png",
     tall: UNIFORM_HEIGHT,
-    // Scroll directly to the interactive question card + tool confirmation card so both headers & buttons fit 100%
-    scrollOffsetY: 294,
+    // Show the complete question and tool-approval cards instead of cutting the second card at the bottom edge.
+    scrollOffsetY: 430,
     shellProps: {
       initialSessionUri: SESS_AUTH_URI,
       initialNavigationKey: "shot-approval",
@@ -1211,6 +1277,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-bridge-shots-"));
 const imagesDir = path.join(REPO_ROOT, "images");
 fs.mkdirSync(imagesDir, { recursive: true });
 const requestedLocale = process.argv.find((arg) => arg.startsWith("--locale="))?.split("=")[1] ?? "all";
+const auditLayout = process.argv.includes("--audit-layout");
 const locales =
   requestedLocale === "en"
     ? [{ id: "en", suffix: ".en" }]
@@ -1244,8 +1311,8 @@ try {
   }
 
   const capturedDirectly = captureWithDirectBrowserCli(browserBin, jobs, tmpDir);
-  if (!capturedDirectly) {
-    captureWithPlaywrightFallback(browserBin, jobs, tmpDir);
+  if (!capturedDirectly || auditLayout) {
+    captureWithPlaywrightFallback(browserBin, jobs, tmpDir, auditLayout);
   }
 
   for (const job of jobs) {

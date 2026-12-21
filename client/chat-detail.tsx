@@ -13595,6 +13595,7 @@ export function ChatDetail({
                   {detail ? (
                     <SelectableOutputText
                       text={detail.workspaceless ? "无工作区" : (detail.folderName || detail.folder)}
+                      testID="vsc-detail-folder"
                       selectionColor={theme.colors.accent}
                       onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                       style={compact ? styles.metaTextInline : styles.metaText}
@@ -13604,13 +13605,14 @@ export function ChatDetail({
                   {detail?.modifiedAt ? (
                     <SelectableOutputText
                       text={formatRelativeTimeZh(detail.modifiedAt)}
+                      testID="vsc-detail-modified"
                       selectionColor={theme.colors.accent}
                       onSelectionActiveChange={handleInnerOutputSelectionActiveChange}
                       style={compact ? styles.metaTextInline : styles.metaText}
                       numberOfLines={1}
                     />
                   ) : null}
-                  <View style={styles.idChip}>
+                  <View style={styles.idChip} testID="vsc-session-id">
                     <SelectableOutputText
                       text={`#${shortId}`}
                       selectionColor={theme.colors.accent}

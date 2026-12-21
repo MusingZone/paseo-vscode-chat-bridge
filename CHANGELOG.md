@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **README and registry media now match their language:** English docs and the plugin manifest use dedicated `.en.png` renders, while the Chinese README keeps Chinese screenshots and a localized architecture SVG. The screenshot generator renders both locales and fails the English run if any CJK text remains; package contents and README image references are covered by a toolchain regression test.
+- **README and registry media now match their language:** English docs and the plugin manifest use dedicated `.en.png` renders, while the Chinese README keeps Chinese screenshots and a localized architecture SVG. The screenshot generator renders both locales, fails the English run if any CJK text remains, re-measures multiline controls, and can run a Playwright layout audit that rejects text/control overflow and off-canvas compact metadata. Package contents and README image references are covered by a toolchain regression test.
 
 ## [0.9.3] - 2026-12-21
 

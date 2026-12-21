@@ -614,8 +614,11 @@ test("README screenshots and manifest media use language-matched assets", async 
     assert.ok(fs.existsSync(path.join(REPO_ROOT, ...file.split("/"))), `missing manifest media ${file}`);
   }
 
-  const { findUnlocalizedScreenshotText, localizeScreenshotText } =
-    await import("../tools/screenshot-localization.mjs");
+  const {
+    buildScreenshotInputLayoutCss,
+    findUnlocalizedScreenshotText,
+    localizeScreenshotText,
+  } = await import("../tools/screenshot-localization.mjs");
   const localized = localizeScreenshotText(
     "VS Code 对话 · 需要输入（1 个对话等待处理） · API 鉴权中间件重构",
     "en",
@@ -624,6 +627,20 @@ test("README screenshots and manifest media use language-matched assets", async 
   assert.match(localized, /VS Code Chats/);
   assert.match(localized, /Needs input/);
   assert.match(localized, /API auth refactor/);
+
+  const multilineInputCss = buildScreenshotInputLayoutCss({
+    multiline: true,
+    fontSize: 15,
+    minHeight: 22,
+  });
+  assert.match(multilineInputCss, /height:auto/);
+  assert.match(multilineInputCss, /white-space:pre-wrap/);
+  assert.match(multilineInputCss, /line-height:21px/);
+  const singleLineInputCss = buildScreenshotInputLayoutCss({
+    multiline: false,
+  });
+  assert.match(singleLineInputCss, /white-space:nowrap/);
+  assert.match(singleLineInputCss, /text-overflow:ellipsis/);
 });
 
 test("isDirectEntryInvocation matches canonicalized and symlinked entry paths", () => {

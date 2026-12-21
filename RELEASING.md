@@ -19,6 +19,7 @@ This project follows [Semantic Versioning](https://semver.org/):
    ```bash
    npm run screenshots                 # renders both locales
    # npm run screenshots -- --locale=en # English-only localization audit
+   npm run screenshots -- --audit-layout # fails on input/button/control overflow
    ```
 5. Run the full verification suite and verify tarball contents (zero leaked files, all declared English `media` PNGs plus both architecture SVGs included):
    ```bash

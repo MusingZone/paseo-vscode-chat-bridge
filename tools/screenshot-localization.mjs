@@ -1,6 +1,8 @@
 const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/u;
 
 const ENGLISH_PHRASES = [
+  ["claude-sonnet-4.5", "Sonnet 4.5"],
+  ["gemini-2.5-pro", "Gemini 2.5 Pro"],
   ["端到端加密", "End-to-end encrypted"],
   ["VS Code 对话", "VS Code Chats"],
   ["本地电脑", "Local PC"],
@@ -223,4 +225,30 @@ export function findUnlocalizedScreenshotText(value) {
 
 export function hasCjkScreenshotText(value) {
   return CJK_RE.test(String(value ?? ""));
+}
+
+export function buildScreenshotInputLayoutCss({
+  multiline = false,
+  fontSize = 14,
+  minHeight = 0,
+} = {}) {
+  if (multiline) {
+    const safeFontSize = Number.isFinite(fontSize) ? Math.max(12, fontSize) : 14;
+    const safeMinHeight = Number.isFinite(minHeight) ? Math.max(0, minHeight) : 0;
+    return [
+      "display:block",
+      "height:auto",
+      `min-height:${Math.max(safeMinHeight, Math.ceil(safeFontSize * 1.4))}px`,
+      `line-height:${Math.ceil(safeFontSize * 1.38)}px`,
+      "overflow:visible",
+      "white-space:pre-wrap",
+      "word-break:break-word",
+    ].join(";");
+  }
+  return [
+    "display:block",
+    "white-space:nowrap",
+    "overflow:hidden",
+    "text-overflow:ellipsis",
+  ].join(";");
 }
