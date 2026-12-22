@@ -2580,6 +2580,10 @@ test("full-screen New Chat composer prevents accidental loss, persists draft, su
   assert.equal(diskState.draft?.workspaceless, true);
 
   // Reopen composer -> draft is restored automatically!
+  assert.ok(
+    renderer.root.findAllByProps({ testID: "vsc-list-new-chat" }).length > 0,
+    `list must remain visible after keeping a draft: ${collectNodeText(renderer.root)}`,
+  );
   act(() => {
     renderer.root.findByProps({ testID: "vsc-list-new-chat" }).props.onPress();
   });
@@ -9336,23 +9340,37 @@ test("ChatDetail defers files, uses a lightweight model catalog, and hydrates to
       if (method === "vsc.ui-state.save") return { saved: true };
       if (method === "vsc.pc-files.list") {
         fileCalls += 1;
+        const request = input as { query?: string };
         return {
           ok: true,
           groups: [{
             sessionUri,
             title: "惰性数据",
-            items: [{
-              path: "C:\\demo\\src\\large-file.ts",
-              name: "large-file.ts",
-              foldedName: "large-file.ts",
-              extension: "ts",
-              sizeBytes: 10,
-              modifiedAt: "2026-12-18T10:00:00Z",
-              sensitive: false,
-              source: "chat_reference",
-              sessionUri,
-              sessionTitle: "惰性数据",
-            }],
+            items: request.query === "html"
+              ? [{
+                  path: "C:\\demo\\reports\\release-report.html",
+                  name: "release-report.html",
+                  foldedName: "release-report.html",
+                  extension: "html",
+                  sizeBytes: 120,
+                  modifiedAt: "2026-12-18T10:05:00Z",
+                  sensitive: false,
+                  source: "chat_reference",
+                  sessionUri,
+                  sessionTitle: "惰性数据",
+                }]
+              : [{
+                  path: "C:\\demo\\src\\large-file.ts",
+                  name: "large-file.ts",
+                  foldedName: "large-file.ts",
+                  extension: "ts",
+                  sizeBytes: 10,
+                  modifiedAt: "2026-12-18T10:00:00Z",
+                  sensitive: false,
+                  source: "chat_reference",
+                  sessionUri,
+                  sessionTitle: "惰性数据",
+                }],
           }],
           pinned: [],
           recentlyOpened: [],
@@ -9471,6 +9489,19 @@ test("ChatDetail defers files, uses a lightweight model catalog, and hydrates to
   });
   assert.equal(fileCalls, 1, "opening the known-files chip should start the file scan once");
   assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet" }));
+  act(() => {
+    findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("html");
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 260));
+  });
+  assert.equal(
+    fileCalls,
+    2,
+    "chat drawer extension search must query the scoped server index beyond the first loaded page",
+  );
+  await waitForTestNode(view.renderer, "vsc-pc-file-row-release-report.html");
+  assert.ok(view.renderer.root.findByProps({ testID: "vsc-pc-file-row-release-report.html" }));
 
   act(() => {
     view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-close" }).props.onPress();
@@ -44375,9 +44406,17 @@ test("mobile orientation switches to a collapsible split view without closing th
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }));
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-collapse" }));
     assert.equal(
-      flattenStyle(view.renderer.root.findByProps({ testID: "vsc-chat-list-rail" }).props.style).width,
-      48,
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-list-rail" }).length,
+      0,
+      "the original visual separator returns; no permanent 48px rail remains",
     );
+    const listPaneStyle = flattenStyle(
+      view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }).props.style,
+    );
+    assert.equal(listPaneStyle.width, 360, "landscape keeps the prior 360px list baseline");
+    assert.equal(listPaneStyle.borderRightWidth, 1);
+    assert.equal(view.renderer.root.findByType(ChatList).props.compact, false);
+    assert.equal(view.renderer.root.findByType(ChatDetail).props.compact, false);
     assert.ok(
       Number(
         flattenStyle(
@@ -44400,7 +44439,7 @@ test("mobile orientation switches to a collapsible split view without closing th
     assert.equal(
       view.renderer.root.findAllByProps({ testID: "vsc-chat-list-pane" }).length,
       0,
-      "collapse must remove the list pane while keeping the 44px expand rail",
+      "collapse must remove the list pane while retaining a detail-header expand action",
     );
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-expand" }));
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-file-preview-overlay" }));
@@ -44472,7 +44511,7 @@ test("mobile orientation switches to a collapsible split view without closing th
     );
     assert.equal(
       view.renderer.root.findByType(ChatDetail).props.availableWidth,
-      520,
+      568,
       "detail layout must use the real remaining shell width",
     );
   } finally {

@@ -18944,6 +18944,15 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
       fs.writeFileSync(filePath, `ref ${index}\n`, "utf8");
       return filePath;
     });
+    const shortExtensionFalsePositive = path.join(
+      tmpRoot,
+      "health-team-metadata.log",
+    );
+    fs.writeFileSync(
+      shortExtensionFalsePositive,
+      "letters h-t-m-l are present only out of order, not as an extension\n",
+      "utf8",
+    );
     const deepTargetPath = manyReferences[85];
     const recentStartedAt = performance.now();
     const recentList = await handleListPcFiles(
@@ -18968,7 +18977,11 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
         },
         resolveSessionContext: async () => ({
           workspaceRoots: [tmpRoot],
-          referencedPaths: [referencedPath, ...manyReferences],
+          referencedPaths: [
+            referencedPath,
+            ...manyReferences,
+            shortExtensionFalsePositive,
+          ],
         }),
       },
     );
@@ -19000,7 +19013,11 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
         },
         resolveSessionContext: async () => ({
           workspaceRoots: [tmpRoot],
-          referencedPaths: [referencedPath, ...manyReferences],
+          referencedPaths: [
+            referencedPath,
+            ...manyReferences,
+            shortExtensionFalsePositive,
+          ],
         }),
       },
     );
@@ -19012,6 +19029,49 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
     assert.ok(
       singleSessionList.groups[0].items.some((item) => item.path === deepTargetPath),
       "single-session chat drawer must retain deep references",
+    );
+    const htmlExtensionSearch = await handleListPcFiles(
+      {
+        sessionUri: `ahp-session:/${sessionId}`,
+        chatUri: `ahp-chat:/${sessionId}`,
+        limit: 200,
+        query: "html",
+      },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async () => {
+          throw new Error("scoped extension search must not rescan the full catalog");
+        },
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: [
+            referencedPath,
+            ...manyReferences,
+            shortExtensionFalsePositive,
+          ],
+        }),
+      },
+    );
+    assert.deepEqual(
+      htmlExtensionSearch.groups.flatMap((group) =>
+        group.items.map((item) => item.extension),
+      ),
+      ["html"],
+      "chat drawer extension search must query the scoped index before the display cap",
+    );
+    assert.equal(
+      htmlExtensionSearch.groups
+        .flatMap((group) => group.items)
+        .some((item) => item.path === shortExtensionFalsePositive),
+      false,
+      "short extension searches require a contiguous term match and must not return h...t...m...l fuzzy paths",
+    );
+    assert.equal(
+      htmlExtensionSearch.groups[0].items[0].versions?.length,
+      2,
+      "the extension search should preserve folded same-name versions",
     );
 
     const transcriptOnlySessionId = "00000000-0000-4000-8000-00000000pc09";

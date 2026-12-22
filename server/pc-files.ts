@@ -263,6 +263,8 @@ function fuzzyContains(value: string, query: string): boolean {
   const target = value.toLocaleLowerCase();
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return true;
+  if (target.includes(needle)) return true;
+  if (needle.length < 5) return false;
   let cursor = 0;
   for (const char of needle) {
     cursor = target.indexOf(char, cursor);
@@ -270,6 +272,26 @@ function fuzzyContains(value: string, query: string): boolean {
     cursor += 1;
   }
   return true;
+}
+
+function pcFileSearchText(item: PcFileItem): string {
+  const extension = item.extension.trim().toLocaleLowerCase();
+  const extensionAliases =
+    extension === "htm" || extension === "xhtml"
+      ? ` html ${extension}`
+      : extension === "jpeg"
+        ? " jpg jpeg image"
+        : extension === "jpg"
+          ? " jpg jpeg image"
+          : extension;
+  return [
+    item.foldedName,
+    item.name,
+    item.path,
+    item.sessionTitle ?? "",
+    extensionAliases,
+    extension ? `.${extension}` : "",
+  ].join(" ");
 }
 
 function normalizedWorkspaceRoots(
@@ -1141,10 +1163,7 @@ export async function handleListPcFiles(
   const folded = foldPcFileVersions([...deduped.values()])
     .filter((item) =>
       !query ||
-      fuzzyContains(
-        `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
-        query,
-      ),
+      fuzzyContains(pcFileSearchText(item), query),
     )
     .slice(0, limit);
   const groups = groupPcFilesBySession(folded).map((group) => ({

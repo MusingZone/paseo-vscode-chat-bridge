@@ -50,6 +50,8 @@ function fuzzyContains(value: string, query: string): boolean {
   const target = value.toLocaleLowerCase();
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return true;
+  if (target.includes(needle)) return true;
+  if (needle.length < 5) return false;
   let cursor = 0;
   for (const char of needle) {
     cursor = target.indexOf(char, cursor);
@@ -57,6 +59,26 @@ function fuzzyContains(value: string, query: string): boolean {
     cursor += 1;
   }
   return true;
+}
+
+function pcFileSearchText(item: PcFileItem): string {
+  const extension = item.extension.trim().toLocaleLowerCase();
+  const extensionAliases =
+    extension === "htm" || extension === "xhtml"
+      ? ` html ${extension}`
+      : extension === "jpeg"
+        ? " jpg jpeg image"
+        : extension === "jpg"
+          ? " jpg jpeg image"
+          : extension;
+  return [
+    item.foldedName,
+    item.name,
+    item.path,
+    item.sessionTitle ?? "",
+    extensionAliases,
+    extension ? `.${extension}` : "",
+  ].join(" ");
 }
 
 const CHAT_FILE_PAGE_SIZE = 50;
@@ -244,6 +266,10 @@ export function PcChatFilesSheet({
   result,
   theme,
   compact,
+  query: controlledQuery,
+  onQueryChange,
+  searching = false,
+  serverSearch = false,
   onClose,
   onOpen,
 }: {
@@ -251,11 +277,17 @@ export function PcChatFilesSheet({
   result: PcFilesListResult | null;
   theme: PluginTheme;
   compact: boolean;
+  query?: string;
+  onQueryChange?: (value: string) => void;
+  searching?: boolean;
+  serverSearch?: boolean;
   onClose: () => void;
   onOpen: (item: PcFileItem) => void;
 }) {
   const { t } = useBridgeTranslation();
-  const [query, setQuery] = useState("");
+  const [localQuery, setLocalQuery] = useState("");
+  const query = controlledQuery ?? localQuery;
+  const setQuery = onQueryChange ?? setLocalQuery;
   const [visibleLimit, setVisibleLimit] = useState(CHAT_FILE_PAGE_SIZE);
   const groups = result?.groups ?? [];
   const totalCount = groups.reduce((sum, group) => sum + group.items.length, 0);
@@ -267,10 +299,7 @@ export function PcChatFilesSheet({
         items: group.items
           .filter((item) =>
             !normalized ||
-            fuzzyContains(
-              `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
-              normalized,
-            ),
+            fuzzyContains(pcFileSearchText(item), normalized),
           )
           .slice()
           .sort(
@@ -361,7 +390,13 @@ export function PcChatFilesSheet({
         >
           <Icon name="Paperclip" size={17} color={theme.colors.accent} />
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", flex: 1 }}>
-            {t("detail.filesSheetTitle")} · {query.trim() ? `${filteredCount}/${totalCount}` : totalCount}
+            {t("detail.filesSheetTitle")} · {
+              query.trim()
+                ? serverSearch
+                  ? `${t("files.matches")} ${filteredCount}`
+                  : `${filteredCount}/${totalCount}`
+                : totalCount
+            }
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -423,6 +458,23 @@ export function PcChatFilesSheet({
                 </Pressable>
               ) : null}
             </View>
+            {searching ? (
+              <View
+                style={{
+                  paddingHorizontal: 4,
+                  paddingTop: 6,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+                testID="vsc-chat-files-searching"
+              >
+                <Loading />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  正在搜索当前对话的完整文件索引…
+                </Text>
+              </View>
+            ) : null}
           </View>
         ) : null}
         <ScrollView nestedScrollEnabled contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}>
@@ -430,7 +482,7 @@ export function PcChatFilesSheet({
             <View style={{ paddingVertical: 28, alignItems: "center" }}><Loading /></View>
           ) : filteredGroups.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 14 }}>
-              {t("files.empty")}
+              {query.trim() ? t("files.searchEmpty") : t("files.empty")}
             </Text>
           ) : (
             <>
@@ -565,10 +617,7 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
       query.trim() && !isPathMode
         ? allItems
             .filter((item) =>
-              fuzzyContains(
-                `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
-                query,
-              ),
+              fuzzyContains(pcFileSearchText(item), query),
             )
             .sort(
               (left, right) =>

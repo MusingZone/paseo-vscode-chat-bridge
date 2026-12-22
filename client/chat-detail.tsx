@@ -324,6 +324,9 @@ export interface ChatDetailProps {
   sessionUri: string;
   initialTitle?: string;
   onBack?: () => void;
+  listPaneCollapsed?: boolean | null;
+  listPaneToggleDisabled?: boolean;
+  onToggleListPane?: () => void;
   onListRefreshNeeded?: () => void;
   onInputInteractionActiveChange?: (active: boolean) => void;
   onRegisterBackHandler?: (handler: BackPressHandler | null) => void;
@@ -2474,6 +2477,9 @@ export function ChatDetail({
   sessionUri,
   initialTitle,
   onBack,
+  listPaneCollapsed = null,
+  listPaneToggleDisabled = false,
+  onToggleListPane,
   onListRefreshNeeded,
   onInputInteractionActiveChange,
   onRegisterBackHandler,
@@ -2553,16 +2559,33 @@ export function ChatDetail({
     [sessionUri],
   );
   const [chatFilesSheetOpen, setChatFilesSheetOpen] = useState(false);
+  const [chatFilesSearchQuery, setChatFilesSearchQuery] = useState("");
+  const [chatFilesRpcQuery, setChatFilesRpcQuery] = useState("");
+  useEffect(() => {
+    if (!chatFilesSheetOpen) {
+      setChatFilesSearchQuery("");
+      setChatFilesRpcQuery("");
+      return;
+    }
+    const nextQuery = chatFilesSearchQuery.trim();
+    const timer = setTimeout(() => {
+      setChatFilesRpcQuery((current) => (current === nextQuery ? current : nextQuery));
+    }, 180);
+    (timer as { unref?: () => void })?.unref?.();
+    return () => clearTimeout(timer);
+  }, [chatFilesSheetOpen, chatFilesSearchQuery]);
   const chatFilesQuery = useQuery({
-    queryKey: ["vsc-chat-files", sessionUri, selectedChatUri],
+    queryKey: ["vsc-chat-files", sessionUri, selectedChatUri, chatFilesRpcQuery],
     queryFn: () =>
       fetchPcFiles({
         sessionUri,
         chatUri: selectedChatUri,
         limit: 200,
+        ...(chatFilesRpcQuery ? { query: chatFilesRpcQuery } : {}),
       }),
     staleTime: 30_000,
     enabled: chatFilesSheetOpen,
+    placeholderData: (previousData) => previousData,
   });
   const initialReadingKey = makeReadingPositionKey(sessionUri, null);
   const initialSavedReadingPos = peekMemoryReadingPosition(initialReadingKey);
@@ -12971,7 +12994,7 @@ export function ChatDetail({
     () =>
       computeCollapsedHeaderLayout({
         barWidth: effectiveCollapsedBarWidth,
-        hasBack: Boolean(onBack),
+        hasBack: Boolean(onBack || onToggleListPane),
         hasInputBadge: Boolean(detail && detail.inputNeeded.length > 0),
         inputCount: detail?.inputNeeded.length ?? 0,
         hasHealthAlert: Boolean(isHealthAlert && health),
@@ -12982,6 +13005,7 @@ export function ChatDetail({
     [
       effectiveCollapsedBarWidth,
       onBack,
+      onToggleListPane,
       detail?.inputNeeded.length,
       isHealthAlert,
       health?.label,
@@ -13152,6 +13176,40 @@ export function ChatDetail({
             style={[styles.collapsedBar, { gap: collapsedLayout.gap }]}
             testID="vsc-header-collapsed-bar"
           >
+            {!compact && onToggleListPane && listPaneCollapsed !== null ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  listPaneToggleDisabled
+                    ? "当前宽度不足以展开对话列表"
+                    : listPaneCollapsed
+                      ? "展开对话列表"
+                      : "收起对话列表"
+                }
+                accessibilityState={{
+                  expanded: !listPaneCollapsed,
+                  disabled: listPaneToggleDisabled,
+                }}
+                testID={
+                  listPaneCollapsed
+                    ? "vsc-chat-list-expand"
+                    : "vsc-chat-list-collapse"
+                }
+                disabled={listPaneToggleDisabled}
+                style={[
+                  styles.collapsedBackBtn,
+                  { paddingHorizontal: 0 },
+                  listPaneToggleDisabled ? styles.btnDisabled : null,
+                ]}
+                onPress={onToggleListPane}
+              >
+                <Icon
+                  name={listPaneCollapsed ? "ChevronRight" : "ChevronLeft"}
+                  size={16}
+                  color={theme.colors.foreground}
+                />
+              </Pressable>
+            ) : null}
             {onBack ? (
               <Pressable
                 accessibilityRole="button"
@@ -13399,6 +13457,40 @@ export function ChatDetail({
         ) : (
           <>
             <View style={styles.headerTop} testID="vsc-detail-header-top">
+              {!compact && onToggleListPane && listPaneCollapsed !== null ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    listPaneToggleDisabled
+                      ? "当前宽度不足以展开对话列表"
+                      : listPaneCollapsed
+                        ? "展开对话列表"
+                        : "收起对话列表"
+                  }
+                  accessibilityState={{
+                    expanded: !listPaneCollapsed,
+                    disabled: listPaneToggleDisabled,
+                  }}
+                  testID={
+                    listPaneCollapsed
+                      ? "vsc-chat-list-expand"
+                      : "vsc-chat-list-collapse"
+                  }
+                  disabled={listPaneToggleDisabled}
+                  style={[
+                    styles.backBtn,
+                    { paddingHorizontal: 0 },
+                    listPaneToggleDisabled ? styles.btnDisabled : null,
+                  ]}
+                  onPress={onToggleListPane}
+                >
+                  <Icon
+                    name={listPaneCollapsed ? "ChevronRight" : "ChevronLeft"}
+                    size={18}
+                    color={theme.colors.foreground}
+                  />
+                </Pressable>
+              ) : null}
               {onBack ? (
                 <Pressable
                   accessibilityRole="button"
@@ -17642,6 +17734,13 @@ export function ChatDetail({
           result={chatFilesQuery.data ?? null}
           theme={theme}
           compact={compact}
+          query={chatFilesSearchQuery}
+          onQueryChange={setChatFilesSearchQuery}
+          searching={
+            chatFilesSearchQuery.trim() !== chatFilesRpcQuery.trim() ||
+            chatFilesQuery.isFetching
+          }
+          serverSearch
           onClose={() => setChatFilesSheetOpen(false)}
           onOpen={handleOpenChatFile}
         />

@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-22
+
+### Fixed
+- **Landscape appearance now matches the original wide master-detail layout:** Landscape chat views use the original wide list/detail control styling with a 360 px list and normal separator instead of forcing compact phone chrome and adding a permanent 48 px rail. Collapse/expand lives in the detail header, remains available at 44 px, keeps its preference across rotation, and preserves the mounted chat plus open file-preview state.
+- **Chat file search now searches the complete scoped index:** The attachment/file drawer sends debounced search terms with the current session/chat to the server before the 200-item display cap, so extension searches such as `html` find older or non-initial references. Short terms require contiguous matches and extension aliases are indexed, avoiding unrelated h…t…m…l path false positives. The UI shows scoped search progress and an explicit no-match state.
+
 ## [0.9.5] - 2026-12-22
 
 ### Fixed

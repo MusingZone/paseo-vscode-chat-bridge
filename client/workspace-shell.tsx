@@ -267,30 +267,27 @@ export function VscodeChatsShell({
       : shellWindowWidth > 0
         ? shellWindowWidth
         : 960;
-  const splitListWidth = Math.min(
-    360,
-    Math.max(280, Math.round(usableShellWidth * 0.42)),
-  );
-  const listRailWidth = MIN_TOUCH_TARGET + 4;
+  const splitListWidth =
+    usableShellWidth >= 720
+      ? 360
+      : Math.min(360, Math.max(300, Math.round(usableShellWidth * 0.42)));
   const nativeMobileSurface = platform !== "web";
   const canShowExpandedSplit =
     !nativeMobileSurface ||
     compact ||
     !selectedSessionUri ||
-    usableShellWidth - splitListWidth - listRailWidth >= 320;
+    usableShellWidth - splitListWidth >= 320;
   const effectiveSplitListCollapsed =
     !compact &&
     Boolean(selectedSessionUri) &&
     (splitListCollapsed || !canShowExpandedSplit);
   const forcedSplitListCollapse =
     effectiveSplitListCollapsed && !canShowExpandedSplit;
-  const paneCompact = compact || nativeMobileSurface;
   const detailAvailableWidth = compact
     ? usableShellWidth
     : Math.max(
         1,
         usableShellWidth -
-          (selectedSessionUri ? listRailWidth : 0) -
           (effectiveSplitListCollapsed ? 0 : splitListWidth),
       );
   const handleShellLayout = useCallback(
@@ -579,32 +576,14 @@ export function VscodeChatsShell({
       },
       listPane: {
         width: splitListWidth,
+        borderRightWidth: 1,
+        borderRightColor: theme.colors.border,
         minHeight: 0,
         overflow: "hidden" as const,
       },
       compactListPane: {
         width: "100%" as const,
         flex: 1,
-      },
-      listRail: {
-        width: listRailWidth,
-        minHeight: 0,
-        alignItems: "center" as const,
-        paddingTop: 8,
-        borderLeftWidth: effectiveSplitListCollapsed ? 0 : 1,
-        borderRightWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-      },
-      listRailToggle: {
-        minWidth: MIN_TOUCH_TARGET,
-        minHeight: MIN_TOUCH_TARGET,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface0,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
       },
       detailPane: {
         flex: 1,
@@ -700,8 +679,6 @@ export function VscodeChatsShell({
     [
       theme,
       compact,
-      effectiveSplitListCollapsed,
-      listRailWidth,
       splitListWidth,
     ],
   );
@@ -765,7 +742,7 @@ export function VscodeChatsShell({
           open={newChatOpen}
           onOpenChange={setNewChatOpen}
           theme={theme}
-          compact={paneCompact}
+          compact={compact}
           bottomInset={bottomInset}
           preferredFolder={effectiveWorkspaceDirectory}
           onCreated={handleCreated}
@@ -775,7 +752,7 @@ export function VscodeChatsShell({
       ) : usageOpen ? (
         <UsageDashboardView
           theme={theme}
-          compact={paneCompact}
+          compact={compact}
           bottomInset={bottomInset}
           onBack={() => setUsageOpen(false)}
           onRegisterBackHandler={registerChildBackHandler}
@@ -794,7 +771,7 @@ export function VscodeChatsShell({
             <ChatList
               key={`chat-list-${host?.id ?? "default"}`}
               theme={theme}
-              compact={paneCompact}
+              compact={compact}
               selectedSessionUri={selectedSessionUri}
               workspaceDirectory={effectiveWorkspaceDirectory}
               refreshNonce={listRefreshNonce}
@@ -814,45 +791,6 @@ export function VscodeChatsShell({
             />
           </View>
           ) : null}
-          {!compact && selectedSessionUri ? (
-            <View
-              key="chat-list-rail"
-              style={styles.listRail}
-              testID="vsc-chat-list-rail"
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  forcedSplitListCollapse
-                    ? "当前宽度不足以展开对话列表"
-                    : effectiveSplitListCollapsed
-                      ? "展开对话列表"
-                      : "收起对话列表"
-                }
-                accessibilityState={{
-                  expanded: !effectiveSplitListCollapsed,
-                  disabled: forcedSplitListCollapse,
-                }}
-                testID={
-                  effectiveSplitListCollapsed
-                    ? "vsc-chat-list-expand"
-                    : "vsc-chat-list-collapse"
-                }
-                disabled={forcedSplitListCollapse}
-                style={[
-                  styles.listRailToggle,
-                  forcedSplitListCollapse ? { opacity: 0.45 } : null,
-                ]}
-                onPress={() => setSplitListCollapsed((value) => !value)}
-              >
-                <Icon
-                  name={effectiveSplitListCollapsed ? "ChevronRight" : "ChevronLeft"}
-                  size={19}
-                  color={theme.colors.foreground}
-                />
-              </Pressable>
-            </View>
-          ) : null}
           <View
             key="chat-detail-pane"
             style={[
@@ -865,7 +803,7 @@ export function VscodeChatsShell({
               <ChatDetail
                 key={`chat-detail-${host?.id ?? "default"}`}
                 theme={theme}
-                compact={paneCompact}
+                compact={compact}
                 availableWidth={detailAvailableWidth}
                 bottomInset={bottomInset}
                 host={host}
@@ -873,6 +811,15 @@ export function VscodeChatsShell({
                 sessionUri={selectedSessionUri}
                 initialTitle={selectedTitle}
                 onBack={compact ? () => setSelectedSessionUri(null) : undefined}
+                listPaneCollapsed={
+                  compact ? null : effectiveSplitListCollapsed
+                }
+                listPaneToggleDisabled={forcedSplitListCollapse}
+                onToggleListPane={
+                  compact
+                    ? undefined
+                    : () => setSplitListCollapsed((value) => !value)
+                }
                 onListRefreshNeeded={handleDetailListSync}
                 onInputInteractionActiveChange={setDetailInputActive}
                 onRegisterBackHandler={registerChildBackHandler}
