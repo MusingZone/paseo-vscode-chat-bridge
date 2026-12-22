@@ -179,6 +179,7 @@ export const SessionSummarySchema = z.object({
   external: z.boolean(),
   createdAt: z.string().nullable(),
   modifiedAt: z.string().nullable(),
+  contentActivityAt: z.string().nullable().optional(),
   health: SessionHealthSchema.nullable().optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
@@ -397,6 +398,7 @@ export const SessionDetailSchema = z.object({
   thinking: z.string().nullable().optional(),
   thinkingSource: TurnThinkingSourceSchema.optional(),
   modifiedAt: z.string().nullable(),
+  contentActivityAt: z.string().nullable().optional(),
   sessionModifiedAt: z.string().nullable().optional(),
   createdAt: z.string().nullable(),
   chats: z.array(ChatSummarySchema),
@@ -429,6 +431,32 @@ export const ModelOptionSchema = z.object({
   thinkingLabels: z.record(z.string(), z.string()).optional(),
 });
 export type ModelOption = z.infer<typeof ModelOptionSchema>;
+
+export const ModelCatalogBlockedExampleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type ModelCatalogBlockedExample = z.infer<typeof ModelCatalogBlockedExampleSchema>;
+
+export const ModelCatalogProviderSummarySchema = z.object({
+  provider: z.string(),
+  displayName: z.string().nullable().optional(),
+  advertisedCount: z.number().int().nonnegative(),
+  policyEligibleCount: z.number().int().nonnegative(),
+  policyBlockedCount: z.number().int().nonnegative(),
+  policyBlockedExamples: z.array(ModelCatalogBlockedExampleSchema),
+});
+export type ModelCatalogProviderSummary = z.infer<typeof ModelCatalogProviderSummarySchema>;
+
+export const ModelCatalogStatusSchema = z.object({
+  observedAt: z.string(),
+  requestedProvider: z.string(),
+  advertisedCount: z.number().int().nonnegative(),
+  policyEligibleCount: z.number().int().nonnegative(),
+  policyBlockedCount: z.number().int().nonnegative(),
+  providers: z.array(ModelCatalogProviderSummarySchema),
+});
+export type ModelCatalogStatus = z.infer<typeof ModelCatalogStatusSchema>;
 
 export const FolderOptionSchema = z.object({
   name: z.string(),
@@ -830,6 +858,7 @@ export const getComposeOptionsRpc = defineRpc({
     thinkingByModel: z.record(z.string(), z.string().nullable()).optional(),
     recentModels: z.array(z.string()).optional(),
     modelPreferencesWarning: z.string().nullable().optional(),
+    modelCatalog: ModelCatalogStatusSchema.optional(),
     recommendedFolder: z.string().nullable().optional(),
     models: z.array(ModelOptionSchema),
     folders: z.array(FolderOptionSchema),
@@ -1306,7 +1335,10 @@ export const FilePreviewResultSchema = z.object({
   highlightEndLine: z.number().int().positive().nullable(),
   truncated: z.boolean(),
   content: z.string().nullable(),
-  imageDataUrl: z.string().nullable().optional(),
+  imageDataUrl: z.string().max(2_097_152).nullable().optional(),
+  imageWidth: z.number().int().positive().nullable().optional(),
+  imageHeight: z.number().int().positive().nullable().optional(),
+  imageOptimized: z.boolean().optional(),
   entries: z.array(FilePreviewDirectoryEntrySchema).optional(),
   scope: FilePreviewScopeSchema,
   error: z.string().nullable().optional(),
@@ -1331,25 +1363,6 @@ export const filePreviewRpc = defineRpc({
     allowExternalAbsolute: z.boolean().optional(),
   }),
   output: FilePreviewResultSchema,
-});
-
-export const openLocalFileRpc = defineRpc({
-  name: "vsc.file.open-local",
-  input: z.object({
-    sessionUri: z.string().min(1).max(512).optional(),
-    chatUri: z.string().min(1).max(512).nullable().optional(),
-    rawPath: z.string().min(1).max(2048),
-    workspaceHint: z.string().max(1024).nullable().optional(),
-    allowExternalAbsolute: z.boolean().optional(),
-    globalAccess: z.boolean().optional(),
-    confirmSensitive: z.boolean().optional(),
-  }),
-  output: z.object({
-    opened: z.boolean(),
-    path: z.string().nullable(),
-    message: z.string(),
-    errorCode: z.string().nullable().optional(),
-  }),
 });
 
 export const PcFileVersionSchema = z.object({
@@ -1411,7 +1424,8 @@ export const listPcFilesRpc = defineRpc({
   input: z.object({
     sessionUri: z.string().min(1).max(512).optional(),
     chatUri: z.string().min(1).max(512).nullable().optional(),
-    limit: z.number().int().min(1).max(200).optional(),
+    query: z.string().max(512).optional(),
+    limit: z.number().int().min(1).max(1000).optional(),
   }),
   output: PcFilesListResultSchema,
 });
@@ -1513,6 +1527,7 @@ export const BridgeSettingsSnapshotSchema = z.object({
   enablePaseoDesktopNotifications: z.boolean(),
   pushStatus: BridgeSettingsPushStatusSchema,
   modelPreferencesWarning: z.string().nullable().optional(),
+  modelCatalog: ModelCatalogStatusSchema.optional(),
   models: z.array(ModelOptionSchema),
 });
 export type BridgeSettingsSnapshot = z.infer<typeof BridgeSettingsSnapshotSchema>;

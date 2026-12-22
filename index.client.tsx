@@ -1,7 +1,9 @@
+import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useCallback } from "react";
+import { useCallback, type ComponentType } from "react";
 import { bridgeMessages, useBridgeTranslation } from "./client/i18n";
+import { OperationToastProvider } from "./client/operation-toast";
 import {
   setArchivedChatsOpener,
   VscodeBridgeSettingsScreen,
@@ -29,6 +31,41 @@ interface PluginClientContext018 extends PluginClientContext {
     handler: (ctx: PluginNotificationOpenContext018) => void | Promise<void>,
   ) => () => void;
 }
+
+type OperationToastHostProps = {
+  theme: PluginTheme;
+  layout: {
+    compact: boolean;
+    platform: "ios" | "android" | "web";
+  };
+};
+
+function withOperationToastHost<Props extends OperationToastHostProps>(
+  Component: ComponentType<Props>,
+): ComponentType<Props> {
+  const stableCompact = (props: Props) =>
+    props.layout.platform !== "web" || props.layout.compact;
+  function OperationToastHost(props: Props) {
+    return (
+      <OperationToastProvider
+        theme={props.theme}
+        compact={stableCompact(props)}
+        platform={props.layout.platform}
+      >
+        <Component {...props} />
+      </OperationToastProvider>
+    );
+  }
+  OperationToastHost.displayName = `OperationToastHost(${Component.displayName ?? Component.name ?? "Component"})`;
+  return OperationToastHost;
+}
+
+const VscodeChatsScreenWithToasts = withOperationToastHost(VscodeChatsScreen);
+const VscodeChatsPanelWithToasts = withOperationToastHost(VscodeChatsPanel);
+const VscodeUsageScreenWithToasts = withOperationToastHost(UsageDashboardScreen);
+const VscodeUsagePanelWithToasts = withOperationToastHost(UsageDashboardPanel);
+const VscodePcFilesScreenWithToasts = withOperationToastHost(PcFilesScreen);
+const VscodeSettingsScreenWithToasts = withOperationToastHost(VscodeBridgeSettingsScreen);
 
 function VscodeChatsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const { t } = useBridgeTranslation();
@@ -87,7 +124,7 @@ export default function contribute(client: PluginClientContext) {
       id: "settings",
       title: bridgeMessages.message("app.settingsTitle"),
       icon: "SlidersHorizontal",
-      Component: VscodeBridgeSettingsScreen,
+      Component: VscodeSettingsScreenWithToasts,
     });
     if (typeof removeSettings === "function") cleanups.push(removeSettings);
   }
@@ -108,7 +145,7 @@ export default function contribute(client: PluginClientContext) {
   const removeScreen = client.addScreen({
     id: "chats",
     title: bridgeMessages.message("app.title"),
-    Component: VscodeChatsScreen,
+    Component: VscodeChatsScreenWithToasts,
   });
   if (typeof removeScreen === "function") cleanups.push(removeScreen);
 
@@ -124,14 +161,14 @@ export default function contribute(client: PluginClientContext) {
     title: bridgeMessages.message("app.title"),
     icon: "Code2",
     locations: ["workspace", "explorer"],
-    Component: VscodeChatsPanel,
+    Component: VscodeChatsPanelWithToasts,
   });
   if (typeof removePanel === "function") cleanups.push(removePanel);
 
   const removeUsageScreen = client.addScreen({
     id: "usage",
     title: bridgeMessages.message("app.usageTitle"),
-    Component: UsageDashboardScreen,
+    Component: VscodeUsageScreenWithToasts,
   });
   if (typeof removeUsageScreen === "function") cleanups.push(removeUsageScreen);
 
@@ -147,14 +184,14 @@ export default function contribute(client: PluginClientContext) {
     title: bridgeMessages.message("app.usageTitle"),
     icon: "BarChart3",
     locations: ["workspace", "explorer"],
-    Component: UsageDashboardPanel,
+    Component: VscodeUsagePanelWithToasts,
   });
   if (typeof removeUsagePanel === "function") cleanups.push(removeUsagePanel);
 
   const removePcFilesScreen = client.addScreen({
     id: "pc-files",
     title: bridgeMessages.message("app.filesTitle"),
-    Component: PcFilesScreen,
+    Component: VscodePcFilesScreenWithToasts,
   });
   if (typeof removePcFilesScreen === "function") cleanups.push(removePcFilesScreen);
 

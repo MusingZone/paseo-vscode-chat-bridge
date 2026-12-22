@@ -247,7 +247,19 @@ function statusTone(st, style) {
   return style[STATUS_TONE[st.key]] || ((t) => t);
 }
 
-/** Needs input first, then optional pinned chats, running chats, and relative recency. */
+function sessionContentActivityMs(session) {
+  for (const candidate of [
+    session?.contentActivityAt,
+    session?.modifiedAt,
+    session?.createdAt,
+  ]) {
+    const ms = Date.parse(candidate || '');
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+/** Needs input first, then optional pinned chats, running chats, and real content recency. */
 export function orderSessionsForList(sessions, { prioritizePinned = true } = {}) {
   return sessions
     .map((s, i) => {
@@ -258,7 +270,11 @@ export function orderSessionsForList(sessions, { prioritizePinned = true } = {})
         p: statusPriority === 0 ? 0 : prioritizePinned && s.isPinned ? 1 : statusPriority,
       };
     })
-    .sort((a, b) => a.p - b.p || a.i - b.i)
+    .sort((a, b) =>
+      a.p - b.p ||
+      sessionContentActivityMs(b.s) - sessionContentActivityMs(a.s) ||
+      a.i - b.i
+    )
     .map((x) => x.s);
 }
 
@@ -306,6 +322,7 @@ export function formatSessionList(sessions, { totalCount = sessions.length, widt
     const idx = style.dim(String(i + 1).padStart(idxW));
     const nChats = (s.chats || []).length;
     const nested = nChats > 1 ? `${nChats} chats` : '';
+    const contentActivityAt = s.contentActivityAt ?? s.modifiedAt;
 
     if (wide) {
       const ageCol = 4;
@@ -315,7 +332,7 @@ export function formatSessionList(sessions, { totalCount = sessions.length, widt
         idx,
         tone(st.glyph),
         tone(padEndWidth(st.word, 11)),
-        padStartWidth(formatRelativeTime(s.modifiedAt, nowMs), ageCol),
+        padStartWidth(formatRelativeTime(contentActivityAt, nowMs), ageCol),
         ' ' + padEndWidth(title, titleCol),
         ' ' + style.dim(truncateWidth(folders[i], folderCol)),
       ].join(' '));
@@ -326,7 +343,7 @@ export function formatSessionList(sessions, { totalCount = sessions.length, widt
     lines.push(`${idx} ${tone(st.glyph)} ${truncateWidth(sessionTitle(s), w - idxW - 3)}`);
     const meta = joinParts([
       st.key === 'idle' ? null : { text: st.word, tone },
-      { text: formatAgo(s.modifiedAt, nowMs), tone: style.dim },
+      { text: formatAgo(contentActivityAt, nowMs), tone: style.dim },
       { text: folders[i], tone: style.dim },
       nested ? { text: nested, tone: style.dim } : null,
     ], w - indent.length, style);

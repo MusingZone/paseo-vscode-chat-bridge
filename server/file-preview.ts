@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,26 +16,26 @@ import {
   normalizeComparablePath,
   parseFileLinkTarget,
 } from "../shared/file-links";
+import {
+  imageMimeFromExtension,
+  matchesImageSignature,
+  readImageDimensions,
+  type ImageMime,
+} from "./image-file";
+import { transformImage } from "./image-transform";
 
 const DEFAULT_MAX_LINES = 400;
 const HARD_MAX_LINES = 2000;
 const DEFAULT_MAX_BYTES = 262_144; // 256 KiB output content cap
 const HARD_MAX_BYTES = 1_048_576; // 1 MiB output content cap
 const MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB on-disk cap for line-windowed reading
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_DATA_URL_CHARS = 2 * 1024 * 1024;
+const PREVIEW_MAX_IMAGE_EDGE = 2048;
 const MAX_DIRECTORY_ENTRIES = 100;
 
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
-
-const RASTER_IMAGE_MIMES: Readonly<Record<string, string>> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  bmp: "image/bmp",
-};
 
 const KNOWN_BINARY_EXTENSIONS = new Set([
   "exe", "dll", "so", "dylib", "bin", "obj", "o", "a", "lib", "pdb", "wasm",
@@ -114,20 +113,6 @@ export interface FilePreviewOptions {
     sessionUri: string,
     chatUri?: string | null,
   ) => Promise<SessionPreviewContext>;
-}
-
-export interface OpenLocalFileInput {
-  sessionUri?: string;
-  chatUri?: string | null;
-  rawPath: string;
-  workspaceHint?: string | null;
-  allowExternalAbsolute?: boolean;
-  globalAccess?: boolean;
-  confirmSensitive?: boolean;
-}
-
-export interface OpenLocalFileOptions {
-  launch?: (command: string, args: string[]) => Promise<void>;
 }
 
 export function isSensitiveFilePath(targetPath: string): boolean {
@@ -290,6 +275,133 @@ function isBufferBinary(buf: Buffer): boolean {
     }
   }
   return suspicious / buf.length > 0.3;
+}
+
+const DIRECT_MOBILE_IMAGE_MIMES = new Set<ImageMime>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+const IMAGE_TRANSFORM_PROFILES = [
+  { maxEdge: PREVIEW_MAX_IMAGE_EDGE, quality: 85 },
+  { maxEdge: 1600, quality: 80 },
+  { maxEdge: 1280, quality: 74 },
+  { maxEdge: 1024, quality: 68 },
+] as const;
+
+function validImageDimensions(
+  dimensions: { width: number; height: number } | null,
+): { width: number; height: number } | null {
+  return dimensions &&
+    Number.isFinite(dimensions.width) &&
+    Number.isFinite(dimensions.height) &&
+    dimensions.width > 0 &&
+    dimensions.height > 0
+    ? dimensions
+    : null;
+}
+
+function imageDataUrl(mimeType: ImageMime, bytes: Buffer): string {
+  return `data:${mimeType};base64,${bytes.toString("base64")}`;
+}
+
+async function prepareImageForPreview(
+  bytes: Buffer,
+  mimeType: ImageMime,
+):
+  Promise<
+    | {
+        ok: true;
+        mimeType: ImageMime;
+        dataUrl: string;
+        width: number | null;
+        height: number | null;
+        optimized: boolean;
+      }
+    | {
+        ok: false;
+        error: string;
+        errorCode: "IMAGE_TOO_LARGE" | "IMAGE_PREVIEW_UNSUPPORTED";
+      }
+  > {
+  const dimensions = validImageDimensions(readImageDimensions(bytes, mimeType));
+  const originalUrl = imageDataUrl(mimeType, bytes);
+  const needsTranscode =
+    !DIRECT_MOBILE_IMAGE_MIMES.has(mimeType) ||
+    originalUrl.length > MAX_IMAGE_DATA_URL_CHARS ||
+    Boolean(
+      dimensions &&
+      Math.max(dimensions.width, dimensions.height) > PREVIEW_MAX_IMAGE_EDGE,
+    );
+
+  if (!needsTranscode) {
+    return {
+      ok: true,
+      mimeType,
+      dataUrl: originalUrl,
+      width: dimensions?.width ?? null,
+      height: dimensions?.height ?? null,
+      optimized: false,
+    };
+  }
+
+  if (mimeType !== "image/gif") {
+    for (const profile of IMAGE_TRANSFORM_PROFILES) {
+      const transformed = await transformImage({
+        bytes,
+        maxEdge: profile.maxEdge,
+        quality: profile.quality,
+      });
+      if (!transformed) break;
+      if (!matchesImageSignature(transformed, "image/jpeg")) break;
+      const dataUrl = imageDataUrl("image/jpeg", transformed);
+      if (dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) continue;
+      const transformedDimensions = validImageDimensions(
+        readImageDimensions(transformed, "image/jpeg"),
+      );
+      return {
+        ok: true,
+        mimeType: "image/jpeg",
+        dataUrl,
+        width: transformedDimensions?.width ?? null,
+        height: transformedDimensions?.height ?? null,
+        optimized: true,
+      };
+    }
+  }
+
+  if (
+    DIRECT_MOBILE_IMAGE_MIMES.has(mimeType) &&
+    originalUrl.length <= MAX_IMAGE_DATA_URL_CHARS
+  ) {
+    return {
+      ok: true,
+      mimeType,
+      dataUrl: originalUrl,
+      width: dimensions?.width ?? null,
+      height: dimensions?.height ?? null,
+      optimized: false,
+    };
+  }
+
+  if (!DIRECT_MOBILE_IMAGE_MIMES.has(mimeType)) {
+    return {
+      ok: false,
+      error:
+        mimeType === "image/heic"
+          ? "HEIC/HEIF 图片需要电脑端转换，但当前主机无法解码；请将图片另存为 JPEG、PNG 或 WebP。"
+          : "当前主机无法把该图片转换成手机可显示的格式。",
+      errorCode: "IMAGE_PREVIEW_UNSUPPORTED",
+    };
+  }
+
+  return {
+    ok: false,
+    error: "图片即使压缩后仍超过 2 MB 手机预览传输上限。",
+    errorCode: "IMAGE_TOO_LARGE",
+  };
 }
 
 function buildErrorResult(
@@ -987,10 +1099,11 @@ export async function handleFilePreview(
     });
   }
 
-  // Explicit user-tapped raster image preview (bounded to 2 MiB)
-  const imageMime = RASTER_IMAGE_MIMES[ext];
+  // Explicit user-tapped image preview: decode/normalize on the PC, then send a
+  // bounded data URL that the phone can render without loading local PC paths.
+  const imageMime = imageMimeFromExtension(ext);
   if (imageMime) {
-    if (stat.size > MAX_IMAGE_BYTES) {
+    if (stat.size > MAX_IMAGE_SOURCE_BYTES) {
       return {
         ok: true,
         kind: "too_large",
@@ -1012,12 +1125,56 @@ export async function handleFilePreview(
         content: null,
         imageDataUrl: null,
         scope,
-        error: `图片体积过大（${(stat.size / 1024).toFixed(0)} KB），超过手机端 2 MB 预览上限`,
+        error: `图片体积过大（${(stat.size / (1024 * 1024)).toFixed(1)} MB），超过 20 MB 预览源上限`,
         errorCode: "IMAGE_TOO_LARGE",
       };
     }
     try {
       const bytes = await fs.promises.readFile(canonicalTarget);
+      if (!matchesImageSignature(bytes, imageMime)) {
+        return buildErrorResult({
+          kind: "error",
+          resolvedPath: canonicalTarget,
+          displayPath,
+          relativePath,
+          fileName,
+          extension: ext,
+          mimeType: imageMime,
+          sizeBytes: stat.size,
+          modifiedAt,
+          scope,
+          error: "文件扩展名与图片内容签名不匹配，已拒绝显示该图片。",
+          errorCode: "IMAGE_SIGNATURE_MISMATCH",
+        });
+      }
+      const prepared = await prepareImageForPreview(bytes, imageMime);
+      if (!prepared.ok) {
+        const tooLarge = prepared.errorCode === "IMAGE_TOO_LARGE";
+        return {
+          ok: tooLarge,
+          kind: tooLarge ? "too_large" : "error",
+          resolvedPath: canonicalTarget,
+          displayPath,
+          relativePath,
+          fileName,
+          extension: ext,
+          mimeType: imageMime,
+          sizeBytes: stat.size,
+          modifiedAt,
+          encoding: null,
+          totalLines: null,
+          startLine: null,
+          endLine: null,
+          highlightStartLine: null,
+          highlightEndLine: null,
+          truncated: true,
+          content: null,
+          imageDataUrl: null,
+          scope,
+          error: prepared.error,
+          errorCode: prepared.errorCode,
+        };
+      }
       return {
         ok: true,
         kind: "image",
@@ -1026,7 +1183,7 @@ export async function handleFilePreview(
         relativePath,
         fileName,
         extension: ext,
-        mimeType: imageMime,
+        mimeType: prepared.mimeType,
         sizeBytes: bytes.length,
         modifiedAt,
         encoding: "base64",
@@ -1037,7 +1194,10 @@ export async function handleFilePreview(
         highlightEndLine: null,
         truncated: false,
         content: null,
-        imageDataUrl: `data:${imageMime};base64,${bytes.toString("base64")}`,
+        imageDataUrl: prepared.dataUrl,
+        imageWidth: prepared.width,
+        imageHeight: prepared.height,
+        imageOptimized: prepared.optimized,
         scope,
         error: null,
         errorCode: null,
@@ -1266,89 +1426,6 @@ export async function handleFilePreview(
     imageDataUrl: null,
     scope,
     error: null,
-    errorCode: null,
-  };
-}
-
-export async function handleOpenLocalHtmlFile(
-  input: OpenLocalFileInput,
-  options: OpenLocalFileOptions = {},
-): Promise<{
-  opened: boolean;
-  path: string | null;
-  message: string;
-  errorCode?: string | null;
-}> {
-  if (!input.sessionUri && !input.globalAccess) {
-    return {
-      opened: false,
-      path: null,
-      message: "缺少文件所属的对话上下文。",
-      errorCode: "MISSING_SESSION",
-    };
-  }
-  const preview = await handleFilePreview(
-    {
-      sessionUri: input.sessionUri ?? "pc-files:global",
-      chatUri: input.chatUri,
-      rawPath: input.rawPath,
-      workspaceHint: input.workspaceHint,
-      allowExternalAbsolute: input.allowExternalAbsolute,
-      maxLines: 1,
-      maxBytes: 1_024,
-    },
-    {
-      globalAccess: input.globalAccess,
-      confirmSensitive: input.confirmSensitive,
-    },
-  );
-  if (!preview.ok || !preview.resolvedPath) {
-    return {
-      opened: false,
-      path: null,
-      message: preview.error ?? "无法打开该文件。",
-      errorCode: preview.errorCode ?? "OPEN_BLOCKED",
-    };
-  }
-  if (preview.kind !== "html") {
-    return {
-      opened: false,
-      path: preview.resolvedPath,
-      message: "仅 HTML 文件允许从文件查看器交给系统浏览器打开。",
-      errorCode: "HTML_ONLY",
-    };
-  }
-
-  const command =
-    process.platform === "win32"
-      ? "rundll32.exe"
-      : process.platform === "darwin"
-        ? "open"
-        : "xdg-open";
-  const args =
-    process.platform === "win32"
-      ? ["url.dll,FileProtocolHandler", preview.resolvedPath]
-      : [preview.resolvedPath];
-  if (options.launch) {
-    await options.launch(command, args);
-  } else {
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(command, args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.once("error", reject);
-      child.once("spawn", () => {
-        child.unref();
-        resolve();
-      });
-    });
-  }
-  return {
-    opened: true,
-    path: preview.resolvedPath,
-    message: "已在系统默认浏览器中打开。",
     errorCode: null,
   };
 }

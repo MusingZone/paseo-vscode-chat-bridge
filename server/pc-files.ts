@@ -25,16 +25,24 @@ import {
   isSensitiveFilePath,
   isWindowsDevicePath,
 } from "./file-preview";
+import {
+  readSessionArtifactPathIndex,
+  type SessionArtifactPathCandidate,
+} from "./session-file-index";
 
 const DEFAULT_FS_TIMEOUT_MS = 3_500;
+const SESSION_LIST_TIMEOUT_MS = 20_000;
 const DRIVE_TIMEOUT_MS = 750;
 const MAX_DIRECTORY_SCAN = 2_500;
 const DEFAULT_DIRECTORY_LIMIT = 80;
-const MAX_SESSION_SCAN = 40;
+const MAX_GLOBAL_RECENT_SESSIONS = 48;
+const MAX_DEFAULT_DEEP_INDEX_SESSIONS = 24;
+const MAX_LOCAL_SESSION_SCAN = 256;
 const MAX_REFERENCE_SESSIONS = 8;
-const MAX_FILES_PER_SESSION = 40;
-const MAX_TOTAL_FILES = 160;
-const MAX_REFERENCES_PER_SESSION = 24;
+const MAX_FILES_PER_SESSION = 80;
+const MAX_TOTAL_FILES = 500;
+const MAX_REFERENCES_PER_SESSION = 512;
+const MAX_TRANSCRIPT_TARGETS = 768;
 
 export interface NormalizePcPathOptions {
   homeDir?: string;
@@ -62,15 +70,25 @@ interface SessionDescriptor {
   workspaceRoots: string[];
 }
 
+type CachedStatResult = ReturnType<typeof statPcEntry>;
+
 export interface PcFilesOptions extends NormalizePcPathOptions {
   sessionStateDir?: string;
   timeoutMs?: number;
   maxDirectoryScan?: number;
-  listSessions?: () => Promise<{
+  listSessions?: (input: {
+    all: true;
+    archived: false;
+    includeArchived: true;
+    includeContentActivity: false;
+    updateLastLs: false;
+    prioritizePinned: false;
+  }) => Promise<{
     sessions: Array<{
       resource: string;
       title?: string | null;
       modifiedAt?: string | null;
+      contentActivityAt?: string | null;
       defaultChat?: string | null;
       workingDirectories?: string[];
     }>;
@@ -79,6 +97,9 @@ export interface PcFilesOptions extends NormalizePcPathOptions {
     sessionUri: string,
     chatUri?: string | null,
   ) => Promise<{ workspaceRoots: string[]; referencedPaths: string[] }>;
+  resolveTranscriptReferences?: (
+    sessionUris: readonly string[],
+  ) => Promise<Map<string, SessionArtifactPathCandidate[]>>;
 }
 
 function trimMatchingQuotes(raw: string): string {
@@ -236,6 +257,56 @@ function errorCode(err: unknown): string {
 
 function comparablePath(p: string): string {
   return p.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function fuzzyContains(value: string, query: string): boolean {
+  const target = value.toLocaleLowerCase();
+  const needle = query.trim().toLocaleLowerCase();
+  if (!needle) return true;
+  let cursor = 0;
+  for (const char of needle) {
+    cursor = target.indexOf(char, cursor);
+    if (cursor < 0) return false;
+    cursor += 1;
+  }
+  return true;
+}
+
+function normalizedWorkspaceRoots(
+  rawRoots: readonly string[],
+): string[] {
+  const roots: string[] = [];
+  for (const rawRoot of rawRoots) {
+    const normalized = normalizePcPathInput(rawRoot, {
+      homeDir: os.homedir(),
+      platform: process.platform,
+    });
+    if (normalized.path) roots.push(normalized.path);
+  }
+  return [...new Set(roots.map(comparablePath))].map((comparable) =>
+    roots.find((root) => comparablePath(root) === comparable) ?? comparable,
+  );
+}
+
+function pathInsideWorkspaceRoots(targetPath: string, roots: readonly string[]): boolean {
+  if (roots.length === 0) return true;
+  const normTarget = comparablePath(path.resolve(targetPath));
+  return roots.some((root) => {
+    const normRoot = comparablePath(path.resolve(root));
+    return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`);
+  });
+}
+
+function isStrongArtifactPath(rawPath: string): boolean {
+  const clean = rawPath.trim();
+  return (
+    /^[A-Za-z]:[\\/]/.test(clean) ||
+    clean.startsWith("\\\\") ||
+    clean.startsWith("/") ||
+    /^file:\/\//i.test(clean) ||
+    clean.startsWith("~/") ||
+    clean.startsWith("~\\")
+  );
 }
 
 function parentPath(targetPath: string, platform = process.platform): string | null {
@@ -619,8 +690,15 @@ async function metaToPcItem(params: {
   session?: SessionDescriptor | null;
   source: RawPcFileItem["source"];
   timeoutMs: number;
+  statCache?: Map<string, CachedStatResult>;
 }): Promise<RawPcFileItem | null> {
-  const result = await statPcEntry(params.targetPath, params.timeoutMs);
+  const statKey = comparablePath(params.targetPath);
+  let statPromise = params.statCache?.get(statKey);
+  if (!statPromise) {
+    statPromise = statPcEntry(params.targetPath, params.timeoutMs);
+    params.statCache?.set(statKey, statPromise);
+  }
+  const result = await statPromise;
   if (!result.ok || !result.stat.isFile()) return null;
   return {
     path: params.targetPath,
@@ -646,22 +724,28 @@ async function defaultResolvePcSessionContext(
   return collectSessionPreviewContextFromDetail(result.detail);
 }
 
-async function defaultListPcSessions(): Promise<{
+const PC_FILES_SESSION_LIST_INPUT = {
+  all: true,
+  archived: false,
+  includeArchived: true,
+  includeContentActivity: false,
+  updateLastLs: false,
+  prioritizePinned: false,
+} as const;
+
+async function defaultListPcSessions(
+  listSessions: NonNullable<PcFilesOptions["listSessions"]> = fetchBridgeSessions,
+): Promise<{
   sessions: Array<{
     resource: string;
     title?: string | null;
     modifiedAt?: string | null;
+    contentActivityAt?: string | null;
     defaultChat?: string | null;
     workingDirectories?: string[];
   }>;
 }> {
-  const result = await fetchBridgeSessions({
-    all: true,
-    archived: true,
-    includeArchived: true,
-    updateLastLs: false,
-    prioritizePinned: false,
-  });
+  const result = await listSessions(PC_FILES_SESSION_LIST_INPUT);
   return { sessions: result.sessions };
 }
 
@@ -670,6 +754,7 @@ function sessionDescriptors(
     resource: string;
     title?: string | null;
     modifiedAt?: string | null;
+    contentActivityAt?: string | null;
     defaultChat?: string | null;
     workingDirectories?: string[];
   }>,
@@ -678,7 +763,7 @@ function sessionDescriptors(
     sessionUri: session.resource,
     sessionId: sessionIdFromResource(session.resource),
     title: session.title?.trim() || "(未命名对话)",
-    modifiedAt: session.modifiedAt ?? null,
+    modifiedAt: session.contentActivityAt ?? session.modifiedAt ?? null,
     defaultChat: session.defaultChat ?? null,
     workspaceRoots: (session.workingDirectories ?? []).filter(Boolean),
   }));
@@ -688,22 +773,20 @@ async function scanSessionOutputFiles(
   session: SessionDescriptor,
   sessionStateDir: string,
   timeoutMs: number,
+  statCache: Map<string, CachedStatResult>,
 ): Promise<RawPcFileItem[]> {
   if (!session.sessionId) return [];
   const filesDir = path.join(sessionStateDir, session.sessionId, "files");
   try {
     const names = await withFsTimeout(fs.promises.readdir(filesDir), timeoutMs);
-    const limited = names
-      .slice()
-      .sort()
-      .slice(0, MAX_FILES_PER_SESSION * 2);
     const entries = await Promise.all(
-      limited.map((name) =>
+      names.map((name) =>
         metaToPcItem({
           targetPath: path.join(filesDir, name),
           session,
           source: "session_output",
           timeoutMs: Math.min(timeoutMs, 1_500),
+          statCache,
         }),
       ),
     );
@@ -728,7 +811,7 @@ async function discoverLocalSessionDescriptors(
     const rows = await Promise.all(
       ids
         .filter((id) => !existingIds.has(id))
-        .slice(0, MAX_SESSION_SCAN * 4)
+        .slice(0, MAX_LOCAL_SESSION_SCAN)
         .map(async (id): Promise<SessionDescriptor | null> => {
           const stat = await statPcEntry(path.join(sessionStateDir, id), Math.min(timeoutMs, 1_500));
           return stat.ok && stat.stat.isDirectory()
@@ -746,7 +829,7 @@ async function discoverLocalSessionDescriptors(
     return rows
       .filter((row): row is SessionDescriptor => row !== null)
       .sort((a, b) => Date.parse(b.modifiedAt ?? "") - Date.parse(a.modifiedAt ?? ""))
-      .slice(0, MAX_SESSION_SCAN);
+      .slice(0, MAX_LOCAL_SESSION_SCAN);
   } catch {
     return [];
   }
@@ -782,19 +865,45 @@ function exactLocalSessionDescriptor(
 async function scanSessionReferencedFiles(
   session: SessionDescriptor,
   chatUri: string | null,
-  resolveContext: NonNullable<PcFilesOptions["resolveSessionContext"]>,
+  resolveContext: NonNullable<PcFilesOptions["resolveSessionContext"]> | null,
   timeoutMs: number,
+  extraReferences: readonly SessionArtifactPathCandidate[] = [],
+  statCache?: Map<string, CachedStatResult>,
+  restrictTranscriptToWorkspace = false,
 ): Promise<RawPcFileItem[]> {
   if (!session.sessionUri) return [];
+  let context: Awaited<ReturnType<NonNullable<PcFilesOptions["resolveSessionContext"]>>> = {
+    workspaceRoots: session.workspaceRoots,
+    referencedPaths: [],
+  };
+  if (resolveContext) {
+    try {
+      context = await withFsTimeout(
+        resolveContext(session.sessionUri, chatUri),
+        timeoutMs,
+        "CONTEXT_TIMEOUT",
+      );
+    } catch {
+      // Transcript-derived references below still provide useful local results.
+    }
+  }
+  const roots = normalizedWorkspaceRoots([
+    ...context.workspaceRoots,
+    ...session.workspaceRoots,
+  ]);
+  const root = roots[0] ?? "";
+  const targets = new Map<string, string>();
+  const transcriptPaths = [...extraReferences]
+    .sort(
+      (left, right) =>
+        (Date.parse(right.activityAt || "") || 0) -
+        (Date.parse(left.activityAt || "") || 0),
+    )
+    .map((candidate) => candidate.path);
   try {
-    const context = await withFsTimeout(
-      resolveContext(session.sessionUri, chatUri),
-      timeoutMs,
-      "CONTEXT_TIMEOUT",
-    );
-    const root = context.workspaceRoots.find(Boolean) ?? "";
-    const targets = new Map<string, string>();
-    for (const rawRef of context.referencedPaths) {
+    const references = [...context.referencedPaths, ...transcriptPaths];
+    for (let index = 0; index < references.length; index += 1) {
+      const rawRef = references[index];
       const normalized = normalizePcPathInput(rawRef, {
         homeDir: os.homedir(),
         platform: process.platform,
@@ -805,18 +914,30 @@ async function scanSessionReferencedFiles(
         target = path.resolve(root, target);
       }
       if (!path.isAbsolute(target) || isWindowsDevicePath(target)) continue;
+      if (
+        restrictTranscriptToWorkspace &&
+        index >= context.referencedPaths.length &&
+        !pathInsideWorkspaceRoots(target, roots)
+      ) {
+        continue;
+      }
       targets.set(comparablePath(target), target);
       if (targets.size >= MAX_REFERENCES_PER_SESSION) break;
+      if (index > 0 && index % 32 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
-    const entries = await Promise.all(
-      [...targets.values()].map((targetPath) =>
+    const entries = await mapWithConcurrency(
+      [...targets.values()],
+      12,
+      (targetPath) =>
         metaToPcItem({
           targetPath,
           session,
           source: "chat_reference",
           timeoutMs: Math.min(timeoutMs, 1_500),
+          statCache,
         }),
-      ),
     );
     return entries.filter((entry): entry is RawPcFileItem => entry !== null);
   } catch {
@@ -890,7 +1011,8 @@ export async function handleListPcFiles(
   const sessionStateDir =
     options.sessionStateDir ?? path.join(homeDir, ".copilot", "session-state");
   const timeoutMs = options.timeoutMs ?? DEFAULT_FS_TIMEOUT_MS;
-  const limit = Math.max(1, Math.min(200, input.limit ?? MAX_TOTAL_FILES));
+  const limit = Math.max(1, Math.min(1000, input.limit ?? MAX_TOTAL_FILES));
+  const query = input.query?.trim() ?? "";
   const resolveContext = options.resolveSessionContext ?? defaultResolvePcSessionContext;
 
   let sessions: SessionDescriptor[] = [];
@@ -906,8 +1028,8 @@ export async function handleListPcFiles(
   } else {
     try {
       const listResult = await withFsTimeout(
-        (options.listSessions ?? defaultListPcSessions)(),
-        timeoutMs,
+        defaultListPcSessions(options.listSessions),
+        Math.max(timeoutMs, SESSION_LIST_TIMEOUT_MS),
         "SESSION_LIST_TIMEOUT",
       );
       sessions = sessionDescriptors(listResult.sessions);
@@ -919,26 +1041,91 @@ export async function handleListPcFiles(
       ...await discoverLocalSessionDescriptors(sessionStateDir, sessions, timeoutMs),
     );
     sessions.sort((a, b) => Date.parse(b.modifiedAt ?? "") - Date.parse(a.modifiedAt ?? ""));
+    if (!query) {
+      sessions = sessions.slice(0, MAX_GLOBAL_RECENT_SESSIONS);
+    }
   }
-  sessions = sessions.slice(0, input.sessionUri ? 1 : MAX_SESSION_SCAN);
+  if (input.sessionUri) sessions = sessions.slice(0, 1);
 
   const rawFiles: RawPcFileItem[] = [];
+  const statCache = new Map<string, CachedStatResult>();
   const outputBatches = await mapWithConcurrency(
     sessions,
     4,
-    (session) => scanSessionOutputFiles(session, sessionStateDir, timeoutMs),
+    (session) => scanSessionOutputFiles(session, sessionStateDir, timeoutMs, statCache),
   );
   for (const batch of outputBatches) rawFiles.push(...batch);
+  const artifactIndexSessions = input.sessionUri || query
+    ? sessions
+    : sessions.slice(0, MAX_DEFAULT_DEEP_INDEX_SESSIONS);
+  const transcriptReferences = await withFsTimeout(
+    (options.resolveTranscriptReferences
+      ? options.resolveTranscriptReferences(artifactIndexSessions.map((session) => session.sessionUri).filter(Boolean) as string[])
+      : readSessionArtifactPathIndex(
+          artifactIndexSessions.map((session) => session.sessionUri).filter(Boolean) as string[],
+          {
+            stateDir: sessionStateDir,
+            ...(query ? {
+              maxBytes: 512 * 1024,
+              pathQuery: query,
+            } : {}),
+          },
+        )),
+    Math.max(15_000, timeoutMs),
+    "TRANSCRIPT_FILE_INDEX_TIMEOUT",
+  ).catch((err) => {
+    warning ??= `会话文件索引暂时不可用（${errorCode(err)}），仅显示已解析的最近引用`;
+    return new Map<string, SessionArtifactPathCandidate[]>();
+  });
+  let transcriptTargets = [...transcriptReferences]
+    .flatMap(([sessionUri, candidates]) =>
+      candidates.map((candidate) => ({ sessionUri, candidate })),
+    )
+    .filter(({ candidate }) =>
+      !query ||
+      fuzzyContains(candidate.path, query),
+    )
+    .sort(
+      (left, right) =>
+        (Date.parse(right.candidate.activityAt || "") || 0) -
+        (Date.parse(left.candidate.activityAt || "") || 0),
+    )
+    .slice(0, query ? Number.MAX_SAFE_INTEGER : MAX_TRANSCRIPT_TARGETS);
+  if (query) {
+    const strongBasenames = new Set(
+      transcriptTargets
+        .filter(({ candidate }) => isStrongArtifactPath(candidate.path))
+        .map(({ candidate }) => fileBasenameCrossPlatform(candidate.path).toLowerCase()),
+    );
+    transcriptTargets = transcriptTargets.filter(({ candidate }) =>
+      !strongBasenames.has(fileBasenameCrossPlatform(candidate.path).toLowerCase()) ||
+      isStrongArtifactPath(candidate.path),
+    );
+  }
+  const useAcpReferences = !query || transcriptTargets.length === 0;
+  const boundedTranscriptReferences = new Map<string, SessionArtifactPathCandidate[]>();
+  for (const { sessionUri, candidate } of transcriptTargets) {
+    const current = boundedTranscriptReferences.get(sessionUri) ?? [];
+    current.push(candidate);
+    boundedTranscriptReferences.set(sessionUri, current);
+  }
   const referenceSessions = sessions.slice(0, input.sessionUri ? 1 : MAX_REFERENCE_SESSIONS);
   const referenceBatches = await mapWithConcurrency(
-    referenceSessions,
+    sessions,
     4,
-    (session) =>
+    (session, index) =>
       scanSessionReferencedFiles(
         session,
         input.sessionUri ? (input.chatUri ?? null) : (session.defaultChat ?? null),
-        resolveContext,
+        useAcpReferences && index < referenceSessions.length
+          ? resolveContext
+          : null,
         timeoutMs,
+        session.sessionUri
+          ? boundedTranscriptReferences.get(session.sessionUri) ?? []
+          : [],
+        statCache,
+        !query && boundedTranscriptReferences.has(session.sessionUri ?? ""),
       ),
   );
   for (const batch of referenceBatches) rawFiles.push(...batch);
@@ -951,7 +1138,15 @@ export async function handleListPcFiles(
       deduped.set(key, item);
     }
   }
-  const folded = foldPcFileVersions([...deduped.values()]).slice(0, limit);
+  const folded = foldPcFileVersions([...deduped.values()])
+    .filter((item) =>
+      !query ||
+      fuzzyContains(
+        `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
+        query,
+      ),
+    )
+    .slice(0, limit);
   const groups = groupPcFilesBySession(folded).map((group) => ({
     ...group,
     truncated: group.items.length >= MAX_FILES_PER_SESSION,
@@ -964,7 +1159,6 @@ export async function handleListPcFiles(
     "recent_open",
     timeoutMs,
   );
-
   return {
     ok: true,
     groups,

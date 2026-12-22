@@ -445,6 +445,7 @@ export function syncCachedListSnapshotFromPrimaryDetail(
       ? (detail.status | SESSION_STATUS_IS_READ)
       : (detail.status & ~SESSION_STATUS_IS_READ);
     const nextModifiedAt = detailSummaryModAt ?? s.modifiedAt;
+    const nextContentActivityAt = detail.contentActivityAt ?? s.contentActivityAt ?? null;
     const sameRow =
       s.title === detail.title &&
       s.status === nextStatus &&
@@ -456,6 +457,7 @@ export function syncCachedListSnapshotFromPrimaryDetail(
       s.isPinned === detail.isPinned &&
       (s.pinSource ?? null) === (detail.pinSource ?? null) &&
       s.modifiedAt === nextModifiedAt &&
+      (s.contentActivityAt ?? null) === nextContentActivityAt &&
       (s.health?.state ?? "") === (nextHealth?.state ?? "") &&
       (s.health?.failureKey ?? "") === (nextHealth?.failureKey ?? "") &&
       Boolean(s.health?.acknowledged) === Boolean(nextHealth?.acknowledged);
@@ -475,6 +477,7 @@ export function syncCachedListSnapshotFromPrimaryDetail(
       chats: detail.chats.length > 0 ? detail.chats : s.chats,
       chatCount: detail.chats.length > 0 ? detail.chats.length : s.chatCount,
       modifiedAt: nextModifiedAt,
+      contentActivityAt: nextContentActivityAt,
       health: nextHealth,
     };
   });

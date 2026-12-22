@@ -80,6 +80,7 @@ import {
   readVscodeAgentPinnedSessionsReadOnly,
   stripPowerShellHereStrings,
 } from './store.mjs';
+import { enrichSessionContentActivity } from './session-recency.mjs';
 import {
   folderLabelForSession,
   formatCreatedChat,
@@ -471,6 +472,7 @@ export function serializeSessionSummary(s, index = 0, uiState = null, { authorit
     external: Boolean(s._meta?.['vscode.external']),
     createdAt: s.createdAt,
     modifiedAt: s.modifiedAt,
+    contentActivityAt: s.contentActivityAt ?? null,
   };
 }
 
@@ -534,13 +536,23 @@ export async function fetchBridgeSessions(opts = {}) {
       { prioritizePinned: opts.prioritizePinned !== false },
     );
     const limit = opts.all ? filtered.length : (opts.limit || DEFAULT_LS_LIMIT);
-    const shown = filtered.slice(0, limit);
+    let shown = filtered.slice(0, limit);
     if (opts.updateLastLs && shown.length > 0) {
       writeLastLs(shown);
     }
-    const sessions = await enrichSessionSummaryModels(
+    let sessions = await enrichSessionSummaryModels(
       shown.map((s, i) => serializeSessionSummary(s, i, uiState, { authoritativeHost })),
     );
+    if (shown.length > 0 && opts.includeContentActivity !== false) {
+      sessions = await enrichSessionContentActivity(sessions);
+      sessions = orderSessionsForList(sessions, {
+        prioritizePinned: opts.prioritizePinned !== false,
+      })
+        .map((session, index) => ({ ...session, index: index + 1 }));
+      shown = sessions.map((session) =>
+        shown.find((candidate) => candidate.resource === session.resource) ?? null
+      ).filter(Boolean);
+    }
     return {
       codeVersion: ctx.codeVersion?.version || null,
       protocolVersion: ctx.endpoint.protocolVersion,
@@ -756,7 +768,7 @@ export async function fetchSessionDetail(ref, opts = {}) {
     endpointOptions: opts.endpointOptions || {},
   });
   try {
-    const sessions = await fetchAllSessions(ctx);
+    const sessions = await enrichSessionContentActivity(await fetchAllSessions(ctx));
     const resolved = resolveSessionRef(ref, sessions, readLastLs());
     const summary = resolved.session;
 
@@ -2875,13 +2887,14 @@ export async function fetchKnownFolders(opts = {}) {
           seen.set(key, {
             name: pathBasenameCrossPlatform(fsPath) || fsPath,
             path: fsPath,
-            lastModified: s.modifiedAt,
+            lastModified: s.contentActivityAt ?? s.modifiedAt,
             sessionCount: 1,
           });
         } else {
           const f = seen.get(key);
           f.sessionCount += 1;
-          if (Date.parse(s.modifiedAt) > Date.parse(f.lastModified)) f.lastModified = s.modifiedAt;
+          const activityAt = s.contentActivityAt ?? s.modifiedAt;
+          if (Date.parse(activityAt) > Date.parse(f.lastModified)) f.lastModified = activityAt;
         }
       }
     }

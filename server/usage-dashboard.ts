@@ -2279,12 +2279,16 @@ export async function collectLocalSessionTelemetry(
   const candidateSessions = scopedSessions
     .filter((s) => {
       if (cutoffMs === null) return true;
-      const modMs = s.modifiedAt ? Date.parse(s.modifiedAt) : NaN;
-      return !Number.isFinite(modMs) || modMs >= cutoffMs;
+      const activityMs = s.contentActivityAt
+        ? Date.parse(s.contentActivityAt)
+        : s.modifiedAt
+          ? Date.parse(s.modifiedAt)
+          : NaN;
+      return !Number.isFinite(activityMs) || activityMs >= cutoffMs;
     })
     .sort((a, b) => {
-      const am = a.modifiedAt ? Date.parse(a.modifiedAt) : 0;
-      const bm = b.modifiedAt ? Date.parse(b.modifiedAt) : 0;
+      const am = Date.parse(a.contentActivityAt || a.modifiedAt || "");
+      const bm = Date.parse(b.contentActivityAt || b.modifiedAt || "");
       return (Number.isFinite(bm) ? bm : 0) - (Number.isFinite(am) ? am : 0);
     })
     .slice(0, MAX_LOCAL_SESSIONS_TO_SCAN);
@@ -2387,9 +2391,10 @@ export async function collectLocalSessionTelemetry(
         ? s.active
         : computeSessionOngoing({ statusKey: s.statusKey, chats: s.chats, health: s.health });
     const dbRows = batchChatRows.get(s.resource) ?? [];
+    const contentRevision = s.contentActivityAt ?? s.modifiedAt;
     const { turns, wasCachedHit } = await readSessionTurnsTelemetry(
       s.resource,
-      s.modifiedAt,
+      contentRevision,
       ongoing,
       dbRows,
       nowMs,
@@ -2400,7 +2405,7 @@ export async function collectLocalSessionTelemetry(
     if (!wasCachedHit && !isAlreadyCached) {
       coldScannedThisPass += 1;
     }
-    const sessionModMs = s.modifiedAt ? Date.parse(s.modifiedAt) : NaN;
+    const sessionModMs = contentRevision ? Date.parse(contentRevision) : NaN;
     if (Number.isFinite(sessionModMs)) {
       if (sessionModMs < coveredMinMs) coveredMinMs = sessionModMs;
       if (sessionModMs > coveredMaxMs) coveredMaxMs = sessionModMs;

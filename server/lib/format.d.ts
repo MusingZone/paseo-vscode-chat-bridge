@@ -59,10 +59,16 @@ export interface NormalizedTurn {
   state: string;
 }
 
-export function orderSessionsForList(
-  sessions: AhpSessionSummary[],
+export function orderSessionsForList<T extends {
+  status?: number;
+  isPinned?: boolean;
+  contentActivityAt?: string | null;
+  modifiedAt?: string;
+  createdAt?: string;
+}>(
+  sessions: readonly T[],
   opts?: { prioritizePinned?: boolean },
-): AhpSessionSummary[];
+): T[];
 export function folderLabelForSession(session: AhpSessionSummary): string;
 export function fullFolderForSession(session: AhpSessionSummary): string;
 export interface ExtractAgyRunIdsOptions {

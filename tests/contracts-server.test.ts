@@ -20,8 +20,13 @@ import {
   ROOT_CHANNEL,
   SessionStatus,
 } from "#bridge/protocol";
-import { extractTurnThinkingInfo, normalizeAhpTurn } from "#bridge/format";
+import { extractTurnThinkingInfo, normalizeAhpTurn, orderSessionsForList } from "#bridge/format";
 import { enrichSessionSummaryModels, serializeSessionSummary } from "#bridge/commands";
+import {
+  clearSessionRecencyCacheForTests,
+  enrichSessionContentActivity,
+  readLatestSessionContentAt,
+} from "#bridge/session-recency";
 import {
   beginInFlightReadMutation,
   clearInFlightReadMutationsForTests,
@@ -75,6 +80,7 @@ import {
 } from "../server/agy-runs";
 import contributeServer from "../index.server";
 import {
+  buildModelCatalogStatus,
   armPhoneWatchdog,
   clearServerDedupeState,
   computePeerSessionHealthContext,
@@ -165,7 +171,6 @@ import {
 import {
   collectSessionPreviewContextFromDetail,
   handleFilePreview,
-  handleOpenLocalHtmlFile,
 } from "../server/file-preview";
 import {
   rankSessionSearchDocuments,
@@ -190,6 +195,11 @@ import {
   readLatestCompletedReplyFromSdkTail,
   selectSdkPreviewRow,
 } from "../server/chat-preview";
+import {
+  clearSessionFileIndexCacheForTests,
+  getSessionFileIndexCacheStatsForTests,
+  readSdkArtifactPathCandidates,
+} from "../server/session-file-index";
 import { inspectWorkspaceFolder } from "../server/workspace-paths";
 import { listAttachments, resolveAttachmentsForSend, selectAttachment } from "../server/attachments";
 import { setImageTransformer, transformImage } from "../server/image-transform";
@@ -2142,6 +2152,116 @@ test("workspace inspection maps linked Git worktrees to the primary repository",
   }
 });
 
+test("session recency ignores SDK resume/shutdown metadata and orders by the last real turn", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-session-recency-"));
+  const writeEvents = (sdkSessionId: string, events: unknown[]) => {
+    const dir = path.join(stateDir, sdkSessionId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "events.jsonl"),
+      `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
+      "utf8",
+    );
+  };
+  const oldSdk = "recency-old-session";
+  const recentSdk = "recency-new-session";
+  writeEvents(oldSdk, [
+    {
+      type: "user.message",
+      timestamp: "2026-12-01T10:00:00.000Z",
+      data: { content: "old turn" },
+    },
+    {
+      type: "assistant.turn_end",
+      timestamp: "2026-12-01T10:01:00.000Z",
+      data: { turnId: "1" },
+    },
+    {
+      type: "session.resume",
+      timestamp: "2026-12-03T08:00:00.000Z",
+      data: {},
+    },
+    {
+      type: "session.shutdown",
+      timestamp: "2026-12-04T09:00:00.000Z",
+      data: { shutdownType: "routine" },
+    },
+  ]);
+  writeEvents(recentSdk, [
+    {
+      type: "user.message",
+      timestamp: "2026-12-02T12:00:00.000Z",
+      data: { content: "newer turn" },
+    },
+    {
+      type: "assistant.message",
+      timestamp: "2026-12-02T12:02:00.000Z",
+      data: { content: "newer reply" },
+    },
+    {
+      type: "session.shutdown",
+      timestamp: "2026-12-03T07:00:00.000Z",
+      data: { shutdownType: "routine" },
+    },
+  ]);
+  const sessions = [
+    {
+      resource: "ahp-session:/old",
+      status: 33,
+      isPinned: true,
+      createdAt: "2026-11-01T00:00:00.000Z",
+      modifiedAt: "2026-12-04T09:00:00.000Z",
+      contentActivityAt: null,
+    },
+    {
+      resource: "ahp-session:/recent",
+      status: 33,
+      isPinned: false,
+      createdAt: "2026-11-02T00:00:00.000Z",
+      modifiedAt: "2026-12-03T07:00:00.000Z",
+      contentActivityAt: null,
+    },
+  ];
+  const rowsBySession = new Map([
+    ["ahp-session:/old", [{
+      chatUri: "ahp-chat://default/old",
+      chatOrder: 0,
+      parentChat: null,
+      sdkSessionId: oldSdk,
+    }]],
+    ["ahp-session:/recent", [{
+      chatUri: "ahp-chat://default/recent",
+      chatOrder: 0,
+      parentChat: null,
+      sdkSessionId: recentSdk,
+    }]],
+  ]);
+  clearSessionRecencyCacheForTests();
+  try {
+    assert.equal(
+      await readLatestSessionContentAt(oldSdk, { stateDir }),
+      "2026-12-01T10:01:00.000Z",
+      "shutdown and resume events must not count as chat activity",
+    );
+    const enriched = await enrichSessionContentActivity(sessions, {
+      stateDir,
+      rowsBySession,
+    });
+    assert.equal(enriched[0].contentActivityAt, "2026-12-01T10:01:00.000Z");
+    assert.equal(enriched[1].contentActivityAt, "2026-12-02T12:02:00.000Z");
+    assert.deepEqual(
+      orderSessionsForList(enriched, { prioritizePinned: false }).map(
+        (session) => session.resource,
+      ),
+      ["ahp-session:/recent", "ahp-session:/old"],
+      "plugin ordering must use real turns, not Pin or shutdown time",
+    );
+  } finally {
+    clearSessionRecencyCacheForTests();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("attachments list phone uploads and workspace files, re-validate references, and compress large photos at send time", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-attachments-"));
   const paseoHome = path.join(tmp, "paseo-home");
@@ -2410,6 +2530,7 @@ test("server handlers handle disconnected host, compose options filtering, creat
                       agents: [
                         {
                           provider: "copilotcli",
+                          displayName: "Copilot CLI",
                           models: [
                             {
                               id: "claude-opus-4.6",
@@ -2421,6 +2542,13 @@ test("server handlers handle disconnected host, compose options filtering, creat
                             },
                             { id: "blocked-model-x", name: "Blocked Model X", policyState: "enabled" },
                             { id: "auto", name: "Auto", policyState: "enabled" },
+                          ],
+                        },
+                        {
+                          provider: "claude",
+                          displayName: "Claude",
+                          models: [
+                            { id: "claude-public-secondary", name: "Claude Public Secondary", policyState: "enabled" },
                           ],
                         },
                       ],
@@ -2520,6 +2648,13 @@ test("server handlers handle disconnected host, compose options filtering, creat
       assert.deepEqual(opts.blockedModels, ["blocked-model-x", "auto"]);
       assert.deepEqual(opts.models.map((m) => m.id), ["claude-opus-4.6"]);
       assert.deepEqual(opts.models[0].thinkingLevels, ["low", "medium", "high"]);
+      assert.equal(opts.modelCatalog?.providers.length, 2);
+      assert.equal(opts.modelCatalog?.advertisedCount, 4);
+      assert.equal(
+        opts.modelCatalog?.providers.find((provider) => provider.provider === "copilotcli")
+          ?.policyBlockedCount,
+        2,
+      );
       assert.equal(opts.folders.length, 1);
       const detailOnlyOpts = await handleGetComposeOptions({ includeFolders: false });
       assert.equal(detailOnlyOpts.connected, true);
@@ -18645,6 +18780,66 @@ test("Failure acknowledgement reconciles list summary/detail turn keys, survives
   }
 });
 
+test("session file index extracts changed/tool/message artifacts without scanning unrelated lifecycle events", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-file-index-"));
+  const sdkSessionId = "artifact-index-session";
+  const sessionDir = path.join(stateDir, sdkSessionId);
+  const modifiedPath = "C:\\Reports\\generated\\release.html";
+  const addedPath = "C:\\Reports\\generated\\notes.md";
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionDir, "events.jsonl"),
+    [
+      JSON.stringify({
+        type: "session.shutdown",
+        timestamp: "2026-12-21T01:00:00.000Z",
+        data: {
+          accountingSnapshot: {
+            codeChanges: { filesModified: [modifiedPath] },
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "tool.execution_start",
+        timestamp: "2026-12-21T02:00:00.000Z",
+        data: {
+          toolName: "apply_patch",
+          arguments: {
+            patch: `*** Begin Patch\n*** Add File: ${addedPath}\n+hello\n*** End Patch`,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "session.resume",
+        timestamp: "2026-12-22T03:00:00.000Z",
+        data: {
+          ignoredPath: "C:\\Reports\\generated\\resume-only.html",
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  clearSessionFileIndexCacheForTests();
+  try {
+    const candidates = await readSdkArtifactPathCandidates(sdkSessionId, { stateDir });
+    assert.ok(candidates.some((candidate) => candidate.path === modifiedPath));
+    assert.ok(candidates.some((candidate) => candidate.path === addedPath));
+    assert.ok(
+      !candidates.some((candidate) => candidate.path.includes("resume-only.html")),
+      "resume/lifecycle payloads must not become file artifacts",
+    );
+    const warmCandidates = await readSdkArtifactPathCandidates(sdkSessionId, { stateDir });
+    assert.deepEqual(warmCandidates, candidates);
+    const cacheStats = getSessionFileIndexCacheStatsForTests();
+    assert.equal(cacheStats.misses, 1);
+    assert.equal(cacheStats.hits, 1);
+    assert.equal(cacheStats.entries, 1);
+  } finally {
+    clearSessionFileIndexCacheForTests();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("PC files normalize typed paths, reject device namespaces, fold versions, group chat recents, paginate directories, and gate sensitive reads", async () => {
   const normalizedCases = [
     ['  "D:/Profiles/Test/report.html"  ', "D:\\Profiles\\Test\\report.html"],
@@ -18742,13 +18937,26 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
     fs.writeFileSync(path.join(sessionFiles, "report_v3.html"), "<p>v3</p>", "utf8");
     const referencedPath = path.join(tmpRoot, "referenced.md");
     fs.writeFileSync(referencedPath, "# referenced\n", "utf8");
+    const manyReferencesDir = path.join(tmpRoot, "many-refs");
+    fs.mkdirSync(manyReferencesDir, { recursive: true });
+    const manyReferences = Array.from({ length: 110 }, (_, index) => {
+      const filePath = path.join(manyReferencesDir, `ref-${String(index).padStart(3, "0")}.txt`);
+      fs.writeFileSync(filePath, `ref ${index}\n`, "utf8");
+      return filePath;
+    });
+    const deepTargetPath = manyReferences[85];
+    const recentStartedAt = performance.now();
     const recentList = await handleListPcFiles(
-      { limit: 20 },
+      { limit: 120 },
       {
         homeDir: tmpRoot,
         sessionStateDir: path.join(tmpRoot, "session-state"),
         timeoutMs: 1000,
-        listSessions: async () => ({
+        listSessions: async (request) => {
+          assert.equal(request.archived, false);
+          assert.equal(request.includeArchived, true);
+          assert.equal(request.includeContentActivity, false);
+          return ({
           sessions: [{
             resource: `ahp-session:/${sessionId}`,
             title: "Report chat",
@@ -18756,24 +18964,33 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
             defaultChat: `ahp-chat:/${sessionId}`,
             workingDirectories: [tmpRoot],
           }],
-        }),
+          });
+        },
         resolveSessionContext: async () => ({
           workspaceRoots: [tmpRoot],
-          referencedPaths: [referencedPath],
+          referencedPaths: [referencedPath, ...manyReferences],
         }),
       },
     );
+    assert.ok(
+      performance.now() - recentStartedAt < 3_000,
+      "110-reference scoped drawer scan should stay under 3 s in the synthetic filesystem",
+    );
     assert.equal(recentList.groups.length, 1);
     assert.equal(recentList.groups[0].title, "Report chat");
-    assert.equal(recentList.groups[0].items.length, 2);
+    assert.ok(recentList.groups[0].items.length > 2);
     assert.equal(
       recentList.groups[0].items.find((item) => item.extension === "html")?.versions?.length,
       2,
     );
     assert.ok(recentList.groups[0].items.some((item) => item.name === "referenced.md"));
+    assert.ok(
+      recentList.groups[0].items.some((item) => item.path === deepTargetPath),
+      "scoped file lists must not truncate the 86th existing reference",
+    );
 
     const singleSessionList = await handleListPcFiles(
-      { sessionUri: `ahp-session:/${sessionId}`, limit: 20 },
+      { sessionUri: `ahp-session:/${sessionId}`, limit: 120 },
       {
         homeDir: tmpRoot,
         sessionStateDir: path.join(tmpRoot, "session-state"),
@@ -18783,7 +19000,7 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
         },
         resolveSessionContext: async () => ({
           workspaceRoots: [tmpRoot],
-          referencedPaths: [referencedPath],
+          referencedPaths: [referencedPath, ...manyReferences],
         }),
       },
     );
@@ -18791,6 +19008,61 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
     assert.ok(
       singleSessionList.groups[0].items.some((item) => item.name === "referenced.md"),
       "scoped file drawer should use the exact local session without listSessions",
+    );
+    assert.ok(
+      singleSessionList.groups[0].items.some((item) => item.path === deepTargetPath),
+      "single-session chat drawer must retain deep references",
+    );
+
+    const transcriptOnlySessionId = "00000000-0000-4000-8000-00000000pc09";
+    const transcriptTarget = path.join(tmpRoot, "transcript-target.html");
+    fs.writeFileSync(transcriptTarget, "<p>target</p>", "utf8");
+    const searchStartedAt = performance.now();
+    const transcriptsGlobal = await handleListPcFiles(
+      { limit: 20, query: "transcript-target" },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async (request) => {
+          assert.equal(request.archived, false);
+          assert.equal(request.includeArchived, true);
+          assert.equal(request.includeContentActivity, false);
+          return {
+            sessions: Array.from({ length: 10 }, (_, index) => ({
+              resource:
+                index === 9
+                  ? `ahp-session:/${transcriptOnlySessionId}`
+                  : `ahp-session:/00000000-0000-4000-8000-00000000pc${index.toString().padStart(2, "0")}`,
+              title: `Synthetic session ${index}`,
+              modifiedAt: new Date(Date.UTC(2026, 0, 10 - index)).toISOString(),
+              defaultChat: `ahp-chat:/synthetic-${index}`,
+              workingDirectories: [tmpRoot],
+            })),
+          };
+        },
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: [],
+        }),
+        resolveTranscriptReferences: async () => new Map([
+          [`ahp-session:/${transcriptOnlySessionId}`, [{
+            path: transcriptTarget,
+            activityAt: "2026-01-10T00:00:00.000Z",
+            source: "tool",
+          }]],
+        ]),
+      },
+    );
+    assert.ok(
+      performance.now() - searchStartedAt < 3_000,
+      "server-side file search should not perform a full UI-era render or exceed 3 s in the synthetic catalog",
+    );
+    assert.ok(
+      transcriptsGlobal.groups.flatMap((group) => group.items).some(
+        (item) => item.path === transcriptTarget,
+      ),
+      "global search must inspect transcript references beyond the first recent sessions",
     );
 
     const secretPath = path.join(tmpRoot, ".env");
@@ -18825,8 +19097,11 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
   fs.mkdirSync(path.join(workspaceDir, "agent-host", "local-endpoint"), { recursive: true });
   fs.mkdirSync(externalDir, { recursive: true });
 
-  const guidePath = path.join(workspaceDir, "docs", "guide.md");
-  fs.writeFileSync(guidePath, "# 标题\n第二行内容\n第三行内容\n第四行\n", "utf8");
+  fs.writeFileSync(
+    path.join(workspaceDir, "docs", "guide.md"),
+    "# 标题\n第二行内容\n第三行内容\n第四行\n",
+    "utf8",
+  );
   fs.writeFileSync(
     path.join(workspaceDir, "docs", "guide.html"),
     "<!doctype html><h1>HTML 报告</h1><p><a href=\"https://paseo.sh\">Paseo</a></p>",
@@ -18843,14 +19118,28 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     "utf8",
   );
 
-  // Tiny valid PNG, a 562 KB phone image, and an oversized fake PNG (> 2 MiB)
+  // Tiny valid PNG, a 562 KB signed PNG, an oversized signed PNG, HEIC, and a mismatch.
   const tinyPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     "base64",
   );
   fs.writeFileSync(path.join(workspaceDir, "docs", "tiny.png"), tinyPng);
-  fs.writeFileSync(path.join(workspaceDir, "docs", "phone.png"), Buffer.alloc(562 * 1024, 0x41));
-  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.png"), Buffer.alloc(2050 * 1024, 0x41));
+  fs.writeFileSync(
+    path.join(workspaceDir, "docs", "phone.png"),
+    Buffer.concat([tinyPng, Buffer.alloc(562 * 1024 - tinyPng.length, 0x41)]),
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, "docs", "huge.png"),
+    Buffer.concat([tinyPng, Buffer.alloc(2050 * 1024 - tinyPng.length, 0x41)]),
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, "docs", "phone.heic"),
+    Buffer.concat([Buffer.alloc(4), Buffer.from("ftypheic"), Buffer.from([0, 0, 0, 0])]),
+  );
+  fs.writeFileSync(path.join(workspaceDir, "docs", "pretend.png"), "not-a-real-png", "utf8");
+  const sourceCapPng = path.join(workspaceDir, "docs", "source-cap.png");
+  fs.writeFileSync(sourceCapPng, tinyPng);
+  fs.truncateSync(sourceCapPng, 20 * 1024 * 1024 + 1);
 
   // Binary file with NUL bytes & known binary ext
   fs.writeFileSync(path.join(workspaceDir, "docs", "blob.txt"), Buffer.from([0x61, 0x00, 0x62, 0x00, 0x63]));
@@ -18888,6 +19177,11 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
   const resolveCtx = async () => ({
     workspaceRoots: [workspaceDir],
     referencedPaths: [externalReferenced],
+  });
+  const previewTransformCalls: number[] = [];
+  const previousPreviewTransformer = setImageTransformer(async ({ maxEdge }) => {
+    previewTransformCalls.push(maxEdge);
+    return Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
   });
 
   try {
@@ -18941,43 +19235,6 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       0,
       "a tapped workspace-relative path must resolve from the already-known session folder",
     );
-    const browserLaunches: Array<{ command: string; args: string[] }> = [];
-    const rOpenHtml = await handleOpenLocalHtmlFile(
-      {
-        sessionUri: "ahp-session:/fp-1",
-        rawPath: path.join(workspaceDir, "docs", "guide.html"),
-        workspaceHint: workspaceDir,
-        allowExternalAbsolute: true,
-      },
-      {
-        launch: async (command, args) => {
-          browserLaunches.push({ command, args });
-        },
-      },
-    );
-    assert.equal(rOpenHtml.opened, true);
-    assert.equal(browserLaunches.length, 1);
-    assert.equal(
-      browserLaunches[0].args.at(-1),
-      fs.realpathSync.native(path.join(workspaceDir, "docs", "guide.html")),
-      "browser-open must compare canonical paths across Windows 8.3 and macOS /var aliases",
-    );
-    const rRejectNonHtml = await handleOpenLocalHtmlFile(
-      {
-        sessionUri: "ahp-session:/fp-1",
-        rawPath: guidePath,
-        workspaceHint: workspaceDir,
-        allowExternalAbsolute: true,
-      },
-      {
-        launch: async () => {
-          browserLaunches.push({ command: "unexpected", args: [] });
-        },
-      },
-    );
-    assert.equal(rRejectNonHtml.opened, false);
-    assert.equal(rRejectNonHtml.errorCode, "HTML_ONLY");
-    assert.equal(browserLaunches.length, 1, "non-HTML files must never be handed to the browser launcher");
 
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
     //    Use `pathToFileURL` so POSIX paths produce canonical `file:///tmp/...` (3 slashes),
@@ -19056,7 +19313,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rEnvExample.ok, true);
     assert.match(rEnvExample.content ?? "", /API_HOST=/);
 
-    // 6. Positive: bounded raster image & oversized image cap
+    // 6. Positive: signed images, PC-side normalization, and explicit decode failures
     const rImg = FilePreviewResultSchema.parse(
       await handleFilePreview(
         { sessionUri: "ahp-session:/fp-1", rawPath: "docs/tiny.png" },
@@ -19066,6 +19323,9 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rImg.ok, true);
     assert.equal(rImg.kind, "image");
     assert.ok(rImg.imageDataUrl?.startsWith("data:image/png;base64,"));
+    assert.equal(rImg.imageWidth, 1);
+    assert.equal(rImg.imageHeight, 1);
+    assert.equal(rImg.imageOptimized, false);
 
     const rPhone = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -19074,6 +19334,8 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       ),
     );
     assert.equal(rPhone.kind, "image", "562 KB phone images must remain previewable");
+    assert.equal(rPhone.imageOptimized, false);
+    assert.ok((rPhone.imageDataUrl?.length ?? 0) <= 2 * 1024 * 1024);
 
     const rHugeImg = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -19081,8 +19343,70 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
         { resolveSessionContext: resolveCtx },
       ),
     );
-    assert.equal(rHugeImg.kind, "too_large");
-    assert.equal(rHugeImg.errorCode, "IMAGE_TOO_LARGE");
+    assert.equal(rHugeImg.kind, "image");
+    assert.equal(rHugeImg.mimeType, "image/jpeg");
+    assert.equal(rHugeImg.imageOptimized, true);
+    assert.ok(rHugeImg.imageDataUrl?.startsWith("data:image/jpeg;base64,"));
+
+    const rHeic = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/phone.heic" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rHeic.kind, "image");
+    assert.equal(rHeic.mimeType, "image/jpeg");
+    assert.equal(rHeic.imageOptimized, true);
+
+    const rSourceCap = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/source-cap.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rSourceCap.kind, "too_large");
+    assert.equal(rSourceCap.errorCode, "IMAGE_TOO_LARGE");
+
+    const rPcImage = FilePreviewResultSchema.parse(
+      await handlePreviewPcFile(
+        { path: path.join(workspaceDir, "docs", "phone.heic") },
+        { homeDir: tmpRoot, timeoutMs: 1_000 },
+      ),
+    );
+    assert.equal(rPcImage.kind, "image", "the global PC Files RPC must share image normalization");
+    assert.equal(rPcImage.mimeType, "image/jpeg");
+
+    const rMismatch = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/pretend.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rMismatch.kind, "error");
+    assert.equal(rMismatch.errorCode, "IMAGE_SIGNATURE_MISMATCH");
+    assert.equal(rMismatch.imageDataUrl, null);
+
+    assert.ok(
+      previewTransformCalls.length >= 2,
+      "large and HEIC inputs must use the PC image transformer",
+    );
+    setImageTransformer(null);
+    const rNoDecoderHeic = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/phone.heic" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rNoDecoderHeic.kind, "error");
+    assert.equal(rNoDecoderHeic.errorCode, "IMAGE_PREVIEW_UNSUPPORTED");
+    const rNoCompressor = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/huge.png" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rNoCompressor.kind, "too_large");
+    assert.equal(rNoCompressor.errorCode, "IMAGE_TOO_LARGE");
 
     // 7. Negative: binary detection & >4 MiB text cap & missing file
     const rBinBytes = FilePreviewResultSchema.parse(
@@ -19501,6 +19825,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(normalizedTurn.model, "mai-code-2");
     assert.equal(normalizedTurn.completedAt, "2026-12-01T03:00:03.500Z");
   } finally {
+    setImageTransformer(previousPreviewTransformer);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
@@ -20207,8 +20532,18 @@ test("Model picker reads VS Code visibility, routing labels, BYOK identities, an
     assert.equal(mapped.find((model) => model.id === "custom-host-id")?.group, "自定义 · vendor");
 
     const recentSessions = recentPrimarySessionModels([
-      { resource: "old", provider: "copilotcli", modifiedAt: "2026-01-01T00:00:00Z" },
-      { resource: "new", provider: "copilotcli", modifiedAt: "2026-01-03T00:00:00Z" },
+      {
+        resource: "old",
+        provider: "copilotcli",
+        modifiedAt: "2026-01-05T00:00:00Z",
+        contentActivityAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        resource: "new",
+        provider: "copilotcli",
+        modifiedAt: "2026-01-03T00:00:00Z",
+        contentActivityAt: "2026-01-03T00:00:00Z",
+      },
       { resource: "other", provider: "different", modifiedAt: "2026-01-04T00:00:00Z" },
       { resource: "invalid", provider: "copilotcli", modifiedAt: "invalid" },
     ], new Map([
@@ -20342,6 +20677,56 @@ test("VS Code state snapshots avoid live SQLite locks and preserve committed pre
     }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("model catalog status covers every Agent Host provider and reports newest policy-hidden models", () => {
+  const observedAt = "2026-12-22T09:40:00.000Z";
+  const status = buildModelCatalogStatus({
+    agents: [
+      {
+        provider: "copilotcli",
+        displayName: "Copilot CLI",
+        models: [
+          { id: "mai-code-2", name: "MAI Code 2" },
+          { id: "restricted-6.2", name: "Restricted 6.2" },
+          { id: "restricted-6.3", name: "Restricted 6.3" },
+        ],
+      },
+      {
+        provider: "claude",
+        displayName: "Claude",
+        models: [{ id: "claude-public-secondary", name: "Claude Public Secondary" }],
+      },
+      {
+        provider: "codex",
+        displayName: "Codex",
+        models: [
+          { id: "@provider=vscode-proxy:restricted-6.3", name: "Restricted 6.3" },
+        ],
+      },
+    ],
+    requestedProvider: "copilotcli",
+    blockedModels: ["restricted"],
+    observedAt,
+  });
+
+  assert.equal(status.observedAt, observedAt);
+  assert.equal(status.providers.length, 3);
+  assert.equal(status.advertisedCount, 5);
+  assert.equal(status.policyEligibleCount, 2);
+  assert.equal(status.policyBlockedCount, 3);
+  const copilot = status.providers.find((provider) => provider.provider === "copilotcli");
+  assert.deepEqual(
+    copilot?.policyBlockedExamples.map((model) => model.id),
+    ["restricted-6.3", "restricted-6.2"],
+    "newest blocked entries remain visible in read-only sync metadata",
+  );
+  const codex = status.providers.find((provider) => provider.provider === "codex");
+  assert.equal(codex?.policyBlockedCount, 1);
+  assert.equal(
+    status.providers.find((provider) => provider.provider === "claude")?.policyBlockedCount,
+    0,
+  );
 });
 
 test("Server model defaults, per-turn reasoning tier extraction, follow-up inheritance, and Settings RPC validation", async () => {
@@ -20999,6 +21384,21 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     });
     assert.equal(badTierRes.saved, false);
     assert.match(badTierRes.error || "", /reasoning tiers|not offered/i);
+
+    const policyCatalogSave = await handleSaveBridgeSettings({
+      blockedModels: ["blocked-model-x", "^auto", "^router-x", "gpt-5.1-mini"],
+    });
+    assert.equal(policyCatalogSave.saved, true);
+    assert.equal(
+      policyCatalogSave.settings?.modelCatalog?.providers[0]?.policyBlockedCount,
+      3,
+      "the settings response must describe the proposed policy, not the pre-save config",
+    );
+    assert.ok(
+      policyCatalogSave.settings?.modelCatalog?.providers[0]?.policyBlockedExamples.some(
+        (model) => model.id === "gpt-5.1-mini",
+      ),
+    );
 
     const savedRes = await handleSaveBridgeSettings({
       defaultModel: "gpt-5.1",

@@ -123,7 +123,7 @@ const KNOWN_FILE_EXTENSIONS = new Set([
   "xml", "html", "htm", "css", "scss", "sass", "less", "svg",
   "sql", "graphql", "gql", "proto", "prisma", "tf", "tfvars", "hcl",
   "csv", "tsv", "diff", "patch", "vue", "svelte", "astro",
-  "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico",
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "ico",
   "pdf", "zip", "tar", "gz", "tgz", "7z", "wasm", "db", "sqlite", "sqlite3",
 ]);
 

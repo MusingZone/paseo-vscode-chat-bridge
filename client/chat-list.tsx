@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -36,6 +36,8 @@ import {
   formatRelativeTimeZh,
   isSessionUnread,
   normalizePathForMatch,
+  orderSessionSummariesForList,
+  sessionContentActivityAt,
   shortIdFromUri,
   statusDisplayLabel,
   type SessionFilterMode,
@@ -60,6 +62,7 @@ import {
 } from "./chat-list-sync";
 import { ImeSafeTextInput, useTextInputInteractionFence } from "./ime-text-input";
 import { useBridgeTranslation } from "./i18n";
+import { useOperationToast as useToast } from "./operation-toast";
 import { useLatestRequestGuard } from "./request-guard";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
 
@@ -138,6 +141,7 @@ function sessionRowEqual(a: SessionSummary, b: SessionSummary): boolean {
     a.isPinned === b.isPinned &&
     (a.pinSource ?? null) === (b.pinSource ?? null) &&
     a.modifiedAt === b.modifiedAt &&
+    (a.contentActivityAt ?? null) === (b.contentActivityAt ?? null) &&
     a.model === b.model &&
     a.modelSource === b.modelSource &&
     a.chatCount === b.chatCount &&
@@ -265,7 +269,7 @@ const SessionRow = memo(function SessionRow({
     item.statusKey === "error" && isFailureAcknowledged
       ? "异常（已阅）"
       : statusDisplayLabel(item.statusKey);
-  const ago = formatRelativeTimeZh(item.modifiedAt);
+  const ago = formatRelativeTimeZh(sessionContentActivityAt(item));
   const shortId = shortIdFromUri(item.resource);
   const healthTone =
     isUnacknowledgedInterrupted
@@ -1124,7 +1128,11 @@ export function ChatList({
     () =>
       state.sessions
         .filter((s) => !s.isArchived && s.statusKey === "input")
-        .sort((a, b) => (Date.parse(b.modifiedAt || "") || 0) - (Date.parse(a.modifiedAt || "") || 0)),
+        .sort(
+          (a, b) =>
+            (Date.parse(sessionContentActivityAt(b) || "") || 0) -
+            (Date.parse(sessionContentActivityAt(a) || "") || 0),
+        ),
     [state.sessions],
   );
   const inputCount = inputSessions.length;
@@ -1303,19 +1311,17 @@ export function ChatList({
         if (rightScore !== leftScore) return rightScore - leftScore;
         if (left.statusKey === "input" && right.statusKey !== "input") return -1;
         if (right.statusKey === "input" && left.statusKey !== "input") return 1;
+        const priority =
+          (left.statusKey === "running" ? 0 : 1) -
+          (right.statusKey === "running" ? 0 : 1);
+        if (priority !== 0) return priority;
         return (
-          (Date.parse(right.modifiedAt ?? "") || 0) -
-          (Date.parse(left.modifiedAt ?? "") || 0)
+          (Date.parse(sessionContentActivityAt(right) || "") || 0) -
+          (Date.parse(sessionContentActivityAt(left) || "") || 0)
         );
       });
     }
-    const pinnedInput: SessionSummary[] = [];
-    const rest: SessionSummary[] = [];
-    for (const s of base) {
-      if (s.statusKey === "input") pinnedInput.push(s);
-      else rest.push(s);
-    }
-    return [...pinnedInput, ...rest];
+    return orderSessionSummariesForList(base);
   }, [
     sessionsWithLocalRead,
     query,

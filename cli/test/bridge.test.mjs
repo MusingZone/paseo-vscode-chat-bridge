@@ -899,6 +899,28 @@ test('ls adapts to width, puts active chats first, and colours only when enabled
     ['ahp-session:/input-old', 'ahp-session:/running-new', 'ahp-session:/pinned-old'],
     'plugin mode must not promote pinned sessions above newer running/recent rows',
   );
+  const metadataOnlyRecency = [
+    {
+      resource: 'ahp-session:/shutdown-old',
+      title: 'Old shutdown',
+      status: 33,
+      isPinned: true,
+      modifiedAt: '2026-11-25T12:00:00Z',
+      contentActivityAt: '2026-11-20T12:00:00Z',
+    },
+    {
+      resource: 'ahp-session:/real-newer',
+      title: 'New real turn',
+      status: 33,
+      modifiedAt: '2026-11-25T11:00:00Z',
+      contentActivityAt: '2026-11-22T12:00:00Z',
+    },
+  ];
+  assert.deepEqual(
+    orderSessionsForList(metadataOnlyRecency, { prioritizePinned: false }).map((s) => s.resource),
+    ['ahp-session:/real-newer', 'ahp-session:/shutdown-old'],
+    'SDK resume/shutdown metadata must not move an old idle chat above a newer real turn',
+  );
 
   assert.doesNotMatch(narrow, /\x1b\[/);
   const coloured = formatSessionList(ordered, { width: 48, nowMs: now, style: createStyle(true) });

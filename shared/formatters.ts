@@ -1144,6 +1144,40 @@ export function isSessionUnread(session: Pick<SessionSummary, "isRead" | "status
   return (bits & 32) === 0;
 }
 
+export function sessionContentActivityAt(
+  session: Pick<
+    SessionSummary,
+    "contentActivityAt" | "modifiedAt" | "createdAt"
+  >,
+): string | null {
+  return session.contentActivityAt ?? session.modifiedAt ?? session.createdAt ?? null;
+}
+
+function sessionListStatusPriority(
+  session: Pick<SessionSummary, "statusKey">,
+): number {
+  if (session.statusKey === "input") return 0;
+  if (session.statusKey === "running") return 1;
+  return 2;
+}
+
+export function orderSessionSummariesForList(
+  sessions: readonly SessionSummary[],
+): SessionSummary[] {
+  return sessions
+    .map((session, index) => ({ session, index }))
+    .sort((left, right) => {
+      const priority =
+        sessionListStatusPriority(left.session) -
+        sessionListStatusPriority(right.session);
+      if (priority !== 0) return priority;
+      const leftMs = Date.parse(sessionContentActivityAt(left.session) || "") || 0;
+      const rightMs = Date.parse(sessionContentActivityAt(right.session) || "") || 0;
+      return rightMs - leftMs || left.index - right.index;
+    })
+    .map(({ session }) => session);
+}
+
 export function filterSessionSummaries(
   sessions: readonly SessionSummary[],
   opts: { query: string; filter: SessionFilterMode; folderPath?: string | null },

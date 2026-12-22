@@ -8,7 +8,14 @@ import {
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AppState, BackHandler, Pressable, Text, View } from "react-native";
+import {
+  AppState,
+  BackHandler,
+  Pressable,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import { getComposeDraftRpc, listSessionsRpc, type SessionSummary } from "../shared/contracts";
 import {
   sanitizeSessionUriParam,
@@ -49,6 +56,7 @@ export function setPluginSettingsOpener(opener: (() => void) | null): () => void
 export interface VscodeChatsShellProps {
   theme: PluginTheme;
   compact: boolean;
+  platform?: "ios" | "android" | "web";
   bottomInset?: number | null;
   host?: PluginScreenProps["host"] | null;
   navigation?: PluginScreenProps["navigation"];
@@ -124,6 +132,7 @@ interface PersistedShellNavState {
   listQuery: string;
   listFilter: SessionFilterMode;
   onlyWorkspaceFolder: boolean;
+  splitListCollapsed: boolean;
 }
 
 /**
@@ -139,6 +148,7 @@ let persistedNavState: PersistedShellNavState = {
   listQuery: "",
   listFilter: "all",
   onlyWorkspaceFolder: false,
+  splitListCollapsed: false,
 };
 
 export function resetShellNavigationStateForTests(): void {
@@ -154,6 +164,7 @@ export function resetShellNavigationStateForTests(): void {
     listQuery: "",
     listFilter: "all",
     onlyWorkspaceFolder: false,
+    splitListCollapsed: false,
   };
 }
 
@@ -181,6 +192,7 @@ function buildNeedsInputPromptKey(session: SessionSummary): string {
 export function VscodeChatsShell({
   theme,
   compact,
+  platform = "web",
   bottomInset = null,
   host = null,
   navigation,
@@ -243,6 +255,54 @@ export function VscodeChatsShell({
   );
   const [onlyWorkspaceFolder, setOnlyWorkspaceFolder] = useState(
     () => persistedNavState.onlyWorkspaceFolder,
+  );
+  const [splitListCollapsed, setSplitListCollapsed] = useState(
+    () => persistedNavState.splitListCollapsed,
+  );
+  const [shellMeasuredWidth, setShellMeasuredWidth] = useState(0);
+  const { width: shellWindowWidth } = useWindowDimensions();
+  const usableShellWidth =
+    shellMeasuredWidth > 0
+      ? shellMeasuredWidth
+      : shellWindowWidth > 0
+        ? shellWindowWidth
+        : 960;
+  const splitListWidth = Math.min(
+    360,
+    Math.max(280, Math.round(usableShellWidth * 0.42)),
+  );
+  const listRailWidth = MIN_TOUCH_TARGET + 4;
+  const nativeMobileSurface = platform !== "web";
+  const canShowExpandedSplit =
+    !nativeMobileSurface ||
+    compact ||
+    !selectedSessionUri ||
+    usableShellWidth - splitListWidth - listRailWidth >= 320;
+  const effectiveSplitListCollapsed =
+    !compact &&
+    Boolean(selectedSessionUri) &&
+    (splitListCollapsed || !canShowExpandedSplit);
+  const forcedSplitListCollapse =
+    effectiveSplitListCollapsed && !canShowExpandedSplit;
+  const paneCompact = compact || nativeMobileSurface;
+  const detailAvailableWidth = compact
+    ? usableShellWidth
+    : Math.max(
+        1,
+        usableShellWidth -
+          (selectedSessionUri ? listRailWidth : 0) -
+          (effectiveSplitListCollapsed ? 0 : splitListWidth),
+      );
+  const handleShellLayout = useCallback(
+    (event: { nativeEvent?: { layout?: { width?: number } } }) => {
+      const width = event?.nativeEvent?.layout?.width;
+      if (typeof width !== "number" || !Number.isFinite(width) || width <= 0) return;
+      const rounded = Math.round(width);
+      setShellMeasuredWidth((previous) =>
+        Math.abs(previous - rounded) < 1 ? previous : rounded,
+      );
+    },
+    [],
   );
   const [foregroundInputPrompt, setForegroundInputPrompt] = useState<SessionSummary | null>(null);
   const [detailInputActive, setDetailInputActive] = useState(false);
@@ -341,8 +401,17 @@ export function VscodeChatsShell({
       listQuery,
       listFilter,
       onlyWorkspaceFolder,
+      splitListCollapsed,
     };
-  }, [selectedSessionUri, selectedTitle, newChatOpen, listQuery, listFilter, onlyWorkspaceFolder]);
+  }, [
+    selectedSessionUri,
+    selectedTitle,
+    newChatOpen,
+    listQuery,
+    listFilter,
+    onlyWorkspaceFolder,
+    splitListCollapsed,
+  ]);
 
   // Intercept Android hardware back / system back gesture for in-plugin navigation.
   // Give the active child screen (NewChatComposer / ChatDetail) first priority so open
@@ -509,15 +578,41 @@ export function VscodeChatsShell({
         flexDirection: "row" as const,
       },
       listPane: {
-        width: 360,
-        borderRightWidth: 1,
-        borderRightColor: theme.colors.border,
+        width: splitListWidth,
         minHeight: 0,
+        overflow: "hidden" as const,
+      },
+      compactListPane: {
+        width: "100%" as const,
+        flex: 1,
+      },
+      listRail: {
+        width: listRailWidth,
+        minHeight: 0,
+        alignItems: "center" as const,
+        paddingTop: 8,
+        borderLeftWidth: effectiveSplitListCollapsed ? 0 : 1,
+        borderRightWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+      },
+      listRailToggle: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
       },
       detailPane: {
         flex: 1,
         minWidth: 0,
         minHeight: 0,
+      },
+      hiddenPane: {
+        display: "none" as const,
       },
       emptyDetail: {
         flex: 1,
@@ -602,11 +697,21 @@ export function VscodeChatsShell({
         fontWeight: "600" as const,
       },
     }),
-    [theme, compact],
+    [
+      theme,
+      compact,
+      effectiveSplitListCollapsed,
+      listRailWidth,
+      splitListWidth,
+    ],
   );
 
   return (
-    <View style={styles.root} testID={compact ? "vsc-shell-compact" : "vsc-shell-wide"}>
+    <View
+      style={styles.root}
+      onLayout={handleShellLayout}
+      testID={compact ? "vsc-shell-compact" : "vsc-shell-wide"}
+    >
       {foregroundInputPrompt &&
       (!selectedSessionUri || foregroundInputPrompt.resource !== selectedSessionUri) &&
       !detailInputActive ? (
@@ -660,7 +765,7 @@ export function VscodeChatsShell({
           open={newChatOpen}
           onOpenChange={setNewChatOpen}
           theme={theme}
-          compact={compact}
+          compact={paneCompact}
           bottomInset={bottomInset}
           preferredFolder={effectiveWorkspaceDirectory}
           onCreated={handleCreated}
@@ -670,57 +775,26 @@ export function VscodeChatsShell({
       ) : usageOpen ? (
         <UsageDashboardView
           theme={theme}
-          compact={compact}
+          compact={paneCompact}
           bottomInset={bottomInset}
           onBack={() => setUsageOpen(false)}
           onRegisterBackHandler={registerChildBackHandler}
         />
-      ) : compact ? (
-        selectedSessionUri ? (
-          <ChatDetail
-            key={host?.id}
-            theme={theme}
-            compact
-            bottomInset={bottomInset}
-            host={host}
-            navigation={navigation}
-            sessionUri={selectedSessionUri}
-            initialTitle={selectedTitle}
-            onBack={() => setSelectedSessionUri(null)}
-            onListRefreshNeeded={handleDetailListSync}
-            onInputInteractionActiveChange={setDetailInputActive}
-            onRegisterBackHandler={registerChildBackHandler}
-          />
-        ) : (
-          <ChatList
-            key={host?.id}
-            theme={theme}
-            compact
-            selectedSessionUri={selectedSessionUri}
-            workspaceDirectory={effectiveWorkspaceDirectory}
-            refreshNonce={listRefreshNonce}
-            connectionScopeKey={host?.id}
-            hasDraft={hasComposeDraft}
-            query={listQuery}
-            onQueryChange={setListQuery}
-            filter={listFilter}
-            onFilterChange={setListFilter}
-            onlyWorkspaceFolder={onlyWorkspaceFolder}
-            onOnlyWorkspaceFolderChange={setOnlyWorkspaceFolder}
-            onRequestRefresh={handleRefreshList}
-            onSelectSession={handleSelectSession}
-            onOpenNewChat={() => setNewChatOpen(true)}
-            onOpenSettings={effectiveOpenSettings}
-            onOpenUsage={() => setUsageOpen(true)}
-          />
-        )
       ) : (
-        <View style={styles.splitRow}>
-          <View style={styles.listPane}>
+        <View style={styles.splitRow} testID="vsc-chat-master-detail">
+          {(compact ? !selectedSessionUri : !selectedSessionUri || !effectiveSplitListCollapsed) ? (
+          <View
+            key="chat-list-pane"
+            style={[
+              styles.listPane,
+              compact ? styles.compactListPane : null,
+            ]}
+            testID="vsc-chat-list-pane"
+          >
             <ChatList
-              key={host?.id}
+              key={`chat-list-${host?.id ?? "default"}`}
               theme={theme}
-              compact={false}
+              compact={paneCompact}
               selectedSessionUri={selectedSessionUri}
               workspaceDirectory={effectiveWorkspaceDirectory}
               refreshNonce={listRefreshNonce}
@@ -739,17 +813,66 @@ export function VscodeChatsShell({
               onOpenUsage={() => setUsageOpen(true)}
             />
           </View>
-          <View style={styles.detailPane}>
+          ) : null}
+          {!compact && selectedSessionUri ? (
+            <View
+              key="chat-list-rail"
+              style={styles.listRail}
+              testID="vsc-chat-list-rail"
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  forcedSplitListCollapse
+                    ? "当前宽度不足以展开对话列表"
+                    : effectiveSplitListCollapsed
+                      ? "展开对话列表"
+                      : "收起对话列表"
+                }
+                accessibilityState={{
+                  expanded: !effectiveSplitListCollapsed,
+                  disabled: forcedSplitListCollapse,
+                }}
+                testID={
+                  effectiveSplitListCollapsed
+                    ? "vsc-chat-list-expand"
+                    : "vsc-chat-list-collapse"
+                }
+                disabled={forcedSplitListCollapse}
+                style={[
+                  styles.listRailToggle,
+                  forcedSplitListCollapse ? { opacity: 0.45 } : null,
+                ]}
+                onPress={() => setSplitListCollapsed((value) => !value)}
+              >
+                <Icon
+                  name={effectiveSplitListCollapsed ? "ChevronRight" : "ChevronLeft"}
+                  size={19}
+                  color={theme.colors.foreground}
+                />
+              </Pressable>
+            </View>
+          ) : null}
+          <View
+            key="chat-detail-pane"
+            style={[
+              styles.detailPane,
+              compact && !selectedSessionUri ? styles.hiddenPane : null,
+            ]}
+            testID="vsc-chat-detail-pane"
+          >
             {selectedSessionUri ? (
               <ChatDetail
-                key={host?.id}
+                key={`chat-detail-${host?.id ?? "default"}`}
                 theme={theme}
-                compact={false}
+                compact={paneCompact}
+                availableWidth={detailAvailableWidth}
                 bottomInset={bottomInset}
                 host={host}
                 navigation={navigation}
                 sessionUri={selectedSessionUri}
                 initialTitle={selectedTitle}
+                onBack={compact ? () => setSelectedSessionUri(null) : undefined}
                 onListRefreshNeeded={handleDetailListSync}
                 onInputInteractionActiveChange={setDetailInputActive}
                 onRegisterBackHandler={registerChildBackHandler}
@@ -811,6 +934,7 @@ export function VscodeChatsScreen({ theme, host, layout, navigation, params }: P
     <VscodeChatsShell
       theme={theme}
       compact={layout.compact}
+      platform={layout.platform}
       bottomInset={readHostBottomInset(layout)}
       host={host}
       navigation={navigation}
@@ -829,6 +953,7 @@ export function VscodeChatsPanel({ theme, host, layout, navigation, workspaceId 
     <VscodeChatsShell
       theme={theme}
       compact={layout.compact}
+      platform={layout.platform}
       bottomInset={readHostBottomInset(layout)}
       host={host}
       navigation={navigation}

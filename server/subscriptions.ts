@@ -55,6 +55,7 @@ import {
   readVscodeAgentPinnedSessionsReadOnly,
   summarizeToolArgs,
 } from "#bridge/store";
+import { enrichSessionContentActivity } from "#bridge/session-recency";
 import type {
   AgyRunStatus,
   ChatPreview,
@@ -568,6 +569,7 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.folder,
         s.workspaceless ? "1" : "0",
         s.modifiedAt ?? "",
+        s.contentActivityAt ?? "",
         s.model ?? "",
         s.modelSource ?? "",
         s.chatCount,
@@ -2824,7 +2826,7 @@ export async function handleSessionsWatch(
         phaseStartedAtMs = Date.now();
         const uiState = readUiState();
         lastPinFingerprint = pinStateFingerprint(uiState, hostPinnedSessions);
-        const ordered = orderSessionsForList(
+        const rawWithPins =
           raw.map((session) => {
             const pinState = resolveSessionPinState(
               session.resource,
@@ -2836,15 +2838,13 @@ export async function handleSessionsWatch(
               isPinned: pinState.isPinned,
               pinSource: pinState.pinSource,
             };
-          }),
-          { prioritizePinned: false },
-        );
+          });
         reportSlowListPhase("serialize-order", phaseStartedAtMs);
         const nowMs = nowFn();
         phaseStartedAtMs = Date.now();
         const agyRuns = options?.inputAttentionOnly ? [] : scanRecentAgyRuns(nowMs);
         reportSlowListPhase("agy-scan", phaseStartedAtMs);
-        const serialized = ordered.map((s, i) =>
+        const serialized = rawWithPins.map((s, i) =>
           serializeSessionSummary(s, i, uiState, { authoritativeHost: true }),
         );
         phaseStartedAtMs = Date.now();
@@ -2853,11 +2853,17 @@ export async function handleSessionsWatch(
           : await enrichSessionSummaryModels(serialized, {
               allowPythonFallback: false,
             });
+        const withContentActivity = options?.inputAttentionOnly
+          ? withModels
+          : await enrichSessionContentActivity(withModels);
+        const ordered = orderSessionsForList(withContentActivity, {
+          prioritizePinned: false,
+        });
         reportSlowListPhase("models", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
         phaseStartedAtMs = Date.now();
         const baseMapped = mapSessionSummariesWithClaims(
-          withModels,
+          ordered,
           agyRuns,
           nowMs,
           { authoritativeHost: true },

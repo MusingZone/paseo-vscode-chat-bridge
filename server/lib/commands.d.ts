@@ -39,6 +39,7 @@ export interface SerializedSessionSummary {
   external: boolean;
   createdAt?: string;
   modifiedAt?: string;
+  contentActivityAt?: string | null;
 }
 
 export function enrichSessionSummaryModels(
@@ -289,6 +290,7 @@ export function fetchBridgeSessions(opts?: {
   all?: boolean;
   updateLastLs?: boolean;
   prioritizePinned?: boolean;
+  includeContentActivity?: boolean;
   endpointOptions?: Record<string, unknown>;
 }): Promise<BridgeSessionListResult>;
 

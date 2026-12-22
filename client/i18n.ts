@@ -44,9 +44,15 @@ export const bridgeMessages = defineTranslations({
         filesButton: "Files ({{count}})",
         filesSheetTitle: "Files in this chat",
       },
+      modelCatalog: {
+        note:
+          "Models synced {{observedAt}} · {{providerCount}} providers / {{advertisedCount}} advertised entries. {{policyBlockedCount}} hidden by local policy{{blockedExamples}}. Refreshes on reopen, foreground resume, and once daily.",
+        blockedExamples: "; examples: {{examples}}",
+      },
       files: {
         title: "PC Files",
         searchPlaceholder: "Search recent files, or enter a PC path",
+        searchInChat: "Search this chat's files",
         pinned: "Pinned",
         recentOpened: "Recently opened",
         recentOutput: "Recent outputs · by chat",
@@ -64,9 +70,6 @@ export const bridgeMessages = defineTranslations({
         modeReading: "Reading",
         modeSource: "Source",
         originalError: "Original preview: {{message}}",
-        openBrowser: "Open in browser",
-        openingBrowser: "Opening…",
-        openBrowserSuccess: "Opened in the default browser",
         enterFullscreen: "Enter immersive reading",
         exitFullscreen: "Exit immersive reading",
         folderEmpty: "This folder is empty",
@@ -137,6 +140,7 @@ export const bridgeMessages = defineTranslations({
         refreshLabel: "Refresh host catalog",
         refreshHint: "Re-query live available models and tiers from VS Code.",
         refreshAction: "Refresh",
+        catalogStatusLabel: "Automatic model catalog sync",
         validationBlockedDefault:
           "Cannot save: default model \"{{model}}\" matches a blockedModels rule.",
         validationUnsupportedTier:
@@ -187,9 +191,15 @@ export const bridgeMessages = defineTranslations({
         filesButton: "文件 ({{count}})",
         filesSheetTitle: "本对话的文件",
       },
+      modelCatalog: {
+        note:
+          "模型目录已于 {{observedAt}} 同步 · {{providerCount}} 个 provider / {{advertisedCount}} 条宿主模型。{{policyBlockedCount}} 条被本机策略隐藏{{blockedExamples}}；打开、回到前台及每日都会刷新。",
+        blockedExamples: "，例如 {{examples}}",
+      },
       files: {
         title: "电脑文件",
         searchPlaceholder: "搜索最近文件，或输入电脑路径",
+        searchInChat: "搜索本对话文件",
         pinned: "置顶",
         recentOpened: "最近打开",
         recentOutput: "最近产出 · 按对话分组",
@@ -207,9 +217,6 @@ export const bridgeMessages = defineTranslations({
         modeReading: "阅读",
         modeSource: "源码",
         originalError: "原样预览：{{message}}",
-        openBrowser: "在浏览器打开",
-        openingBrowser: "正在打开…",
-        openBrowserSuccess: "已在默认浏览器打开",
         enterFullscreen: "进入全屏阅读",
         exitFullscreen: "退出全屏",
         folderEmpty: "该目录为空",
@@ -280,6 +287,7 @@ export const bridgeMessages = defineTranslations({
         refreshLabel: "刷新宿主模型列表",
         refreshHint: "重新向 VS Code 查询当前可用模型与思考档位。",
         refreshAction: "刷新",
+        catalogStatusLabel: "模型目录自动同步",
         validationBlockedDefault:
           "无法保存：默认模型「{{model}}」匹配了屏蔽规则。",
         validationUnsupportedTier:

@@ -152,7 +152,7 @@ export function resolveNewChatModelAndThinking(params: {
   // 1. Active unsent compose draft selection
   const draftId = params.draftModel?.trim() || "";
   if (draftId) {
-    const matchedDraft = findEligibleModel(eligible, draftId);
+    const matchedDraft = findEligibleModel(visible, draftId);
     if (matchedDraft) {
       if (matchedDraft.thinkingLevels.length === 0) {
         return {

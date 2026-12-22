@@ -10,7 +10,6 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
-  useToast,
   type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -25,6 +24,12 @@ import {
 import { findHostDefaultEligibleModel, isPolicyBlockedModelId } from "../shared/formatters";
 import { useBridgeTranslation } from "./i18n";
 import { isVisibleStandaloneTierDuplicate, modelThinkingLabel } from "./model-picker";
+import {
+  MODEL_CATALOG_DAILY_REFRESH_MS,
+  summarizeModelCatalog,
+  useModelCatalogAutoRefresh,
+} from "./model-catalog-sync";
+import { useOperationToast as useToast } from "./operation-toast";
 
 const AUTO_MODEL_VALUE = "__auto__";
 const NATIVE_THINKING_VALUE = "__native__";
@@ -65,6 +70,12 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     queryFn: () => fetchSettings({}),
     staleTime: 10_000,
     retry: false,
+    refetchInterval: MODEL_CATALOG_DAILY_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  });
+  useModelCatalogAutoRefresh({
+    enabled: true,
+    refetch: settingsQuery.refetch,
   });
 
   const [selectedModelVal, setSelectedModelVal] = useState<string>(AUTO_MODEL_VALUE);
@@ -103,6 +114,21 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
   }, [settingsQuery.data, settingsQuery.dataUpdatedAt, dirty, applySnapshotToForm]);
 
   const snapshot = settingsQuery.data ?? null;
+  const modelCatalogHint = useMemo(() => {
+    if (!snapshot?.modelCatalog) return t("settings.refreshHint");
+    const summary = summarizeModelCatalog(snapshot.modelCatalog);
+    return t("modelCatalog.note", {
+      observedAt: summary.observedAt,
+      providerCount: summary.providerCount,
+      advertisedCount: summary.advertisedCount,
+      policyBlockedCount: summary.policyBlockedCount,
+      blockedExamples: summary.blockedExamples
+        ? t("modelCatalog.blockedExamples", {
+            examples: summary.blockedExamples,
+          })
+        : "",
+    });
+  }, [snapshot?.modelCatalog, t]);
   const parsedBlocked = useMemo(
     () => parseBlockedModelsInput(blockedModelsText),
     [blockedModelsText],
@@ -610,7 +636,7 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
         />
         <SettingsAction
           label={t("settings.refreshLabel")}
-          hint={t("settings.refreshHint")}
+          hint={modelCatalogHint}
           actionLabel={t("settings.refreshAction")}
           disabled={settingsQuery.isFetching}
           onPress={() => {
@@ -620,6 +646,13 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
           }}
           testID="vsc-settings-refresh"
         />
+        {snapshot?.modelCatalog ? (
+          <SettingsRow
+            label={t("settings.catalogStatusLabel")}
+            hint={modelCatalogHint}
+            testID="vsc-settings-model-catalog"
+          />
+        ) : null}
       </SettingsCard>
     </ScrollView>
   );

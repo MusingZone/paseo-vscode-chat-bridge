@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
@@ -17,6 +17,7 @@ import type { ParsedFileLinkRef } from "../shared/file-links";
 import { formatFileSizeShort } from "../shared/formatters";
 import { FilePreviewModal } from "./file-preview-modal";
 import { useBridgeTranslation } from "./i18n";
+import { useOperationToast as useToast } from "./operation-toast";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 let pcFilesChatOpener: ((sessionUri: string) => void) | null = null;
@@ -57,6 +58,9 @@ function fuzzyContains(value: string, query: string): boolean {
   }
   return true;
 }
+
+const CHAT_FILE_PAGE_SIZE = 50;
+const GLOBAL_FILE_PAGE_SIZE = 80;
 
 export function pcItemToPreviewTarget(item: PcFileItem): ParsedFileLinkRef {
   return {
@@ -251,9 +255,61 @@ export function PcChatFilesSheet({
   onOpen: (item: PcFileItem) => void;
 }) {
   const { t } = useBridgeTranslation();
-  if (!open) return null;
+  const [query, setQuery] = useState("");
+  const [visibleLimit, setVisibleLimit] = useState(CHAT_FILE_PAGE_SIZE);
   const groups = result?.groups ?? [];
-  const count = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const totalCount = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const filteredGroups = useMemo(() => {
+    const normalized = query.trim();
+    return groups
+      .map((group) => ({
+        ...group,
+        items: group.items
+          .filter((item) =>
+            !normalized ||
+            fuzzyContains(
+              `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
+              normalized,
+            ),
+          )
+          .slice()
+          .sort(
+            (left, right) =>
+              (Date.parse(right.modifiedAt) || 0) -
+              (Date.parse(left.modifiedAt) || 0),
+          ),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [groups, query]);
+  const filteredCount = filteredGroups.reduce(
+    (sum, group) => sum + group.items.length,
+    0,
+  );
+  const visibleGroups = useMemo(() => {
+    let remaining = visibleLimit;
+    const output: typeof filteredGroups = [];
+    for (const group of filteredGroups) {
+      if (remaining <= 0) break;
+      const items = group.items.slice(0, remaining);
+      output.push({ ...group, items });
+      remaining -= items.length;
+    }
+    return output;
+  }, [filteredGroups, visibleLimit]);
+  const shownCount = visibleGroups.reduce(
+    (sum, group) => sum + group.items.length,
+    0,
+  );
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setVisibleLimit(CHAT_FILE_PAGE_SIZE);
+    }
+  }, [open, result?.generatedAt]);
+  useEffect(() => {
+    setVisibleLimit(CHAT_FILE_PAGE_SIZE);
+  }, [query, result?.generatedAt]);
+  if (!open) return null;
   return (
     <View
       style={{
@@ -305,7 +361,7 @@ export function PcChatFilesSheet({
         >
           <Icon name="Paperclip" size={17} color={theme.colors.accent} />
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", flex: 1 }}>
-            {t("detail.filesSheetTitle")} · {count}
+            {t("detail.filesSheetTitle")} · {query.trim() ? `${filteredCount}/${totalCount}` : totalCount}
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -317,15 +373,68 @@ export function PcChatFilesSheet({
             <Icon name="X" size={19} color={theme.colors.foreground} />
           </Pressable>
         </View>
+        {result && totalCount > 0 ? (
+          <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+            <View
+              style={{
+                minHeight: MIN_TOUCH_TARGET,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                borderRadius: 10,
+                backgroundColor: theme.colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 11,
+                gap: 8,
+              }}
+            >
+              <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
+              <TextInput
+                accessibilityLabel={t("files.searchInChat")}
+                testID="vsc-chat-files-search"
+                value={query}
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                placeholder={t("files.searchInChat")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  flex: 1,
+                  minHeight: MIN_TOUCH_TARGET - 2,
+                  color: theme.colors.foreground,
+                  fontSize: 13.5,
+                }}
+                onChangeText={setQuery}
+              />
+              {query ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="清除文件搜索"
+                  testID="vsc-chat-files-search-clear"
+                  style={{
+                    minWidth: 36,
+                    minHeight: MIN_TOUCH_TARGET,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  onPress={() => setQuery("")}
+                >
+                  <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
         <ScrollView nestedScrollEnabled contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}>
           {!result ? (
             <View style={{ paddingVertical: 28, alignItems: "center" }}><Loading /></View>
-          ) : groups.length === 0 ? (
+          ) : filteredGroups.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 14 }}>
               {t("files.empty")}
             </Text>
           ) : (
-            groups.map((group, index) => (
+            <>
+            {visibleGroups.map((group, index) => (
               <View key={group.sessionUri ?? `group-${index}`} style={{ gap: 6, marginTop: 8 }}>
                 <View style={cardStyle(theme)}>
                   {group.items.map((item, itemIndex) => (
@@ -339,7 +448,33 @@ export function PcChatFilesSheet({
                   ))}
                 </View>
               </View>
-            ))
+            ))}
+            {shownCount < filteredCount ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-chat-files-show-more"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  marginTop: 8,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                onPress={() =>
+                  setVisibleLimit((value) =>
+                    Math.min(filteredCount, value + CHAT_FILE_PAGE_SIZE),
+                  )
+                }
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                  {t("files.showMore")} {Math.min(CHAT_FILE_PAGE_SIZE, filteredCount - shownCount)}
+                </Text>
+              </Pressable>
+            ) : null}
+            </>
           )}
         </ScrollView>
       </View>
@@ -355,12 +490,29 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
   const resolvePath = useRpc(resolvePcPathRpc);
   const listDirectory = useRpc(listPcDirectoryRpc);
   const saveUiState = useRpc(saveUiStateRpc);
+  const [query, setQuery] = useState("");
+  const [fileSearchQuery, setFileSearchQuery] = useState("");
+  const [visibleFileLimit, setVisibleFileLimit] = useState(GLOBAL_FILE_PAGE_SIZE);
+  const isPathMode = looksLikePcPathInput(query);
+  useEffect(() => {
+    setVisibleFileLimit(GLOBAL_FILE_PAGE_SIZE);
+  }, [fileSearchQuery]);
+  useEffect(() => {
+    if (isPathMode) {
+      setFileSearchQuery("");
+      return;
+    }
+    const timer = setTimeout(() => setFileSearchQuery(query.trim()), 220);
+    return () => clearTimeout(timer);
+  }, [query, isPathMode]);
   const listQuery = useQuery({
-    queryKey: ["vsc-pc-files", "home"],
-    queryFn: () => fetchFiles({ limit: 160 }),
+    queryKey: ["vsc-pc-files", "home", fileSearchQuery],
+    queryFn: () => fetchFiles({
+      limit: 500,
+      ...(fileSearchQuery ? { query: fileSearchQuery } : {}),
+    }),
     staleTime: 30_000,
   });
-  const [query, setQuery] = useState("");
   const [resolvedPath, setResolvedPath] = useState<Awaited<ReturnType<typeof resolvePath>> | null>(null);
   const [resolvingPath, setResolvingPath] = useState(false);
   const resolveSeqRef = useRef(0);
@@ -371,8 +523,6 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directorySort, setDirectorySort] = useState<"name" | "modified">("name");
   const [readerFile, setReaderFile] = useState<PcFileItem | null>(null);
-  const isPathMode = looksLikePcPathInput(query);
-
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed || !looksLikePcPathInput(trimmed)) {
@@ -413,12 +563,18 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
   const matches = useMemo(
     () =>
       query.trim() && !isPathMode
-        ? allItems.filter((item) =>
-            fuzzyContains(
-              `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
-              query,
-            ),
-          )
+        ? allItems
+            .filter((item) =>
+              fuzzyContains(
+                `${item.foldedName} ${item.name} ${item.path} ${item.sessionTitle ?? ""}`,
+                query,
+              ),
+            )
+            .sort(
+              (left, right) =>
+                (Date.parse(right.modifiedAt) || 0) -
+                (Date.parse(left.modifiedAt) || 0),
+            )
         : [],
     [allItems, query, isPathMode],
   );
@@ -499,6 +655,32 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
 
   const pinnedPaths = listQuery.data?.pinned.map((item) => item.path) ?? [];
   const data = listQuery.data;
+  const visibleGroups = useMemo(() => {
+    let remaining = visibleFileLimit;
+    const output: NonNullable<typeof data>["groups"] = [];
+    for (const group of data?.groups ?? []) {
+      if (remaining <= 0) break;
+      const items = group.items
+        .slice()
+        .sort(
+          (left, right) =>
+            (Date.parse(right.modifiedAt) || 0) -
+            (Date.parse(left.modifiedAt) || 0),
+        )
+        .slice(0, remaining);
+      output.push({ ...group, items });
+      remaining -= items.length;
+    }
+    return output;
+  }, [data?.groups, visibleFileLimit]);
+  const visibleGroupItemCount = visibleGroups.reduce(
+    (sum, group) => sum + group.items.length,
+    0,
+  );
+  const totalGroupItemCount = (data?.groups ?? []).reduce(
+    (sum, group) => sum + group.items.length,
+    0,
+  );
   const breadcrumb = useMemo(
     () => (browsePath && browsePath !== "pc://drives" ? breadcrumbParts(browsePath) : []),
     [browsePath],
@@ -782,7 +964,7 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
           <>
             {sectionHeader(t("files.matches"), theme)}
             <View style={cardStyle(theme)}>
-              {matches.length ? matches.map((item) => (
+              {matches.length ? matches.slice(0, visibleFileLimit).map((item) => (
                 <PcFileRow key={item.path} item={item} theme={theme} compact={compact} onPress={openItem} />
               )) : (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 14 }}>
@@ -790,6 +972,31 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
                 </Text>
               )}
             </View>
+            {matches.length > visibleFileLimit ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-pc-files-search-show-more"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  marginTop: 8,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                onPress={() =>
+                  setVisibleFileLimit((value) =>
+                    Math.min(matches.length, value + GLOBAL_FILE_PAGE_SIZE),
+                  )
+                }
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                  {t("files.showMore")} {Math.min(GLOBAL_FILE_PAGE_SIZE, matches.length - visibleFileLimit)}
+                </Text>
+              </Pressable>
+            ) : null}
           </>
         ) : (
           <>
@@ -816,7 +1023,7 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
             ) : null}
 
             {data?.groups.length ? sectionHeader(t("files.recentOutput"), theme) : null}
-            {data?.groups.map((group, index) => (
+            {visibleGroups.map((group, index) => (
               <View key={`${group.sessionUri ?? "unknown"}-${index}`} style={{ marginBottom: 10 }}>
                 <View style={cardStyle(theme)}>
                   <View
@@ -844,6 +1051,31 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
                 </View>
               </View>
             ))}
+            {visibleGroupItemCount < totalGroupItemCount ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-pc-files-show-more"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  marginBottom: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                onPress={() =>
+                  setVisibleFileLimit((value) =>
+                    Math.min(totalGroupItemCount, value + GLOBAL_FILE_PAGE_SIZE),
+                  )
+                }
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                  {t("files.showMore")} {Math.min(GLOBAL_FILE_PAGE_SIZE, totalGroupItemCount - visibleGroupItemCount)}
+                </Text>
+              </Pressable>
+            ) : null}
 
             {sectionHeader(t("files.browse"), theme)}
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>

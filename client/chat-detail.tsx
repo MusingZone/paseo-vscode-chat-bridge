@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, copyText } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -209,6 +209,12 @@ import {
 } from "./keyboard-layout";
 import { MarkdownView, type MarkdownDisplayMode } from "./markdown-view";
 import {
+  MODEL_CATALOG_DAILY_REFRESH_MS,
+  summarizeModelCatalog,
+  useModelCatalogAutoRefresh,
+} from "./model-catalog-sync";
+import { useOperationToast as useToast } from "./operation-toast";
+import {
   OutputTextLayoutBoundary,
   SelectableOutputText,
 } from "./selectable-output-text";
@@ -311,6 +317,7 @@ export function formatQuestionDraftPreview(state: QuestionDraftState): string {
 export interface ChatDetailProps {
   theme: PluginTheme;
   compact: boolean;
+  availableWidth?: number | null;
   bottomInset?: number | null;
   host?: PluginScreenProps["host"] | null;
   navigation?: PluginScreenProps["navigation"];
@@ -2442,6 +2449,7 @@ const FLOATING_OVERLAY_KINDS = new Set<keyof ChatDetailOverlayMap>([
 const LOAD_OLDER_TIMEOUT_MS = 10_000;
 const DRAFT_RECONNECT_RETRY_COOLDOWN_MS = 30_000;
 const DRAFT_LOAD_RECONNECT_RETRY_COOLDOWN_MS = 5_000;
+const DEFERRED_SCROLL_QUIET_MS = 240;
 
 interface ChatDetailScope {
   sessionUri: string;
@@ -2459,6 +2467,7 @@ const isSameSessionScope = (cur: ChatDetailScope, tok: ChatDetailScope): boolean
 export function ChatDetail({
   theme,
   compact,
+  availableWidth = null,
   bottomInset = null,
   host = null,
   navigation,
@@ -2504,7 +2513,12 @@ export function ChatDetail({
   );
 
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const safeWindowWidth = windowWidth > 0 ? windowWidth : 390;
+  const safeWindowWidth =
+    typeof availableWidth === "number" && availableWidth > 0
+      ? availableWidth
+      : windowWidth > 0
+        ? windowWidth
+        : 390;
   const safeWindowHeight = Math.max(320, windowHeight || 844);
   const [kavViewportHeight, setKavViewportHeight] = useState(0);
   const handleKavLayout = useCallback((e: LayoutChangeEvent) => {
@@ -2545,7 +2559,7 @@ export function ChatDetail({
       fetchPcFiles({
         sessionUri,
         chatUri: selectedChatUri,
-        limit: 120,
+        limit: 200,
       }),
     staleTime: 30_000,
     enabled: chatFilesSheetOpen,
@@ -2606,6 +2620,7 @@ export function ChatDetail({
     arrivedWithoutInFlightRead: boolean;
   } | null>(null);
   const flushDeferredAfterGestureRef = useRef<() => void>(() => {});
+  const scheduleDeferredScrollReleaseRef = useRef<() => void>(() => {});
   const lastAppliedSnapshotMetaRef = useRef<{
     resource: string;
     chatUri: string | null;
@@ -4668,7 +4683,32 @@ export function ChatDetail({
       detail?.provider?.toLowerCase() === "copilotcli",
     staleTime: 30_000,
     retry: false,
+    refetchInterval: MODEL_CATALOG_DAILY_REFRESH_MS,
+    refetchIntervalInBackground: false,
   });
+  useModelCatalogAutoRefresh({
+    enabled:
+      composerOpen ||
+      Boolean(editingPending) ||
+      detail?.provider?.toLowerCase() === "copilotcli",
+    refetch: composeOptionsQuery.refetch,
+  });
+  const modelCatalogNote = useMemo(() => {
+    const catalog = composeOptionsQuery.data?.modelCatalog;
+    if (!catalog) return null;
+    const summary = summarizeModelCatalog(catalog);
+    return t("modelCatalog.note", {
+      observedAt: summary.observedAt,
+      providerCount: summary.providerCount,
+      advertisedCount: summary.advertisedCount,
+      policyBlockedCount: summary.policyBlockedCount,
+      blockedExamples: summary.blockedExamples
+        ? t("modelCatalog.blockedExamples", {
+            examples: summary.blockedExamples,
+          })
+        : "",
+    });
+  }, [composeOptionsQuery.data?.modelCatalog, t]);
 
   const blockedModels = composeOptionsQuery.data?.blockedModels ?? [];
   useLayoutEffect(() => {
@@ -5058,6 +5098,9 @@ export function ChatDetail({
         // layout shifts or optimistic-item flicker.
         if (isScrollInteractionActiveNow() || textSelectingRef.current) {
           deferredSnapshotRef.current = { state: next, arrivedWithoutInFlightRead };
+          if (!textSelectingRef.current) {
+            scheduleDeferredScrollReleaseRef.current();
+          }
           return;
         }
         applyDetailSnapshot(next, false, arrivedWithoutInFlightRead);
@@ -5258,6 +5301,9 @@ export function ChatDetail({
                 state: probeState,
                 arrivedWithoutInFlightRead: !inFlightReadToggleSeqRef.current[res.detail.resource],
               };
+              if (!textSelectingRef.current) {
+                scheduleDeferredScrollReleaseRef.current();
+              }
               return;
             }
             applyDetailSnapshot(
@@ -5347,9 +5393,7 @@ export function ChatDetail({
             runChatDraftLoadRef.current(activeSessionUri, { allowAutoRetry: false });
           }
         }
-        if (streamUnhealthy || warning?.retryAfterReconnect) {
-          bumpNonce();
-        }
+        bumpNonce();
       }
     });
     return () => {
@@ -6119,6 +6163,46 @@ export function ChatDetail({
     flushDeferredAfterGestureRef.current = flushDeferredAfterGesture;
   }, [flushDeferredAfterGesture]);
 
+  const scheduleDeferredScrollRelease = useCallback(() => {
+    clearAcceptedMutationFlushTimer();
+    const scopeGen = requestGuard.getScopeGen();
+    const settle = () => {
+      clearAcceptedMutationFlushTimer();
+      if (!requestGuard.isMounted() || requestGuard.getScopeGen() !== scopeGen) return;
+      const scrollStillActive =
+        userDraggingRef.current ||
+        momentumScrollingRef.current ||
+        scrollGestureActiveRef.current ||
+        Date.now() < pendingMomentumUntilMsRef.current;
+      const lastEventAt = lastScrollEventAtMsRef.current;
+      const quietForMs =
+        lastEventAt > 0 ? Date.now() - lastEventAt : Number.POSITIVE_INFINITY;
+      if (scrollStillActive && quietForMs < DEFERRED_SCROLL_QUIET_MS) {
+        acceptedMutationFlushTimerRef.current = setTimeout(
+          settle,
+          DEFERRED_SCROLL_QUIET_MS - quietForMs + 16,
+        );
+        return;
+      }
+      if (scrollStillActive) {
+        userDraggingRef.current = false;
+        momentumScrollingRef.current = false;
+        pendingMomentumUntilMsRef.current = 0;
+        setScrollGestureActiveNow(false);
+      }
+      flushDeferredAfterGestureRef.current();
+    };
+    acceptedMutationFlushTimerRef.current = setTimeout(settle, 0);
+  }, [
+    clearAcceptedMutationFlushTimer,
+    requestGuard,
+    setScrollGestureActiveNow,
+  ]);
+
+  useLayoutEffect(() => {
+    scheduleDeferredScrollReleaseRef.current = scheduleDeferredScrollRelease;
+  }, [scheduleDeferredScrollRelease]);
+
   const flushDeferredAfterAcceptedMutation = useCallback(() => {
     clearAcceptedMutationFlushTimer();
     if (followUpSelectingRef.current) {
@@ -6132,40 +6216,21 @@ export function ChatDetail({
     recomputeTextSelectingRef();
     endTextInputInteraction();
 
-    const settle = () => {
-      clearAcceptedMutationFlushTimer();
-      if (userDraggingRef.current) {
-        return;
-      }
-      const hasMomentumState =
-        momentumScrollingRef.current ||
-        Date.now() < pendingMomentumUntilMsRef.current ||
-        scrollGestureActiveRef.current;
-      if (hasMomentumState) {
-        const lastMovementAge =
-          lastScrollEventAtMsRef.current > 0
-            ? Date.now() - lastScrollEventAtMsRef.current
-            : Number.POSITIVE_INFINITY;
-        const staleAfterMs = 240;
-        if (lastMovementAge < staleAfterMs) {
-          acceptedMutationFlushTimerRef.current = setTimeout(
-            settle,
-            staleAfterMs - lastMovementAge + 20,
-          );
-          return;
-        }
-        momentumScrollingRef.current = false;
-        pendingMomentumUntilMsRef.current = 0;
-        setScrollGestureActiveNow(false);
-      }
-      flushDeferredAfterGestureRef.current();
-    };
-    settle();
+    if (
+      userDraggingRef.current ||
+      momentumScrollingRef.current ||
+      scrollGestureActiveRef.current ||
+      Date.now() < pendingMomentumUntilMsRef.current
+    ) {
+      scheduleDeferredScrollRelease();
+      return;
+    }
+    flushDeferredAfterGestureRef.current();
   }, [
     clearAcceptedMutationFlushTimer,
     endTextInputInteraction,
     recomputeTextSelectingRef,
-    setScrollGestureActiveNow,
+    scheduleDeferredScrollRelease,
   ]);
 
   // Flush snapshots and deferred Gemini progress ticks once text selection completes.
@@ -7044,6 +7109,9 @@ export function ChatDetail({
         setHasUnreadOutput(false);
 
         flushDeferredAfterAcceptedMutation();
+        if (res.mode === "turn") {
+          bumpNonce();
+        }
         if (variables.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -7267,6 +7335,9 @@ export function ChatDetail({
         setHasUnreadOutput(false);
 
         flushDeferredAfterAcceptedMutation();
+        if (target.mode === "send") {
+          bumpNonce();
+        }
         if (target.optimisticId || (origin?.id && originOutcome)) {
           dispatchPendingQueue({
             type: "SEND_SUCCEEDED",
@@ -8862,6 +8933,9 @@ export function ChatDetail({
       const st = scrollRestoreRef.current;
       const isUserDriven = isScrollInteractionActiveNow();
       const nowMs = Date.now();
+      if (isUserDriven) {
+        lastScrollEventAtMsRef.current = nowMs;
+      }
       const hasActiveProgrammaticScroll = Boolean(
         programmaticScrollRef.current &&
           nowMs <= programmaticScrollRef.current.expiresAtMs,
@@ -17393,6 +17467,14 @@ export function ChatDetail({
                   maxHeight: followupModelMetrics.maxListHeight,
                 }}
               >
+                {modelCatalogNote ? (
+                  <Text
+                    style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
+                    testID="vsc-followup-model-catalog-status"
+                  >
+                    {modelCatalogNote}
+                  </Text>
+                ) : null}
                 {composeOptionsQuery.data?.modelPreferencesWarning && !followUpCompactChrome ? (
                   <Text
                     style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}

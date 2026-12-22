@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import * as PaseoClientUi from "@getpaseo/plugin/client/ui";
-import { Icon, Loading, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView, copyText } from "@getpaseo/plugin/client/ui";
 import {
   useCallback,
   useEffect,
@@ -14,7 +14,6 @@ import {
 import { Image, Platform, Pressable, Text, View } from "react-native";
 import {
   filePreviewRpc,
-  openLocalFileRpc,
   previewPcFileRpc,
   type PcFileItem,
   type FilePreviewDirectoryEntry,
@@ -32,6 +31,7 @@ import { formatFileSizeShort } from "../shared/formatters";
 import { htmlToSafeMarkdown } from "../shared/html-preview";
 import { useBridgeTranslation } from "./i18n";
 import { MarkdownView } from "./markdown-view";
+import { useOperationToast as useToast } from "./operation-toast";
 import {
   OutputTextLayoutBoundary,
   SelectableOutputText,
@@ -165,7 +165,6 @@ export function FilePreviewModal({
   const { t } = useBridgeTranslation();
   const fetchPreview = useRpc(filePreviewRpc);
   const fetchPcPreview = useRpc(previewPcFileRpc);
-  const openLocalFile = useRpc(openLocalFileRpc);
   const fetchPreviewRef = useRef(fetchPreview);
   const fetchPcPreviewRef = useRef(fetchPcPreview);
   useLayoutEffect(() => {
@@ -191,7 +190,9 @@ export function FilePreviewModal({
   const [readerMode, setReaderMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
-  const [openingInBrowser, setOpeningInBrowser] = useState(false);
+  const [imageRenderError, setImageRenderError] = useState<string | null>(null);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [imageViewportWidth, setImageViewportWidth] = useState(0);
   const [frameReloadNonce, setFrameReloadNonce] = useState(0);
   const [data, setData] = useState<FilePreviewResult | null>(null);
   const requestSeqRef = useRef(0);
@@ -220,6 +221,9 @@ export function FilePreviewModal({
       setData(null);
       setLoading(false);
       setRpcError(null);
+      setImageRenderError(null);
+      setImageLoaded(false);
+      setImageViewportWidth(0);
       setReaderMode(false);
       setConfirmSensitive(false);
       setPcModeMenuOpen(false);
@@ -227,6 +231,9 @@ export function FilePreviewModal({
     }
     setData(null);
     setRpcError(null);
+    setImageRenderError(null);
+    setImageLoaded(false);
+    setImageViewportWidth(0);
     setReaderMode(false);
     setConfirmSensitive(false);
     setPcModeMenuOpen(false);
@@ -263,6 +270,9 @@ export function FilePreviewModal({
       setData(null);
       setLoading(true);
       setRpcError(null);
+      setImageRenderError(null);
+      setImageLoaded(false);
+      setImageViewportWidth(0);
       const request = pcFile
         ? fetchPcPreviewRef.current({
             path: frame.rawPath,
@@ -298,7 +308,9 @@ export function FilePreviewModal({
           if (requestSeqRef.current !== seq) return;
           setData(res);
           setLoading(false);
-          if (res.kind !== "markdown" && res.kind !== "html") {
+          if (res.kind === "image") {
+            setViewMode("preview");
+          } else if (res.kind !== "markdown" && res.kind !== "html") {
             setViewMode("source");
           } else if (!pcFile && explicitStartLine === null) {
             setViewMode("preview");
@@ -335,46 +347,6 @@ export function FilePreviewModal({
     },
     [toast],
   );
-
-  const handleOpenInBrowser = useCallback(async () => {
-    const path = data?.resolvedPath ?? activeFrame?.rawPath ?? pcFile?.path ?? "";
-    if (!data?.ok || data.kind !== "html" || !path || openingInBrowser) return;
-    setOpeningInBrowser(true);
-    try {
-      const result = await openLocalFile({
-        sessionUri,
-        chatUri,
-        rawPath: path,
-        workspaceHint: workspaceFolder,
-        allowExternalAbsolute: true,
-        globalAccess: Boolean(pcFile),
-        confirmSensitive,
-      });
-      if (result.opened) {
-        toast.show(t("files.openBrowserSuccess"), { variant: "success" });
-      } else {
-        toast.error(result.message);
-      }
-    } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setOpeningInBrowser(false);
-    }
-  }, [
-    activeFrame?.rawPath,
-    chatUri,
-    confirmSensitive,
-    data?.kind,
-    data?.ok,
-    data?.resolvedPath,
-    openLocalFile,
-    openingInBrowser,
-    pcFile,
-    sessionUri,
-    t,
-    toast,
-    workspaceFolder,
-  ]);
 
   const handleInsertRef = useCallback(() => {
     if (!onInsertToComposer || !data) return;
@@ -449,7 +421,7 @@ export function FilePreviewModal({
       }
       const ref = parseFileLinkTarget(href, { explicitLink: true });
       if (!ref) {
-        toast.show("此链接仅适合在系统浏览器中打开。", { variant: "info" });
+        toast.show("此链接类型无法在安全预览中打开。", { variant: "info" });
         return;
       }
       const relativeToCurrent =
@@ -580,12 +552,14 @@ export function FilePreviewModal({
         gap: 8,
       },
       pathRow: {
+        minHeight: MIN_TOUCH_TARGET,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 6,
       },
       pathText: {
         flex: 1,
+        minWidth: 0,
         color: theme.colors.foreground,
         fontFamily: MONO_FONT,
         fontSize: 12,
@@ -740,8 +714,15 @@ export function FilePreviewModal({
       },
       modeTrigger: {
         minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 8,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
         flexDirection: "row" as const,
         alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexShrink: 0,
         gap: 3,
       },
       modeMenu: {
@@ -845,7 +826,7 @@ export function FilePreviewModal({
       <View style={styles.body}>
         {!readerMode ? (
         <View style={styles.metaBox} testID="vsc-file-preview-header">
-          <View style={styles.pathRow}>
+          <View style={styles.pathRow} testID="vsc-file-preview-path-row">
             {navStack.length > 1 ? (
               <Pressable
                 accessibilityRole="button"
@@ -865,7 +846,61 @@ export function FilePreviewModal({
               numberOfLines={2}
               testID="vsc-file-preview-path"
             />
+            {data?.ok && data.kind === "html" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("files.previewMode")}
+                accessibilityState={{ expanded: pcModeMenuOpen }}
+                testID="vsc-pc-file-mode-trigger"
+                style={styles.modeTrigger}
+                onPress={() => setPcModeMenuOpen((value) => !value)}
+              >
+                <Text style={styles.badgeText} numberOfLines={1}>
+                  {viewMode === "source"
+                    ? t("files.modeSource")
+                    : pcHtmlMode === "raw"
+                      ? t("files.modeOriginal")
+                      : t("files.modeReading")}
+                </Text>
+                <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
           </View>
+
+          {data?.ok && data.kind === "html" && pcModeMenuOpen ? (
+            <View style={styles.modeMenu} testID="vsc-pc-file-mode-control">
+              {([
+                ...(HtmlFrame ? [{ key: "raw" as const, label: t("files.modeOriginal") }] : []),
+                { key: "read" as const, label: t("files.modeReading") },
+                { key: "source" as const, label: t("files.modeSource") },
+              ]).map(({ key, label }) => {
+                const selected =
+                  key === "source"
+                    ? viewMode === "source"
+                    : viewMode === "preview" && pcHtmlMode === key;
+                return (
+                  <Pressable
+                    key={key}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    testID={`vsc-pc-file-mode-${key}`}
+                    style={styles.modeOption}
+                    onPress={() => {
+                      if (key === "source") setViewMode("source");
+                      else {
+                        setViewMode("preview");
+                        setPcHtmlMode(key);
+                      }
+                      setPcModeMenuOpen(false);
+                    }}
+                  >
+                    <Text style={styles.actionBtnText}>{label}</Text>
+                    {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
 
           {pcFile?.versions && pcFile.versions.length > 1 ? (
             <View style={styles.versionRow} testID="vsc-pc-file-versions">
@@ -915,6 +950,11 @@ export function FilePreviewModal({
                 <Text style={styles.badgeText}>{formatFileSizeShort(data.sizeBytes)}</Text>
               </View>
             ) : null}
+            {data?.ok && data.kind === "image" && data.imageOptimized ? (
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>已为手机优化</Text>
+              </View>
+            ) : null}
             {typeof data?.totalLines === "number" ? (
               <View style={styles.badge}>
                 <Text style={styles.badgeText}>
@@ -929,72 +969,7 @@ export function FilePreviewModal({
                 <Text style={[styles.badgeText, { color: theme.colors.accent }]}>定位 {lineBadge}</Text>
               </View>
             ) : null}
-            {data?.ok && data.kind === "html" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("files.previewMode")}
-                accessibilityState={{ expanded: pcModeMenuOpen }}
-                testID="vsc-pc-file-mode-trigger"
-                style={styles.modeTrigger}
-                onPress={() => setPcModeMenuOpen((value) => !value)}
-              >
-                <Text style={styles.badgeText}>
-                  {viewMode === "source" ? t("files.modeSource") : pcHtmlMode === "raw" ? t("files.modeOriginal") : t("files.modeReading")}
-                </Text>
-                <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            ) : null}
-            {data?.ok && data.kind === "html" && data.resolvedPath ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("files.openBrowser")}
-                accessibilityState={{ disabled: openingInBrowser, busy: openingInBrowser }}
-                testID="vsc-file-preview-open-browser"
-                style={[styles.modeTrigger, openingInBrowser ? { opacity: 0.55 } : null]}
-                disabled={openingInBrowser}
-                onPress={() => {
-                  void handleOpenInBrowser();
-                }}
-              >
-                <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
-                <Text style={[styles.badgeText, { color: theme.colors.accent }]}>
-                  {openingInBrowser ? t("files.openingBrowser") : t("files.openBrowser")}
-                </Text>
-              </Pressable>
-            ) : null}
           </View>
-
-          {data?.ok && data.kind === "html" && pcModeMenuOpen ? (
-            <View style={styles.modeMenu} testID="vsc-pc-file-mode-control">
-              {([
-                ...(HtmlFrame ? [{ key: "raw" as const, label: t("files.modeOriginal") }] : []),
-                { key: "read" as const, label: t("files.modeReading") },
-                { key: "source" as const, label: t("files.modeSource") },
-              ]).map(({ key, label }) => {
-                const selected = key === "source" ? viewMode === "source" : viewMode === "preview" && pcHtmlMode === key;
-                return (
-                  <Pressable
-                    key={key}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    testID={`vsc-pc-file-mode-${key}`}
-                    style={styles.modeOption}
-                    onPress={() => {
-                      if (key === "source") setViewMode("source");
-                      else {
-                        setViewMode("preview");
-                        setPcHtmlMode(key);
-                      }
-                      setPcModeMenuOpen(false);
-                    }}
-                  >
-                    <Text style={styles.actionBtnText}>{label}</Text>
-                    {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
 
           {!pcFile ? (
           <View style={styles.actionRow}>
@@ -1233,30 +1208,97 @@ export function FilePreviewModal({
                 ))
               )}
             </View>
-          ) : data.kind === "image" && data.imageDataUrl ? (
-            <View style={{ gap: 10, alignItems: "center" }} testID="vsc-file-preview-image">
-              <ScrollView
-                minimumZoomScale={1}
-                maximumZoomScale={5}
-                bouncesZoom
-                contentContainerStyle={{
-                  alignItems: "center",
-                  justifyContent: "center",
-                  minHeight: readerMode ? 560 : compact ? 300 : 440,
-                }}
-              >
-                <Image
-                  source={{ uri: data.imageDataUrl }}
-                  accessibilityLabel={data.fileName}
+          ) : data.kind === "image" ? (
+            <View
+              style={{ width: "100%", gap: 10, alignItems: "stretch" }}
+              testID="vsc-file-preview-image"
+              onLayout={(event) => {
+                const width = Math.floor(event.nativeEvent.layout.width);
+                if (width > 0 && width !== imageViewportWidth) {
+                  setImageViewportWidth(width);
+                }
+              }}
+            >
+              {!data.imageDataUrl ? (
+                <View style={styles.stateBox} testID="vsc-file-preview-image-unavailable">
+                  <Text style={styles.stateTitle}>图片没有可显示的数据</Text>
+                  <Text style={styles.stateBody}>{data.error || "请重新读取该文件。"}</Text>
+                </View>
+              ) : imageRenderError ? (
+                <View style={styles.stateBox} testID="vsc-file-preview-image-error">
+                  <Text style={[styles.stateTitle, { color: theme.colors.statusDanger }]}>
+                    手机无法解码这张图片
+                  </Text>
+                  <Text style={styles.stateBody}>
+                    已保留文件路径。请重试，或将原图另存为 JPEG、PNG、WebP 后再次打开。
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    testID="vsc-file-preview-image-retry"
+                    style={styles.actionBtn}
+                    onPress={() => activeFrame && loadPreview(activeFrame, windowStartLine)}
+                  >
+                    <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
+                    <Text style={[styles.actionBtnText, { color: theme.colors.accent }]}>重新读取</Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <ScrollView
+                  minimumZoomScale={1}
+                  maximumZoomScale={5}
+                  bouncesZoom
+                  nestedScrollEnabled
+                  testID="vsc-file-preview-image-zoom"
                   style={{
-                    width: "100%",
-                    height: readerMode ? 620 : compact ? 280 : 420,
-                    borderRadius: readerMode ? 0 : 10,
-                    backgroundColor: theme.colors.surface2,
+                    width: imageViewportWidth > 0 ? imageViewportWidth : "100%",
+                    alignSelf: "stretch",
+                    minHeight: readerMode ? 560 : compact ? 300 : 440,
                   }}
-                  resizeMode="contain"
-                />
-              </ScrollView>
+                  contentContainerStyle={{
+                    width: imageViewportWidth > 0 ? imageViewportWidth : "100%",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    minHeight: readerMode ? 560 : compact ? 300 : 440,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: imageViewportWidth > 0 ? imageViewportWidth : "100%",
+                      alignSelf: "stretch",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {!imageLoaded ? (
+                      <View
+                        style={{ position: "absolute", zIndex: 1, alignItems: "center", gap: 8 }}
+                        testID="vsc-file-preview-image-loading"
+                      >
+                        <Loading />
+                        <Text style={styles.stateBody}>正在解码图片…</Text>
+                      </View>
+                    ) : null}
+                    <Image
+                      source={{ uri: data.imageDataUrl }}
+                      accessibilityLabel={data.fileName}
+                      testID="vsc-file-preview-image-render"
+                      style={{
+                        width: imageViewportWidth > 0 ? imageViewportWidth : "100%",
+                        height: readerMode ? 620 : compact ? 280 : 420,
+                        borderRadius: readerMode ? 0 : 10,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                      resizeMode="contain"
+                      onLoadStart={() => {
+                        setImageLoaded(false);
+                        setImageRenderError(null);
+                      }}
+                      onLoad={() => setImageLoaded(true)}
+                      onError={() => setImageRenderError("IMAGE_DECODE_FAILED")}
+                    />
+                  </View>
+                </ScrollView>
+              )}
             </View>
           ) : data.kind === "html" &&
             viewMode === "preview" &&

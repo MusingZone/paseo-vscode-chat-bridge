@@ -208,7 +208,13 @@ export class AhpClient {
   clientId: string;
   readonly closed: boolean;
   initResult: { protocolVersion?: string; snapshots?: Array<{ resource: string; state?: Record<string, unknown> }> } | null;
-  rootState: { agents?: Array<{ provider: string; models?: AhpModelEntry[] }> } | null;
+  rootState: {
+    agents?: Array<{
+      provider: string;
+      displayName?: string;
+      models?: AhpModelEntry[];
+    }>;
+  } | null;
   static connect(endpoint: EndpointEntry, opts?: { initialSubscriptions?: string[]; timeoutMs?: number }): Promise<AhpClient>;
   onNotification(fn: (msg: AhpNotificationMessage) => void): () => void;
   onClose(fn: () => void): () => void;

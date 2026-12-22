@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -28,6 +28,7 @@ import {
 import { isPolicyBlockedModelId } from "../shared/formatters";
 import { resolveRecommendedWorkspaceFolder } from "../shared/workspaces";
 import { rememberedModelThinking, resolveNewChatModelAndThinking } from "./composer-model-policy";
+import { useBridgeTranslation } from "./i18n";
 import { buildModelPickerGroups, modelThinkingLabel } from "./model-picker";
 import {
   areComposeDraftContentsEquivalent,
@@ -76,7 +77,13 @@ import {
   resolveOverlayCompactChrome,
 } from "./dropdown-layout";
 import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
+import {
+  MODEL_CATALOG_DAILY_REFRESH_MS,
+  summarizeModelCatalog,
+  useModelCatalogAutoRefresh,
+} from "./model-catalog-sync";
 import { AttachmentPicker, defaultAttachmentPrompt } from "./attachment-picker";
+import { useOperationToast as useToast } from "./operation-toast";
 import {
   OutputTextLayoutBoundary,
   SelectableOutputText,
@@ -179,6 +186,7 @@ export function NewChatComposer({
   onRegisterBackHandler,
 }: NewChatModalProps) {
   const toast = useToast();
+  const { t } = useBridgeTranslation();
   const queryClient = useQueryClient();
   const scrollViewRef = useRef<ScrollView>(null);
   const promptInputRef = useRef<ImeSafeTextInputHandle>(null);
@@ -395,7 +403,29 @@ export function NewChatComposer({
     queryFn: () => fetchOptions({ workspaceHint: preferredFolder ?? undefined }),
     enabled: open,
     staleTime: 10_000,
+    refetchInterval: MODEL_CATALOG_DAILY_REFRESH_MS,
+    refetchIntervalInBackground: false,
   });
+  useModelCatalogAutoRefresh({
+    enabled: open,
+    refetch: optionsQuery.refetch,
+  });
+  const modelCatalogNote = useMemo(() => {
+    const catalog = optionsQuery.data?.modelCatalog;
+    if (!catalog) return null;
+    const summary = summarizeModelCatalog(catalog);
+    return t("modelCatalog.note", {
+      observedAt: summary.observedAt,
+      providerCount: summary.providerCount,
+      advertisedCount: summary.advertisedCount,
+      policyBlockedCount: summary.policyBlockedCount,
+      blockedExamples: summary.blockedExamples
+        ? t("modelCatalog.blockedExamples", {
+            examples: summary.blockedExamples,
+          })
+        : "",
+    });
+  }, [optionsQuery.data?.modelCatalog, t]);
 
   useLayoutEffect(() => {
     optionsDataRef.current = {
@@ -626,7 +656,6 @@ export function NewChatComposer({
       if (next === "background" || next === "inactive") {
         flushPendingComposeDraft();
       } else if (resumed && openRef.current) {
-        void optionsQuery.refetch();
         if (draftLoadErrorRef.current?.retryAfterReconnect && !draftLoadInFlightRef.current) {
           runComposeDraftLoadRef.current({ allowAutoRetry: false });
         }
@@ -635,7 +664,7 @@ export function NewChatComposer({
     return () => {
       sub?.remove?.();
     };
-  }, [flushPendingComposeDraft, optionsQuery.refetch, requestGuard]);
+  }, [flushPendingComposeDraft, requestGuard]);
 
   // Re-open initialization from memory draft (preserve draft instead of wiping on close)
   useEffect(() => {
@@ -1186,6 +1215,77 @@ export function NewChatComposer({
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      !open ||
+      !draftHydrated ||
+      !initializedForOpen ||
+      optionsQuery.isFetching ||
+      !optionsQuery.data?.connected ||
+      !modelId.trim()
+    ) {
+      return;
+    }
+    const data = optionsQuery.data;
+    const resolved = resolveNewChatModelAndThinking({
+      draftModel: modelId,
+      draftThinking: thinking,
+      userTouchedThinking: userTouchedThinkingRef.current,
+      models: data.models,
+      blockedModels: data.blockedModels,
+      defaultModel: data.defaultModel,
+      defaultModelConfigured: data.defaultModelConfigured,
+      recommendedDefaultModel: data.recommendedDefaultModel,
+      defaultThinking: data.defaultThinking ?? data.droppedDefaultThinking ?? null,
+    });
+    const nextModelId = resolved.model?.id ?? "";
+    const nextThinking = resolved.model?.thinkingLevels.includes(resolved.thinking ?? "")
+      ? resolved.thinking
+      : null;
+    if (nextModelId === modelId && nextThinking === thinking) return;
+
+    liveActiveFieldsRef.current = {
+      ...liveActiveFieldsRef.current,
+      model: nextModelId,
+      thinking: nextThinking,
+    };
+    setModelId(nextModelId);
+    setThinking(nextThinking);
+    if (nextModelId && resolved.fellBackFrom) {
+      const reason =
+        resolved.fellBackReason === "blocked"
+          ? "已被屏蔽规则拦截"
+          : resolved.fellBackReason === "hidden"
+            ? "已在 VS Code 中隐藏"
+            : "当前在 VS Code 中不可用";
+      setModelFallbackNotice(
+        `原选择模型「${resolved.fellBackFrom}」${reason}，已自动回退为 ${nextModelId}。`,
+      );
+    } else if (!nextModelId) {
+      setModelFallbackNotice(
+        `原选择模型「${modelId}」当前不可用，请重新选择。`,
+      );
+    } else {
+      setModelFallbackNotice(null);
+    }
+    scheduleDraftSave(
+      buildCurrentDraft({
+        model: nextModelId,
+        thinking: nextThinking,
+      }),
+    );
+  }, [
+    open,
+    draftHydrated,
+    initializedForOpen,
+    optionsQuery.isFetching,
+    optionsQuery.data,
+    modelId,
+    thinking,
+    scheduleDraftSave,
+    buildCurrentDraft,
+  ]);
+
   // Clears ONLY the active compose fields in memory + disk; NEVER deletes retained
   // recovery snapshots (`preservedDrafts`) — safe to run even after component unmount!
   const clearActiveComposeDraftStorage = useCallback(() => {
@@ -1483,7 +1583,12 @@ export function NewChatComposer({
       onCreated(existingCreated);
       return;
     }
-    const chosenModel = selectedModel?.id ?? modelId.trim();
+    const chosenModel = selectedModel?.id ?? "";
+    if (!chosenModel) {
+      setStep("edit");
+      setValidationError("模型目录已更新，原选择不再可用，请重新选择后再创建。");
+      return;
+    }
     const chosenThinking =
       selectedModel && thinking && selectedModel.thinkingLevels.includes(thinking)
         ? thinking
@@ -1521,7 +1626,11 @@ export function NewChatComposer({
       scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
     }
-    if (!modelId.trim() || isPolicyBlockedModelId(modelId, blockedModels)) {
+    if (
+      !selectedModel ||
+      !modelId.trim() ||
+      isPolicyBlockedModelId(modelId, blockedModels, selectedModel.name)
+    ) {
       setValidationError("请选择可用的模型（当前模型未填写或已被本地 blockedModels 配置拦截）。");
       scrollViewRef.current?.scrollToEnd?.({ animated: true });
       return;
@@ -3107,6 +3216,14 @@ export function NewChatComposer({
               keyboardDismissMode="on-drag"
             >
               <View style={styles.pickerList}>
+                {modelCatalogNote ? (
+                  <Text
+                    style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
+                    testID="vsc-new-model-catalog-status"
+                  >
+                    {modelCatalogNote}
+                  </Text>
+                ) : null}
                 {optionsQuery.data?.modelPreferencesWarning && !newChatCompactChrome ? (
                   <Text
                     style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}

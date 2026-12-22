@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, Loading, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, ScrollView, Text, View } from "react-native";
 import {
@@ -13,6 +13,7 @@ import {
 } from "../shared/contracts";
 import { formatFileSizeShort, formatRelativeTimeZh } from "../shared/formatters";
 import { ImeSafeTextInput } from "./ime-text-input";
+import { useOperationToast as useToast } from "./operation-toast";
 import { MIN_TOUCH_TARGET } from "./styles";
 
 export interface AttachmentPickerProps {

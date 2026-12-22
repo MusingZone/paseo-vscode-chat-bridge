@@ -22,7 +22,12 @@ import {
   type InputNeededRecord,
   type SerializedSessionSummary,
 } from "#bridge/commands";
-import { extractStringOrMarkdown, resolveTurnSelection, type NormalizedTurn } from "#bridge/format";
+import {
+  extractStringOrMarkdown,
+  orderSessionsForList,
+  resolveTurnSelection,
+  type NormalizedTurn,
+} from "#bridge/format";
 import { inspectWorkspaceFolder } from "./workspace-paths";
 import { resolveAttachmentsForSend } from "./attachments";
 import {
@@ -76,6 +81,7 @@ import {
   type ChatDbRow,
   type VscodeModelPreferences,
 } from "#bridge/store";
+import { enrichSessionContentActivity } from "#bridge/session-recency";
 import {
   answerInputRpc,
   confirmToolRpc,
@@ -112,6 +118,7 @@ import {
   type InputQuestion,
   type InputQuestionKind,
   type InputQuestionOption,
+  type ModelCatalogStatus,
   type ModelOption,
   type PendingMessageOrigin,
   type PlanReviewInfo,
@@ -853,6 +860,11 @@ function buildBaseSessionSummary(
     external: s.external,
     createdAt: s.createdAt ?? null,
     modifiedAt,
+    contentActivityAt:
+      s.contentActivityAt ??
+      modifiedAt ??
+      s.createdAt ??
+      null,
   };
 }
 
@@ -1097,6 +1109,15 @@ export function mapSessionDetail(
   const mappedTurns = rawTurns.map((turn, idx) =>
     mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
   );
+  const contentActivityAt = mappedTurns.reduce<string | null>((latest, turn) => {
+    const candidate = turn.completedAt ?? turn.startedAt ?? null;
+    if (!candidate) return latest;
+    const candidateMs = Date.parse(candidate);
+    const latestMs = latest ? Date.parse(latest) : 0;
+    return Number.isFinite(candidateMs) && candidateMs > latestMs
+      ? candidate
+      : latest;
+  }, null) ?? detail.createdAt ?? detail.modifiedAt ?? null;
   const lastTurnSelection = [...mappedTurns]
     .reverse()
     .map(resolveTurnSelection)
@@ -1149,6 +1170,7 @@ export function mapSessionDetail(
       ? lastTurnSelection.thinkingSource
       : detail.thinkingSource ?? "host_unexposed",
     modifiedAt: detail.modifiedAt ?? null,
+    contentActivityAt,
     sessionModifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
     createdAt: detail.createdAt ?? null,
     chats: mappedChats,
@@ -1239,6 +1261,63 @@ export function mapEligibleModels(
     });
 }
 
+export function buildModelCatalogStatus(params: {
+  agents: readonly {
+    provider: string;
+    displayName?: string;
+    models?: readonly AhpModelEntry[];
+  }[];
+  requestedProvider: string;
+  blockedModels: readonly string[];
+  observedAt?: string;
+}): ModelCatalogStatus {
+  const observedAt = params.observedAt ?? new Date().toISOString();
+  const providers = params.agents
+    .filter((agent) => typeof agent.provider === "string" && agent.provider.trim())
+    .map((agent) => {
+      const models = Array.isArray(agent.models) ? agent.models : [];
+      const blocked = models
+        .filter((model) => !isModelEligible(model, params.blockedModels))
+        .slice()
+        .sort((a, b) =>
+          String(b.name || b.id).localeCompare(
+            String(a.name || a.id),
+            undefined,
+            { numeric: true, sensitivity: "base" },
+          ),
+        );
+      return {
+        provider: agent.provider,
+        ...(agent.displayName ? { displayName: agent.displayName } : {}),
+        advertisedCount: models.length,
+        policyEligibleCount: models.length - blocked.length,
+        policyBlockedCount: blocked.length,
+        policyBlockedExamples: blocked.slice(0, 8).map((model) => ({
+          id: model.id,
+          name: model.name || model.id,
+        })),
+      };
+    });
+  const totals = providers.reduce(
+    (current, provider) => ({
+      advertisedCount: current.advertisedCount + provider.advertisedCount,
+      policyEligibleCount: current.policyEligibleCount + provider.policyEligibleCount,
+      policyBlockedCount: current.policyBlockedCount + provider.policyBlockedCount,
+    }),
+    {
+      advertisedCount: 0,
+      policyEligibleCount: 0,
+      policyBlockedCount: 0,
+    },
+  );
+  return {
+    observedAt,
+    requestedProvider: params.requestedProvider,
+    ...totals,
+    providers,
+  };
+}
+
 export function resolveVscodeModelPickerPreferences(
   models: readonly AhpModelEntry[],
   provider: string,
@@ -1302,17 +1381,21 @@ export function resolveVscodeModelPickerPreferences(
 }
 
 export function recentPrimarySessionModels(
-  sessions: readonly AhpSessionSummary[],
+  sessions: readonly (AhpSessionSummary & { contentActivityAt?: string | null })[],
   rowsBySession: ReadonlyMap<string, readonly Pick<ChatDbRow, "chatOrder" | "parentChat" | "modelId">[]>,
   provider: string,
 ): string[] {
   return sessions
     .filter((session) =>
       (!session.provider || session.provider === provider) &&
-      Number.isFinite(Date.parse(session.modifiedAt || "")),
+      Number.isFinite(Date.parse(session.contentActivityAt || session.modifiedAt || "")),
     )
     .slice()
-    .sort((a, b) => Date.parse(b.modifiedAt || "") - Date.parse(a.modifiedAt || ""))
+    .sort(
+      (a, b) =>
+        Date.parse(b.contentActivityAt || b.modifiedAt || "") -
+        Date.parse(a.contentActivityAt || a.modifiedAt || ""),
+    )
     .map((session) =>
       rowsBySession.get(session.resource)?.find((row) => row.chatOrder === 0 && !row.parentChat)?.modelId,
     )
@@ -1971,6 +2054,11 @@ export async function handleGetComposeOptions(
       }
 
       const rawModels = ctx.client.getProviderModels(provider);
+      const modelCatalog = buildModelCatalogStatus({
+        agents: ctx.client.rootState?.agents ?? [],
+        requestedProvider: provider,
+        blockedModels,
+      });
       const recommendedDefaultModel =
         findHostDefaultEligibleModel(rawModels, blockedModels)?.id ?? null;
       const productDefaultModel =
@@ -1989,10 +2077,18 @@ export async function handleGetComposeOptions(
         hiddenModelIds: nativePreferences.hiddenModelIds,
       });
       const includeFolders = input.includeFolders !== false;
-      const sessions = includeFolders ? await ctx.client.listSessions() : [];
+      const rawSessions = includeFolders ? await ctx.client.listSessions() : [];
       const sessionChats = includeFolders
-        ? await lookupBatchSessionChatsReadOnly(sessions.map((session) => session.resource))
+        ? await lookupBatchSessionChatsReadOnly(rawSessions.map((session) => session.resource))
         : new Map<string, ChatDbRow[]>();
+      const sessions = includeFolders
+        ? orderSessionsForList(
+            await enrichSessionContentActivity(rawSessions, {
+              rowsBySession: sessionChats,
+            }),
+            { prioritizePinned: false },
+          )
+        : [];
       const modelPreferences = resolveVscodeModelPickerPreferences(
         rawModels.filter((model) => isModelEligible(model, blockedModels)),
         provider,
@@ -2053,7 +2149,7 @@ export async function handleGetComposeOptions(
         if (s._meta?.workspaceless) continue;
         for (const wd of s.workingDirectories || []) {
           const fsPath = vscodeUriToFsPath(wd);
-          addFolder(fsPath, s.modifiedAt ?? null, 1);
+          addFolder(fsPath, s.contentActivityAt ?? s.modifiedAt ?? null, 1);
         }
       }
       const workspaceHint = input.workspaceHint?.trim() || "";
@@ -2082,6 +2178,7 @@ export async function handleGetComposeOptions(
         thinkingByModel: modelPreferences.thinkingByModel,
         recentModels: modelPreferences.recentModels,
         modelPreferencesWarning,
+        modelCatalog,
         recommendedFolder:
           (recommendedInspected
             ? recommendedInspected.isWorktree
@@ -3925,8 +4022,9 @@ function buildSettingsSnapshot(params: {
   connected: boolean;
   hostError: string | null;
   rawModels: AhpModelEntry[];
+  modelCatalog?: ModelCatalogStatus;
 }): BridgeSettingsSnapshot {
-  const { cfg, provider, connected, hostError, rawModels } = params;
+  const { cfg, provider, connected, hostError, rawModels, modelCatalog } = params;
   const configuredBlocked = normalizeConfiguredBlockedModels(cfg.blockedModels);
   const effectiveBlocked = getBlockedModels(cfg);
   const blockedModelsEnvOverride = process.env.VSC_BLOCKED_MODELS !== undefined;
@@ -4004,6 +4102,7 @@ function buildSettingsSnapshot(params: {
     enablePaseoDesktopNotifications: cfg.enablePaseoDesktopNotifications === true,
     pushStatus: classifyPushStatus(cfg),
     modelPreferencesWarning: nativePreferences?.warning ?? null,
+    ...(modelCatalog ? { modelCatalog } : {}),
     models,
   };
 }
@@ -4011,7 +4110,13 @@ function buildSettingsSnapshot(params: {
 async function probeHostCatalogForSettings(
   provider: string,
   endpointOptions?: Record<string, unknown>,
-): Promise<{ connected: boolean; hostError: string | null; rawModels: AhpModelEntry[] }> {
+  blockedModelsOverride?: readonly string[],
+): Promise<{
+  connected: boolean;
+  hostError: string | null;
+  rawModels: AhpModelEntry[];
+  modelCatalog?: ModelCatalogStatus;
+}> {
   try {
     const ctx = await connectWithVersionCheck({
       requireKnownForWrite: false,
@@ -4030,6 +4135,11 @@ async function probeHostCatalogForSettings(
         connected: true,
         hostError: null,
         rawModels: ctx.client.getProviderModels(provider),
+        modelCatalog: buildModelCatalogStatus({
+          agents: ctx.client.rootState?.agents ?? [],
+          requestedProvider: provider,
+          blockedModels: blockedModelsOverride ?? getBlockedModels(readConfig()),
+        }),
       };
     } finally {
       ctx.client?.close();
@@ -4059,6 +4169,7 @@ export async function handleGetBridgeSettings(
     connected: catalog.connected,
     hostError: catalog.hostError,
     rawModels: catalog.rawModels,
+    modelCatalog: catalog.modelCatalog,
   });
 }
 
@@ -4082,7 +4193,11 @@ export async function handleSaveBridgeSettings(
   }
 
   const effectiveBlocked = getBlockedModels(nextCfg);
-  const catalog = await probeHostCatalogForSettings(provider, endpointOptions);
+  const catalog = await probeHostCatalogForSettings(
+    provider,
+    endpointOptions,
+    effectiveBlocked,
+  );
 
   if (input.defaultModel !== undefined) {
     const trimmed = typeof input.defaultModel === "string" ? input.defaultModel.trim() : "";
@@ -4209,6 +4324,7 @@ export async function handleSaveBridgeSettings(
       connected: catalog.connected,
       hostError: catalog.hostError,
       rawModels: catalog.rawModels,
+      modelCatalog: catalog.modelCatalog,
     }),
   };
 }

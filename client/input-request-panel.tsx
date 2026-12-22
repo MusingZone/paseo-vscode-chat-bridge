@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Keyboard, Platform, Pressable, ScrollView, Text, View } from "react-native";
@@ -22,6 +22,7 @@ import {
 } from "../shared/formatters";
 import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
 import { MarkdownView } from "./markdown-view";
+import { useOperationToast as useToast } from "./operation-toast";
 import {
   OutputTextLayoutBoundary,
   SelectableOutputText,

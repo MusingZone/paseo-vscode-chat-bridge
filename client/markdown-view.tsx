@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
-import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown, copyText } from "@getpaseo/plugin/client/ui";
 import {
   memo,
   useCallback,
@@ -30,6 +30,7 @@ import {
 import { countGraphemes, hasMoreGraphemesThan, sliceGraphemes } from "../shared/formatters";
 import { htmlToSafeMarkdown, looksLikeHtmlDocument } from "../shared/html-preview";
 import { sanitizeMarkdownForPreview } from "../shared/markdown";
+import { useOperationToast as useToast } from "./operation-toast";
 import { SelectableOutputText } from "./selectable-output-text";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 

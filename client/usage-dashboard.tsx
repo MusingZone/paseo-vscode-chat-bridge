@@ -4,7 +4,7 @@ import {
   type PluginWorkspacePanelProps,
   useRpc,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -19,6 +19,7 @@ import {
 import { formatTimestamp } from "../shared/formatters";
 import type { BackPressHandler } from "./dismiss-layer";
 import { useBridgeTranslation } from "./i18n";
+import { useOperationToast as useToast } from "./operation-toast";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
 export function formatUsageMetricNumber(value: number): string {

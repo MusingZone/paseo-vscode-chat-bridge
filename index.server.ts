@@ -29,7 +29,7 @@ import {
   handleSetSessionRead,
   handleStopChat,
 } from "./server/bridge-handlers";
-import { handleFilePreview, handleOpenLocalHtmlFile } from "./server/file-preview";
+import { handleFilePreview } from "./server/file-preview";
 import {
   handleListPcDirectory,
   handleListPcFiles,
@@ -66,7 +66,6 @@ import {
   filePreviewRpc,
   listPcDirectoryRpc,
   listPcFilesRpc,
-  openLocalFileRpc,
   previewPcFileRpc,
   resolvePcPathRpc,
   getAgyRunProgressRpc,
@@ -218,8 +217,6 @@ export default function contribute(server: PluginServerContext) {
     instrumentRpc("settings.save", () => handleSaveBridgeSettings(input)));
   server.handle(filePreviewRpc, (input) =>
     instrumentRpc("file.preview", () => handleFilePreview(input)));
-  server.handle(openLocalFileRpc, (input) =>
-    instrumentRpc("file.open_local", () => handleOpenLocalHtmlFile(input)));
   server.handle(listPcFilesRpc, (input) =>
     instrumentRpc("pc_files.list", () => handleListPcFiles(input)));
   server.handle(resolvePcPathRpc, (input) =>
