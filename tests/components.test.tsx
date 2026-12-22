@@ -2947,6 +2947,185 @@ test("Chat file drawer searches, pages, and keeps modification-time descending o
   }
 });
 
+test("Chat file search stays mounted through empty results and short extension terms keep exact boundaries", async () => {
+  const stableItems: PcFileItem[] = [
+    {
+      path: "C:\\repo\\README.md",
+      name: "README.md",
+      foldedName: "README.md",
+      extension: "md",
+      sizeBytes: 40,
+      modifiedAt: "2026-12-22T20:00:00Z",
+      sensitive: false,
+      source: "chat_reference",
+      sessionUri: "ahp-session:/search-focus",
+      sessionTitle: "Search focus",
+    },
+    {
+      path: "C:\\repo\\tsx.cmd",
+      name: "tsx.cmd",
+      foldedName: "tsx.cmd",
+      extension: "cmd",
+      sizeBytes: 20,
+      modifiedAt: "2026-12-22T19:00:00Z",
+      sensitive: false,
+      source: "chat_reference",
+      sessionUri: "ahp-session:/search-focus",
+      sessionTitle: "Search focus",
+    },
+    {
+      path: "C:\\repo\\photo.jpeg",
+      name: "photo.jpeg",
+      foldedName: "photo.jpeg",
+      extension: "jpeg",
+      sizeBytes: 120,
+      modifiedAt: "2026-12-22T18:00:00Z",
+      sensitive: false,
+      source: "chat_reference",
+      sessionUri: "ahp-session:/search-focus",
+      sessionTitle: "Search focus",
+    },
+  ];
+  const result: PcFilesListResult = {
+    ok: true,
+    groups: [{
+      sessionUri: "ahp-session:/search-focus",
+      title: "Search focus",
+      modifiedAt: stableItems[0].modifiedAt,
+      items: stableItems,
+      truncated: false,
+    }],
+    pinned: [],
+    recentlyOpened: [],
+    quickRoots: [],
+    generatedAt: "2026-12-22T20:00:00.000Z",
+    warning: null,
+  };
+  const view = renderWithQuery(
+    React.createElement(PcChatFilesSheet, {
+      open: true,
+      result: null,
+      theme: DARK_THEME,
+      compact: true,
+      onClose: () => {},
+      onOpen: () => {},
+    }),
+  );
+  try {
+    const initialInput = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    assert.ok(
+      initialInput,
+      "the search field must be available while the first file scan is still pending",
+    );
+    assert.equal(
+      initialInput.props.autoCorrect,
+      false,
+      "file extension and abbreviation searches must not be rewritten by autocorrect",
+    );
+    await act(async () => {
+      view.renderer.update(
+        React.createElement(
+          QueryClientProvider,
+          { client: view.qc },
+          React.createElement(PcChatFilesSheet, {
+            open: true,
+            result,
+            theme: DARK_THEME,
+            compact: true,
+            onClose: () => {},
+            onOpen: () => {},
+          }),
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("m");
+    });
+    const whileTyping = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    act(() => {
+      whileTyping.props.onChangeText("md");
+    });
+    assert.deepEqual(
+      [...new Set(view.renderer.root.findAll(
+        (node) =>
+          typeof node.props?.testID === "string" &&
+          node.props.testID.startsWith("vsc-pc-file-row-"),
+      ).map((node) => String(node.props.testID)))],
+      ["vsc-pc-file-row-README.md"],
+      "md must match the extension token, not the trailing letters in tsx.cmd",
+    );
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("read");
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-pc-file-row-README.md" }));
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("image");
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-pc-file-row-photo.jpeg" }));
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("md");
+    });
+
+    const beforeEmpty = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    await act(async () => {
+      view.renderer.update(
+        React.createElement(
+          QueryClientProvider,
+          { client: view.qc },
+          React.createElement(PcChatFilesSheet, {
+            open: true,
+            result: {
+              ...result,
+              groups: [],
+              generatedAt: "2026-12-22T20:00:01.000Z",
+            },
+            theme: DARK_THEME,
+            compact: true,
+            onClose: () => {},
+            onOpen: () => {},
+          }),
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const afterEmpty = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    assert.equal(
+      afterEmpty,
+      beforeEmpty,
+      "an empty server result must not unmount the focused input or dismiss the keyboard",
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-files-search" }));
+    act(() => {
+      afterEmpty.props.onChangeText("markdown");
+    });
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-search" }),
+      "typing can continue after a no-match response without reopening the drawer",
+    );
+    assert.equal(
+      Number(
+        flattenStyle(
+          view.renderer.root.findByProps({ testID: "vsc-chat-files-search-clear" }).props.style,
+        ).minWidth,
+      ),
+      44,
+    );
+    const beforeClear = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-search-clear" }).props.onPress();
+    });
+    const afterClear = findNativeInput(view.renderer.root, "vsc-chat-files-search");
+    assert.equal(
+      afterClear,
+      beforeClear,
+      "clearing must clear the existing IME node and refocus it, not replace the input",
+    );
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
 test("ChatList ordering ignores metadata-only recency while keeping active input/running first", () => {
   const base = (resource: string, title: string): SessionSummary => ({
     ...SAMPLE_SESSIONS[0],
@@ -44417,6 +44596,37 @@ test("mobile orientation switches to a collapsible split view without closing th
     assert.equal(listPaneStyle.borderRightWidth, 1);
     assert.equal(view.renderer.root.findByType(ChatList).props.compact, false);
     assert.equal(view.renderer.root.findByType(ChatDetail).props.compact, false);
+    assert.equal(view.renderer.root.findByType(ChatList).props.splitPane, true);
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-split-top-row" }));
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-list-full-top-row" }).length,
+      0,
+      "landscape split list must not render the tall full-screen title/actions row",
+    );
+    const compactPaneHeader = flattenStyle(
+      view.renderer.root.findByProps({ testID: "vsc-chat-list-header" }).props.style,
+    );
+    assert.equal(compactPaneHeader.paddingTop, 8);
+    assert.equal(compactPaneHeader.paddingBottom, 7);
+    assert.equal(compactPaneHeader.gap, 6);
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-filters" }));
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-list-usage" }).length,
+      0,
+      "secondary Usage leaves the narrow split header so search remains usable",
+    );
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-list-search").props.onChangeText("T");
+    });
+    assert.equal(
+      Number(
+        flattenStyle(
+          view.renderer.root.findByProps({ testID: "vsc-list-search-clear" }).props.style,
+        ).minWidth,
+      ),
+      44,
+      "the compact split search clear action must retain a full 44px touch target",
+    );
     assert.ok(
       Number(
         flattenStyle(

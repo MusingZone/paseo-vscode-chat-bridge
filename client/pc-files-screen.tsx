@@ -17,6 +17,7 @@ import type { ParsedFileLinkRef } from "../shared/file-links";
 import { formatFileSizeShort } from "../shared/formatters";
 import { FilePreviewModal } from "./file-preview-modal";
 import { useBridgeTranslation } from "./i18n";
+import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
 import { useOperationToast as useToast } from "./operation-toast";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
@@ -51,7 +52,7 @@ function fuzzyContains(value: string, query: string): boolean {
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return true;
   if (target.includes(needle)) return true;
-  if (needle.length < 5) return false;
+  if (needle.length < 8) return false;
   let cursor = 0;
   for (const char of needle) {
     cursor = target.indexOf(char, cursor);
@@ -61,16 +62,22 @@ function fuzzyContains(value: string, query: string): boolean {
   return true;
 }
 
-function pcFileSearchText(item: PcFileItem): string {
+function pcFileExtensionAliases(item: PcFileItem): string[] {
   const extension = item.extension.trim().toLocaleLowerCase();
-  const extensionAliases =
+  const aliases =
     extension === "htm" || extension === "xhtml"
-      ? ` html ${extension}`
-      : extension === "jpeg"
-        ? " jpg jpeg image"
-        : extension === "jpg"
-          ? " jpg jpeg image"
-          : extension;
+      ? ["html", extension]
+      : extension === "jpeg" || extension === "jpg"
+        ? ["jpg", "jpeg", "image"]
+        : extension
+          ? [extension]
+          : [];
+  return [...new Set(aliases)];
+}
+
+function pcFileSearchText(item: PcFileItem): string {
+  const extensionAliases = pcFileExtensionAliases(item).join(" ");
+  const extension = item.extension.trim().toLocaleLowerCase();
   return [
     item.foldedName,
     item.name,
@@ -79,6 +86,20 @@ function pcFileSearchText(item: PcFileItem): string {
     extensionAliases,
     extension ? `.${extension}` : "",
   ].join(" ");
+}
+
+function pcFileMatchesQuery(item: PcFileItem, query: string): boolean {
+  const needle = query.trim().toLocaleLowerCase().replace(/^\./, "");
+  if (!needle) return true;
+  const target = pcFileSearchText(item).toLocaleLowerCase();
+  if (needle.length < 8 && /^[\p{L}\p{N}]+$/u.test(needle)) {
+    if (pcFileExtensionAliases(item).includes(needle)) return true;
+    return target
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean)
+      .some((token) => token.startsWith(needle));
+  }
+  return fuzzyContains(target, needle);
 }
 
 const CHAT_FILE_PAGE_SIZE = 50;
@@ -288,6 +309,7 @@ export function PcChatFilesSheet({
   const [localQuery, setLocalQuery] = useState("");
   const query = controlledQuery ?? localQuery;
   const setQuery = onQueryChange ?? setLocalQuery;
+  const searchInputRef = useRef<ImeSafeTextInputHandle>(null);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_FILE_PAGE_SIZE);
   const groups = result?.groups ?? [];
   const totalCount = groups.reduce((sum, group) => sum + group.items.length, 0);
@@ -299,7 +321,7 @@ export function PcChatFilesSheet({
         items: group.items
           .filter((item) =>
             !normalized ||
-            fuzzyContains(pcFileSearchText(item), normalized),
+            pcFileMatchesQuery(item, normalized),
           )
           .slice()
           .sort(
@@ -408,8 +430,7 @@ export function PcChatFilesSheet({
             <Icon name="X" size={19} color={theme.colors.foreground} />
           </Pressable>
         </View>
-        {result && totalCount > 0 ? (
-          <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+        <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
             <View
               style={{
                 minHeight: MIN_TOUCH_TARGET,
@@ -424,10 +445,11 @@ export function PcChatFilesSheet({
               }}
             >
               <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
-              <TextInput
+              <ImeSafeTextInput
+                ref={searchInputRef}
                 accessibilityLabel={t("files.searchInChat")}
                 testID="vsc-chat-files-search"
-                value={query}
+                initialValue={query}
                 autoCapitalize="none"
                 autoCorrect={false}
                 spellCheck={false}
@@ -447,12 +469,16 @@ export function PcChatFilesSheet({
                   accessibilityLabel="清除文件搜索"
                   testID="vsc-chat-files-search-clear"
                   style={{
-                    minWidth: 36,
+                    minWidth: MIN_TOUCH_TARGET,
                     minHeight: MIN_TOUCH_TARGET,
                     alignItems: "center",
                     justifyContent: "center",
                   }}
-                  onPress={() => setQuery("")}
+                  onPress={() => {
+                    setQuery("");
+                    searchInputRef.current?.clear();
+                    searchInputRef.current?.focus();
+                  }}
                 >
                   <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
                 </Pressable>
@@ -475,8 +501,7 @@ export function PcChatFilesSheet({
                 </Text>
               </View>
             ) : null}
-          </View>
-        ) : null}
+            </View>
         <ScrollView nestedScrollEnabled contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}>
           {!result ? (
             <View style={{ paddingVertical: 28, alignItems: "center" }}><Loading /></View>
@@ -617,7 +642,7 @@ export function PcFilesScreen({ theme, layout, host, navigation }: PluginScreenP
       query.trim() && !isPathMode
         ? allItems
             .filter((item) =>
-              fuzzyContains(pcFileSearchText(item), query),
+              pcFileMatchesQuery(item, query),
             )
             .sort(
               (left, right) =>

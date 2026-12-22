@@ -172,7 +172,7 @@ export interface MultilineAutoGrowState {
 }
 
 export interface ImeSafeTextInputProps
-  extends Omit<TextInputProps, "value" | "defaultValue" | "keyboardType" | "autoCorrect"> {
+  extends Omit<TextInputProps, "value" | "defaultValue" | "keyboardType"> {
   /**
    * Initial text loaded when mounted or when `resetRevision` changes.
    * Never passed as React Native controlled `value` so iOS CJK IME marked-text

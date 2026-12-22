@@ -772,6 +772,11 @@ export function VscodeChatsShell({
               key={`chat-list-${host?.id ?? "default"}`}
               theme={theme}
               compact={compact}
+              splitPane={
+                !compact &&
+                Boolean(selectedSessionUri) &&
+                (platform !== "web" || usableShellWidth <= 920)
+              }
               selectedSessionUri={selectedSessionUri}
               workspaceDirectory={effectiveWorkspaceDirectory}
               refreshNonce={listRefreshNonce}

@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-22
+
+### Fixed
+- **Chat-file search no longer unmounts the keyboard:** The drawer's IME-safe search field stays mounted from cold loading through empty results and server refreshes. Clear now operates on the existing input and refocuses it in place, autocorrection is disabled for filenames/extensions, and current-session search keeps keyboard focus while typing.
+- **Landscape list chrome is genuinely compact:** Mobile landscape split lists now use a dedicated two-row sidebar header—search plus icon actions, then filters—without the full-screen title/status/action block. The search clear action remains 44 px, while the original 360 px list and 1 px separator remain visually unchanged.
+- **Short file searches are precise:** `md`, `read`, `html`, and `image` now match extensions/word prefixes/aliases without scattered-letter or `tsx.cmd` false positives. Matching transcript and filtered ACP references receive independent priority before reference caps, so a valid scoped file is not dropped after 512 unrelated paths.
+
 ## [0.9.6] - 2026-12-22
 
 ### Fixed

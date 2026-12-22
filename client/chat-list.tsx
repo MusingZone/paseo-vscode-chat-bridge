@@ -71,6 +71,7 @@ const VSCODE_LAUNCH_AFTER_FAILED_RETRIES = 7;
 export interface ChatListProps {
   theme: PluginTheme;
   compact: boolean;
+  splitPane?: boolean;
   selectedSessionUri: string | null;
   workspaceDirectory?: string | null;
   refreshNonce: number;
@@ -654,6 +655,7 @@ const SessionRow = memo(function SessionRow({
 export function ChatList({
   theme,
   compact,
+  splitPane = false,
   selectedSessionUri,
   workspaceDirectory,
   refreshNonce,
@@ -1340,10 +1342,10 @@ export function ChatList({
         backgroundColor: theme.colors.surface0,
       },
       header: {
-        paddingHorizontal: pad,
-        paddingTop: pad,
-        paddingBottom: 10,
-        gap: 10,
+        paddingHorizontal: splitPane ? 8 : pad,
+        paddingTop: splitPane ? 8 : pad,
+        paddingBottom: splitPane ? 7 : 10,
+        gap: splitPane ? 6 : 10,
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
@@ -1353,6 +1355,48 @@ export function ChatList({
         alignItems: "center" as const,
         justifyContent: "space-between" as const,
         gap: 8,
+      },
+      splitTopRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 4,
+      },
+      splitSearchRow: {
+        flex: 1,
+        minWidth: 0,
+        minHeight: MIN_TOUCH_TARGET,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        paddingHorizontal: 8,
+        borderRadius: 9,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+      },
+      splitHeaderActions: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 2,
+        flexShrink: 0,
+      },
+      splitActionBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        borderRadius: 9,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      splitPrimaryBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        borderRadius: 9,
+        backgroundColor: theme.colors.accent,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
       },
       titleBlock: {
         flex: 1,
@@ -1717,7 +1761,7 @@ export function ChatList({
         fontWeight: "700" as const,
       },
     };
-  }, [theme, compact]);
+  }, [theme, compact, splitPane]);
 
   const liveBadge = useMemo(() => {
     if (subscription.status === "error") {
@@ -2516,8 +2560,75 @@ export function ChatList({
           </Modal.Content>
         </Modal>
       ) : null}
-      <View style={styles.header}>
-        <View style={styles.topRow}>
+      <View style={styles.header} testID="vsc-chat-list-header">
+        {splitPane ? (
+          <View style={styles.splitTopRow} testID="vsc-chat-list-split-top-row">
+            <View style={styles.splitSearchRow}>
+              <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+              <ImeSafeTextInput
+                {...textInputInteractionProps}
+                accessibilityLabel="搜索对话、消息、目录或模型"
+                testID="vsc-list-search"
+                style={[styles.searchInput, { minHeight: MIN_TOUCH_TARGET - 2, paddingVertical: 6 }]}
+                placeholder="搜索对话…"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                initialValue={query}
+                resetRevision={searchResetRev}
+                onFocus={() => {
+                  searchFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  searchFocusedRef.current = false;
+                }}
+                onChangeText={setQuery}
+              />
+              {query ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="清除搜索"
+                  testID="vsc-list-search-clear"
+                  style={{ minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center" }}
+                  onPress={clearSearch}
+                >
+                  <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={styles.splitHeaderActions}>
+              {onOpenSettings ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("list.settingsA11y")}
+                  testID="vsc-list-settings"
+                  style={styles.splitActionBtn}
+                  onPress={onOpenSettings}
+                >
+                  <Icon name="SlidersHorizontal" size={17} color={theme.colors.foreground} />
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="刷新对话列表"
+                testID="vsc-list-refresh"
+                style={styles.splitActionBtn}
+                onPress={onRequestRefresh}
+              >
+                <Icon name="RefreshCw" size={17} color={theme.colors.foreground} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={hasDraft ? "继续编辑新建草稿" : "新建 VS Code 对话"}
+                testID="vsc-list-new-chat"
+                style={styles.splitPrimaryBtn}
+                onPress={onOpenNewChat}
+              >
+                <Icon name={hasDraft ? "FileText" : "Plus"} size={18} color={theme.colors.accentForeground} />
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <>
+        <View style={styles.topRow} testID="vsc-chat-list-full-top-row">
           <View style={styles.titleBlock}>
             <Text style={styles.heading} accessibilityRole="header">
               {t("app.title")}
@@ -2606,6 +2717,8 @@ export function ChatList({
             </Pressable>
           ) : null}
         </View>
+          </>
+        )}
         {promptSearchEnabled && contentSearch ? (
           <Text
             testID="vsc-list-search-status"
@@ -2638,6 +2751,7 @@ export function ChatList({
 
         <ScrollView
           horizontal
+          testID="vsc-chat-list-filters"
           keyboardShouldPersistTaps="handled"
           showsHorizontalScrollIndicator={false}
           style={styles.chipsScroll}

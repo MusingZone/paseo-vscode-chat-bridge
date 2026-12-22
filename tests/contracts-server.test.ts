@@ -18935,6 +18935,7 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
     process.env.VSC_BRIDGE_STATE_DIR = path.join(tmpRoot, "ui-state");
     fs.writeFileSync(path.join(sessionFiles, "report_v2.html"), "<p>v2</p>", "utf8");
     fs.writeFileSync(path.join(sessionFiles, "report_v3.html"), "<p>v3</p>", "utf8");
+    fs.writeFileSync(path.join(sessionFiles, "photo.jpeg"), "synthetic image bytes", "utf8");
     const referencedPath = path.join(tmpRoot, "referenced.md");
     fs.writeFileSync(referencedPath, "# referenced\n", "utf8");
     const manyReferencesDir = path.join(tmpRoot, "many-refs");
@@ -18946,11 +18947,11 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
     });
     const shortExtensionFalsePositive = path.join(
       tmpRoot,
-      "health-team-metadata.log",
+      "tsx.cmd",
     );
     fs.writeFileSync(
       shortExtensionFalsePositive,
-      "letters h-t-m-l are present only out of order, not as an extension\n",
+      "@echo off\n",
       "utf8",
     );
     const deepTargetPath = manyReferences[85];
@@ -19066,12 +19067,81 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
         .flatMap((group) => group.items)
         .some((item) => item.path === shortExtensionFalsePositive),
       false,
-      "short extension searches require a contiguous term match and must not return h...t...m...l fuzzy paths",
+      "md must match an extension/token boundary, not the trailing letters in tsx.cmd",
     );
     assert.equal(
       htmlExtensionSearch.groups[0].items[0].versions?.length,
       2,
       "the extension search should preserve folded same-name versions",
+    );
+    const imageExtensionAliasSearch = await handleListPcFiles(
+      {
+        sessionUri: `ahp-session:/${sessionId}`,
+        chatUri: `ahp-chat:/${sessionId}`,
+        limit: 200,
+        query: "image",
+      },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async () => {
+          throw new Error("scoped image search must not rescan the full catalog");
+        },
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: [],
+        }),
+      },
+    );
+    assert.deepEqual(
+      imageExtensionAliasSearch.groups.flatMap((group) =>
+        group.items.map((item) => item.extension),
+      ),
+      ["jpeg"],
+      "jpg/jpeg files retain the image alias without fuzzy-matching unrelated code",
+    );
+    const transcriptMdPath = path.join(
+      tmpRoot,
+      "transcript-only-before-acp-cap.md",
+    );
+    fs.writeFileSync(transcriptMdPath, "# transcript target\n", "utf8");
+    const cappedAcpMisses = Array.from(
+      { length: 512 },
+      (_, index) => path.join(tmpRoot, `missing-acp-${index}.txt`),
+    );
+    const transcriptFirstSearch = await handleListPcFiles(
+      {
+        sessionUri: `ahp-session:/${sessionId}`,
+        chatUri: `ahp-chat:/${sessionId}`,
+        limit: 200,
+        query: "md",
+      },
+      {
+        homeDir: tmpRoot,
+        sessionStateDir: path.join(tmpRoot, "session-state"),
+        timeoutMs: 1000,
+        listSessions: async () => {
+          throw new Error("scoped transcript-priority search must not rescan the full catalog");
+        },
+        resolveSessionContext: async () => ({
+          workspaceRoots: [tmpRoot],
+          referencedPaths: cappedAcpMisses,
+        }),
+        resolveTranscriptReferences: async () => new Map([
+          [`ahp-session:/${sessionId}`, [{
+            path: transcriptMdPath,
+            activityAt: "2026-12-22T20:00:00.000Z",
+            source: "tool",
+          }]],
+        ]),
+      },
+    );
+    assert.ok(
+      transcriptFirstSearch.groups
+        .flatMap((group) => group.items)
+        .some((item) => item.path === transcriptMdPath),
+      "query-matched transcript references must survive a 512-entry ACP prefix",
     );
 
     const transcriptOnlySessionId = "00000000-0000-4000-8000-00000000pc09";

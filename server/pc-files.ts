@@ -264,7 +264,7 @@ function fuzzyContains(value: string, query: string): boolean {
   const needle = query.trim().toLocaleLowerCase();
   if (!needle) return true;
   if (target.includes(needle)) return true;
-  if (needle.length < 5) return false;
+  if (needle.length < 8) return false;
   let cursor = 0;
   for (const char of needle) {
     cursor = target.indexOf(char, cursor);
@@ -274,16 +274,26 @@ function fuzzyContains(value: string, query: string): boolean {
   return true;
 }
 
-function pcFileSearchText(item: PcFileItem): string {
-  const extension = item.extension.trim().toLocaleLowerCase();
-  const extensionAliases =
+function extensionAliases(rawExtension: string): string[] {
+  const extension = rawExtension.trim().toLocaleLowerCase();
+  const aliases =
     extension === "htm" || extension === "xhtml"
-      ? ` html ${extension}`
-      : extension === "jpeg"
-        ? " jpg jpeg image"
-        : extension === "jpg"
-          ? " jpg jpeg image"
-          : extension;
+      ? ["html", extension]
+      : extension === "jpeg" || extension === "jpg"
+        ? ["jpg", "jpeg", "image"]
+        : extension
+          ? [extension]
+          : [];
+  return [...new Set(aliases)];
+}
+
+function pcFileExtensionAliases(item: PcFileItem): string[] {
+  return extensionAliases(item.extension);
+}
+
+function pcFileSearchText(item: PcFileItem): string {
+  const extensionAliases = pcFileExtensionAliases(item).join(" ");
+  const extension = item.extension.trim().toLocaleLowerCase();
   return [
     item.foldedName,
     item.name,
@@ -292,6 +302,34 @@ function pcFileSearchText(item: PcFileItem): string {
     extensionAliases,
     extension ? `.${extension}` : "",
   ].join(" ");
+}
+
+function pcFileMatchesQuery(item: PcFileItem, query: string): boolean {
+  const needle = query.trim().toLocaleLowerCase().replace(/^\./, "");
+  if (!needle) return true;
+  const target = pcFileSearchText(item).toLocaleLowerCase();
+  if (needle.length < 8 && /^[\p{L}\p{N}]+$/u.test(needle)) {
+    if (pcFileExtensionAliases(item).includes(needle)) return true;
+    return target
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean)
+      .some((token) => token.startsWith(needle));
+  }
+  return fuzzyContains(target, needle);
+}
+
+function artifactPathMatchesQuery(rawPath: string, query: string): boolean {
+  const needle = query.trim().toLocaleLowerCase().replace(/^\./, "");
+  if (!needle) return true;
+  if (needle.length < 8 && /^[\p{L}\p{N}]+$/u.test(needle)) {
+    if (extensionAliases(fileExtensionLower(rawPath)).includes(needle)) return true;
+    return rawPath
+      .toLocaleLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean)
+      .some((token) => token.startsWith(needle));
+  }
+  return fuzzyContains(rawPath, needle);
 }
 
 function normalizedWorkspaceRoots(
@@ -892,6 +930,7 @@ async function scanSessionReferencedFiles(
   extraReferences: readonly SessionArtifactPathCandidate[] = [],
   statCache?: Map<string, CachedStatResult>,
   restrictTranscriptToWorkspace = false,
+  pathQuery = "",
 ): Promise<RawPcFileItem[]> {
   if (!session.sessionUri) return [];
   let context: Awaited<ReturnType<NonNullable<PcFilesOptions["resolveSessionContext"]>>> = {
@@ -923,9 +962,26 @@ async function scanSessionReferencedFiles(
     )
     .map((candidate) => candidate.path);
   try {
-    const references = [...context.referencedPaths, ...transcriptPaths];
+    const acpReferences = pathQuery
+      ? context.referencedPaths.filter((rawPath) =>
+          artifactPathMatchesQuery(rawPath, pathQuery),
+        )
+      : context.referencedPaths;
+    const references = pathQuery
+      ? [
+          ...transcriptPaths.map((value) => ({ value, transcript: true })),
+          ...acpReferences.map((value) => ({ value, transcript: false })),
+        ]
+      : [
+          ...acpReferences.map((value) => ({ value, transcript: false })),
+          ...transcriptPaths.map((value) => ({ value, transcript: true })),
+        ];
+    const targetLimit =
+      MAX_REFERENCES_PER_SESSION +
+      (pathQuery ? Math.min(transcriptPaths.length, 128) : 0);
     for (let index = 0; index < references.length; index += 1) {
-      const rawRef = references[index];
+      const reference = references[index];
+      const rawRef = reference.value;
       const normalized = normalizePcPathInput(rawRef, {
         homeDir: os.homedir(),
         platform: process.platform,
@@ -938,13 +994,13 @@ async function scanSessionReferencedFiles(
       if (!path.isAbsolute(target) || isWindowsDevicePath(target)) continue;
       if (
         restrictTranscriptToWorkspace &&
-        index >= context.referencedPaths.length &&
+        reference.transcript &&
         !pathInsideWorkspaceRoots(target, roots)
       ) {
         continue;
       }
       targets.set(comparablePath(target), target);
-      if (targets.size >= MAX_REFERENCES_PER_SESSION) break;
+      if (targets.size >= targetLimit) break;
       if (index > 0 && index % 32 === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -1105,7 +1161,7 @@ export async function handleListPcFiles(
     )
     .filter(({ candidate }) =>
       !query ||
-      fuzzyContains(candidate.path, query),
+      artifactPathMatchesQuery(candidate.path, query),
     )
     .sort(
       (left, right) =>
@@ -1124,7 +1180,10 @@ export async function handleListPcFiles(
       isStrongArtifactPath(candidate.path),
     );
   }
-  const useAcpReferences = !query || transcriptTargets.length === 0;
+  const useAcpReferences =
+    !query ||
+    Boolean(input.sessionUri) ||
+    transcriptTargets.length === 0;
   const boundedTranscriptReferences = new Map<string, SessionArtifactPathCandidate[]>();
   for (const { sessionUri, candidate } of transcriptTargets) {
     const current = boundedTranscriptReferences.get(sessionUri) ?? [];
@@ -1148,6 +1207,7 @@ export async function handleListPcFiles(
           : [],
         statCache,
         !query && boundedTranscriptReferences.has(session.sessionUri ?? ""),
+        query,
       ),
   );
   for (const batch of referenceBatches) rawFiles.push(...batch);
@@ -1163,7 +1223,7 @@ export async function handleListPcFiles(
   const folded = foldPcFileVersions([...deduped.values()])
     .filter((item) =>
       !query ||
-      fuzzyContains(pcFileSearchText(item), query),
+      pcFileMatchesQuery(item, query),
     )
     .slice(0, limit);
   const groups = groupPcFilesBySession(folded).map((group) => ({
