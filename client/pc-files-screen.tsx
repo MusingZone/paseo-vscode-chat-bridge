@@ -3,7 +3,14 @@ import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import {
+  Pressable,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   listPcDirectoryRpc,
   listPcFilesRpc,
@@ -291,6 +298,8 @@ export function PcChatFilesSheet({
   onQueryChange,
   searching = false,
   serverSearch = false,
+  keyboardVisible = false,
+  keyboardHeight = 0,
   onClose,
   onOpen,
 }: {
@@ -302,6 +311,8 @@ export function PcChatFilesSheet({
   onQueryChange?: (value: string) => void;
   searching?: boolean;
   serverSearch?: boolean;
+  keyboardVisible?: boolean;
+  keyboardHeight?: number;
   onClose: () => void;
   onOpen: (item: PcFileItem) => void;
 }) {
@@ -310,6 +321,24 @@ export function PcChatFilesSheet({
   const query = controlledQuery ?? localQuery;
   const setQuery = onQueryChange ?? setLocalQuery;
   const searchInputRef = useRef<ImeSafeTextInputHandle>(null);
+  const [overlayHeight, setOverlayHeight] = useState(0);
+  const { height: windowHeight } = useWindowDimensions();
+  const effectiveOverlayHeight =
+    overlayHeight > 0
+      ? overlayHeight
+      : windowHeight > 0
+        ? windowHeight
+        : 844;
+  const keyboardInset =
+    keyboardVisible && keyboardHeight > 0
+      ? Math.min(Math.max(Math.round(keyboardHeight), 0), Math.max(0, effectiveOverlayHeight - 64))
+      : 0;
+  const availableSheetHeight = Math.max(64, effectiveOverlayHeight - keyboardInset - 8);
+  const compactKeyboardChrome = keyboardVisible && availableSheetHeight < 360;
+  const sheetMaxHeight =
+    keyboardVisible
+      ? availableSheetHeight
+      : Math.round(effectiveOverlayHeight * 0.78);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_FILE_PAGE_SIZE);
   const groups = result?.groups ?? [];
   const totalCount = groups.reduce((sum, group) => sum + group.items.length, 0);
@@ -357,6 +386,21 @@ export function PcChatFilesSheet({
       setVisibleLimit(CHAT_FILE_PAGE_SIZE);
     }
   }, [open, result?.generatedAt]);
+  const handleOverlayLayout = useCallback((event: LayoutChangeEvent) => {
+    const height = Math.round(event.nativeEvent.layout.height);
+    if (height > 0) {
+      setOverlayHeight((previous) =>
+        previous === height ? previous : height,
+      );
+    }
+  }, []);
+  const handleBackdropPress = useCallback(() => {
+    if (keyboardVisible || query.trim()) {
+      searchInputRef.current?.blur();
+      return;
+    }
+    onClose();
+  }, [keyboardVisible, onClose, query]);
   useEffect(() => {
     setVisibleLimit(CHAT_FILE_PAGE_SIZE);
   }, [query, result?.generatedAt]);
@@ -374,15 +418,20 @@ export function PcChatFilesSheet({
         justifyContent: "flex-end",
       }}
       testID="vsc-chat-files-sheet"
+      onLayout={handleOverlayLayout}
     >
       <Pressable
         accessibilityLabel="关闭文件抽屉"
+        testID="vsc-chat-files-sheet-backdrop"
         style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-        onPress={onClose}
+        onPress={handleBackdropPress}
       />
       <View
+        testID="vsc-chat-files-sheet-panel"
         style={{
-          maxHeight: "78%",
+          maxHeight: sheetMaxHeight,
+          minHeight: compactKeyboardChrome ? Math.min(sheetMaxHeight, 64) : undefined,
+          marginBottom: keyboardInset,
           borderTopLeftRadius: 18,
           borderTopRightRadius: 18,
           borderTopWidth: 1,
@@ -391,45 +440,49 @@ export function PcChatFilesSheet({
           paddingBottom: compact ? 10 : 18,
         }}
       >
-        <View
-          style={{
-            width: 38,
-            height: 5,
-            borderRadius: 999,
-            backgroundColor: theme.colors.border,
-            alignSelf: "center",
-            marginVertical: 8,
-          }}
-        />
-        <View
-          style={{
-            minHeight: MIN_TOUCH_TARGET,
-            paddingHorizontal: 14,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <Icon name="Paperclip" size={17} color={theme.colors.accent} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", flex: 1 }}>
-            {t("detail.filesSheetTitle")} · {
-              query.trim()
-                ? serverSearch
-                  ? `${t("files.matches")} ${filteredCount}`
-                  : `${filteredCount}/${totalCount}`
-                : totalCount
-            }
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭"
-            testID="vsc-chat-files-sheet-close"
-            style={{ minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center" }}
-            onPress={onClose}
-          >
-            <Icon name="X" size={19} color={theme.colors.foreground} />
-          </Pressable>
-        </View>
+        {!compactKeyboardChrome ? (
+          <>
+            <View
+              style={{
+                width: 38,
+                height: 5,
+                borderRadius: 999,
+                backgroundColor: theme.colors.border,
+                alignSelf: "center",
+                marginVertical: 8,
+              }}
+            />
+            <View
+              style={{
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: 14,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <Icon name="Paperclip" size={17} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", flex: 1 }}>
+                {t("detail.filesSheetTitle")} · {
+                  query.trim()
+                    ? serverSearch
+                      ? `${t("files.matches")} ${filteredCount}`
+                      : `${filteredCount}/${totalCount}`
+                    : totalCount
+                }
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                testID="vsc-chat-files-sheet-close"
+                style={{ minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center" }}
+                onPress={onClose}
+              >
+                <Icon name="X" size={19} color={theme.colors.foreground} />
+              </Pressable>
+            </View>
+          </>
+        ) : null}
         <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
             <View
               style={{
@@ -502,7 +555,13 @@ export function PcChatFilesSheet({
               </View>
             ) : null}
             </View>
-        <ScrollView nestedScrollEnabled contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}>
+        <ScrollView
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="none"
+          style={{ flexGrow: 1, minHeight: 0 }}
+          contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}
+        >
           {!result ? (
             <View style={{ paddingVertical: 28, alignItems: "center" }}><Loading /></View>
           ) : filteredGroups.length === 0 ? (

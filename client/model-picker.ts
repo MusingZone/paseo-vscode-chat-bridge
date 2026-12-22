@@ -86,10 +86,8 @@ export function buildModelPickerGroups(
       (recentRank.get(b.id.toLowerCase()) ?? recentModels.length),
     )
     .slice(0, 5);
-  const recentIds = new Set(recent.map((model) => model.id.toLowerCase()));
   const groups = new Map<string, ModelOption[]>();
   for (const model of visible) {
-    if (recentIds.has(model.id.toLowerCase())) continue;
     const label = model.group || "其他模型";
     const group = groups.get(label) ?? [];
     group.push(model);
@@ -107,10 +105,7 @@ export function buildModelPickerGroups(
     })
     .map(([label, items]) => ({
       label,
-      models: items.sort((a, b) =>
-        (recentRank.get(a.id.toLowerCase()) ?? recentModels.length) -
-        (recentRank.get(b.id.toLowerCase()) ?? recentModels.length),
-      ),
+      models: items,
     }));
   return recent.length > 0 ? [{ label: "最近使用", models: recent }, ...rest] : rest;
 }

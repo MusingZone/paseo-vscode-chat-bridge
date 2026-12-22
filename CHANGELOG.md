@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-22
+
+### Fixed
+- **Mobile file search remains above the keyboard:** Chat attachment sheets now measure their overlay and soft-keyboard height, move the panel above the keyboard, and keep the same IME-safe search node available in cold, loading, and no-match states. Tight keyboard layouts remove non-essential sheet chrome while retaining search and the independently scrollable results; outside taps dismiss the keyboard first, and Android Back follows the same keyboard-before-drawer order.
+- **Landscape gives the conversation more room:** The split chat list is reduced to one search/action row; filters, Usage, Settings, and Refresh move into a single 44 px overflow entry. The original 360 px list and 1 px separator remain, while the host screen title is reduced to an invisible zero-width placeholder so duplicate product text does not consume visual emphasis.
+- **Recent models are shortcuts, not replacements:** A recently used model remains in its normal provider/category group at the catalog's original order while also appearing in the Recent group for quick access. New Chat and follow-up pickers use distinct keys/test identifiers for each occurrence, so both entries remain stable and selectable.
+
 ## [0.9.7] - 2026-12-22
 
 ### Fixed

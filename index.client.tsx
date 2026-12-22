@@ -144,7 +144,9 @@ export default function contribute(client: PluginClientContext) {
 
   const removeScreen = client.addScreen({
     id: "chats",
-    title: bridgeMessages.message("app.title"),
+    // Paseo owns a fixed screen-header row; hide only the duplicated text while
+    // retaining its back/host/close controls. The plugin renders its own labels.
+    title: "\u200b",
     Component: VscodeChatsScreenWithToasts,
   });
   if (typeof removeScreen === "function") cleanups.push(removeScreen);

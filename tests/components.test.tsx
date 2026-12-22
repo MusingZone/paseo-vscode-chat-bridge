@@ -3126,6 +3126,90 @@ test("Chat file search stays mounted through empty results and short extension t
   }
 });
 
+test("Chat file drawer stays above the keyboard and does not close on active backdrop taps", async () => {
+  let closeCount = 0;
+  const view = renderWithQuery(
+    React.createElement(PcChatFilesSheet, {
+      open: true,
+      result: null,
+      theme: DARK_THEME,
+      compact: true,
+      keyboardVisible: true,
+      keyboardHeight: 300,
+      onClose: () => {
+        closeCount += 1;
+      },
+      onOpen: () => {},
+    }),
+  );
+  try {
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet" }).props.onLayout({
+        nativeEvent: { layout: { width: 844, height: 390 } },
+      });
+    });
+    const panelStyle = flattenStyle(
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-panel" }).props.style,
+    );
+    assert.equal(panelStyle.marginBottom, 300);
+    assert.equal(panelStyle.maxHeight, 82);
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-files-sheet-close" }).length,
+      0,
+      "tight keyboard layout prioritizes the search row and results over removable chrome",
+    );
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-search" }),
+      "the search input remains visible above the simulated keyboard",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-backdrop" }).props.onPress();
+    });
+    assert.equal(
+      closeCount,
+      0,
+      "the first backdrop tap dismisses the active keyboard rather than discarding the drawer",
+    );
+
+    act(() => {
+      view.renderer.update(
+        React.createElement(
+          QueryClientProvider,
+          { client: view.qc },
+          React.createElement(PcChatFilesSheet, {
+            open: true,
+            result: null,
+            theme: DARK_THEME,
+            compact: true,
+            keyboardVisible: false,
+            keyboardHeight: 0,
+            onClose: () => {
+              closeCount += 1;
+            },
+            onOpen: () => {},
+          }),
+        ),
+      );
+    });
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("md");
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-backdrop" }).props.onPress();
+    });
+    assert.equal(closeCount, 0, "an active query also makes backdrop tapping keyboard-first");
+    act(() => {
+      findNativeInput(view.renderer.root, "vsc-chat-files-search").props.onChangeText("");
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-files-sheet-backdrop" }).props.onPress();
+    });
+    assert.equal(closeCount, 1, "an ordinary idle backdrop tap still closes the drawer");
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
 test("ChatList ordering ignores metadata-only recency while keeping active input/running first", () => {
   const base = (resource: string, title: string): SessionSummary => ({
     ...SAMPLE_SESSIONS[0],
@@ -4146,11 +4230,11 @@ test("Model picker groups visible models and remembers each model's accepted tie
   const groups = buildModelPickerGroups(models, recentModels, "");
   assert.deepEqual(groups[0].models.map((model) => model.id), ["beta", "auto"]);
   assert.deepEqual(groups.flatMap((group) => group.models).map((model) => model.id), [
-    "beta", "auto", "alpha",
+    "beta", "auto", "auto", "alpha", "beta",
   ]);
   assert.deepEqual(
     buildModelPickerGroups(models, recentModels, "FUSION").flatMap((group) => group.models).map((model) => model.id),
-    ["auto"],
+    ["auto", "auto"],
   );
   assert.deepEqual(
     buildModelPickerGroups(models, ["fusion-max", "beta", "auto"], "").at(0)?.models.map((model) => model.id),
@@ -4158,14 +4242,14 @@ test("Model picker groups visible models and remembers each model's accepted tie
   );
   assert.deepEqual(
     buildModelPickerGroups(models, recentModels, "FUSION HIGH").flatMap((group) => group.models).map((model) => model.id),
-    ["auto"],
+    ["auto", "auto"],
   );
   const hiddenRouter = models.map((model) =>
     model.id === "auto" ? { ...model, hiddenInVscode: true } : model,
   );
   assert.deepEqual(
     buildModelPickerGroups(hiddenRouter, ["fusion-max"], "").flatMap((group) => group.models).map((model) => model.id),
-    ["fusion-max", "alpha", "fusion-high", "beta"],
+    ["fusion-max", "alpha", "fusion-high", "fusion-max", "beta"],
     "visible standalone tiers remain selectable and retain their own recency when the router is hidden",
   );
   assert.deepEqual(rememberedModelThinking(models[4], { beta: "obsolete" }), { found: false, thinking: null });
@@ -4281,7 +4365,12 @@ test("Model picker groups visible models and remembers each model's accepted tie
     const listed = created.renderer.root.findAllByType("Pressable" as never)
       .filter((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("vsc-new-model-opt-"))
       .map((node) => node.props.testID);
-    assert.deepEqual(listed.slice(0, 2), ["vsc-new-model-opt-beta", "vsc-new-model-opt-auto"]);
+    assert.deepEqual(listed.slice(0, 2), [
+      "vsc-new-model-opt-recent-beta",
+      "vsc-new-model-opt-recent-auto",
+    ]);
+    assert.ok(listed.includes("vsc-new-model-opt-beta"));
+    assert.ok(listed.includes("vsc-new-model-opt-auto"));
     act(() => { created.renderer.root.findByProps({ testID: "vsc-new-model-opt-auto" }).props.onPress(); });
     assert.match(collectNodeText(created.renderer.root.findByProps({ testID: "vsc-thinking-balance" })), /Standard/);
     assert.match(collectNodeText(created.renderer.root.findByProps({ testID: "vsc-thinking-fusion-high" })), /High/);
@@ -37087,6 +37176,11 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
     assert.equal(registeredSettings.length, 1);
     assert.equal(registeredSettings[0].id, "settings");
     assert.equal(registeredCommands.some((c) => c.id === "open-vscode-settings"), true);
+    assert.equal(
+      registeredScreens.find((screen) => screen.id === "chats")?.title,
+      "\u200b",
+      "the fixed Paseo screen header must not duplicate the plugin's own title text",
+    );
 
     // Check translation dictionary completeness & EN vs ZH label resolution
     assert.equal(bridgeMessages.resources.en.app.title, "VS Code Chats");
@@ -44609,12 +44703,31 @@ test("mobile orientation switches to a collapsible split view without closing th
     assert.equal(compactPaneHeader.paddingTop, 8);
     assert.equal(compactPaneHeader.paddingBottom, 7);
     assert.equal(compactPaneHeader.gap, 6);
-    assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-filters" }));
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-list-filters" }).length,
+      0,
+      "the split pane must not spend a second header row on the filter strip",
+    );
     assert.equal(
       view.renderer.root.findAllByProps({ testID: "vsc-list-usage" }).length,
       0,
       "secondary Usage leaves the narrow split header so search remains usable",
     );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-list-split-options" }).props.onPress();
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-split-filter-all" }));
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-list-refresh" }),
+      "refresh moves into the compact overflow without losing discoverability",
+    );
+    assert.ok(
+      view.renderer.root.findAllByProps({ testID: "vsc-list-usage" }).length >= 1,
+      "usage is still discoverable from compact overflow when supported",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-split-filter-all" }).props.onPress();
+    });
     act(() => {
       findNativeInput(view.renderer.root, "vsc-list-search").props.onChangeText("T");
     });

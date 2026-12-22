@@ -2486,7 +2486,14 @@ export function ChatDetail({
 }: ChatDetailProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { containerRef, onContainerLayout, onInputFocus, keyboardVerticalOffset, keyboardVisible } =
+  const {
+    containerRef,
+    onContainerLayout,
+    onInputFocus,
+    keyboardVerticalOffset,
+    keyboardVisible,
+    keyboardHeight,
+  } =
     useMeasuredKeyboardOffset(compact);
 
   const stopChat = useRpc(stopChatRpc);
@@ -2809,11 +2816,15 @@ export function ChatDetail({
   const pendingSearchScrollTurnIdRef = useRef<string | null>(null);
   const searchScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const filePreviewOpenRef = useRef(false);
+  const pcReaderOpenRef = useRef(false);
+  const chatFilesSheetOpenRef = useRef(false);
   const searchOpenRef = useRef(false);
   useLayoutEffect(() => {
     filePreviewOpenRef.current = filePreviewTarget !== null;
+    pcReaderOpenRef.current = pcReaderFile !== null;
+    chatFilesSheetOpenRef.current = chatFilesSheetOpen;
     searchOpenRef.current = searchOpen;
-  }, [filePreviewTarget, searchOpen]);
+  }, [chatFilesSheetOpen, filePreviewTarget, pcReaderFile, searchOpen]);
   useEffect(() => {
     return () => {
       if (searchScrollTimerRef.current !== null) {
@@ -10839,6 +10850,18 @@ export function ChatDetail({
         setFilePreviewTarget(null);
         return true;
       }
+      if (pcReaderOpenRef.current) {
+        setPcReaderFile(null);
+        return true;
+      }
+      if (chatFilesSheetOpenRef.current) {
+        if (isKeyboardActive) {
+          handleDismissKeyboard();
+        } else {
+          setChatFilesSheetOpen(false);
+        }
+        return true;
+      }
       if (overlay.hasVisibleBackdrop) {
         dismissFloatingOverlays();
         return true;
@@ -17597,12 +17620,13 @@ export function ChatDetail({
                       ) : null}
                       {group.models.map((m, index) => {
                         const active = m.id.toLowerCase() === (effectiveFollowUpModelId || "").toLowerCase();
+                        const isRecentShortcut = group.label === "最近使用";
                         return (
                           <Pressable
-                            key={m.id}
+                            key={`${group.label}:${m.id}`}
                             accessibilityRole="button"
                             accessibilityState={{ selected: active }}
-                            testID={`vsc-followup-model-opt-${m.id}`}
+                            testID={`vsc-followup-model-opt-${isRecentShortcut ? "recent-" : ""}${m.id}`}
                             style={[
                               styles.modelItem,
                               {
@@ -17741,6 +17765,8 @@ export function ChatDetail({
             chatFilesQuery.isFetching
           }
           serverSearch
+          keyboardVisible={keyboardVisible}
+          keyboardHeight={keyboardHeight}
           onClose={() => setChatFilesSheetOpen(false)}
           onOpen={handleOpenChatFile}
         />

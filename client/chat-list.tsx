@@ -731,6 +731,10 @@ export function ChatList({
   const [localQuery, setLocalQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
+  const [splitOptionsOpen, setSplitOptionsOpen] = useState(false);
+  useEffect(() => {
+    if (!splitPane) setSplitOptionsOpen(false);
+  }, [splitPane]);
   const [localOnlyWorkspaceFolder, setLocalOnlyWorkspaceFolder] = useState(false);
   const [contentSearch, setContentSearch] = useState<ContentSearchState | null>(null);
   const [contentSearchPending, setContentSearchPending] = useState(false);
@@ -2560,6 +2564,146 @@ export function ChatList({
           </Modal.Content>
         </Modal>
       ) : null}
+      {splitPane && splitOptionsOpen ? (
+        <Modal
+          open
+          title="对话筛选与列表操作"
+          icon={<Icon name="ListFilter" size={18} color={theme.colors.accent} />}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setSplitOptionsOpen(false);
+          }}
+        >
+          <Modal.Content>
+            <View style={styles.actionSheetHeader}>
+              <Text style={styles.actionSheetTitle}>筛选对话</Text>
+              <Text style={styles.actionSheetMeta}>保持当前搜索，只切换列表范围。</Text>
+            </View>
+            <View style={styles.actionGroup}>
+              {([
+                ["all", `全部 (${availableSessionCount})`],
+                ["starred", `已星标 (${starredCount})`],
+                ["active", `进行中 (${activeCount})`],
+                ["unread", t("list.filterUnread", { count: unreadCount })],
+                ["input", `需输入 (${inputCount})`],
+              ] as const).map(([key, label], index) => (
+                <Pressable
+                  key={key}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: filter === key }}
+                  testID={`vsc-split-filter-${key}`}
+                  style={[
+                    styles.actionGroupRow,
+                    index === 0 ? { borderTopWidth: 0 } : null,
+                  ]}
+                  onPress={() => {
+                    setFilter(key);
+                    setSplitOptionsOpen(false);
+                  }}
+                >
+                  <Icon
+                    name={filter === key ? "Check" : key === "starred" ? "Star" : "List"}
+                    size={16}
+                    color={filter === key ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <View style={styles.actionGroupRowText}>
+                    <Text style={styles.actionGroupTitle}>{label}</Text>
+                  </View>
+                </Pressable>
+              ))}
+              {workspaceDirectory ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: onlyWorkspaceFolder }}
+                  testID="vsc-split-filter-workspace"
+                  style={styles.actionGroupRow}
+                  onPress={() => {
+                    setOnlyWorkspaceFolder(!onlyWorkspaceFolder);
+                    setSplitOptionsOpen(false);
+                  }}
+                >
+                  <Icon
+                    name={onlyWorkspaceFolder ? "Check" : "Folder"}
+                    size={16}
+                    color={onlyWorkspaceFolder ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <View style={styles.actionGroupRowText}>
+                    <Text style={styles.actionGroupTitle}>
+                      仅显示当前工作区
+                    </Text>
+                  </View>
+                </Pressable>
+              ) : null}
+              {filter === "archived" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: true }}
+                  testID="vsc-split-filter-archived"
+                  style={styles.actionGroupRow}
+                  onPress={() => {
+                    setFilter("all");
+                    setSplitOptionsOpen(false);
+                  }}
+                >
+                  <Icon name="Archive" size={16} color={theme.colors.accent} />
+                  <View style={styles.actionGroupRowText}>
+                    <Text style={styles.actionGroupTitle}>
+                      已归档 ({archivedCount}) · 点按返回全部
+                    </Text>
+                  </View>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={styles.actionGroup}>
+              {onOpenUsage ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID="vsc-list-usage"
+                  style={[styles.actionGroupRow, { borderTopWidth: 0 }]}
+                  onPress={() => {
+                    setSplitOptionsOpen(false);
+                    onOpenUsage();
+                  }}
+                >
+                  <Icon name="BarChart3" size={16} color={theme.colors.foreground} />
+                  <View style={styles.actionGroupRowText}>
+                    <Text style={styles.actionGroupTitle}>用量与额度</Text>
+                  </View>
+                </Pressable>
+              ) : null}
+              {onOpenSettings ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID="vsc-list-settings"
+                  style={styles.actionGroupRow}
+                  onPress={() => {
+                    setSplitOptionsOpen(false);
+                    onOpenSettings();
+                  }}
+                >
+                  <Icon name="SlidersHorizontal" size={16} color={theme.colors.foreground} />
+                  <View style={styles.actionGroupRowText}>
+                    <Text style={styles.actionGroupTitle}>VS Code 对话设置</Text>
+                  </View>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                testID="vsc-list-refresh"
+                style={styles.actionGroupRow}
+                onPress={() => {
+                  setSplitOptionsOpen(false);
+                  onRequestRefresh();
+                }}
+              >
+                <Icon name="RefreshCw" size={16} color={theme.colors.foreground} />
+                <View style={styles.actionGroupRowText}>
+                  <Text style={styles.actionGroupTitle}>刷新对话列表</Text>
+                </View>
+              </Pressable>
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
       <View style={styles.header} testID="vsc-chat-list-header">
         {splitPane ? (
           <View style={styles.splitTopRow} testID="vsc-chat-list-split-top-row">
@@ -2595,25 +2739,28 @@ export function ChatList({
               ) : null}
             </View>
             <View style={styles.splitHeaderActions}>
-              {onOpenSettings ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("list.settingsA11y")}
-                  testID="vsc-list-settings"
-                  style={styles.splitActionBtn}
-                  onPress={onOpenSettings}
-                >
-                  <Icon name="SlidersHorizontal" size={17} color={theme.colors.foreground} />
-                </Pressable>
-              ) : null}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="刷新对话列表"
-                testID="vsc-list-refresh"
+                accessibilityLabel="筛选对话和列表操作"
+                accessibilityHint={
+                  filter === "all" && !onlyWorkspaceFolder
+                    ? "当前显示全部对话"
+                    : "当前已应用列表筛选"
+                }
+                accessibilityState={{ expanded: splitOptionsOpen }}
+                testID="vsc-list-split-options"
                 style={styles.splitActionBtn}
-                onPress={onRequestRefresh}
+                onPress={() => setSplitOptionsOpen(true)}
               >
-                <Icon name="RefreshCw" size={17} color={theme.colors.foreground} />
+                <Icon
+                  name="ListFilter"
+                  size={18}
+                  color={
+                    filter === "all" && !onlyWorkspaceFolder
+                      ? theme.colors.foreground
+                      : theme.colors.accent
+                  }
+                />
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -2749,6 +2896,7 @@ export function ChatList({
           </Text>
         ) : null}
 
+        {!splitPane ? (
         <ScrollView
           horizontal
           testID="vsc-chat-list-filters"
@@ -2860,6 +3008,7 @@ export function ChatList({
             </Pressable>
           ) : null}
         </ScrollView>
+        ) : null}
       </View>
 
       {latestInputSession ? (

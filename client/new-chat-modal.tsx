@@ -3254,10 +3254,11 @@ export function NewChatComposer({
                       ) : null}
                       {group.models.map((m, index) => {
                         const selected = m.id === modelId;
+                        const isRecentShortcut = group.label === "最近使用";
                         return (
                           <Pressable
-                            key={m.id}
-                            testID={`vsc-new-model-opt-${m.id}`}
+                            key={`${group.label}:${m.id}`}
+                            testID={`vsc-new-model-opt-${isRecentShortcut ? "recent-" : ""}${m.id}`}
                             accessibilityRole="button"
                             accessibilityState={{ selected }}
                             style={[
