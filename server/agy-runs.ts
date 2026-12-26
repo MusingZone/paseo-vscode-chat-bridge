@@ -132,6 +132,15 @@ export interface AgyQuotaResetEvidence {
   detail: string;
 }
 
+export interface AgyQuotaStateEvidence {
+  state: "exhausted" | "reset_due" | "available" | "unknown";
+  runId: string | null;
+  observedAt: string | null;
+  resetsAt: string | null;
+  remainingSeconds: number | null;
+  successObservedAt: string | null;
+}
+
 export function parseAgyQuotaResetCountdown(
   detail: unknown,
   observedAt: unknown,
@@ -320,37 +329,107 @@ export function findLatestAgyQuotaResetEvidence(
   nowMs = Date.now(),
   opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> = {},
 ): AgyQuotaResetEvidence | null {
+  const observation = findLatestAgyQuotaObservation(nowMs, opts);
+  if (!observation || Date.parse(observation.resetsAt) <= nowMs) return null;
+  return observation;
+}
+
+export function findLatestAgyQuotaStateEvidence(
+  nowMs = Date.now(),
+  opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> = {},
+): AgyQuotaStateEvidence {
+  const reset = findLatestAgyQuotaObservation(nowMs, opts);
+  if (!reset) {
+    const recentSuccess = findLatestSuccessfulAgyRunObservation(nowMs, opts);
+    return {
+      state: recentSuccess ? "available" : "unknown",
+      runId: recentSuccess?.runId ?? null,
+      observedAt: recentSuccess?.observedAt ?? null,
+      resetsAt: null,
+      remainingSeconds: null,
+      successObservedAt: recentSuccess?.observedAt ?? null,
+    };
+  }
+
+  const resetObservedMs = Date.parse(reset.observedAt);
+  const resetMs = Date.parse(reset.resetsAt);
+  if (resetMs <= nowMs - 7 * 24 * 3600_000) {
+    const recentSuccess = findLatestSuccessfulAgyRunObservation(nowMs, opts);
+    return {
+      state: recentSuccess ? "available" : "unknown",
+      runId: recentSuccess?.runId ?? null,
+      observedAt: recentSuccess?.observedAt ?? null,
+      resetsAt: null,
+      remainingSeconds: null,
+      successObservedAt: recentSuccess?.observedAt ?? null,
+    };
+  }
+  const recentSuccess = findLatestSuccessfulAgyRunObservation(nowMs, {
+    ...opts,
+    afterMs: resetObservedMs,
+  });
+  if (recentSuccess) {
+    return {
+      state: "available",
+      runId: recentSuccess.runId,
+      observedAt: recentSuccess.observedAt,
+      resetsAt: reset.resetsAt,
+      remainingSeconds: Math.max(0, Math.ceil((resetMs - nowMs) / 1000)),
+      successObservedAt: recentSuccess.observedAt,
+    };
+  }
+  return {
+    state: resetMs > nowMs ? "exhausted" : "reset_due",
+    runId: reset.runId,
+    observedAt: reset.observedAt,
+    resetsAt: reset.resetsAt,
+    remainingSeconds: Math.max(0, Math.ceil((resetMs - nowMs) / 1000)),
+    successObservedAt: null,
+  };
+}
+
+function readAgyQuotaCandidates(
+  opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> = {},
+): Array<{ runId: string; dirPath: string; mtimeMs: number }> {
   const runsDir = opts.runsDir ?? getAgyRunsDir();
-  if (!runsDir || !Number.isFinite(nowMs)) return null;
+  if (!runsDir) return [];
   const resolvedBase = path.resolve(runsDir);
   let realBase: string;
   try {
     realBase = fs.realpathSync(resolvedBase);
   } catch {
-    return null;
+    return [];
   }
-
-  const limit = Math.max(1, Math.min(opts.maxEntries ?? 256, 2048));
   const candidates: Array<{ runId: string; dirPath: string; mtimeMs: number }> = [];
   try {
     for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || !isValidAgyRunId(entry.name)) continue;
+      if (
+        entry.isSymbolicLink() ||
+        !entry.isDirectory() ||
+        !isValidAgyRunId(entry.name)
+      ) {
+        continue;
+      }
       const dirPath = resolveSafeAgyRunDirWithRealBase(entry.name, resolvedBase, realBase);
       if (!dirPath) continue;
       const summaryStat = statRegularFileSafe(path.join(dirPath, "summary.json"));
       if (!summaryStat) continue;
-      candidates.push({
-        runId: entry.name,
-        dirPath,
-        mtimeMs: summaryStat.mtimeMs,
-      });
+      candidates.push({ runId: entry.name, dirPath, mtimeMs: summaryStat.mtimeMs });
     }
   } catch {
-    return null;
+    return [];
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const limit = Math.max(1, Math.min(opts.maxEntries ?? 256, 2048));
+  return candidates.slice(0, limit);
+}
 
-  for (const candidate of candidates.slice(0, limit)) {
+function findLatestAgyQuotaObservation(
+  nowMs: number,
+  opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> = {},
+): AgyQuotaResetEvidence | null {
+  if (!Number.isFinite(nowMs)) return null;
+  for (const candidate of readAgyQuotaCandidates(opts)) {
     const summary = readJsonFileSafe(path.join(candidate.dirPath, "summary.json"));
     if (!summary) continue;
     const detail =
@@ -365,9 +444,36 @@ export function findLatestAgyQuotaResetEvidence(
       new Date(candidate.mtimeMs).toISOString();
     const parsed = parseAgyQuotaResetCountdown(detail, observedAt);
     if (!parsed) continue;
-    const resetsMs = Date.parse(parsed.resetsAt);
-    if (!Number.isFinite(resetsMs) || resetsMs <= nowMs) continue;
+    if (!Number.isFinite(Date.parse(parsed.resetsAt))) continue;
     return { runId: candidate.runId, ...parsed };
+  }
+  return null;
+}
+
+function findLatestSuccessfulAgyRunObservation(
+  nowMs: number,
+  opts: Pick<AgyReadOptions, "runsDir" | "maxEntries"> & { afterMs?: number } = {},
+): { runId: string; observedAt: string } | null {
+  const maxAgeMs = 7 * 24 * 3600_000;
+  for (const candidate of readAgyQuotaCandidates(opts)) {
+    const summary = readJsonFileSafe(path.join(candidate.dirPath, "summary.json"));
+    if (!summary) continue;
+    const status = typeof summary.status === "string" ? summary.status.trim() : "";
+    if (status !== "ok" && status !== "ok_with_warning") continue;
+    const meta = readJsonFileSafe(path.join(candidate.dirPath, "run_meta.json"));
+    const observedAt =
+      (typeof meta?.finished_at === "string" && meta.finished_at) ||
+      (typeof summary.finished_at === "string" && summary.finished_at) ||
+      new Date(candidate.mtimeMs).toISOString();
+    const observedMs = Date.parse(observedAt);
+    if (
+      !Number.isFinite(observedMs) ||
+      nowMs - observedMs > maxAgeMs ||
+      (typeof opts.afterMs === "number" && observedMs <= opts.afterMs)
+    ) {
+      continue;
+    }
+    return { runId: candidate.runId, observedAt: new Date(observedMs).toISOString() };
   }
   return null;
 }

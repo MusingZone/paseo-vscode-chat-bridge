@@ -28,7 +28,7 @@ const DEFAULT_MAX_LINES = 400;
 const HARD_MAX_LINES = 2000;
 const DEFAULT_MAX_BYTES = 262_144; // 256 KiB output content cap
 const HARD_MAX_BYTES = 1_048_576; // 1 MiB output content cap
-const MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB on-disk cap for line-windowed reading
+const MAX_TEXT_SCAN_BYTES = 10 * 1024 * 1024; // 10 MiB on-disk cap for line-windowed reading
 const MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_DATA_URL_CHARS = 2 * 1024 * 1024;
 const PREVIEW_MAX_IMAGE_EDGE = 2048;
@@ -681,6 +681,137 @@ function expandHomePath(p: string, homeDir: string): string {
   return p;
 }
 
+function mergePreviewContexts(
+  first: SessionPreviewContext,
+  second: SessionPreviewContext,
+): SessionPreviewContext {
+  const roots = new Map<string, string>();
+  for (const value of [...first.workspaceRoots, ...second.workspaceRoots]) {
+    const key = normalizeComparablePath(value);
+    if (key && !roots.has(key)) roots.set(key, value);
+  }
+  const references = new Map<string, string>();
+  for (const value of [...first.referencedPaths, ...second.referencedPaths]) {
+    const key = normalizeComparablePath(value);
+    if (key && !references.has(key)) references.set(key, value);
+  }
+  return {
+    workspaceRoots: [...roots.values()],
+    referencedPaths: [...references.values()],
+  };
+}
+
+function canonicalPreviewRoots(context: SessionPreviewContext): string[] {
+  const roots: string[] = [];
+  for (const rawRoot of context.workspaceRoots) {
+    if (
+      !rawRoot ||
+      !rawRoot.trim() ||
+      rawRoot === "(workspaceless)" ||
+      isWindowsDevicePath(rawRoot) ||
+      isUncPath(rawRoot)
+    ) {
+      continue;
+    }
+    const canonicalRoot = tryRealpath(rawRoot);
+    if (!roots.some((root) => normalizeComparablePath(root) === normalizeComparablePath(canonicalRoot))) {
+      roots.push(canonicalRoot);
+    }
+  }
+  return roots;
+}
+
+function referenceTargetVariants(
+  rawReference: string,
+  canonicalRoots: readonly string[],
+  homeDir: string,
+): Array<{ path: string; wasRelative: boolean }> {
+  const parsedReference = parseFileLinkTarget(rawReference.trim(), { explicitLink: true });
+  if (!parsedReference?.path) return [];
+  let referencePath = parsedReference.path;
+  if (isHomeRelativePath(referencePath)) {
+    return [{ path: path.resolve(expandHomePath(referencePath, homeDir)), wasRelative: false }];
+  }
+  if (isAbsoluteFilePath(referencePath)) {
+    return [{ path: path.resolve(referencePath), wasRelative: false }];
+  }
+  return canonicalRoots.map((root) => ({
+    path: path.resolve(root, referencePath),
+    wasRelative: true,
+  }));
+}
+
+function relativeReferencePathMatches(
+  requestedPath: string,
+  candidatePath: string,
+): boolean {
+  const normalizeKey = (value: string) => {
+    let key = normalizeComparablePath(value).replaceAll("\\", "/");
+    while (key.startsWith("./")) key = key.slice(2);
+    return process.platform === "win32" ? key.toLowerCase() : key;
+  };
+  const requestedKey = normalizeKey(requestedPath);
+  const candidateKey = normalizeKey(candidatePath);
+  if (!requestedKey || !candidateKey) return false;
+  return candidateKey === requestedKey || candidateKey.endsWith(`/${requestedKey}`);
+}
+
+async function resolveReferencedRelativeTarget(
+  requestedPath: string,
+  context: SessionPreviewContext,
+  canonicalRoots: readonly string[],
+  homeDir: string,
+  options: FilePreviewOptions,
+): Promise<
+  | { kind: "none" }
+  | { kind: "ambiguous" }
+  | {
+      kind: "match";
+      path: string;
+      stat: fs.Stats | null;
+      statDenied: boolean;
+    }
+> {
+  const paths = new Map<string, string>();
+  for (const reference of context.referencedPaths) {
+    for (const variant of referenceTargetVariants(reference, canonicalRoots, homeDir)) {
+      if (
+        variant.wasRelative &&
+        !canonicalRoots.some((root) => isPathInsideRoot(root, variant.path))
+      ) {
+        continue;
+      }
+      if (!relativeReferencePathMatches(requestedPath, variant.path)) continue;
+      const key = normalizeComparablePath(variant.path);
+      if (key && !paths.has(key)) paths.set(key, variant.path);
+    }
+  }
+
+  const existing: Array<{ path: string; stat: fs.Stats | null; statDenied: boolean }> = [];
+  for (const candidatePath of paths.values()) {
+    if (
+      isWindowsDevicePath(candidatePath) ||
+      (!options.globalAccess && isUncPath(candidatePath)) ||
+      (isSensitiveFilePath(candidatePath) && !options.confirmSensitive)
+    ) {
+      existing.push({ path: candidatePath, stat: null, statDenied: false });
+      continue;
+    }
+    try {
+      const stat = await fs.promises.stat(candidatePath);
+      existing.push({ path: candidatePath, stat, statDenied: false });
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EACCES" || code === "EPERM") {
+        existing.push({ path: candidatePath, stat: null, statDenied: true });
+      }
+    }
+  }
+  if (existing.length > 1) return { kind: "ambiguous" };
+  if (existing.length === 0) return { kind: "none" };
+  return { kind: "match", ...existing[0] };
+}
+
 export async function handleFilePreview(
   input: FilePreviewInput,
   options: FilePreviewOptions = {},
@@ -762,8 +893,10 @@ export async function handleFilePreview(
     !parsed.isFileUrl &&
     Boolean(input.workspaceHint && input.workspaceHint !== "(workspaceless)");
   // A user tap already authorizes a direct target; the session folder is enough
-  // to resolve a relative path. Never scan 200 transcript turns for that.
-  const ctx: SessionPreviewContext = explicitAbsoluteOpen || explicitWorkspaceOpen
+  // to resolve an existing relative path without replaying session history.
+  // If that direct target is missing, the fallback below re-reads only the
+  // indexed session references to disambiguate a basename such as `src/ui.js`.
+  let ctx: SessionPreviewContext = explicitAbsoluteOpen || explicitWorkspaceOpen
     ? {
         workspaceRoots:
           input.workspaceHint && input.workspaceHint !== "(workspaceless)"
@@ -772,93 +905,126 @@ export async function handleFilePreview(
         referencedPaths: [],
       }
     : await resolveContext(input.sessionUri, input.chatUri);
-  const canonicalRoots: string[] = [];
-  for (const r of ctx.workspaceRoots) {
-    if (
-      r &&
-      r.trim() &&
-      r !== "(workspaceless)" &&
-      !isWindowsDevicePath(r) &&
-      !isUncPath(r)
-    ) {
-      canonicalRoots.push(tryRealpath(r));
-    }
-  }
+  let canonicalRoots = canonicalPreviewRoots(ctx);
 
   // Resolve requested path against workspace root (when relative) or expand home
-  let candidateFsPath = parsed.path;
+  let candidateFsPath: string | null = parsed.path;
   let wasRelative = false;
   if (isHomeRelativePath(candidateFsPath)) {
     candidateFsPath = expandHomePath(candidateFsPath, homeDir);
   } else if (!isAbsoluteFilePath(candidateFsPath)) {
     wasRelative = true;
     const baseRoot = canonicalRoots[0];
-    if (!baseRoot) {
-      return buildErrorResult({
-        kind: "not_found",
-        displayPath: parsed.path,
-        fileName: fileBasenameCrossPlatform(parsed.path),
-        scope: "unknown",
-        error: "当前对话没有关联工作区目录，无法定位相对路径文件",
-        errorCode: "NO_WORKSPACE_FOR_RELATIVE_PATH",
-      });
-    }
-    candidateFsPath = path.resolve(baseRoot, candidateFsPath);
+    candidateFsPath = baseRoot ? path.resolve(baseRoot, candidateFsPath) : null;
   } else {
     candidateFsPath = path.resolve(candidateFsPath);
   }
 
-  // Re-check device & UNC namespaces AFTER `path.resolve()` and BEFORE touching `fs.statSync()`
-  // so mixed-slash forms (`/\\host/share`, `\\/./pipe/...`, `/\\?/C:/...`) can never probe SMB/pipes.
-  if (
-    isWindowsDevicePath(candidateFsPath) ||
-    (!options.globalAccess && isUncPath(candidateFsPath))
-  ) {
-    const isDev = isWindowsDevicePath(candidateFsPath);
-    return buildErrorResult({
-      kind: "access_denied",
-      displayPath: fileBasenameCrossPlatform(parsed.path) || parsed.path,
-      fileName: fileBasenameCrossPlatform(parsed.path),
-      scope: "external_blocked",
-      error: "出于安全限制，不支持预览网络共享路径 (UNC) 或系统设备路径",
-      errorCode: isDev ? "DEVICE_PATH_BLOCKED" : "UNC_BLOCKED",
-    });
+  let exists = false;
+  let stat: fs.Stats | null = null;
+  let statDenied = false;
+  const guardCandidatePath = (targetPath: string | null): FilePreviewResult | null => {
+    if (!targetPath) return null;
+    // Re-check after path resolution so mixed slash/device forms never reach fs.stat.
+    if (
+      isWindowsDevicePath(targetPath) ||
+      (!options.globalAccess && isUncPath(targetPath))
+    ) {
+      return buildErrorResult({
+        kind: "access_denied",
+        displayPath: fileBasenameCrossPlatform(parsed.path) || parsed.path,
+        fileName: fileBasenameCrossPlatform(parsed.path),
+        scope: "external_blocked",
+        error: "出于安全限制，不支持预览网络共享路径 (UNC) 或系统设备路径",
+        errorCode: isWindowsDevicePath(targetPath) ? "DEVICE_PATH_BLOCKED" : "UNC_BLOCKED",
+      });
+    }
+    if (isSensitiveFilePath(targetPath) && !options.confirmSensitive) {
+      return buildErrorResult({
+        kind: "access_denied",
+        displayPath: fileBasenameCrossPlatform(targetPath) || parsed.path,
+        fileName: fileBasenameCrossPlatform(targetPath),
+        scope: "external_blocked",
+        error: options.globalAccess
+          ? "该文件可能包含凭据或密钥。请先确认后再显示内容。"
+          : "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
+        errorCode: options.globalAccess
+          ? "SENSITIVE_CONFIRM_REQUIRED"
+          : "SENSITIVE_FILE_BLOCKED",
+        sensitive: true,
+        requiresSensitiveConfirmation: options.globalAccess,
+      });
+    }
+    return null;
+  };
+  const directGuard = guardCandidatePath(candidateFsPath);
+  if (directGuard) return directGuard;
+
+  if (candidateFsPath) {
+    try {
+      stat = await fs.promises.stat(candidateFsPath);
+      exists = true;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EACCES" || code === "EPERM") {
+        statDenied = true;
+      }
+      exists = false;
+    }
   }
 
-  // Fail-closed sensitive-file check BEFORE touching the filesystem
-  if (isSensitiveFilePath(candidateFsPath) && !options.confirmSensitive) {
+  if (wasRelative && !exists && !statDenied) {
+    const directTargetIsInsideWorkspace =
+      candidateFsPath !== null &&
+      canonicalRoots.some((root) => isPathInsideRoot(root, candidateFsPath as string));
+    if (candidateFsPath === null || directTargetIsInsideWorkspace) {
+      if (explicitWorkspaceOpen) {
+        const resolvedContext = await resolveContext(input.sessionUri, input.chatUri);
+        ctx = mergePreviewContexts(ctx, resolvedContext);
+        canonicalRoots = canonicalPreviewRoots(ctx);
+      }
+      const fallback = await resolveReferencedRelativeTarget(
+        parsed.path,
+        ctx,
+        canonicalRoots,
+        homeDir,
+        options,
+      );
+      if (fallback.kind === "ambiguous") {
+        return buildErrorResult({
+          kind: "error",
+          displayPath: parsed.path,
+          fileName: fileBasenameCrossPlatform(parsed.path),
+          scope: "unknown",
+          error:
+            "该相对路径在当前会话中匹配多个文件，请使用完整路径打开以避免选错文件",
+          errorCode: "AMBIGUOUS_RELATIVE_PATH",
+        });
+      }
+      if (fallback.kind === "match") {
+        candidateFsPath = fallback.path;
+        const fallbackGuard = guardCandidatePath(candidateFsPath);
+        if (fallbackGuard) return fallbackGuard;
+        stat = fallback.stat;
+        statDenied = fallback.statDenied;
+        exists = Boolean(stat);
+      }
+    }
+  }
+
+  if (!candidateFsPath) {
     return buildErrorResult({
-      kind: "access_denied",
-      displayPath: fileBasenameCrossPlatform(candidateFsPath) || parsed.path,
-      fileName: fileBasenameCrossPlatform(candidateFsPath),
-      scope: "external_blocked",
-      error: options.globalAccess
-        ? "该文件可能包含凭据或密钥。请先确认后再显示内容。"
-        : "出于安全限制，不允许预览包含凭据、令牌或密钥的敏感文件",
-      errorCode: options.globalAccess
-        ? "SENSITIVE_CONFIRM_REQUIRED"
-        : "SENSITIVE_FILE_BLOCKED",
-      sensitive: true,
-      requiresSensitiveConfirmation: options.globalAccess,
+      kind: "not_found",
+      displayPath: parsed.path,
+      fileName: fileBasenameCrossPlatform(parsed.path),
+      scope: "unknown",
+      error: "当前对话没有关联工作区目录，无法定位相对路径文件",
+      errorCode: "NO_WORKSPACE_FOR_RELATIVE_PATH",
     });
   }
 
   // Resolve symlinks to canonical path before scope & sensitive checks (defer permission
   // and post-realpath sensitive checks until after authorization scope so external paths never leak).
-  let exists = false;
-  let stat: fs.Stats | null = null;
-  let statDenied = false;
-  try {
-    stat = await fs.promises.stat(candidateFsPath);
-    exists = true;
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EACCES" || code === "EPERM") {
-      statDenied = true;
-    }
-    exists = false;
-  }
-
   const canonicalTarget = exists
     ? options.globalAccess
       ? await tryRealpathAsync(candidateFsPath)
@@ -880,38 +1046,43 @@ export async function handleFilePreview(
   if (matchedWorkspaceRoot && !options.globalAccess) {
     scope = "workspace";
   } else if (!options.globalAccess) {
-    // External (outside-workspace) authorization is STRICTLY exact-file match only:
-    // - Never recursively expand a mentioned external directory into arbitrary unmentioned children.
-    // - Never allow directory enumeration outside the session's workspace root.
+    // External authorization is exact-target only. Transcript references may authorize
+    // one exact file, while directory enumeration additionally requires the explicit
+    // absolute/home/file-URL tap represented by allowExternalAbsolute.
     const targetIsDir = Boolean(exists && stat?.isDirectory());
     if (!targetIsDir) {
       const normTarget = normalizeComparablePath(canonicalTarget);
       const normCand = normalizeComparablePath(candidateFsPath);
       for (const rawRef of ctx.referencedPaths) {
-        if (!rawRef || isWindowsDevicePath(rawRef) || isUncPath(rawRef)) continue;
-        let refFs = rawRef;
-        let refWasRelative = false;
-        if (isHomeRelativePath(refFs)) {
-          refFs = expandHomePath(refFs, homeDir);
-        } else if (!isAbsoluteFilePath(refFs)) {
-          if (!canonicalRoots[0]) continue;
-          refWasRelative = true;
-          refFs = path.resolve(canonicalRoots[0], refFs);
-        } else {
-          refFs = path.resolve(refFs);
-        }
-        if (isWindowsDevicePath(refFs) || isUncPath(refFs)) continue;
-        // Relative references extracted from chat prose MUST NOT escape the workspace root via `../..`
-        if (refWasRelative && !isPathInsideRoot(canonicalRoots[0], refFs)) continue;
-        const refCanonical = tryRealpath(refFs);
-        if (refWasRelative && !isPathInsideRoot(canonicalRoots[0], refCanonical)) continue;
-        if (isBroadSystemOrRootDir(refCanonical, homeDir)) continue;
+        for (const variant of referenceTargetVariants(
+          rawRef,
+          canonicalRoots,
+          homeDir,
+        )) {
+          if (isWindowsDevicePath(variant.path) || isUncPath(variant.path)) continue;
+          // Relative references extracted from chat prose MUST NOT escape any workspace root.
+          if (
+            variant.wasRelative &&
+            !canonicalRoots.some((root) => isPathInsideRoot(root, variant.path))
+          ) {
+            continue;
+          }
+          const refCanonical = tryRealpath(variant.path);
+          if (
+            variant.wasRelative &&
+            !canonicalRoots.some((root) => isPathInsideRoot(root, refCanonical))
+          ) {
+            continue;
+          }
+          if (isBroadSystemOrRootDir(refCanonical, homeDir)) continue;
 
-        const normRef = normalizeComparablePath(refCanonical);
-        if (normRef === normTarget || normRef === normCand) {
-          scope = "session_referenced";
-          break;
+          const normRef = normalizeComparablePath(refCanonical);
+          if (normRef === normTarget || normRef === normCand) {
+            scope = "session_referenced";
+            break;
+          }
         }
+        if (scope === "session_referenced") break;
       }
     }
     if (
@@ -919,12 +1090,14 @@ export async function handleFilePreview(
       !wasRelative &&
       input.allowExternalAbsolute === true &&
       (parsed.isAbsolute || parsed.isHomeRelative || parsed.isFileUrl) &&
-      !isBroadSystemOrRootDir(canonicalTarget, homeDir)
+      (
+        !isBroadSystemOrRootDir(canonicalTarget, homeDir) ||
+        (targetIsDir && !isSensitiveFilePath(canonicalTarget))
+      )
     ) {
-      // The file picker is an explicit user action. Do not require an absolute
-      // path to be repeated in the current transcript merely because it lives
-      // outside the chat's workspace; sensitive paths and device/UNC roots are
-      // still denied above, while external directory traversal remains blocked.
+      // A file/directory tap is an explicit user action. Direct external files do
+      // not need a transcript repetition, and explicit external directories are
+      // browsable read-only with sensitive children and escaping symlinks omitted.
       scope = "external";
     }
   }
@@ -999,20 +1172,6 @@ export async function handleFilePreview(
 
   const modifiedAt = stat.mtime ? stat.mtime.toISOString() : null;
 
-  if (stat.isDirectory() && scope === "external" && !options.globalAccess) {
-    return buildErrorResult({
-      kind: "access_denied",
-      resolvedPath: canonicalTarget,
-      displayPath,
-      relativePath,
-      fileName,
-      extension: "",
-      scope: "external_blocked",
-      error: "外部目录不支持目录枚举，请直接打开其中的具体文件",
-      errorCode: "EXTERNAL_DIRECTORY_BLOCKED",
-    });
-  }
-
   // Directory listing (read-only, capped, sensitive files omitted)
   if (stat.isDirectory()) {
     try {
@@ -1024,6 +1183,13 @@ export async function handleFilePreview(
         const childCanonical = options.globalAccess ? childPath : tryRealpath(childPath);
         if (!options.globalAccess && isSensitiveFilePath(childCanonical)) continue;
         if (matchedWorkspaceRoot && !isPathInsideRoot(matchedWorkspaceRoot, childCanonical)) continue;
+        if (
+          scope === "external" &&
+          !options.globalAccess &&
+          !isPathInsideRoot(canonicalTarget, childCanonical)
+        ) {
+          continue;
+        }
         let isDir = d.isDirectory();
         let sizeBytes: number | null = null;
         try {
@@ -1321,7 +1487,7 @@ export async function handleFilePreview(
       content: null,
       imageDataUrl: null,
       scope,
-      error: `文件过大（${(stat.size / (1024 * 1024)).toFixed(2)} MB），超出 4 MB 预览上限`,
+      error: `文件过大（${(stat.size / (1024 * 1024)).toFixed(2)} MB），超出 10 MB 预览上限`,
       errorCode: "FILE_TOO_LARGE",
     };
   }

@@ -1002,6 +1002,61 @@ export class AhpClient {
     return this.request('subscribe', { channel, ...options });
   }
 
+  async fetchTurns(channel, cursor, { timeoutMs = 30000 } = {}) {
+    if (this.closed) {
+      return Promise.reject(
+        new BridgeError('Connection to VS Code agent host closed', {
+          code: 'CONNECTION_CLOSED',
+          details: { method: 'fetchTurns', dispatched: false },
+        })
+      );
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let off = () => {};
+      let offClose = () => {};
+      const finish = (err, action) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        off();
+        offClose();
+        if (err) reject(err);
+        else resolve(action);
+      };
+      const timer = setTimeout(() => {
+        finish(new BridgeError(`AHP turn page timed out after ${timeoutMs}ms`, {
+          code: 'AHP_TURN_PAGE_TIMEOUT',
+          details: { method: 'fetchTurns', timeoutMs },
+        }));
+      }, timeoutMs);
+      timer.unref?.();
+      offClose = this.onClose(() => {
+        finish(new BridgeError('Connection to VS Code agent host closed', {
+          code: 'CONNECTION_CLOSED',
+          details: { method: 'fetchTurns', dispatched: true },
+        }));
+      });
+      off = this.onNotification((msg) => {
+        if (msg.method !== 'action') return;
+        const env = msg.params;
+        if (
+          env?.channel === channel &&
+          env?.action?.type === 'chat/turnsLoaded'
+        ) {
+          finish(env.rejectionReason
+            ? new BridgeError(`Turn page rejected by VS Code host: ${env.rejectionReason}`, {
+                code: 'AHP_TURN_PAGE_REJECTED',
+                details: { rejectionReason: env.rejectionReason },
+              })
+            : null, env.action);
+        }
+      });
+      void this.request('fetchTurns', { channel, cursor }, { timeoutMs })
+        .catch((err) => finish(err));
+    });
+  }
+
   unsubscribe(channel) {
     this.notify('unsubscribe', { channel });
   }
@@ -1034,6 +1089,92 @@ export class AhpClient {
   close() {
     this.ws.close();
   }
+}
+
+export async function fetchChatTurnWindow(
+  client,
+  channel,
+  initialState,
+  requestedTurns,
+  { maxPages = 64, timeoutMs = 30000 } = {}
+) {
+  const targetTurns = Math.max(
+    1,
+    Math.min(50, Number.isInteger(requestedTurns) ? requestedTurns : 8)
+  );
+  const state = initialState && typeof initialState === 'object'
+    ? initialState
+    : {};
+  const initialTurns = Array.isArray(state.turns) ? state.turns.slice() : [];
+  let allTurns = initialTurns;
+  let cursor = typeof state.turnsNextCursor === 'string' && state.turnsNextCursor.trim()
+    ? state.turnsNextCursor
+    : null;
+  let historyLoadError = null;
+  let fetchedPages = 0;
+  const seenCursors = new Set();
+
+  while (cursor && allTurns.length < targetTurns && fetchedPages < maxPages) {
+    if (seenCursors.has(cursor)) {
+      historyLoadError = 'AHP_HISTORY_CURSOR_LOOP';
+      break;
+    }
+    seenCursors.add(cursor);
+    const currentCursor = cursor;
+    try {
+      const action = await client.fetchTurns(channel, currentCursor, { timeoutMs });
+      if (!action || !Array.isArray(action.turns)) {
+        historyLoadError = 'AHP_HISTORY_PAGE_INVALID';
+        break;
+      }
+      fetchedPages += 1;
+      const pageTurns = action.turns.filter((turn) => turn && typeof turn === 'object');
+      const existingIds = new Set(
+        allTurns
+          .map((turn) => typeof turn?.id === 'string' ? turn.id : null)
+          .filter(Boolean)
+      );
+      const prepended = [];
+      for (const turn of pageTurns) {
+        const id = typeof turn.id === 'string' ? turn.id : null;
+        if (!id || !existingIds.has(id)) {
+          if (id) existingIds.add(id);
+          prepended.push(turn);
+        }
+      }
+      allTurns = [...prepended, ...allTurns];
+      const nextCursor =
+        typeof action.turnsNextCursor === 'string' && action.turnsNextCursor.trim()
+          ? action.turnsNextCursor
+          : null;
+      if (nextCursor === currentCursor) {
+        historyLoadError = 'AHP_HISTORY_CURSOR_LOOP';
+        break;
+      }
+      cursor = nextCursor;
+    } catch (err) {
+      const rawCode = err && typeof err === 'object' && 'code' in err
+        ? String(err.code || '')
+        : '';
+      historyLoadError = /^[A-Za-z0-9_.-]{1,80}$/.test(rawCode)
+        ? rawCode
+        : 'AHP_HISTORY_PAGE_FAILED';
+      break;
+    }
+  }
+
+  const pagedTurns = allTurns.slice(-targetTurns);
+  return {
+    state: {
+      ...state,
+      turns: pagedTurns,
+      ...(cursor ? { turnsNextCursor: cursor } : { turnsNextCursor: undefined }),
+    },
+    historyHasMore: Boolean(cursor) || allTurns.length > pagedTurns.length,
+    historyLoadError,
+    fetchedPages,
+    knownTurnCount: allTurns.length,
+  };
 }
 
 export function findMatchingBlockedModelRule(modelOrId, blockedModels = []) {

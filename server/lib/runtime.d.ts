@@ -202,6 +202,8 @@ export interface SentTurnSelectionRecord {
 
 export interface UiStateRecord {
   version: 1;
+  mobileDensity?: 'balanced' | 'compact' | 'conservative';
+  landscapeKeyboardMode?: 'focus' | 'compact' | 'legacy';
   lastComposerSelection: ComposerSelectionPreferenceRecord | null;
   thinkingByModel: Record<string, string | null>;
   recentModels: string[];
@@ -216,6 +218,8 @@ export interface UiStateRecord {
 }
 
 export interface UiStatePatch {
+  mobileDensity?: 'balanced' | 'compact' | 'conservative';
+  landscapeKeyboardMode?: 'focus' | 'compact' | 'legacy';
   lastComposerSelection?: ComposerSelectionPreferenceRecord | null;
   thinkingForModel?: { model: string; thinking: string | null };
   recentModel?: string;
@@ -279,6 +283,15 @@ export function getStateDir(): string;
 export function getDraftPath(): string;
 export function getChatDraftsPath(): string;
 export function getUiStatePath(): string;
+export function getNotificationWatchPath(): string;
+export function readNotificationWatchStates(): Record<string, NotificationWatchRecord>;
+export function writeNotificationWatchStates(
+  states: Record<string, NotificationWatchRecord>,
+): void;
+export function rememberNotificationWatchRunning(
+  sessionUri: string,
+  nowIso?: string,
+): NotificationWatchRecord | null;
 export function readLastLs(): Array<{
   resource: string;
   title?: string;
@@ -457,12 +470,45 @@ export interface PhonePushResult {
   message?: string;
 }
 
+export interface PhonePushHealth {
+  state: 'healthy' | 'warning' | 'error' | 'disabled' | 'unavailable';
+  warningCodes: string[];
+  helperConfigured: boolean;
+  tokenCount: number;
+  liveTokenCount: number;
+  cachedTokenCount: number;
+  freshTokenCount: number;
+  expiredTokenCount: number;
+  pendingCount: number;
+  lastAcceptedAt: string | null;
+  lastReceipt: 'delivered' | 'pending' | 'error' | null;
+  lastFailureAt: string | null;
+  subscriptionExpiresAt: string | null;
+  subscriptionExpired: boolean;
+  notificationsEnabled: boolean | null;
+  pluginNotificationsEnabled: boolean | null;
+  pluginMuted: boolean;
+  daemonUp: boolean | null;
+  phoneDisplayVerified: false;
+  checkedAt: string;
+}
+
+export interface NotificationWatchRecord {
+  phase: 'running' | 'completion_pending';
+  observedAt: string;
+  lastKnownModifiedAt: string | null;
+  attempts: number;
+  lastAttemptAt: string | null;
+}
+
 export type PhonePushTransport = (req: PhonePushRequest) => Promise<PhonePushResult> | PhonePushResult;
 
 export function classifyPushDelivery(res: Pick<PhonePushResult, 'ok' | 'status'> | null | undefined): PushDeliveryState;
 export function setPhonePushTransport(transport: PhonePushTransport | null): () => void;
 export function isHermeticTestRuntime(): boolean;
 export function locatePushHelper(): string | null;
+export function supportsReadOnlyPushHealthProbe(pushScript: string | null | undefined): boolean;
+export function probePhonePushHealth(opts?: { timeoutMs?: number }): Promise<PhonePushHealth>;
 export function sanitizePushReasonTag(kind?: string | null): string;
 export function buildPluginPushData(opts?: {
   sessionUri?: string | null;

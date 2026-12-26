@@ -51,6 +51,8 @@ import { isHostUnavailableError, mapSessionSummariesWithClaims } from "./bridge-
 import { scanRecentAgyRuns } from "./health-monitor";
 import {
   findLatestAgyQuotaResetEvidence,
+  findLatestAgyQuotaStateEvidence,
+  type AgyQuotaStateEvidence,
   type AgyQuotaResetEvidence,
 } from "./agy-runs";
 
@@ -88,8 +90,12 @@ export interface ConfiguredUsageSourceSpec {
   /** `card_file`: argv that rewrites `file`; spawned hidden when the snapshot is stale or on manual refresh. */
   refreshCommand?: string[] | null;
   refreshAfterSeconds?: number;
+  /** Optional lower-frequency Antigravity refresh cadence while the weekly CLI quota is exhausted. */
+  exhaustedRefreshAfterSeconds?: number;
   staleAfterSeconds?: number;
   refreshWaitMs?: number;
+  /** Opt in to low-frequency, in-process TTL refresh while Paseo is running. */
+  backgroundRefresh?: boolean;
   keyFile?: string | null;
   keyEnv?: string | null;
   authScheme?: "Bearer" | "x-api-key" | "Authorization";
@@ -287,8 +293,10 @@ const ConfiguredSourceSchema = z.object({
   file: z.string().max(512).nullable().optional(),
   refreshCommand: z.array(z.string().max(1024)).min(1).max(32).nullable().optional(),
   refreshAfterSeconds: z.number().int().min(60).max(7 * 86400).optional(),
+  exhaustedRefreshAfterSeconds: z.number().int().min(60).max(7 * 86400).optional(),
   staleAfterSeconds: z.number().int().min(60).max(30 * 86400).optional(),
   refreshWaitMs: z.number().int().min(0).max(60_000).optional(),
+  backgroundRefresh: z.boolean().optional(),
   keyFile: z.string().max(512).nullable().optional(),
   keyEnv: z.string().max(120).nullable().optional(),
   authScheme: z.enum(["Bearer", "x-api-key", "Authorization"]).optional(),
@@ -589,7 +597,7 @@ const CardSnapshotFileSchema = z.object({
   cards: z.array(SnapshotCardSchema).max(12),
 });
 
-type CardFileRefreshResult =
+export type CardFileRefreshResult =
   | { ok: true; completedAtMs: number }
   | {
       ok: false;
@@ -674,6 +682,7 @@ function startCardFileRefresh(
         if (state.child === child) state.child = null;
         state.done = null;
         state.lastResult = result;
+        configuredSourcesCache = null;
         resolve(result);
       };
       child.once("exit", (code) => {
@@ -738,6 +747,160 @@ async function readCardSnapshotMtimeMs(filePath: string): Promise<number | null>
   }
 }
 
+export type CardFileBackgroundRefreshResult =
+  | { kind: "not_due"; nextDueInMs: number }
+  | { kind: "throttled"; retryAfterMs: number }
+  | { kind: "completed"; result: CardFileRefreshResult; nextDueInMs: number };
+
+type CardSnapshot = z.infer<typeof CardSnapshotFileSchema>;
+
+function readLatestCliQuotaObservation(
+  snapshot: CardSnapshot | "missing" | "invalid",
+): {
+  exhausted: boolean;
+  observedAt: string | null;
+  resetsAt: string | null;
+} | null {
+  if (typeof snapshot !== "object") return null;
+  let latest:
+    | {
+        exhausted: boolean;
+        observedAt: string | null;
+        resetsAt: string | null;
+        observedMs: number;
+      }
+    | null = null;
+  for (const card of snapshot.cards) {
+    for (const window of card.windows ?? []) {
+      if (
+        window.id !== "cli-weekly-quota" ||
+        window.percentRemaining === null ||
+        window.percentRemaining === undefined
+      ) {
+        continue;
+      }
+      const observedMs = window.observedAt
+        ? Date.parse(window.observedAt)
+        : Number.NEGATIVE_INFINITY;
+      if (!latest || observedMs >= latest.observedMs) {
+        latest = {
+          exhausted: window.percentRemaining <= 0,
+          observedAt: window.observedAt ?? null,
+          resetsAt: window.resetsAt ?? null,
+          observedMs,
+        };
+      }
+    }
+  }
+  return latest
+    ? {
+        exhausted: latest.exhausted,
+        observedAt: latest.observedAt,
+        resetsAt: latest.resetsAt,
+      }
+    : null;
+}
+
+export function resolveCardFileRefreshTiming(
+  spec: ConfiguredUsageSourceSpec,
+  nowMs = Date.now(),
+  quotaState: AgyQuotaStateEvidence | null = null,
+  snapshot: CardSnapshot | "missing" | "invalid" | null = null,
+): { refreshAfterMs: number; staleAfterMs: number; refreshAfterSeconds: number } {
+  const normalSeconds =
+    spec.refreshAfterSeconds ?? CARD_FILE_DEFAULT_REFRESH_AFTER_S;
+  let refreshAfterSeconds = normalSeconds;
+  if (spec.exhaustedRefreshAfterSeconds) {
+    const state = quotaState ?? findLatestAgyQuotaStateEvidence(nowMs);
+    const cliQuota = snapshot ? readLatestCliQuotaObservation(snapshot) : null;
+    const stateObservedMs = state.observedAt
+      ? Date.parse(state.observedAt)
+      : Number.NEGATIVE_INFINITY;
+    const cliObservedMs = cliQuota?.observedAt
+      ? Date.parse(cliQuota.observedAt)
+      : Number.NEGATIVE_INFINITY;
+    const cliIsNewer =
+      cliQuota !== null &&
+      (!Number.isFinite(stateObservedMs) || cliObservedMs >= stateObservedMs);
+    const exhausted = cliIsNewer
+      ? cliQuota.exhausted
+      : state.state === "exhausted";
+    const resetsAt = cliIsNewer ? cliQuota.resetsAt : state.resetsAt;
+    const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+    // Callers compare this interval with the snapshot age, so the reset cap must
+    // be measured from the same anchor (snapshot generation), not from "now".
+    const snapshotGeneratedMs =
+      snapshot && typeof snapshot === "object" && snapshot.generatedAt
+        ? Date.parse(snapshot.generatedAt)
+        : Number.NaN;
+    const anchorMs = Number.isFinite(snapshotGeneratedMs)
+      ? Math.min(snapshotGeneratedMs, nowMs)
+      : nowMs;
+    if (
+      exhausted &&
+      (!Number.isFinite(resetMs) || resetMs > nowMs)
+    ) {
+      refreshAfterSeconds = Math.min(
+        spec.exhaustedRefreshAfterSeconds,
+        Number.isFinite(resetMs)
+          ? Math.max(60, Math.ceil((resetMs - anchorMs) / 1000))
+          : spec.exhaustedRefreshAfterSeconds,
+      );
+    }
+  }
+  const staleAfterSeconds = Math.max(
+    spec.staleAfterSeconds ?? CARD_FILE_DEFAULT_STALE_AFTER_S,
+    refreshAfterSeconds * 2,
+  );
+  return {
+    refreshAfterMs: refreshAfterSeconds * 1000,
+    staleAfterMs: staleAfterSeconds * 1000,
+    refreshAfterSeconds,
+  };
+}
+
+export async function refreshDueCardFileSourceInBackground(
+  spec: ConfiguredUsageSourceSpec,
+  nowMs = Date.now(),
+): Promise<CardFileBackgroundRefreshResult> {
+  if (spec.kind !== "card_file" || !spec.refreshCommand?.length) {
+    return { kind: "not_due", nextDueInMs: Number.POSITIVE_INFINITY };
+  }
+  const filePath = expandHomePath(spec.file ?? "");
+  const snapshot = await readCardSnapshot(filePath);
+  const { refreshAfterMs } = resolveCardFileRefreshTiming(
+    spec,
+    nowMs,
+    null,
+    snapshot,
+  );
+  const generatedAtMs =
+    typeof snapshot === "object" && snapshot.generatedAt
+      ? Date.parse(snapshot.generatedAt)
+      : Number.NaN;
+  if (Number.isFinite(generatedAtMs)) {
+    const nextDueInMs = generatedAtMs + refreshAfterMs - nowMs;
+    if (nextDueInMs > 0) {
+      return { kind: "not_due", nextDueInMs };
+    }
+  }
+  const active = startCardFileRefresh(spec, nowMs, false);
+  if (!active) {
+    return { kind: "throttled", retryAfterMs: CARD_FILE_MIN_SPAWN_INTERVAL_MS };
+  }
+  const result = await active;
+  const refreshedSnapshot = result.ok
+    ? await readCardSnapshot(filePath)
+    : snapshot;
+  const nextDueInMs = resolveCardFileRefreshTiming(
+    spec,
+    Date.now(),
+    null,
+    refreshedSnapshot,
+  ).refreshAfterMs;
+  return { kind: "completed", result, nextDueInMs };
+}
+
 export function boundCardFileRefreshWaitMs(configured: number | null | undefined): number {
   const raw = typeof configured === "number" && Number.isFinite(configured)
     ? configured
@@ -753,10 +916,11 @@ export async function evaluateCardFileSource(
   const nowMs = Date.parse(nowIso);
   const filePath = expandHomePath(spec.file ?? "");
   const category: UsageSourceCategory = spec.category ?? "enterprise_portal";
-  const refreshAfterMs = (spec.refreshAfterSeconds ?? CARD_FILE_DEFAULT_REFRESH_AFTER_S) * 1000;
-  const staleAfterMs = (spec.staleAfterSeconds ?? CARD_FILE_DEFAULT_STALE_AFTER_S) * 1000;
 
   let snapshot = await readCardSnapshot(filePath);
+  const timing = resolveCardFileRefreshTiming(spec, nowMs, null, snapshot);
+  const refreshAfterMs = timing.refreshAfterMs;
+  const staleAfterMs = timing.staleAfterMs;
   const generatedMs = (s: typeof snapshot) =>
     typeof s === "object" && s.generatedAt ? Date.parse(s.generatedAt) : Number.NaN;
   const ageMs = nowMs - generatedMs(snapshot);
@@ -841,6 +1005,11 @@ export async function evaluateCardFileSource(
         refreshState: refreshing ? "refreshing" : refreshFailure ? "failed" : "idle",
         actionHint: spec.actionHint ?? null,
         observedAt: null,
+        refreshedAt: typeof snapshot === "object" ? snapshot.generatedAt ?? null : null,
+        refreshIntervalSeconds:
+          spec.backgroundRefresh
+            ? timing.refreshAfterSeconds
+            : null,
         sourceLabel,
         limitations: baseLimitations,
         windows: [],
@@ -908,6 +1077,11 @@ export async function evaluateCardFileSource(
       refreshState: refreshInFlight ? "refreshing" : refreshFailure || lastError ? "failed" : "idle",
       actionHint: card.actionHint ?? (status === "available" ? null : spec.actionHint ?? null),
       observedAt,
+      refreshedAt: snapshot.generatedAt ?? null,
+      refreshIntervalSeconds:
+        spec.backgroundRefresh
+          ? timing.refreshAfterSeconds
+          : null,
       sourceLabel: card.sourceLabel?.trim() || sourceLabel,
       limitations: limitations.slice(0, 24),
       windows: card.windows ?? [],
@@ -2854,9 +3028,10 @@ export async function handleGetUsageDashboard(
       ? Promise.resolve(null)
       : collectLocalSessionTelemetry(period, workspacePath, nowMs, opts?.endpointOptions),
   ]);
-  const mergedCards = augmentAntigravityQuotaReset(
+  const mergedCards = augmentAntigravityQuotaState(
     mergeAndOrderSourceCards(sourcesBundle.cards),
-    findLatestAgyQuotaResetEvidence(nowMs),
+    findLatestAgyQuotaStateEvidence(nowMs),
+    nowMs,
   );
   const refreshingCards = mergedCards.filter((card) => card.refreshState === "refreshing");
   const visibleUnsettledCards = mergedCards.filter(
@@ -2926,9 +3101,42 @@ function formatAgyQuotaResetLocal(resetAt: string): string {
   return `${local} 本机时间`;
 }
 
+function parseEstimatedUsdFact(value: string | null | undefined): number | null {
+  const match = /^\s*\$\s*([0-9][0-9,]*(?:\.\d+)?)\b/.exec(value ?? "");
+  if (!match) return null;
+  const parsed = Number(match[1].replace(/,/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export function augmentAntigravityQuotaReset(
   cards: UsageSourceCard[],
   evidence: AgyQuotaResetEvidence | null,
+  nowMs = Date.now(),
+): UsageSourceCard[] {
+  const state: AgyQuotaStateEvidence = evidence
+    ? {
+        state: "exhausted",
+        runId: evidence.runId,
+        observedAt: evidence.observedAt,
+        resetsAt: evidence.resetsAt,
+        remainingSeconds: evidence.remainingSeconds,
+        successObservedAt: null,
+      }
+    : {
+        state: "unknown",
+        runId: null,
+        observedAt: null,
+        resetsAt: null,
+        remainingSeconds: null,
+        successObservedAt: null,
+      };
+  return augmentAntigravityQuotaState(cards, state, nowMs);
+}
+
+export function augmentAntigravityQuotaState(
+  cards: UsageSourceCard[],
+  quotaState: AgyQuotaStateEvidence,
+  nowMs = Date.now(),
 ): UsageSourceCard[] {
   const copilotCard = cards.find((card) => {
     const id = card.id.toLowerCase();
@@ -2963,27 +3171,48 @@ export function augmentAntigravityQuotaReset(
             };
           }
           if (breakdown.id.startsWith("avg-copilot-")) {
+            const rows = breakdown.rows.map((row) => {
+              const sublabel = row.sublabel?.replace(/^\s*Copa\s*·\s*/i, "") ?? row.sublabel;
+              if (row.id === "me" && personalCopilotUsed !== null) {
+                return {
+                  ...row,
+                  value: personalCopilotUsed,
+                  valueLabel: `$${personalCopilotUsed.toFixed(2)}`,
+                  sublabel: "当前个人实际花费",
+                  highlight: true,
+                };
+              }
+              return {
+                ...row,
+                label: row.label
+                  .replace(" 人均（+1）", " · 人均")
+                  .replace(" 人均（+2）", " · 人均"),
+                sublabel,
+                highlight: false,
+              };
+            });
+            const maxValue = Math.max(
+              0,
+              ...rows.map((row) =>
+                typeof row.value === "number" && Number.isFinite(row.value)
+                  ? Math.max(0, row.value)
+                  : 0,
+              ),
+            );
             return {
               ...breakdown,
               title: "GitHub Copilot：本月实际花费 / 贡献者",
-              rows: breakdown.rows.map((row) => {
-                if (row.id === "me" && personalCopilotUsed !== null) {
-                  return {
-                    ...row,
-                    value: personalCopilotUsed,
-                    valueLabel: `$${personalCopilotUsed.toFixed(2)}`,
-                    sublabel: "Copa · 当前个人实际花费",
-                    highlight: true,
-                  };
-                }
-                return {
-                  ...row,
-                  label: row.label
-                    .replace(" 人均（+1）", " · 人均")
-                    .replace(" 人均（+2）", " · 人均"),
-                  highlight: false,
-                };
-              }),
+              rows: rows.map((row) => ({
+                ...row,
+                share:
+                  typeof row.value === "number" &&
+                  Number.isFinite(row.value) &&
+                  maxValue > 0
+                    ? Math.min(1, Math.max(0, row.value / maxValue))
+                    : row.value === 0
+                      ? 0
+                      : null,
+              })),
             };
           }
           return breakdown;
@@ -2996,6 +3225,7 @@ export function augmentAntigravityQuotaReset(
       return {
         ...card,
         subtitle: "Copilot 花费对比 · 团队预算概况",
+        sourceLabel: "Tokens 预算 · 团队实际花费 / 贡献者",
         facts: [
           ...(card.facts ?? []).filter((item) => item.id !== teamGeminiNote.id),
           teamGeminiNote,
@@ -3005,11 +3235,27 @@ export function augmentAntigravityQuotaReset(
       };
     }
     if (cardId !== "antigravity" && !cardId.endsWith(":antigravity")) return card;
+    const sourceCliWindow =
+      card.windows?.find((window) => window.id === "cli-weekly-quota") ?? null;
+    const sourceCliObservedMs = sourceCliWindow?.observedAt
+      ? Date.parse(sourceCliWindow.observedAt)
+      : Number.NaN;
+    const quotaObservedMs = quotaState.observedAt
+      ? Date.parse(quotaState.observedAt)
+      : Number.NaN;
+    const preferStructuredCliProbe =
+      Boolean(sourceCliWindow) &&
+      (!Number.isFinite(quotaObservedMs) ||
+        (Number.isFinite(sourceCliObservedMs) &&
+          sourceCliObservedMs > quotaObservedMs));
     const portalFacts = (card.facts ?? []).filter(
       (item) =>
         item.id !== "agy-weekly-reset-observed" &&
         item.id !== "agy-weekly-limit" &&
         item.id !== "cli-limit-status" &&
+        item.id !== "cli-probe-state" &&
+        item.id !== "cli-probe-reset" &&
+        item.id !== "cli-probe-detail" &&
         item.id !== "estimated-reset" &&
         item.id !== "estimated-cycle" &&
         item.id !== "reset-confidence",
@@ -3023,42 +3269,160 @@ export function augmentAntigravityQuotaReset(
           label: "Tokens 近 7 天估算花费",
           value: `$${used.toFixed(2)}（非 CLI 限额计量）`,
           tone: "default",
-          prominence: evidence ? "secondary" : "primary",
+          prominence: "primary",
         };
       }
+    }
+    const sourceRollingWindow =
+      card.windows?.find(
+        (window) =>
+          window.unit === "USD" &&
+          window.used !== null &&
+          Number.isFinite(window.used),
+      ) ?? null;
+    const rollingEstimateUsd =
+      (sourceRollingWindow?.used ?? parseEstimatedUsdFact(rollingEstimate?.value));
+    const rollingEstimateWindow: UsageQuotaWindow | null =
+      rollingEstimateUsd !== null && rollingEstimateUsd !== undefined
+        ? {
+            id: "tokens-rolling-estimate",
+            label: "Tokens 近 7 天估算花费（非 CLI 额度）",
+            used: rollingEstimateUsd,
+            limit: null,
+            remaining: null,
+            percentUsed: null,
+            percentRemaining: null,
+            unit: "USD",
+            periodLabel:
+              portalFacts.find((item) => item.id === "display-window")?.value ??
+              sourceRollingWindow?.periodLabel ??
+              "太平洋时间滚动 7 天",
+            resetsAt: null,
+            tone: "default",
+            note:
+              "金额来自 Tokens 的美元估算，不代表 Antigravity CLI 的执行额度或剩余额度。",
+          }
+        : null;
+    if (sourceRollingWindow?.tone && rollingEstimateWindow) {
+      rollingEstimateWindow.tone = sourceRollingWindow.tone;
     }
     const stablePortalFacts = [
       ...(rollingEstimate ? [rollingEstimate] : []),
       ...portalFacts.filter((item) => item.id !== "rolling-estimate"),
-    ].map((item) =>
-      item.id === "daily-pace" || (evidence && item.id === "rolling-estimate")
-        ? { ...item, prominence: "secondary" as const }
-        : item,
-    );
-    const resetFact: UsageDetailFact | null = evidence
+    ].map((item) => {
+      if (item.id === "daily-pace") {
+        return { ...item, prominence: "secondary" as const };
+      }
+      if (item.id === "rolling-estimate") {
+        return {
+          ...item,
+          prominence: rollingEstimateWindow
+            ? ("secondary" as const)
+            : ("primary" as const),
+        };
+      }
+      return item;
+    });
+    const resetAt =
+      !preferStructuredCliProbe &&
+      (quotaState.state === "exhausted" || quotaState.state === "reset_due")
+        ? quotaState.resetsAt
+        : sourceCliWindow?.resetsAt ?? null;
+    const resetFact: UsageDetailFact | null = resetAt
       ? {
           id: "agy-weekly-reset-observed",
-          label: "CLI 周额度重置",
-          value: formatAgyQuotaResetLocal(evidence.resetsAt),
+          label:
+            !preferStructuredCliProbe && quotaState.state === "reset_due"
+              ? "CLI 重置时刻"
+              : "CLI 周额度重置",
+          value: formatAgyQuotaResetLocal(resetAt),
           tone: "warning",
           prominence: "primary",
         }
       : null;
-    const cliFact: UsageDetailFact = evidence
-      ? {
-          id: "agy-weekly-limit",
-          label: "Antigravity CLI 周额度",
-          value: "$50/周 · 已用尽",
-          tone: "danger",
-          prominence: "primary",
-        }
-      : {
-          id: "cli-limit-status",
-          label: "Antigravity CLI 周额度",
-          value: "尚未由限额响应确认状态",
-          tone: "default",
-          prominence: "secondary",
-        };
+    let cliWindow: UsageQuotaWindow | null = sourceCliWindow
+      ? { ...sourceCliWindow }
+      : null;
+    let cliFact: UsageDetailFact;
+    let subtitle = "Antigravity · Tokens 估算用量 · CLI 额度状态";
+    if (
+      !preferStructuredCliProbe &&
+      quotaState.state === "exhausted" &&
+      quotaState.resetsAt
+    ) {
+      cliWindow = {
+        id: "cli-weekly-quota",
+        label: "Antigravity CLI 周额度",
+        used: null,
+        limit: null,
+        remaining: null,
+        percentUsed: 100,
+        percentRemaining: 0,
+        unit: "%",
+        periodLabel: "真实限额拒绝已确认",
+        resetsAt: quotaState.resetsAt,
+        tone: "danger",
+        note: "真实 agy 任务被个人周限额拒绝；重置时间来自该响应的倒计时。",
+      };
+      cliFact = {
+        id: "agy-weekly-limit",
+        label: "Antigravity CLI 周额度",
+        value: "$50/周 · 已用尽",
+        tone: "danger",
+        prominence: "primary",
+      };
+      subtitle = "Antigravity · CLI 周额度已用尽";
+    } else if (
+      !preferStructuredCliProbe &&
+      quotaState.state === "reset_due" &&
+      quotaState.resetsAt
+    ) {
+      cliWindow = null;
+      cliFact = {
+        id: "agy-weekly-limit",
+        label: "Antigravity CLI 周额度",
+        value: "上次已用尽 · 重置时刻已到，等待真实成功请求或 CLI 探针确认",
+        tone: "warning",
+        prominence: "primary",
+      };
+      subtitle = "Antigravity · 上次已触发限额 · 等待重置确认";
+    } else if (cliWindow && cliWindow.percentRemaining !== null) {
+      const remaining = Math.max(0, Math.min(100, cliWindow.percentRemaining));
+      cliFact = {
+        id: "cli-probe-state",
+        label: "Antigravity CLI 周额度",
+        value:
+          remaining <= 0
+            ? "已用尽"
+            : `剩余 ${Math.round(remaining * 10) / 10}%`,
+        tone: remaining <= 5 ? "danger" : remaining <= 20 ? "warning" : "ok",
+        prominence: "primary",
+      };
+      subtitle =
+        remaining <= 0
+          ? "Antigravity · CLI 周额度已用尽"
+          : `Antigravity · CLI 剩余 ${Math.round(remaining * 10) / 10}%`;
+    } else if (
+      quotaState.state === "available" &&
+      quotaState.successObservedAt
+    ) {
+      cliFact = {
+        id: "cli-probe-state",
+        label: "Antigravity CLI 周额度",
+        value: `重置后已成功运行 · ${formatAgyQuotaResetLocal(quotaState.successObservedAt)}`,
+        tone: "ok",
+        prominence: "primary",
+      };
+      subtitle = "Antigravity · 重置后已确认可用";
+    } else {
+      cliFact = {
+        id: "cli-limit-status",
+        label: "Antigravity CLI 周额度",
+        value: "CLI 未返回结构化摘要；只按真实限额响应确认",
+        tone: "default",
+        prominence: "secondary",
+      };
+    }
     const limitations = [
       ...(card.limitations ?? []).filter(
         (item) =>
@@ -3066,16 +3430,20 @@ export function augmentAntigravityQuotaReset(
           !item.includes("限额响应中的倒计时"),
       ),
       "CLI 周限额拒绝只提供用尽状态和倒计时，不提供已消耗美元；Tokens 的 7 天美元是独立估算，不能套入 $50 算剩余。",
+      "本机 CLI 探针只调用 agy usage --json，不发起模型请求；后台来源刷新采用 TTL 与失败退避，旧数据只作为明确标记的缓存。",
     ];
     return {
       ...card,
-      subtitle: evidence
-        ? "Antigravity · CLI 周额度已用尽"
-        : "Antigravity · Tokens 估算用量 · CLI 额度状态",
-      windows: [],
-      facts: resetFact
-        ? [cliFact, resetFact, ...stablePortalFacts]
-        : [ ...stablePortalFacts, cliFact],
+      subtitle,
+      windows: [
+        ...(cliWindow ? [cliWindow] : []),
+        ...(rollingEstimateWindow ? [rollingEstimateWindow] : []),
+      ],
+      facts: [
+        cliFact,
+        ...(resetFact ? [resetFact] : []),
+        ...stablePortalFacts,
+      ],
       limitations,
     };
   });

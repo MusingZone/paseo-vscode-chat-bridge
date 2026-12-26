@@ -23,6 +23,15 @@ export const bridgeMessages = defineTranslations({
         settingsA11y: "Open VS Code Chat Bridge Settings",
         usageLabel: "Usage",
         usageA11y: "Open Usage & Allowance Dashboard",
+        searchPlaceholderFull: "Search title, workspace, model, prompt or reply…",
+        searchPlaceholderCompact: "Search by scope…",
+        searchPlaceholderShort: "Search…",
+        searchScopeTitle: "Title",
+        searchScopeWorkspace: "Workspace",
+        searchScopeModel: "Model",
+        searchScopePrompt: "My prompts",
+        searchScopeReply: "Model replies",
+        searchScopeAll: "All",
         filterUnread: "Unread ({{count}})",
         unreadBadge: "Unread",
         markRead: "Mark as read",
@@ -31,6 +40,11 @@ export const bridgeMessages = defineTranslations({
         markedUnreadToast: "Marked conversation as unread",
       },
       detail: {
+        emptyTitle: "Choose a VS Code chat",
+        emptyBody:
+          "Select a chat from the list to view Markdown, tool calls, questions, and live replies, or start a native VS Code chat.",
+        emptyContinueDraft: "Continue draft",
+        emptyStartNew: "New VS Code chat",
         markRead: "Mark read",
         markUnread: "Mark unread",
         unreadBadge: "Unread",
@@ -48,6 +62,11 @@ export const bridgeMessages = defineTranslations({
         note:
           "Models synced {{observedAt}} · {{providerCount}} providers / {{advertisedCount}} advertised entries. {{policyBlockedCount}} hidden by local policy{{blockedExamples}}. Refreshes on reopen, foreground resume, and once daily.",
         blockedExamples: "; examples: {{examples}}",
+        compact:
+          "{{advertisedCount}} advertised models · {{providerCount}} providers · {{policyBlockedCount}} hidden locally",
+        chip: "Synced · {{advertisedCount}} models",
+        infoChip: "Model info",
+        detailsLabel: "Model catalog sync details",
       },
       files: {
         title: "PC Files",
@@ -66,6 +85,15 @@ export const bridgeMessages = defineTranslations({
         loading: "Reading files…",
         refresh: "Refresh",
         showMore: "Show more",
+        kindAll: "All",
+        kindDocument: "Documents",
+        kindData: "Data",
+        kindImage: "Images",
+        kindCode: "Code",
+        kindOther: "Other",
+        sortDocumentFirst: "Documents first",
+        sortRecent: "Recently modified",
+        sortToggle: "Change file sort",
         previewMode: "Preview mode",
         modeOriginal: "Original",
         modeReading: "Reading",
@@ -85,6 +113,7 @@ export const bridgeMessages = defineTranslations({
         hostOffline: "VS Code Agent Host offline: {{error}}",
         sectionNewChat: "New Chat Defaults",
         sectionFollowUp: "Existing Conversation Follow-Ups",
+        sectionAppearance: "Interface Density & Landscape",
         sectionSafety: "Model Safety & Policy",
         sectionNotifications: "Notifications",
         defaultModelLabel: "Default model (new chats)",
@@ -112,6 +141,18 @@ export const bridgeMessages = defineTranslations({
         followUpFallbackLabel: "Unavailable model or unexposed tier",
         followUpFallbackHint:
           "If a conversation's previous model is unavailable or blocked, the composer falls back cleanly with an explicit notice. If VS Code does not expose the previous tier, the composer uses the model's native default without claiming a tier was used.",
+        mobileDensityLabel: "Mobile information density",
+        mobileDensityHint:
+          "Applies to the chat list, model pickers, and Usage dashboard. Balanced is recommended; all three modes retain 44 px touch targets.",
+        mobileDensityBalanced: "A · Balanced (recommended)",
+        mobileDensityCompact: "B · Compact",
+        mobileDensityConservative: "C · More detail",
+        landscapeKeyboardLabel: "Short landscape keyboard layout",
+        landscapeKeyboardHint:
+          "Applies only when a follow-up editor has focus on short landscape screens. Portrait and desktop layouts are unchanged.",
+        landscapeKeyboardFocus: "C · Focused composer (recommended)",
+        landscapeKeyboardCompact: "A · Compact inline",
+        landscapeKeyboardLegacy: "Current · Keep legacy layout",
         blockedModelsLabel: "Blocked model patterns",
         blockedModelsHint:
           "Comma-separated substrings or ^prefix rules (case-insensitive), enforced in both Paseo and vsc CLI. Example: preview-model, ^auto",
@@ -133,8 +174,33 @@ export const bridgeMessages = defineTranslations({
         pushStatusOff: "Disabled (off)",
         pushStatusHint:
           "Managed in local config.json via `vsc config set-push-script`. Saving settings here never modifies your pushScript path.",
+        pushHealthLabel: "Phone delivery health",
+        pushHealthHealthy: "Healthy: {{tokens}} token(s), no queued retries{{last}}.",
+        pushHealthExpired:
+          "The phone subscription is stale or expired ({{expires}}). Open Paseo on the phone once to refresh it.",
+        pushHealthRegistrationUnknown:
+          "Paseo has no current live device subscription or cannot verify its expiry. Open Paseo on the phone once to refresh registration.",
+        pushHealthNoToken:
+          "No phone token is registered. Open Paseo on the phone and reconnect to this host.",
+        pushHealthPending:
+          "{{count}} notification(s) are still queued for retry.",
+        pushHealthRecentFailure: "The most recent push-helper attempt failed. Check the probe status before relying on delivery.",
+        pushHealthPreferences:
+          "Phone notification permission or the Paseo/plugin notification preference is disabled or muted.",
+        pushHealthPreferencesUnknown:
+          "Paseo did not report current phone notification preferences. Open Paseo on the phone to refresh registration before relying on delivery.",
+        pushHealthReceiptPending:
+          "The latest Expo push receipt is still pending; transport delivery is not yet confirmed.",
+        pushHealthProbeFailed:
+          "The local push helper could not be probed. Check the pushScript configuration and Paseo daemon.",
+        pushHealthProbeUnsupported:
+          "This custom push helper does not declare a read-only --health probe, so Settings will not invoke it.",
+        pushHealthDisabled: "Phone push is disabled in this process or local configuration.",
+        pushHealthDisplayBoundary:
+          "An Expo/APNs receipt proves transport acceptance, not that the iPhone displayed it; Focus, notification settings, and physical delivery remain a phone-side final check.",
         saveLabel: "Save changes",
-        saveHint: "Persists to local config.json shared with the `vsc` CLI.",
+        saveHint:
+          "Persists model/notification options to config.json shared with the `vsc` CLI, and interface density to local ui-state.json.",
         saveAction: "Save settings",
         savingAction: "Saving…",
         savedToast: "Saved VS Code Chat Bridge settings",
@@ -171,6 +237,15 @@ export const bridgeMessages = defineTranslations({
         settingsA11y: "打开 VS Code 对话设置",
         usageLabel: "用量",
         usageA11y: "打开用量与额度看板",
+        searchPlaceholderFull: "搜索标题、工作区、模型、我的提问或模型回复…",
+        searchPlaceholderCompact: "按范围搜索…",
+        searchPlaceholderShort: "搜索…",
+        searchScopeTitle: "标题",
+        searchScopeWorkspace: "工作区",
+        searchScopeModel: "模型",
+        searchScopePrompt: "我的提问",
+        searchScopeReply: "模型回复",
+        searchScopeAll: "全部",
         filterUnread: "未读 ({{count}})",
         unreadBadge: "未读",
         markRead: "标为已读",
@@ -179,6 +254,11 @@ export const bridgeMessages = defineTranslations({
         markedUnreadToast: "已标为未读",
       },
       detail: {
+        emptyTitle: "选择一个 VS Code 对话",
+        emptyBody:
+          "从左侧列表点选对话，查看 Markdown 预览、工具调用、待回答问题与实时回复，或直接发起一个原生 VS Code 对话。",
+        emptyContinueDraft: "继续新建草稿",
+        emptyStartNew: "新建 VS Code 对话",
         markRead: "标为已读",
         markUnread: "标为未读",
         unreadBadge: "未读",
@@ -196,6 +276,11 @@ export const bridgeMessages = defineTranslations({
         note:
           "模型目录已于 {{observedAt}} 同步 · {{providerCount}} 个 provider / {{advertisedCount}} 条宿主模型。{{policyBlockedCount}} 条被本机策略隐藏{{blockedExamples}}；打开、回到前台及每日都会刷新。",
         blockedExamples: "，例如 {{examples}}",
+        compact:
+          "{{advertisedCount}} 个模型 · {{providerCount}} 个 provider · 本机隐藏 {{policyBlockedCount}} 个",
+        chip: "已同步 · {{advertisedCount}} 个",
+        infoChip: "模型说明",
+        detailsLabel: "查看模型目录同步详情",
       },
       files: {
         title: "电脑文件",
@@ -214,6 +299,15 @@ export const bridgeMessages = defineTranslations({
         loading: "正在读取文件…",
         refresh: "刷新",
         showMore: "显示更多",
+        kindAll: "全部",
+        kindDocument: "文档",
+        kindData: "数据",
+        kindImage: "图片",
+        kindCode: "代码",
+        kindOther: "其他",
+        sortDocumentFirst: "文档优先",
+        sortRecent: "最近修改",
+        sortToggle: "切换附件排序",
         previewMode: "预览模式",
         modeOriginal: "原样",
         modeReading: "阅读",
@@ -233,6 +327,7 @@ export const bridgeMessages = defineTranslations({
         hostOffline: "VS Code Agent Host 未连接：{{error}}",
         sectionNewChat: "新建对话默认设置",
         sectionFollowUp: "已有对话追问规则",
+        sectionAppearance: "界面密度与横屏输入",
         sectionSafety: "模型安全与屏蔽策略",
         sectionNotifications: "通知与推送",
         defaultModelLabel: "新建对话默认模型",
@@ -260,6 +355,18 @@ export const bridgeMessages = defineTranslations({
         followUpFallbackLabel: "不可用模型与未暴露档位处理",
         followUpFallbackHint:
           "若原对话模型当前不可用或已被屏蔽，输入框会自动回退并给出明确提示；若宿主未暴露上次思考档位，将按模型原生默认执行，不会凭空宣称使用过某个档位。",
+        mobileDensityLabel: "手机界面信息密度",
+        mobileDensityHint:
+          "同时作用于对话列表、模型选择器和用量看板。平衡方案为默认；三种模式都保留 44px 点击目标。",
+        mobileDensityBalanced: "A · 平衡复用（推荐）",
+        mobileDensityCompact: "B · 极致精简",
+        mobileDensityConservative: "C · 信息更全",
+        landscapeKeyboardLabel: "短横屏键盘布局",
+        landscapeKeyboardHint:
+          "仅在短横屏追问输入框获得焦点时生效；竖屏与桌面布局完全不变。",
+        landscapeKeyboardFocus: "C · 专注输入（推荐）",
+        landscapeKeyboardCompact: "A · 轻量压缩",
+        landscapeKeyboardLegacy: "当前 · 保留原布局",
         blockedModelsLabel: "模型屏蔽规则（blockedModels）",
         blockedModelsHint:
           "逗号分隔的子串或 ^前缀规则（不区分大小写），在 Paseo 插件与 vsc CLI 两端同步生效。例如：preview-model, ^auto",
@@ -281,8 +388,33 @@ export const bridgeMessages = defineTranslations({
         pushStatusOff: "已关闭（off）",
         pushStatusHint:
           "通过 `vsc config set-push-script` 在本机 config.json 中管理；在此保存设置不会改动现有 pushScript 路径。",
+        pushHealthLabel: "手机推送健康状态",
+        pushHealthHealthy: "正常：{{tokens}} 个 token，无待补发{{last}}。",
+        pushHealthExpired:
+          "手机订阅已过期或陈旧（{{expires}}）。请在手机上打开一次 Paseo，让当前设备重新登记 token。",
+        pushHealthRegistrationUnknown:
+          "Paseo 当前没有有效在线设备订阅，或无法确认订阅到期时间。请在手机打开一次 Paseo 重新登记设备。",
+        pushHealthNoToken:
+          "当前没有可用手机 token。请在手机打开 Paseo 并重新连接此主机。",
+        pushHealthPending:
+          "仍有 {{count}} 条通知等待补发。",
+        pushHealthRecentFailure: "最近一次推送助手调用失败，请先确认探针状态后再依赖送达。",
+        pushHealthPreferences:
+          "系统通知权限，或 Paseo / 插件通知偏好已关闭、静音。",
+        pushHealthPreferencesUnknown:
+          "Paseo 未返回当前手机通知偏好；依赖推送前请在手机打开 Paseo 刷新设备登记。",
+        pushHealthReceiptPending:
+          "最近一次 Expo 回执仍为 pending，推送传输尚未得到最终确认。",
+        pushHealthProbeFailed:
+          "本机推送脚本健康探针未能执行；请检查 pushScript 配置和 Paseo daemon。",
+        pushHealthProbeUnsupported:
+          "当前自定义推送脚本未声明只读 --health 探针；设置页不会调用它，以免被误当作真实推送。",
+        pushHealthDisabled: "当前进程或本机配置已关闭手机推送。",
+        pushHealthDisplayBoundary:
+          "Expo/APNs 回执只证明已送交推送服务，不代表 iPhone 一定弹出；专注模式、通知设置与最终显示仍须在手机端确认。",
         saveLabel: "保存配置",
-        saveHint: "写入本机 config.json，与 `vsc` CLI 共用同一份配置。",
+        saveHint:
+          "模型与通知配置写入与 `vsc` CLI 共用的 config.json；界面密度写入本机 ui-state.json。",
         saveAction: "保存设置",
         savingAction: "正在保存…",
         savedToast: "已保存 VS Code 对话设置",

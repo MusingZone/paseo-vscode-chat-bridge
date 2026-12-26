@@ -21,6 +21,7 @@ import {
   getComposeOptionsRpc,
   saveComposeDraftRpc,
   type ComposeDraft,
+  type MobileDensity,
   type MessageAttachment,
   type ModelOption,
   type PreservedComposeDraft,
@@ -30,6 +31,8 @@ import { resolveRecommendedWorkspaceFolder } from "../shared/workspaces";
 import { rememberedModelThinking, resolveNewChatModelAndThinking } from "./composer-model-policy";
 import { useBridgeTranslation } from "./i18n";
 import { buildModelPickerGroups, modelThinkingLabel } from "./model-picker";
+import { DEFAULT_MOBILE_DENSITY } from "./mobile-density";
+import { ModelCatalogDisclosure } from "./model-catalog-status";
 import {
   areComposeDraftContentsEquivalent,
   bumpComposeDraftEditEpoch,
@@ -96,6 +99,7 @@ import {
   useMeasuredKeyboardOffset,
 } from "./keyboard-layout";
 import { AnimatedCollapsiblePanel } from "./mobile-motion";
+import { KeyboardDismissIcon } from "./keyboard-dismiss-icon";
 import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
@@ -113,6 +117,7 @@ export interface NewChatModalProps {
   onOpenChange: (open: boolean) => void;
   theme: PluginTheme;
   compact: boolean;
+  mobileDensity?: MobileDensity;
   bottomInset?: number | null;
   preferredFolder?: string | null;
   onCreated: (created: CreatedChatInfo) => void;
@@ -179,6 +184,7 @@ export function NewChatComposer({
   onOpenChange,
   theme,
   compact,
+  mobileDensity = DEFAULT_MOBILE_DENSITY,
   bottomInset = null,
   preferredFolder,
   onCreated,
@@ -410,10 +416,14 @@ export function NewChatComposer({
     enabled: open,
     refetch: optionsQuery.refetch,
   });
-  const modelCatalogNote = useMemo(() => {
+  const modelCatalogSummary = useMemo(() => {
     const catalog = optionsQuery.data?.modelCatalog;
     if (!catalog) return null;
-    const summary = summarizeModelCatalog(catalog);
+    return summarizeModelCatalog(catalog);
+  }, [optionsQuery.data?.modelCatalog]);
+  const modelCatalogNote = useMemo(() => {
+    const summary = modelCatalogSummary;
+    if (!summary) return null;
     return t("modelCatalog.note", {
       observedAt: summary.observedAt,
       providerCount: summary.providerCount,
@@ -425,7 +435,13 @@ export function NewChatComposer({
           })
         : "",
     });
-  }, [optionsQuery.data?.modelCatalog, t]);
+  }, [modelCatalogSummary, t]);
+  const compactModelCatalogNote = modelCatalogSummary
+    ? t("modelCatalog.compact", modelCatalogSummary)
+    : null;
+  const modelCatalogChipLabel = modelCatalogSummary
+    ? t("modelCatalog.chip", modelCatalogSummary)
+    : t("modelCatalog.infoChip");
 
   useLayoutEffect(() => {
     optionsDataRef.current = {
@@ -2171,6 +2187,7 @@ export function NewChatComposer({
   });
   const showThinkingNoteInPicker =
     Boolean(selectedModel && selectedModel.thinkingLevels.length === 0) &&
+    mobileDensity === "conservative" &&
     !newChatCompactChrome &&
     !(compact && bodyViewportHeight > 0 && bodyViewportHeight < 420);
   const newChatSheetBottomOffset = computeOverlaySheetBottomOffset({
@@ -2185,7 +2202,14 @@ export function NewChatComposer({
     }),
     footerPresentBelow: isEditFormMounted && !hideFooterForCompactModelSearch,
   });
-  const modelPickerRowHeight = newChatCompactChrome ? 50 : 58;
+  const modelPickerRowHeight =
+    mobileDensity === "compact"
+      ? 46
+      : newChatCompactChrome
+        ? 50
+        : mobileDensity === "balanced"
+          ? 54
+          : 58;
   const modelPickerMetrics = useMemo(
     () =>
       computeOverlaySheetMetrics({
@@ -2196,7 +2220,10 @@ export function NewChatComposer({
         itemCount:
           filteredModels.length +
           (newChatCompactChrome ? 0 : modelGroups.length) +
-          (optionsQuery.data?.modelPreferencesWarning ? 1 : 0),
+          (mobileDensity === "conservative" &&
+          optionsQuery.data?.modelPreferencesWarning
+            ? 1
+            : 0),
         rowHeight: modelPickerRowHeight,
         chromeHeight: computeNewChatPickerChromeHeight({
           showThinkingNote: showThinkingNoteInPicker,
@@ -2220,6 +2247,7 @@ export function NewChatComposer({
       filteredModels.length,
       modelGroups.length,
       optionsQuery.data?.modelPreferencesWarning,
+      mobileDensity,
       modelPickerRowHeight,
       newChatCompactChrome,
       showThinkingNoteInPicker,
@@ -2228,7 +2256,10 @@ export function NewChatComposer({
   );
   const isModelListScrollable =
     (filteredModels.length + (newChatCompactChrome ? 0 : modelGroups.length) +
-      (optionsQuery.data?.modelPreferencesWarning ? 1 : 0)) *
+      (mobileDensity === "conservative" &&
+      optionsQuery.data?.modelPreferencesWarning
+        ? 1
+        : 0)) *
       modelPickerRowHeight > modelPickerMetrics.listHeight;
 
   if (!open) return null;
@@ -3172,6 +3203,24 @@ export function NewChatComposer({
                 }}
                 onChangeText={setModelQuery}
               />
+              {mobileDensity !== "conservative" &&
+              (modelCatalogSummary ||
+                optionsQuery.data?.modelPreferencesWarning ||
+                (selectedModel && selectedModel.thinkingLevels.length === 0)) ? (
+                <ModelCatalogDisclosure
+                  density={mobileDensity}
+                  theme={theme}
+                  compactLabel={modelCatalogChipLabel}
+                  details={[
+                    modelCatalogNote,
+                    selectedModel && selectedModel.thinkingLevels.length === 0
+                      ? "当前模型未暴露可调思考档位，将按模型默认配置运行。"
+                      : null,
+                  ].filter(Boolean).join(" ")}
+                  warning={optionsQuery.data?.modelPreferencesWarning}
+                  testID="vsc-new-model-catalog-disclosure"
+                />
+              ) : null}
               {newChatCompactChrome ? (
                 <Pressable
                   accessibilityRole="button"
@@ -3216,15 +3265,17 @@ export function NewChatComposer({
               keyboardDismissMode="on-drag"
             >
               <View style={styles.pickerList}>
-                {modelCatalogNote ? (
+                {compactModelCatalogNote && mobileDensity === "conservative" ? (
                   <Text
                     style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
                     testID="vsc-new-model-catalog-status"
                   >
-                    {modelCatalogNote}
+                    {compactModelCatalogNote}
                   </Text>
                 ) : null}
-                {optionsQuery.data?.modelPreferencesWarning && !newChatCompactChrome ? (
+                {optionsQuery.data?.modelPreferencesWarning &&
+                mobileDensity === "conservative" &&
+                !newChatCompactChrome ? (
                   <Text
                     style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
                     testID="vsc-new-model-preferences-warning"
@@ -3269,7 +3320,11 @@ export function NewChatComposer({
                                 justifyContent: "space-between",
                                 gap: 8,
                               },
-                              newChatCompactChrome ? { paddingVertical: 6 } : null,
+                              mobileDensity === "compact"
+                                ? { paddingVertical: 5, gap: 0 }
+                                : newChatCompactChrome
+                                  ? { paddingVertical: 6 }
+                                  : null,
                               selected ? styles.pickerRowSelected : null,
                             ]}
                             onPress={() => handleSelectModel(m)}
@@ -3279,13 +3334,15 @@ export function NewChatComposer({
                                 {m.name}
                                 {m.isDefault ? " ★默认" : ""}
                               </Text>
-                              <Text style={styles.hint} numberOfLines={1}>
-                                {newChatCompactChrome && index === 0 ? `${group.label} · ` : ""}
-                                {m.id}
-                                {m.thinkingLevels.length > 0
-                                  ? ` · ${m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join("/")}`
-                                  : ""}
-                              </Text>
+                              {mobileDensity !== "compact" ? (
+                                <Text style={styles.hint} numberOfLines={1}>
+                                  {newChatCompactChrome && index === 0 ? `${group.label} · ` : ""}
+                                  {mobileDensity === "conservative" ? `${m.id} · ` : ""}
+                                  {m.thinkingLevels.length > 0
+                                    ? m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join(" / ")
+                                    : "按模型默认配置"}
+                                </Text>
+                              ) : null}
                             </View>
                             {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
                           </Pressable>
@@ -3294,7 +3351,9 @@ export function NewChatComposer({
                     </View>
                   ))
                 )}
-                {optionsQuery.data?.modelPreferencesWarning && newChatCompactChrome ? (
+                {optionsQuery.data?.modelPreferencesWarning &&
+                mobileDensity === "conservative" &&
+                newChatCompactChrome ? (
                   <Text
                     style={[styles.hint, { paddingHorizontal: 12, paddingVertical: 8 }]}
                     testID="vsc-new-model-preferences-warning"
@@ -3407,7 +3466,7 @@ export function NewChatComposer({
                 handleDismissComposeKeyboard();
               }}
             >
-              <Icon name="ChevronDown" size={18} color={theme.colors.foregroundMuted} />
+              <KeyboardDismissIcon color={theme.colors.foregroundMuted} size={18} />
             </Pressable>
           ) : null}
         </OverlayDismissRegion>

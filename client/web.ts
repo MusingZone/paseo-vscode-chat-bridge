@@ -97,7 +97,9 @@ export function WebHtmlFrame({
     View,
     {
       style: {
+        width: "100%",
         minHeight: 0,
+        overflow: "hidden",
         ...(fill ? { flex: 1, height: "100%" as const } : { height }),
       },
     },

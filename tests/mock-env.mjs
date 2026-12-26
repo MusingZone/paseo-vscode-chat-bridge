@@ -96,9 +96,9 @@ const STUBS = new Map([
         useImperativeHandle(ref, () => {
           const h = globalThis.__VSC_TEST_HARNESS__ || {};
           if (h.disableScrollRef) return {};
-          return {
-            getNativeScrollRef() {
-              return { measureInWindow(cb) { measure(props.testID, cb); } };
+          const handle = {
+            measureInWindow(cb) {
+              measure(props.testID, cb);
             },
             scrollToEnd(opts) {
               const cur = globalThis.__VSC_TEST_HARNESS__ || {};
@@ -109,6 +109,12 @@ const STUBS = new Map([
               if (cur.onScrollTo) cur.onScrollTo({ testID: props.testID, opts });
             },
           };
+          if (!h.disableNativeScrollRef) {
+            handle.getNativeScrollRef = () => ({
+              measureInWindow(cb) { measure(props.testID, cb); },
+            });
+          }
+          return handle;
         }, [props.testID]);
         return React.createElement("ScrollView", props, props.children);
       });

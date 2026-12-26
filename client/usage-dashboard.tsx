@@ -10,17 +10,23 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Pressable, Text, View } from "react-native";
 import {
   getUsageDashboardRpc,
+  type MobileDensity,
   type UsageBreakdown,
   type UsageDashboardSnapshot,
   type UsageQuotaWindow,
   type UsageSourceCard,
   type UsageSourceStatus,
 } from "../shared/contracts";
-import { formatTimestamp } from "../shared/formatters";
+import {
+  formatDurationZh,
+  formatRelativeTimeZh,
+  formatTimestamp,
+} from "../shared/formatters";
 import type { BackPressHandler } from "./dismiss-layer";
 import { useBridgeTranslation } from "./i18n";
 import { useOperationToast as useToast } from "./operation-toast";
 import { MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
+import { DEFAULT_MOBILE_DENSITY, useMobileDensityPreference } from "./mobile-density";
 
 export function formatUsageMetricNumber(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -77,15 +83,24 @@ function resolveWindowToneColor(
 
 const BREAKDOWN_COLLAPSED_ROWS = 5;
 
+export function parseUsagePercentage(value: string): number | null {
+  const match = String(value || "").match(/(-?\d+(?:\.\d+)?)\s*%/);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : null;
+}
+
 /** Ranked bar list for a source card breakdown (e.g. sibling teams, cost by model). */
 export function UsageBreakdownBlock({
   breakdown,
   cardId,
   theme,
+  mobileDensity = DEFAULT_MOBILE_DENSITY,
 }: {
   breakdown: UsageBreakdown;
   cardId: string;
   theme: PluginTheme;
+  mobileDensity?: MobileDensity;
 }) {
   const [expanded, setExpanded] = useState(false);
   const showRowSublabel =
@@ -95,7 +110,15 @@ export function UsageBreakdownBlock({
   const canCollapse = breakdown.rows.length > collapsedRows;
   const rows = expanded || !canCollapse ? breakdown.rows : breakdown.rows.slice(0, collapsedRows);
   const testId = `vsc-usage-breakdown-${cardId}-${breakdown.id}`;
-  const barHeight = isCopilotComparison ? 6 : 4;
+  const barHeight = mobileDensity === "compact" ? 4 : isCopilotComparison ? 6 : 5;
+  const maxNumericValue = Math.max(
+    0,
+    ...breakdown.rows.map((row) =>
+      typeof row.value === "number" && Number.isFinite(row.value)
+        ? Math.abs(row.value)
+        : 0,
+    ),
+  );
   return (
     <View
       testID={testId}
@@ -113,8 +136,29 @@ export function UsageBreakdownBlock({
         </Text>
       </View>
       {rows.map((row) => {
+        const visibleSublabel = isCopilotComparison
+          ? row.sublabel?.replace(/^\s*Copa\s*·\s*/i, "") ?? row.sublabel
+          : row.sublabel;
+        const percentageMatch = row.valueLabel?.match(/(-?\d+(?:\.\d+)?)\s*%/);
+        const inferredPercentage =
+          percentageMatch && Number.isFinite(Number(percentageMatch[1]))
+            ? Number(percentageMatch[1]) / 100
+            : null;
+        const inferredRelative =
+          isCopilotComparison &&
+          typeof row.value === "number" &&
+          Number.isFinite(row.value) &&
+          maxNumericValue > 0
+            ? Math.abs(row.value) / maxNumericValue
+            : null;
+        const rawShare =
+          typeof row.share === "number"
+            ? row.share
+            : inferredPercentage ?? inferredRelative;
         const share =
-          typeof row.share === "number" ? Math.min(1, Math.max(0, row.share)) : null;
+          typeof rawShare === "number" && Number.isFinite(rawShare)
+            ? Math.min(1, Math.max(0, rawShare))
+            : null;
         const barColor = row.highlight
           ? theme.colors.accent
           : row.tone && row.tone !== "default"
@@ -125,7 +169,7 @@ export function UsageBreakdownBlock({
             <View
               style={{
                 flexDirection: "row",
-                alignItems: showRowSublabel && row.sublabel ? "center" : "baseline",
+                alignItems: showRowSublabel && visibleSublabel ? "center" : "baseline",
                 gap: 8,
               }}
             >
@@ -140,7 +184,9 @@ export function UsageBreakdownBlock({
                 >
                   {row.label}
                 </Text>
-                {showRowSublabel && row.sublabel ? (
+                {showRowSublabel &&
+                visibleSublabel &&
+                mobileDensity !== "compact" ? (
                   <Text
                     numberOfLines={1}
                     style={{
@@ -149,7 +195,7 @@ export function UsageBreakdownBlock({
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {row.sublabel}
+                    {visibleSublabel}
                   </Text>
                 ) : null}
               </View>
@@ -315,6 +361,32 @@ function formatDataCutoff(iso: string | null | undefined): string {
   return formatTimestamp(iso);
 }
 
+function formatQuotaResetCaption(
+  iso: string | null | undefined,
+  nowMs: number,
+): string | null {
+  if (!iso) return null;
+  const resetsMs = Date.parse(iso);
+  if (!Number.isFinite(resetsMs)) return `${formatTimestamp(iso)} 重置`;
+  const remainingSeconds = Math.ceil((resetsMs - nowMs) / 1000);
+  if (remainingSeconds <= 0) {
+    return `${formatTimestamp(iso)} 重置时刻已到`;
+  }
+  return `${formatTimestamp(iso)} 重置 · 约 ${formatDurationZh(remainingSeconds)}后`;
+}
+
+function formatRefreshInterval(seconds: number | null | undefined): string | null {
+  if (
+    typeof seconds !== "number" ||
+    !Number.isFinite(seconds) ||
+    seconds <= 0
+  ) {
+    return null;
+  }
+  if (seconds % 3600 === 0) return `${seconds / 3600} 小时`;
+  return `${Math.max(1, Math.round(seconds / 60))} 分钟`;
+}
+
 export function resolveUsageDataLagDays(
   iso: string | null | undefined,
   nowMs: number = Date.now(),
@@ -433,6 +505,7 @@ function usageSourcesSignature(snapshot: UsageDashboardSnapshot | null): string 
 export interface UsageDashboardViewProps {
   theme: PluginTheme;
   compact: boolean;
+  mobileDensity?: MobileDensity;
   bottomInset?: number | null;
   onBack?: () => void;
   onRegisterBackHandler?: (fn: BackPressHandler | null) => void;
@@ -441,6 +514,7 @@ export interface UsageDashboardViewProps {
 export function UsageDashboardView({
   theme,
   compact,
+  mobileDensity = DEFAULT_MOBILE_DENSITY,
   bottomInset = null,
   onBack,
   onRegisterBackHandler,
@@ -458,6 +532,7 @@ export function UsageDashboardView({
   const [refreshFeedback, setRefreshFeedback] = useState<UsageRefreshFeedback | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const [runtimeNowMs, setRuntimeNowMs] = useState(() => Date.now());
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
   const passCountRef = useRef(0);
@@ -471,6 +546,12 @@ export function UsageDashboardView({
       requestEpochRef.current += 1;
       manualRefreshCycleRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => setRuntimeNowMs(Date.now()), 30_000);
+    timer.unref?.();
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -729,12 +810,12 @@ export function UsageDashboardView({
         flexBasis: twoColumnCards ? ("48%" as unknown as number) : undefined,
         minWidth: twoColumnCards ? 320 : 0,
         maxWidth: "100%" as const,
-        padding: effectiveCompact ? 14 : 18,
+        padding: effectiveCompact ? (mobileDensity === "compact" ? 11 : 14) : 18,
         borderRadius: 18,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
-        gap: 14,
+        gap: mobileDensity === "compact" ? 10 : 14,
       },
       cardHeader: { flexDirection: "row" as const, alignItems: "flex-start" as const, gap: 10 },
       cardAccent: { width: 3, alignSelf: "stretch" as const, borderRadius: 2, backgroundColor: theme.colors.accent },
@@ -799,7 +880,7 @@ export function UsageDashboardView({
       },
       notesBox: { paddingHorizontal: 4, gap: 6 },
     }),
-    [theme, effectiveCompact, pad, bottomPad, twoColumnCards],
+    [theme, effectiveCompact, pad, bottomPad, twoColumnCards, mobileDensity],
   );
 
   const autoContinuePending =
@@ -850,9 +931,10 @@ export function UsageDashboardView({
           : "—";
     const heroSuffix = amountBased ? `/ ${formatWindowAmount(win.limit as number, win.unit)}` : pct !== null ? "已用" : null;
     const caption = [
+      win.observedAt ? `探测 ${formatRelativeTimeZh(win.observedAt, runtimeNowMs)}` : null,
       amountBased && win.remaining !== null ? `剩余 ${formatWindowAmount(win.remaining, win.unit)}` : null,
       !amountBased && win.percentRemaining !== null ? `剩余 ${formatWindowAmount(win.percentRemaining, "%")}` : null,
-      win.resetsAt ? `${formatTimestamp(win.resetsAt)} 重置` : win.periodLabel ?? null,
+      formatQuotaResetCaption(win.resetsAt, runtimeNowMs) ?? win.periodLabel ?? null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -909,13 +991,17 @@ export function UsageDashboardView({
         ? theme.colors.statusWarning
         : resolveSourceStatusColor(card.status, theme);
     const sampled = formatDataCutoff(card.observedAt);
+    const refreshedAt = card.refreshedAt ?? null;
+    const refreshInterval = formatRefreshInterval(card.refreshIntervalSeconds);
     return (
       <View key={card.id} style={styles.card} testID={`vsc-usage-source-${card.id}`}>
         <View style={styles.cardHeader}>
           <View style={styles.cardAccent} />
           <View style={styles.cardTitles}>
             <Text style={styles.cardTitle}>{card.title}</Text>
-            {card.subtitle ? <Text style={styles.muted}>{card.subtitle}</Text> : null}
+            {card.subtitle && mobileDensity !== "compact" ? (
+              <Text style={styles.muted}>{card.subtitle}</Text>
+            ) : null}
           </View>
           {card.status !== "available" || upstreamLagDays !== null ? (
             <View style={[styles.statusPill, { borderColor: statusTone }]} testID={`vsc-usage-source-status-${card.id}`}>
@@ -932,16 +1018,44 @@ export function UsageDashboardView({
         {primaryFacts.length > 0 ? (
           <View style={styles.factsList} testID={`vsc-usage-facts-${card.id}`}>
             {primaryFacts.map((fact, i) => (
-              <View key={fact.id} style={i > 0 ? [styles.factRow, styles.factDivider] : styles.factRow}>
-                <Text style={styles.factLabel}>{fact.label}</Text>
-                <Text style={[styles.factValue, { color: factToneColor(fact.tone, theme) }]}>{fact.value}</Text>
+              <View
+                key={fact.id}
+                style={i > 0 ? styles.factDivider : undefined}
+              >
+                <View style={styles.factRow}>
+                  <Text style={styles.factLabel}>{fact.label}</Text>
+                  <Text style={[styles.factValue, { color: factToneColor(fact.tone, theme) }]}>
+                    {fact.value}
+                  </Text>
+                </View>
+                {parseUsagePercentage(fact.value) !== null ? (
+                  <View
+                    style={[styles.progressTrack, { marginBottom: 9, height: mobileDensity === "compact" ? 4 : 5 }]}
+                    testID={`vsc-usage-fact-bar-${card.id}-${fact.id}`}
+                  >
+                    <View
+                      style={{
+                        height: "100%",
+                        width: `${parseUsagePercentage(fact.value) ?? 0}%`,
+                        backgroundColor: factToneColor(fact.tone, theme),
+                        borderRadius: 999,
+                      }}
+                    />
+                  </View>
+                ) : null}
               </View>
             ))}
           </View>
         ) : null}
 
         {card.breakdowns?.map((breakdown) => (
-          <UsageBreakdownBlock key={breakdown.id} breakdown={breakdown} cardId={card.id} theme={theme} />
+          <UsageBreakdownBlock
+            key={breakdown.id}
+            breakdown={breakdown}
+            cardId={card.id}
+            theme={theme}
+            mobileDensity={mobileDensity}
+          />
         ))}
 
         {card.statusMessage || card.actionHint ? (
@@ -951,11 +1065,25 @@ export function UsageDashboardView({
           </View>
         ) : null}
 
-        <Text style={styles.footnote} testID={`vsc-usage-source-provenance-${card.id}`}>
-          {card.sourceLabel}
-          {sampled ? ` · 业务数据截至 ${sampled}` : ""}
-          {upstreamLagDays !== null ? ` · 本地已刷新，门户数据滞后 ${upstreamLagDays} 天` : ""}
-        </Text>
+        {mobileDensity !== "compact" ||
+        refreshedAt ||
+        refreshInterval ||
+        sampled ||
+        upstreamLagDays !== null ? (
+          <Text style={styles.footnote} testID={`vsc-usage-source-provenance-${card.id}`}>
+            {mobileDensity === "conservative" ? card.sourceLabel : ""}
+            {mobileDensity === "conservative" && (refreshedAt || sampled) ? " · " : ""}
+            {refreshedAt
+              ? `本地探针 ${formatRelativeTimeZh(refreshedAt, runtimeNowMs)}`
+              : ""}
+            {refreshInterval
+              ? `${refreshedAt ? " · " : ""}周期 ${refreshInterval}`
+              : ""}
+            {(refreshedAt || refreshInterval) && sampled ? " · " : ""}
+            {sampled ? `业务数据截至 ${sampled}` : ""}
+            {upstreamLagDays !== null ? ` · 本地已刷新，门户数据滞后 ${upstreamLagDays} 天` : ""}
+          </Text>
+        ) : null}
       </View>
     );
   };
@@ -1129,17 +1257,25 @@ function readLayoutBottomInset(layout: unknown): number | null {
 }
 
 export function UsageDashboardScreen({ theme, layout }: PluginScreenProps) {
+  const mobileDensity = useMobileDensityPreference();
   return (
     <UsageDashboardView
       theme={theme}
       compact={layout.compact}
+      mobileDensity={mobileDensity}
       bottomInset={readLayoutBottomInset(layout)}
     />
   );
 }
 
 export function UsageDashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
+  const mobileDensity = useMobileDensityPreference();
   return (
-    <UsageDashboardView theme={theme} compact={layout.compact} bottomInset={readLayoutBottomInset(layout)} />
+    <UsageDashboardView
+      theme={theme}
+      compact={layout.compact}
+      mobileDensity={mobileDensity}
+      bottomInset={readLayoutBottomInset(layout)}
+    />
   );
 }

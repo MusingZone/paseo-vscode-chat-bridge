@@ -1131,9 +1131,41 @@ function lookupFromSessionChatsIndex(index, sessionUri) {
   if (uuid) pushRows(index.byUuid.get(uuid));
   pushRows(index.byChatUri.get(clean));
   if (results.length > 1) {
-    results.sort((a, b) => (a.chatOrder ?? 0) - (b.chatOrder ?? 0));
+    results.sort((a, b) =>
+      Number(Boolean(a.parentChat)) - Number(Boolean(b.parentChat)) ||
+      (a.chatOrder ?? 0) - (b.chatOrder ?? 0)
+    );
   }
   return results;
+}
+
+export function selectSessionChatRowForTranscript(
+  rows,
+  chatUri,
+  defaultChatUri
+) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const normalizedChat = typeof chatUri === 'string' ? chatUri.trim().toLowerCase() : '';
+  const normalizedDefault =
+    typeof defaultChatUri === 'string' ? defaultChatUri.trim().toLowerCase() : '';
+  const exact = normalizedChat
+    ? rows.find((row) =>
+        typeof row?.chatUri === 'string' &&
+        row.chatUri.trim().toLowerCase() === normalizedChat
+      )
+    : null;
+  if (exact) return exact;
+
+  const isDefault =
+    !normalizedChat ||
+    !normalizedDefault ||
+    normalizedChat === normalizedDefault;
+  if (!isDefault) return null;
+  return rows.find((row) => row && !row.parentChat && row.sdkSessionId) ||
+    rows.find((row) => row && row.sdkSessionId) ||
+    rows.find((row) => row && !row.parentChat) ||
+    rows[0] ||
+    null;
 }
 
 /**
@@ -1297,6 +1329,7 @@ export function readSdkTranscript(sdkSessionId, { stateDir = defaultCopilotSessi
     } catch {
       continue;
     }
+    if (ev.agentId) continue;
     const type = ev.type;
     const data = ev.data || {};
 

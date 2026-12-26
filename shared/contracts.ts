@@ -409,6 +409,8 @@ export const SessionDetailSchema = z.object({
   turns: z.array(TurnSchema),
   totalTurns: z.number().int().nonnegative(),
   turnOffset: z.number().int().nonnegative(),
+  historyHasMore: z.boolean().optional(),
+  historyLoadError: z.string().nullable().optional(),
   source: z.string(),
   activity: z.string().nullable(),
   sessionUsage: SessionUsageSchema.nullable().optional(),
@@ -669,7 +671,7 @@ export const listSessionsRpc = defineRpc({
 export const SessionSearchMatchSchema = z.object({
   sessionUri: z.string(),
   score: z.number(),
-  field: z.enum(["prompt", "title", "folder", "model", "id"]),
+  field: z.enum(["prompt", "reply", "title", "folder", "model"]),
   snippet: z.string(),
   matchedAt: z.string().nullable(),
 });
@@ -680,6 +682,9 @@ export const searchSessionsRpc = defineRpc({
   input: z.object({
     query: z.string().trim().min(1).max(160),
     limit: z.number().int().min(1).max(100).optional(),
+    scope: z
+      .enum(["all", "title", "folder", "model", "prompt", "reply"])
+      .optional(),
   }),
   output: z.object({
     query: z.string(),
@@ -820,8 +825,16 @@ export const InputPushDeliverySchema = z.object({
 });
 export type InputPushDelivery = z.infer<typeof InputPushDeliverySchema>;
 
+export const MobileDensitySchema = z.enum(["balanced", "compact", "conservative"]);
+export type MobileDensity = z.infer<typeof MobileDensitySchema>;
+
+export const LandscapeKeyboardModeSchema = z.enum(["focus", "compact", "legacy"]);
+export type LandscapeKeyboardMode = z.infer<typeof LandscapeKeyboardModeSchema>;
+
 export const UiStateSchema = z.object({
   version: z.literal(1),
+  mobileDensity: MobileDensitySchema.optional(),
+  landscapeKeyboardMode: LandscapeKeyboardModeSchema.optional(),
   lastComposerSelection: ComposerSelectionPreferenceSchema.nullable(),
   thinkingByModel: z.record(z.string(), z.string().nullable()),
   recentModels: z.array(z.string()).optional(),
@@ -1144,6 +1157,8 @@ export const getUiStateRpc = defineRpc({
 export const saveUiStateRpc = defineRpc({
   name: "vsc.ui-state.save",
   input: z.object({
+    mobileDensity: MobileDensitySchema.optional(),
+    landscapeKeyboardMode: LandscapeKeyboardModeSchema.optional(),
     lastComposerSelection: ComposerSelectionPreferenceSchema.nullable().optional(),
     thinkingForModel: z
       .object({
@@ -1507,6 +1522,39 @@ export const previewPcFileRpc = defineRpc({
 export const BridgeSettingsPushStatusSchema = z.enum(["custom", "auto", "off"]);
 export type BridgeSettingsPushStatus = z.infer<typeof BridgeSettingsPushStatusSchema>;
 
+export const BridgePushHealthStateSchema = z.enum([
+  "healthy",
+  "warning",
+  "error",
+  "disabled",
+  "unavailable",
+]);
+export type BridgePushHealthState = z.infer<typeof BridgePushHealthStateSchema>;
+
+export const BridgePushHealthSchema = z.object({
+  state: BridgePushHealthStateSchema,
+  warningCodes: z.array(z.string().min(1).max(80)).max(20),
+  helperConfigured: z.boolean(),
+  tokenCount: z.number().int().nonnegative(),
+  liveTokenCount: z.number().int().nonnegative(),
+  cachedTokenCount: z.number().int().nonnegative(),
+  freshTokenCount: z.number().int().nonnegative(),
+  expiredTokenCount: z.number().int().nonnegative(),
+  pendingCount: z.number().int().nonnegative(),
+  lastAcceptedAt: z.string().nullable(),
+  lastReceipt: z.enum(["delivered", "pending", "error"]).nullable(),
+  lastFailureAt: z.string().nullable(),
+  subscriptionExpiresAt: z.string().nullable(),
+  subscriptionExpired: z.boolean(),
+  notificationsEnabled: z.boolean().nullable(),
+  pluginNotificationsEnabled: z.boolean().nullable(),
+  pluginMuted: z.boolean(),
+  daemonUp: z.boolean().nullable(),
+  phoneDisplayVerified: z.literal(false),
+  checkedAt: z.string(),
+});
+export type BridgePushHealth = z.infer<typeof BridgePushHealthSchema>;
+
 export const BridgeSettingsSnapshotSchema = z.object({
   connected: z.boolean(),
   hostError: z.string().nullable(),
@@ -1526,6 +1574,7 @@ export const BridgeSettingsSnapshotSchema = z.object({
   notifyOnComplete: z.boolean().optional(),
   enablePaseoDesktopNotifications: z.boolean(),
   pushStatus: BridgeSettingsPushStatusSchema,
+  pushHealth: BridgePushHealthSchema.optional(),
   modelPreferencesWarning: z.string().nullable().optional(),
   modelCatalog: ModelCatalogStatusSchema.optional(),
   models: z.array(ModelOptionSchema),
@@ -1595,6 +1644,7 @@ export const UsageQuotaWindowSchema = z.object({
   unit: z.string().nullable(),
   periodLabel: z.string().nullable(),
   resetsAt: z.string().nullable(),
+  observedAt: z.string().nullable().optional(),
   tone: z.enum(["default", "ok", "warning", "danger"]).optional(),
   note: z.string().nullable().optional(),
 });
@@ -1644,6 +1694,8 @@ export const UsageSourceCardSchema = z.object({
   refreshState: z.enum(["idle", "refreshing", "failed"]).optional(),
   actionHint: z.string().nullable().optional(),
   observedAt: z.string().nullable(),
+  refreshedAt: z.string().nullable().optional(),
+  refreshIntervalSeconds: z.number().int().positive().nullable().optional(),
   sourceLabel: z.string(),
   limitations: z.array(z.string()),
   windows: z.array(UsageQuotaWindowSchema),

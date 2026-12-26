@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import * as PaseoClientUi from "@getpaseo/plugin/client/ui";
-import { Icon, Loading, ScrollView, copyText } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, Markdown, ScrollView, copyText } from "@getpaseo/plugin/client/ui";
 import {
   useCallback,
   useEffect,
@@ -11,7 +11,7 @@ import {
   useState,
   type ComponentType,
 } from "react";
-import { Image, Platform, Pressable, Text, View } from "react-native";
+import { Image, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import {
   filePreviewRpc,
   previewPcFileRpc,
@@ -57,6 +57,10 @@ export interface FilePreviewModalProps {
   navigation?: PreviewNavigation;
   theme: PluginTheme;
   compact: boolean;
+  availableWidth?: number | null;
+  listPaneCollapsed?: boolean | null;
+  listPaneToggleDisabled?: boolean;
+  onToggleListPane?: () => void;
   onInsertToComposer?: (snippet: string) => void;
   pcFile?: PcFileItem | null;
   pinnedPcPaths?: readonly string[];
@@ -67,6 +71,42 @@ export interface FilePreviewModalProps {
 const DEFAULT_WINDOW_LINES = 120;
 const DEFAULT_WINDOW_BYTES = 32 * 1024;
 const PC_HTML_FRAME_CSP = { resourceDomains: [], connectDomains: [] };
+const HIGHLIGHTABLE_CODE_EXTENSIONS = new Set([
+  "astro", "bash", "c", "cc", "cjs", "cmake", "cpp", "cs", "css", "cxx",
+  "dart", "diff", "dockerfile", "ex", "exs", "go", "gradle", "groovy", "h",
+  "hcl", "hh", "hpp", "htm", "html", "hxx", "ini", "java", "js", "json",
+  "jsx", "kt", "kts", "lua", "m", "md", "mdx", "mm", "mjs", "nix",
+  "patch", "php", "pl", "pm", "properties", "proto", "ps1", "psd1", "psm1",
+  "py", "r", "rb", "rs", "scala", "scss", "sh", "sql", "svelte", "swift",
+  "tf", "tfvars", "toml", "ts", "tsx", "vue", "xml", "yaml", "yml", "zsh",
+]);
+
+export function sourceFenceLanguage(fileName: string, extension: string): string | null {
+  const lowerName = fileName.trim().toLocaleLowerCase();
+  if (lowerName === "dockerfile" || lowerName.startsWith("dockerfile.")) {
+    return "dockerfile";
+  }
+  if (lowerName === "cmakelists.txt") return "cmake";
+  const lowerExtension = extension.trim().replace(/^\./, "").toLocaleLowerCase();
+  return HIGHLIGHTABLE_CODE_EXTENSIONS.has(lowerExtension)
+    ? lowerExtension
+    : null;
+}
+
+export function markdownFenceForSource(
+  source: string,
+  fileName: string,
+  extension: string,
+): string | null {
+  const language = sourceFenceLanguage(fileName, extension);
+  if (!language) return null;
+  let longestBacktickRun = 0;
+  for (const match of source.matchAll(/`+/g)) {
+    longestBacktickRun = Math.max(longestBacktickRun, match[0].length);
+  }
+  const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
+  return `${fence}${language}\n${source.replace(/\n$/, "")}\n${fence}`;
+}
 
 type HtmlFrameComponent = ComponentType<{
   html: string;
@@ -115,7 +155,7 @@ export function prepareHtmlForPcFrame(html: string): string {
   const securityPolicy =
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; frame-src \'none\'; object-src \'none\'; base-uri \'none\'; form-action \'none\'">';
   const css =
-    '<style data-pc-files-frame="1">html,body{max-width:100%;box-sizing:border-box}img,video,canvas{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto}pre{max-width:100%;overflow-x:auto}body{overflow-wrap:anywhere}</style>';
+    '<style data-pc-files-frame="1">html,body{width:100%;max-width:100%;min-width:0;box-sizing:border-box;overflow-x:hidden}img,video,canvas{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto}pre{max-width:100%;overflow-x:auto}body{overflow-wrap:anywhere}</style>';
   const addition = `${viewport}${css}`;
   const headAddition = `${securityPolicy}${documentDefaults}${viewport}${css}`;
   const withLinkBridge = (value: string) =>
@@ -155,6 +195,10 @@ export function FilePreviewModal({
   host = null,
   theme,
   compact,
+  availableWidth = null,
+  listPaneCollapsed = null,
+  listPaneToggleDisabled = false,
+  onToggleListPane,
   onInsertToComposer,
   pcFile = null,
   pinnedPcPaths = [],
@@ -163,6 +207,7 @@ export function FilePreviewModal({
 }: FilePreviewModalProps) {
   const toast = useToast();
   const { t } = useBridgeTranslation();
+  const { width: windowWidth } = useWindowDimensions();
   const fetchPreview = useRpc(filePreviewRpc);
   const fetchPcPreview = useRpc(previewPcFileRpc);
   const fetchPreviewRef = useRef(fetchPreview);
@@ -194,6 +239,9 @@ export function FilePreviewModal({
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageViewportWidth, setImageViewportWidth] = useState(0);
   const [frameReloadNonce, setFrameReloadNonce] = useState(0);
+  const [sourcePresentation, setSourcePresentation] = useState<
+    "highlighted" | "plain"
+  >("highlighted");
   const [data, setData] = useState<FilePreviewResult | null>(null);
   const requestSeqRef = useRef(0);
   const outputScrollFreeze = useOutputTextScrollFreeze();
@@ -210,6 +258,18 @@ export function FilePreviewModal({
             lineEnd: target.lineEnd,
           }
         : null;
+  const effectiveFrameWidth = Math.max(
+    1,
+    Math.round(
+      availableWidth && availableWidth > 0
+        ? availableWidth
+        : windowWidth > 0
+          ? windowWidth
+          : compact
+            ? 390
+            : 844,
+    ),
+  );
 
   // Reset stack, stale preview data & default view mode whenever closed or a new root target opens
   useEffect(() => {
@@ -225,6 +285,7 @@ export function FilePreviewModal({
       setImageLoaded(false);
       setImageViewportWidth(0);
       setReaderMode(false);
+      setSourcePresentation("highlighted");
       setConfirmSensitive(false);
       setPcModeMenuOpen(false);
       return;
@@ -250,6 +311,11 @@ export function FilePreviewModal({
     // Reading documents always starts in rendered Preview mode. Source remains one tap
     // away for line-level inspection/highlighting.
     setViewMode("preview");
+    setSourcePresentation(
+      target.lineStart !== null && target.lineStart !== undefined
+        ? "plain"
+        : "highlighted",
+    );
     setFrameReloadNonce(0);
   }, [
     open,
@@ -273,6 +339,11 @@ export function FilePreviewModal({
       setImageRenderError(null);
       setImageLoaded(false);
       setImageViewportWidth(0);
+      if (frame.lineStart !== null) {
+        setSourcePresentation("plain");
+      } else if (explicitStartLine === null) {
+        setSourcePresentation("highlighted");
+      }
       const request = pcFile
         ? fetchPcPreviewRef.current({
             path: frame.rawPath,
@@ -468,6 +539,13 @@ export function FilePreviewModal({
   }, [data?.content, data?.startLine]);
 
   const sourceText = useMemo(() => sourceLines.map((row) => row.text).join("\n"), [sourceLines]);
+  const highlightedSourceFence = useMemo(
+    () =>
+      data
+        ? markdownFenceForSource(sourceText, data.fileName, data.extension)
+        : null,
+    [data, sourceText],
+  );
   const sourceGutterText = useMemo(
     () => sourceLines.map((row) => String(row.lineNo)).join("\n"),
     [sourceLines],
@@ -513,6 +591,9 @@ export function FilePreviewModal({
         zIndex: 1000,
         elevation: 1000,
         backgroundColor: theme.colors.surface0,
+        width: "100%" as const,
+        minWidth: 0,
+        overflow: "hidden" as const,
       },
       titleBar: {
         minHeight: MIN_TOUCH_TARGET + 8,
@@ -535,6 +616,13 @@ export function FilePreviewModal({
       closeBtn: {
         minWidth: MIN_TOUCH_TARGET,
         minHeight: MIN_TOUCH_TARGET,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      listToggleBtn: {
+        minWidth: MIN_TOUCH_TARGET,
+        minHeight: MIN_TOUCH_TARGET,
+        borderRadius: 9,
         alignItems: "center" as const,
         justifyContent: "center" as const,
       },
@@ -751,6 +839,53 @@ export function FilePreviewModal({
     data?.ok && data.endLine && data.totalLines && data.endLine < data.totalLines,
   );
   const pcImmersive = Boolean(pcFile && readerMode);
+  const showListPaneToggle =
+    !compact && onToggleListPane && listPaneCollapsed !== null;
+  const renderListPaneToggle = (floating: boolean) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={
+        listPaneToggleDisabled
+          ? "当前宽度不足以展开对话列表"
+          : listPaneCollapsed
+            ? "展开对话列表"
+            : "收起对话列表"
+      }
+      accessibilityState={{
+        expanded: !listPaneCollapsed,
+        disabled: listPaneToggleDisabled,
+      }}
+      testID={
+        listPaneCollapsed
+          ? "vsc-file-preview-list-expand"
+          : "vsc-file-preview-list-collapse"
+      }
+      disabled={listPaneToggleDisabled}
+      style={[
+        styles.listToggleBtn,
+        floating
+          ? {
+              position: "absolute",
+              top: 10,
+              left: 10,
+              zIndex: 12,
+              elevation: 12,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            }
+          : null,
+        listPaneToggleDisabled ? { opacity: 0.5 } : null,
+      ]}
+      onPress={onToggleListPane}
+    >
+      <Icon
+        name={listPaneCollapsed ? "ChevronRight" : "ChevronLeft"}
+        size={18}
+        color={theme.colors.foreground}
+      />
+    </Pressable>
+  );
 
   if (!open) return null;
 
@@ -760,6 +895,7 @@ export function FilePreviewModal({
   return (
     <View style={styles.overlay} accessibilityViewIsModal testID="vsc-file-preview-overlay">
       {!pcImmersive ? <View style={styles.titleBar} testID="vsc-file-preview-titlebar">
+        {showListPaneToggle ? renderListPaneToggle(false) : null}
         <Icon name={data?.kind === "directory" ? "Folder" : "FileText"} size={18} color={theme.colors.accent} />
         <Text style={styles.titleText} numberOfLines={1} accessibilityRole="header">
           {lineBadge ? `${title} (${lineBadge})` : title}
@@ -823,6 +959,7 @@ export function FilePreviewModal({
           <Icon name="X" size={20} color={theme.colors.foreground} />
         </Pressable>
       </View> : null}
+      {pcImmersive && showListPaneToggle ? renderListPaneToggle(true) : null}
       <View style={styles.body}>
         {!readerMode ? (
         <View style={styles.metaBox} testID="vsc-file-preview-header">
@@ -1304,8 +1441,20 @@ export function FilePreviewModal({
             viewMode === "preview" &&
             pcHtmlMode === "raw" &&
             HtmlFrame ? (
-            <View style={{ minHeight: 520, gap: 8, backgroundColor: "#fff" }} testID="vsc-pc-file-html-frame">
+            <View
+              style={{
+                width: "100%",
+                alignSelf: "stretch",
+                minHeight: 520,
+                minWidth: 0,
+                gap: 8,
+                overflow: "hidden",
+                backgroundColor: "#fff",
+              }}
+              testID="vsc-pc-file-html-frame"
+            >
               <HtmlFrame
+                key={`${activeFrame?.rawPath ?? ""}:${effectiveFrameWidth}:${frameReloadNonce}`}
                 html={preparedHtml}
                 csp={PC_HTML_FRAME_CSP}
                 autoHeight={{ min: 80, max: 1400 }}
@@ -1381,6 +1530,29 @@ export function FilePreviewModal({
             </View>
           ) : (
             <View style={{ gap: 8 }} testID="vsc-file-preview-source">
+              {highlightedSourceFence ? (
+                <Pressable
+                  accessibilityRole="button"
+                  testID="vsc-file-preview-source-presentation"
+                  style={[styles.actionBtn, styles.actionBtnActive, { alignSelf: "flex-start" }]}
+                  onPress={() =>
+                    setSourcePresentation((current) =>
+                      current === "highlighted" ? "plain" : "highlighted",
+                    )
+                  }
+                >
+                  <Icon
+                    name={sourcePresentation === "highlighted" ? "AlignLeft" : "Sparkles"}
+                    size={14}
+                    color={theme.colors.accent}
+                  />
+                  <Text style={[styles.actionBtnText, { color: theme.colors.accent }]}>
+                    {sourcePresentation === "highlighted"
+                      ? "切换纯源码"
+                      : "语法高亮（Paseo）"}
+                  </Text>
+                </Pressable>
+              ) : null}
               {canLoadPrev ? (
                 <Pressable
                   accessibilityRole="button"
@@ -1395,6 +1567,21 @@ export function FilePreviewModal({
                 </Pressable>
               ) : null}
 
+              {highlightedSourceFence && sourcePresentation === "highlighted" ? (
+                <View
+                  style={{
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    padding: 8,
+                    overflow: "hidden",
+                  }}
+                  testID="vsc-file-preview-syntax-highlight"
+                >
+                  <Markdown>{highlightedSourceFence}</Markdown>
+                </View>
+              ) : (
               <View
                 style={{
                   borderRadius: 10,
@@ -1459,6 +1646,7 @@ export function FilePreviewModal({
                   </>
                 )}
               </View>
+              )}
 
               {canLoadNext ? (
                 <Pressable

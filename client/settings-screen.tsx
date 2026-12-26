@@ -17,13 +17,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   getBridgeSettingsRpc,
+  getUiStateRpc,
   saveBridgeSettingsRpc,
+  saveUiStateRpc,
   type BridgeSettingsSnapshot,
+  type LandscapeKeyboardMode,
+  type MobileDensity,
   type ModelOption,
 } from "../shared/contracts";
 import { findHostDefaultEligibleModel, isPolicyBlockedModelId } from "../shared/formatters";
 import { useBridgeTranslation } from "./i18n";
 import { isVisibleStandaloneTierDuplicate, modelThinkingLabel } from "./model-picker";
+import { DEFAULT_MOBILE_DENSITY, normalizeMobileDensity } from "./mobile-density";
+import {
+  DEFAULT_LANDSCAPE_KEYBOARD_MODE,
+  normalizeLandscapeKeyboardMode,
+} from "./landscape-keyboard";
 import {
   MODEL_CATALOG_DAILY_REFRESH_MS,
   summarizeModelCatalog,
@@ -64,6 +73,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
   const queryClient = useQueryClient();
   const fetchSettings = useRpc(getBridgeSettingsRpc);
   const saveSettingsRpc = useRpc(saveBridgeSettingsRpc);
+  const fetchUiState = useRpc(getUiStateRpc);
+  const saveUiState = useRpc(saveUiStateRpc);
 
   const settingsQuery = useQuery({
     queryKey: ["vsc-bridge-settings"],
@@ -77,9 +88,21 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     enabled: true,
     refetch: settingsQuery.refetch,
   });
+  const uiStateQuery = useQuery({
+    queryKey: ["vsc-mobile-ui-preferences"],
+    queryFn: () => fetchUiState({}),
+    staleTime: 60_000,
+    retry: false,
+  });
 
   const [selectedModelVal, setSelectedModelVal] = useState<string>(AUTO_MODEL_VALUE);
   const [selectedThinkingVal, setSelectedThinkingVal] = useState<string>(NATIVE_THINKING_VALUE);
+  const [selectedMobileDensity, setSelectedMobileDensity] =
+    useState<MobileDensity>(DEFAULT_MOBILE_DENSITY);
+  const [mobileDensityDirty, setMobileDensityDirty] = useState(false);
+  const [selectedLandscapeKeyboardMode, setSelectedLandscapeKeyboardMode] =
+    useState<LandscapeKeyboardMode>(DEFAULT_LANDSCAPE_KEYBOARD_MODE);
+  const [landscapeKeyboardDirty, setLandscapeKeyboardDirty] = useState(false);
   const [blockedModelsText, setBlockedModelsText] = useState<string>("");
   const [notifyOnStall, setNotifyOnStall] = useState<boolean>(true);
   const [notifyOnComplete, setNotifyOnComplete] = useState<boolean>(false);
@@ -88,6 +111,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
   const [saveError, setSaveError] = useState<string | null>(null);
   const blockedInputRef = useRef<SettingsInputHandle | null>(null);
   const hydratedStampRef = useRef<number>(0);
+  const hydratedDensityRef = useRef(false);
+  const hydratedLandscapeKeyboardRef = useRef(false);
 
   const applySnapshotToForm = useCallback((snap: BridgeSettingsSnapshot) => {
     setSelectedModelVal(snap.defaultModel ?? AUTO_MODEL_VALUE);
@@ -112,6 +137,26 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     hydratedStampRef.current = stamp;
     applySnapshotToForm(data);
   }, [settingsQuery.data, settingsQuery.dataUpdatedAt, dirty, applySnapshotToForm]);
+  useEffect(() => {
+    if (!uiStateQuery.data || hydratedDensityRef.current || mobileDensityDirty) return;
+    hydratedDensityRef.current = true;
+    setSelectedMobileDensity(normalizeMobileDensity(uiStateQuery.data.state?.mobileDensity));
+  }, [uiStateQuery.data, mobileDensityDirty]);
+  useEffect(() => {
+    if (
+      !uiStateQuery.data ||
+      hydratedLandscapeKeyboardRef.current ||
+      landscapeKeyboardDirty
+    ) {
+      return;
+    }
+    hydratedLandscapeKeyboardRef.current = true;
+    setSelectedLandscapeKeyboardMode(
+      normalizeLandscapeKeyboardMode(
+        uiStateQuery.data.state?.landscapeKeyboardMode,
+      ),
+    );
+  }, [uiStateQuery.data, landscapeKeyboardDirty]);
 
   const snapshot = settingsQuery.data ?? null;
   const modelCatalogHint = useMemo(() => {
@@ -291,7 +336,33 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       notifyOnStall: boolean;
       notifyOnComplete?: boolean;
       enablePaseoDesktopNotifications: boolean;
-    }) => saveSettingsRpc(payload),
+      mobileDensity: MobileDensity;
+      landscapeKeyboardMode: LandscapeKeyboardMode;
+    }) => {
+      const { mobileDensity, landscapeKeyboardMode, ...settingsPayload } = payload;
+      const [settingsResult, densityResult] = await Promise.all([
+        saveSettingsRpc(settingsPayload),
+        saveUiState({ mobileDensity, landscapeKeyboardMode }),
+      ]);
+      if (!densityResult.saved) {
+        throw new Error(densityResult.error || "Failed to save interface density");
+      }
+      queryClient.setQueryData(
+        ["vsc-mobile-ui-preferences"],
+        (previous: Awaited<ReturnType<typeof fetchUiState>> | undefined) =>
+          previous
+            ? {
+                ...previous,
+                state: {
+                  ...previous.state,
+                  mobileDensity,
+                  landscapeKeyboardMode,
+                },
+              }
+            : previous,
+      );
+      return settingsResult;
+    },
     onSuccess: (res) => {
       if (!res.saved) {
         setSaveError(res.error || "Failed to save settings");
@@ -306,6 +377,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
         setDirty(false);
         setSaveError(null);
       }
+      setMobileDensityDirty(false);
+      setLandscapeKeyboardDirty(false);
       void queryClient.invalidateQueries({ queryKey: ["vsc-compose-options"] });
       toast.show(t("settings.savedToast"), { variant: "success" });
     },
@@ -350,6 +423,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       notifyOnStall,
       notifyOnComplete,
       enablePaseoDesktopNotifications: enableDesktopNotifications,
+      mobileDensity: selectedMobileDensity,
+      landscapeKeyboardMode: selectedLandscapeKeyboardMode,
     });
   }, [
     selectedModelVal,
@@ -361,6 +436,8 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
     notifyOnStall,
     notifyOnComplete,
     enableDesktopNotifications,
+    selectedMobileDensity,
+    selectedLandscapeKeyboardMode,
     saveMutation,
     t,
   ]);
@@ -376,12 +453,16 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       notifyOnStall,
       notifyOnComplete,
       enablePaseoDesktopNotifications: enableDesktopNotifications,
+      mobileDensity: selectedMobileDensity,
+      landscapeKeyboardMode: selectedLandscapeKeyboardMode,
     });
   }, [
     parsedBlocked,
     notifyOnStall,
     notifyOnComplete,
     enableDesktopNotifications,
+    selectedMobileDensity,
+    selectedLandscapeKeyboardMode,
     saveMutation,
   ]);
 
@@ -420,6 +501,91 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
       : snapshot?.pushStatus === "off"
         ? t("settings.pushStatusOff")
         : t("settings.pushStatusAuto");
+  const pushHealth = snapshot?.pushHealth;
+  const pushHealthHints: string[] = [];
+  if (pushHealth?.state === "disabled") {
+    pushHealthHints.push(t("settings.pushHealthDisabled"));
+  } else if (pushHealth?.state === "error" || pushHealth?.state === "unavailable") {
+    if (pushHealth.warningCodes.includes("health_probe_unsupported")) {
+      pushHealthHints.push(t("settings.pushHealthProbeUnsupported"));
+    } else if (pushHealth.warningCodes.includes("no_token")) {
+      pushHealthHints.push(t("settings.pushHealthNoToken"));
+    } else {
+      pushHealthHints.push(t("settings.pushHealthProbeFailed"));
+    }
+  } else if (pushHealth) {
+    if (
+      pushHealth.warningCodes.includes("subscription_expired") ||
+      pushHealth.subscriptionExpired
+    ) {
+      const expires = pushHealth.subscriptionExpiresAt
+        ? new Date(pushHealth.subscriptionExpiresAt).toLocaleString()
+        : "—";
+      pushHealthHints.push(t("settings.pushHealthExpired", { expires }));
+    }
+    if (
+      pushHealth.warningCodes.includes("live_subscription_missing") ||
+      pushHealth.warningCodes.includes("subscription_expiry_unknown")
+    ) {
+      pushHealthHints.push(t("settings.pushHealthRegistrationUnknown"));
+    }
+    if (pushHealth.warningCodes.includes("no_token") || pushHealth.tokenCount === 0) {
+      pushHealthHints.push(t("settings.pushHealthNoToken"));
+    }
+    if (
+      pushHealth.warningCodes.includes("notifications_disabled") ||
+      pushHealth.warningCodes.includes("plugin_notifications_disabled") ||
+      pushHealth.warningCodes.includes("plugin_muted") ||
+      pushHealth.notificationsEnabled === false ||
+      pushHealth.pluginNotificationsEnabled === false ||
+      pushHealth.pluginMuted
+    ) {
+      pushHealthHints.push(t("settings.pushHealthPreferences"));
+    }
+    if (
+      pushHealth.warningCodes.includes("device_preferences_unknown") ||
+      pushHealth.warningCodes.includes("plugin_preferences_unknown")
+    ) {
+      pushHealthHints.push(t("settings.pushHealthPreferencesUnknown"));
+    }
+    if (pushHealth.pendingCount > 0) {
+      pushHealthHints.push(
+        t("settings.pushHealthPending", { count: pushHealth.pendingCount }),
+      );
+    }
+    if (
+      pushHealth.warningCodes.includes("recent_failure") ||
+      pushHealth.lastReceipt === "error"
+    ) {
+      pushHealthHints.push(t("settings.pushHealthRecentFailure"));
+    }
+    if (
+      pushHealth.warningCodes.includes("receipt_pending") ||
+      pushHealth.lastReceipt === "pending"
+    ) {
+      pushHealthHints.push(t("settings.pushHealthReceiptPending"));
+    }
+    if (pushHealthHints.length === 0 && pushHealth.state === "healthy") {
+      const last = pushHealth.lastAcceptedAt
+        ? ` · ${new Date(pushHealth.lastAcceptedAt).toLocaleString()}`
+        : "";
+      pushHealthHints.push(
+        t("settings.pushHealthHealthy", {
+          tokens: pushHealth.tokenCount,
+          last,
+        }),
+      );
+    }
+    if (
+      pushHealthHints.length === 0 &&
+      pushHealth.state === "warning"
+    ) {
+      pushHealthHints.push(t("settings.pushHealthProbeFailed"));
+    }
+  }
+  if (pushHealth) {
+    pushHealthHints.push(t("settings.pushHealthDisplayBoundary"));
+  }
 
   const defaultModelHintParts = [t("settings.defaultModelHint")];
   if (snapshot?.modelPreferencesWarning) {
@@ -535,6 +701,56 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title={t("settings.sectionAppearance")} testID="vsc-settings-appearance-section">
+        <SettingsCard>
+          <SettingsSelect
+            label={t("settings.mobileDensityLabel")}
+            hint={t("settings.mobileDensityHint")}
+            value={selectedMobileDensity}
+            options={[
+              { label: t("settings.mobileDensityBalanced"), value: "balanced" },
+              { label: t("settings.mobileDensityCompact"), value: "compact" },
+              { label: t("settings.mobileDensityConservative"), value: "conservative" },
+            ]}
+            onValueChange={(value) => {
+              setSelectedMobileDensity(normalizeMobileDensity(value));
+              setMobileDensityDirty(true);
+              setDirty(true);
+              setSaveError(null);
+            }}
+            testID="vsc-settings-mobile-density"
+          />
+          <SettingsSelect
+            label={t("settings.landscapeKeyboardLabel")}
+            hint={t("settings.landscapeKeyboardHint")}
+            value={selectedLandscapeKeyboardMode}
+            options={[
+              {
+                label: t("settings.landscapeKeyboardFocus"),
+                value: "focus",
+              },
+              {
+                label: t("settings.landscapeKeyboardCompact"),
+                value: "compact",
+              },
+              {
+                label: t("settings.landscapeKeyboardLegacy"),
+                value: "legacy",
+              },
+            ]}
+            onValueChange={(value) => {
+              setSelectedLandscapeKeyboardMode(
+                normalizeLandscapeKeyboardMode(value),
+              );
+              setLandscapeKeyboardDirty(true);
+              setDirty(true);
+              setSaveError(null);
+            }}
+            testID="vsc-settings-landscape-keyboard"
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settings.sectionFollowUp")} testID="vsc-settings-followup-section">
         <SettingsCard>
           <SettingsRow
@@ -621,6 +837,13 @@ export function VscodeBridgeSettingsScreen({ theme }: PluginSurfaceProps) {
             hint={`${pushStatusText} · ${t("settings.pushStatusHint")}`}
             testID="vsc-settings-push-status"
           />
+          {pushHealth ? (
+            <SettingsRow
+              label={t("settings.pushHealthLabel")}
+              hint={pushHealthHints.join(" ")}
+              testID="vsc-settings-push-health"
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

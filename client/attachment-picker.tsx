@@ -25,6 +25,8 @@ export interface AttachmentPickerProps {
   onInputInteractionActivity?: () => void;
   onInputInteractionEnd?: () => void;
   onInputCompositionActiveChange?: (active: boolean) => void;
+  triggerVariant?: "full" | "icon";
+  hideSelectedChips?: boolean;
 }
 
 /** Default prompt used when the user sends attachments without typing anything. */
@@ -66,6 +68,8 @@ export function AttachmentPicker({
   onInputInteractionActivity,
   onInputInteractionEnd,
   onInputCompositionActiveChange,
+  triggerVariant = "full",
+  hideSelectedChips = false,
 }: AttachmentPickerProps) {
   const toast = useToast();
   const listEntries = useRpc(listAttachmentsRpc);
@@ -289,20 +293,35 @@ export function AttachmentPicker({
             accessibilityRole="button"
             accessibilityLabel={`添加图片或文件，来自手机上传或电脑工作区，最多 ${MAX_MESSAGE_ATTACHMENTS} 个`}
             testID="vsc-attachment-open"
-            style={[styles.addButton, full ? { opacity: 0.5 } : null]}
+            style={[
+              styles.addButton,
+              triggerVariant === "icon"
+                ? {
+                    minWidth: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 0,
+                  }
+                : null,
+              full ? { opacity: 0.5 } : null,
+            ]}
             disabled={full}
             onPress={openPicker}
           >
             <Icon name="Paperclip" size={16} color={theme.colors.accent} />
-            <Text style={[styles.actionText, { color: theme.colors.accent }]}>
-              {attachments.length > 0
-                ? `附件 ${attachments.length}/${MAX_MESSAGE_ATTACHMENTS}`
-                : "添加附件"}
-            </Text>
+            {triggerVariant === "full" ? (
+              <Text style={[styles.actionText, { color: theme.colors.accent }]}>
+                {attachments.length > 0
+                  ? `附件 ${attachments.length}/${MAX_MESSAGE_ATTACHMENTS}`
+                  : "添加附件"}
+              </Text>
+            ) : attachments.length > 0 ? (
+              <Text style={[styles.actionText, { color: theme.colors.accent }]}>
+                {attachments.length}
+              </Text>
+            ) : null}
           </Pressable>
         </View>
 
-        {attachments.length > 0 ? (
+        {attachments.length > 0 && !hideSelectedChips ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}

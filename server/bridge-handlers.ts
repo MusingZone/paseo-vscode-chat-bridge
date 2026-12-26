@@ -54,6 +54,9 @@ import {
   clearSentTurnSelectionCacheForTests,
   getBlockedModels,
   getInFlightReadMutation,
+  isHermeticTestRuntime,
+  probePhonePushHealth,
+  rememberNotificationWatchRunning,
   rememberSentTurnSelection,
   readChatDraft,
   readChatDraftEntry,
@@ -112,6 +115,7 @@ import {
   stopChatRpc,
   type BridgeSettingsPushStatus,
   type BridgeSettingsSnapshot,
+  type BridgePushHealth,
   type ChatSummary,
   type FolderOption,
   type InputNeededItem,
@@ -1122,6 +1126,19 @@ export function mapSessionDetail(
     .reverse()
     .map(resolveTurnSelection)
     .find((selection) => selection.model);
+  const sameLastTurnModel =
+    Boolean(lastTurnSelection?.model && detail.model) &&
+    lastTurnSelection!.model!.trim().toLowerCase() ===
+      detail.model!.trim().toLowerCase();
+  const effectiveThinking =
+    lastTurnSelection?.thinking ||
+    (sameLastTurnModel ? detail.thinking ?? null : null);
+  const effectiveThinkingSource =
+    lastTurnSelection?.thinking
+      ? lastTurnSelection.thinkingSource
+      : sameLastTurnModel && detail.thinking
+        ? detail.thinkingSource ?? "host_unexposed"
+        : lastTurnSelection?.thinkingSource ?? "host_unexposed";
 
   const mappedChats = (detail.chats || []).map((c) => mapChatSummary(c, defaultChat));
   const uiState = readUiState();
@@ -1165,10 +1182,8 @@ export function mapSessionDetail(
     folderName,
     workspaceless: detail.workspaceless,
     model: lastTurnSelection?.model ?? detail.model ?? null,
-    thinking: lastTurnSelection ? lastTurnSelection.thinking : detail.thinking ?? null,
-    thinkingSource: lastTurnSelection
-      ? lastTurnSelection.thinkingSource
-      : detail.thinkingSource ?? "host_unexposed",
+    thinking: effectiveThinking,
+    thinkingSource: effectiveThinkingSource,
     modifiedAt: detail.modifiedAt ?? null,
     contentActivityAt,
     sessionModifiedAt: detail.sessionModifiedAt ?? detail.modifiedAt ?? null,
@@ -1181,6 +1196,8 @@ export function mapSessionDetail(
     turns: mappedTurns,
     totalTurns,
     turnOffset,
+    historyHasMore: Boolean(detail.historyHasMore),
+    historyLoadError: detail.historyLoadError ?? null,
     source: detail.source || "ahp",
     activity,
     sessionUsage: computeSessionUsage(mappedTurns),
@@ -1604,6 +1621,21 @@ export function armPhoneWatchdog(
       : cfg.notifyOnComplete !== true);
   if (stallDisabled && inputDisabled && completeDisabled) return () => {};
   const now = watchdogOpts?.now ?? (() => Date.now());
+  if (
+    watchdogOpts?.persistNotificationWatchState !== false &&
+    (!isHermeticTestRuntime() || Boolean(process.env.VSC_BRIDGE_STATE_DIR?.trim()))
+  ) {
+    try {
+      rememberNotificationWatchRunning(sessionUri, new Date(now()).toISOString());
+    } catch (err) {
+      console.warn(
+        "[vscode-chat-bridge] notification_watch_state_mark_error code=" +
+          (err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code || "unknown").slice(0, 80)
+            : "unknown"),
+      );
+    }
+  }
   return scheduleTurnWatchdog(
     sessionUri,
     async () => {
@@ -1627,7 +1659,11 @@ export function armPhoneWatchdog(
 export async function handleSearchSessions(
   input: RpcInput<typeof searchSessionsRpc>,
 ): Promise<RpcOutput<typeof searchSessionsRpc>> {
-  const result = await searchSessionContent(input.query, input.limit);
+  const result = await searchSessionContent(
+    input.query,
+    input.limit,
+    input.scope ?? "all",
+  );
   return {
     query: input.query.trim(),
     matches: result.matches,
@@ -3805,6 +3841,10 @@ export async function handleSaveUiState(
 ): Promise<RpcOutput<typeof saveUiStateRpc>> {
   try {
     updateUiState({
+      ...(input.mobileDensity !== undefined ? { mobileDensity: input.mobileDensity } : {}),
+      ...(input.landscapeKeyboardMode !== undefined
+        ? { landscapeKeyboardMode: input.landscapeKeyboardMode }
+        : {}),
       ...(input.lastComposerSelection !== undefined
         ? { lastComposerSelection: input.lastComposerSelection }
         : {}),
@@ -4023,8 +4063,9 @@ function buildSettingsSnapshot(params: {
   hostError: string | null;
   rawModels: AhpModelEntry[];
   modelCatalog?: ModelCatalogStatus;
+  pushHealth?: BridgePushHealth;
 }): BridgeSettingsSnapshot {
-  const { cfg, provider, connected, hostError, rawModels, modelCatalog } = params;
+  const { cfg, provider, connected, hostError, rawModels, modelCatalog, pushHealth } = params;
   const configuredBlocked = normalizeConfiguredBlockedModels(cfg.blockedModels);
   const effectiveBlocked = getBlockedModels(cfg);
   const blockedModelsEnvOverride = process.env.VSC_BLOCKED_MODELS !== undefined;
@@ -4101,6 +4142,7 @@ function buildSettingsSnapshot(params: {
     notifyOnComplete: cfg.notifyOnComplete === true,
     enablePaseoDesktopNotifications: cfg.enablePaseoDesktopNotifications === true,
     pushStatus: classifyPushStatus(cfg),
+    ...(pushHealth ? { pushHealth } : {}),
     modelPreferencesWarning: nativePreferences?.warning ?? null,
     ...(modelCatalog ? { modelCatalog } : {}),
     models,
@@ -4162,7 +4204,10 @@ export async function handleGetBridgeSettings(
 ): Promise<RpcOutput<typeof getBridgeSettingsRpc>> {
   const cfg = readConfig();
   const provider = input?.provider?.trim() || cfg.provider || "copilotcli";
-  const catalog = await probeHostCatalogForSettings(provider, endpointOptions);
+  const [catalog, pushHealth] = await Promise.all([
+    probeHostCatalogForSettings(provider, endpointOptions),
+    probePhonePushHealth(),
+  ]);
   return buildSettingsSnapshot({
     cfg,
     provider,
@@ -4170,6 +4215,7 @@ export async function handleGetBridgeSettings(
     hostError: catalog.hostError,
     rawModels: catalog.rawModels,
     modelCatalog: catalog.modelCatalog,
+    pushHealth,
   });
 }
 
@@ -4325,6 +4371,7 @@ export async function handleSaveBridgeSettings(
       hostError: catalog.hostError,
       rawModels: catalog.rawModels,
       modelCatalog: catalog.modelCatalog,
+      pushHealth: await probePhonePushHealth(),
     }),
   };
 }

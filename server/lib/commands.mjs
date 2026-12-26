@@ -30,6 +30,7 @@ import {
   discoverEndpoints,
   extractModelThinkingLevels,
   extractModelThinkingPresentation,
+  fetchChatTurnWindow,
   findHostDefaultEligibleModel,
   fsPathToVscodeUri,
   indexStandaloneRoutingTierParents,
@@ -78,6 +79,7 @@ import {
   lookupSessionChatsReadOnly,
   readSdkTranscript,
   readVscodeAgentPinnedSessionsReadOnly,
+  selectSessionChatRowForTranscript,
   stripPowerShellHereStrings,
 } from './store.mjs';
 import { enrichSessionContentActivity } from './session-recency.mjs';
@@ -104,12 +106,47 @@ import { inspectGitWorkspaceFolder } from './workspaces.mjs';
 const DEFAULT_PROVIDER = 'copilotcli';
 const DEFAULT_LS_LIMIT = 15;
 
-function extractModelSelectionThinking(modelSelection) {
+export function extractModelSelectionThinking(modelSelection) {
   return modelSelection?.config?.thinkingLevel ||
     modelSelection?.config?.reasoningEffort ||
     modelSelection?.config?.tier ||
     modelSelection?.config?.autoTier ||
     null;
+}
+
+export function extractModelSelectionThinkingSource(modelSelection) {
+  const config = modelSelection?.config;
+  const raw =
+    config?.['vscode.modelConfiguration.thinkingLevel.source'] ||
+    config?.['vscode.modelConfiguration.reasoningEffort.source'] ||
+    config?.['vscode.modelConfiguration.tier.source'] ||
+    config?.['vscode.modelConfiguration.autoTier.source'] ||
+    null;
+  if (raw === 'default') return 'default';
+  if (raw === 'explicit') return 'explicit';
+  return 'host_unexposed';
+}
+
+export function extractCurrentSessionModelSelection(sessionState, chatUri) {
+  if (!chatUri) return null;
+  const configuration =
+    sessionState?.config?.values?.['vscode.modelConfiguration'];
+  const current =
+    configuration &&
+    typeof configuration === 'object' &&
+    configuration[chatUri] &&
+    typeof configuration[chatUri] === 'object'
+      ? configuration[chatUri].current
+      : null;
+  if (
+    !current ||
+    typeof current !== 'object' ||
+    typeof current.id !== 'string' ||
+    !current.id.trim()
+  ) {
+    return null;
+  }
+  return current;
 }
 
 function canonicalModelIdentity(model) {
@@ -796,6 +833,8 @@ export async function fetchSessionDetail(ref, opts = {}) {
       turns: [],
       totalTurns: 0,
       turnOffset: 0,
+      historyHasMore: false,
+      historyLoadError: null,
       source: ctx.fallback ? 'fallback' : 'ahp',
     };
 
@@ -830,9 +869,18 @@ export async function fetchSessionDetail(ref, opts = {}) {
 
         if (targetChat) {
           const chatSub = await ctx.client.subscribe(targetChat, { view: { turns: maxTurns } });
-          const chatState = chatSub?.snapshot?.state;
+          let chatState = chatSub?.snapshot?.state;
           detail.inputNeeded = collectPendingInputs(sessState, chatState, targetChat);
           if (chatState) {
+            const paged = await fetchChatTurnWindow(
+              ctx.client,
+              targetChat,
+              chatState,
+              maxTurns
+            );
+            chatState = paged.state;
+            detail.historyHasMore = paged.historyHasMore;
+            detail.historyLoadError = paged.historyLoadError;
             detail.pendingMessages = extractPendingMessages(chatState);
             detail.backgroundWork = extractBackgroundWork(chatState);
             if (chatState.modifiedAt) detail.modifiedAt = chatState.modifiedAt;
@@ -869,7 +917,13 @@ export async function fetchSessionDetail(ref, opts = {}) {
                   : typeof chatState.turnCount === 'number'
                     ? chatState.turnCount
                     : null;
-            const totalTurns = Math.max(hostTotal ?? 0, allRawTurns.length + activeCount, normalized.length);
+            const totalTurns = Math.max(
+              hostTotal ?? 0,
+              paged.knownTurnCount + activeCount + (
+                chatState.turnsNextCursor ? 1 : 0
+              ),
+              normalized.length
+            );
             const hostOffset =
               typeof chatState.turnOffset === 'number'
                 ? chatState.turnOffset
@@ -879,12 +933,27 @@ export async function fetchSessionDetail(ref, opts = {}) {
             detail.turns = normalized;
             detail.totalTurns = totalTurns;
             detail.turnOffset = hostOffset !== null ? Math.max(0, hostOffset) : Math.max(0, totalTurns - normalized.length);
+            const sessionModelSelection = extractCurrentSessionModelSelection(
+              sessState,
+              targetChat,
+            );
             for (let i = normalized.length - 1; i >= 0; i--) {
               const selection = resolveTurnSelection(normalized[i]);
               if (selection.model) {
                 detail.model = selection.model;
-                detail.thinking = selection.thinking;
-                detail.thinkingSource = selection.thinkingSource;
+                const sessionThinking =
+                  sessionModelSelection?.id &&
+                  canonicalModelIdentity(sessionModelSelection.id) ===
+                    canonicalModelIdentity(selection.model)
+                    ? extractModelSelectionThinking(sessionModelSelection)
+                    : null;
+                detail.thinking = selection.thinking || sessionThinking || null;
+                detail.thinkingSource =
+                  selection.thinking
+                    ? selection.thinkingSource
+                    : sessionThinking
+                      ? extractModelSelectionThinkingSource(sessionModelSelection)
+                      : selection.thinkingSource;
                 break;
               }
             }
@@ -899,36 +968,44 @@ export async function fetchSessionDetail(ref, opts = {}) {
     if (ctx.fallback || detail.turns.length === 0 || !detail.model) {
       const dbRows = await lookupSessionChatsReadOnly(summary.resource);
       if (dbRows.length > 0) {
-        const primaryRow = (detail.chatUri && dbRows.find((r) => r.chatUri === detail.chatUri)) || dbRows[0];
-        if (!detail.model && primaryRow.modelId) {
-          detail.model = primaryRow.modelId;
-          detail.thinking = null;
-          detail.thinkingSource = 'host_unexposed';
-        }
-        if (ctx.fallback || detail.turns.length === 0) {
-          const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
-          if (transcript) {
-            if (!detail.model && transcript.model) {
-              detail.model = transcript.model;
-              detail.thinking = transcript.thinking ?? null;
-              detail.thinkingSource = transcript.thinkingSource ?? 'host_unexposed';
-            }
-            if (detail.turns.length === 0 && transcript.turns.length > 0) {
-              detail.turns = transcript.turns.map((turn) =>
-                applySentTurnSelectionProvenance(summary.resource, turn, targetChat)
-              );
-              detail.totalTurns = typeof transcript.totalTurns === 'number'
-                ? Math.max(transcript.totalTurns, transcript.turns.length)
-                : transcript.turns.length;
-              detail.turnOffset = Math.max(0, detail.totalTurns - transcript.turns.length);
-              detail.source = 'events.jsonl';
-              for (let i = detail.turns.length - 1; i >= 0; i--) {
-                const selection = resolveTurnSelection(detail.turns[i]);
-                if (selection.model) {
-                  detail.model = selection.model;
-                  detail.thinking = selection.thinking;
-                  detail.thinkingSource = selection.thinkingSource;
-                  break;
+        const primaryRow = selectSessionChatRowForTranscript(
+          dbRows,
+          detail.chatUri,
+          detail.defaultChat
+        );
+        if (primaryRow) {
+          if (!detail.model && primaryRow.modelId) {
+            detail.model = primaryRow.modelId;
+            detail.thinking = null;
+            detail.thinkingSource = 'host_unexposed';
+          }
+          if (ctx.fallback || detail.turns.length === 0) {
+            const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
+            if (transcript) {
+              if (!detail.model && transcript.model) {
+                detail.model = transcript.model;
+                detail.thinking = transcript.thinking ?? null;
+                detail.thinkingSource = transcript.thinkingSource ?? 'host_unexposed';
+              }
+              if (detail.turns.length === 0 && transcript.turns.length > 0) {
+                detail.turns = transcript.turns.map((turn) =>
+                  applySentTurnSelectionProvenance(summary.resource, turn, targetChat)
+                );
+                detail.totalTurns = typeof transcript.totalTurns === 'number'
+                  ? Math.max(transcript.totalTurns, transcript.turns.length)
+                  : transcript.turns.length;
+                detail.turnOffset = Math.max(0, detail.totalTurns - transcript.turns.length);
+                detail.historyHasMore = false;
+                detail.historyLoadError = null;
+                detail.source = 'events.jsonl';
+                for (let i = detail.turns.length - 1; i >= 0; i--) {
+                  const selection = resolveTurnSelection(detail.turns[i]);
+                  if (selection.model) {
+                    detail.model = selection.model;
+                    detail.thinking = selection.thinking;
+                    detail.thinkingSource = selection.thinkingSource;
+                    break;
+                  }
                 }
               }
             }
@@ -1933,12 +2010,34 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
         break;
       }
     }
+    const sessionModelSelection = extractCurrentSessionModelSelection(
+      sessState,
+      chatUri,
+    );
+    const sessionThinking = extractModelSelectionThinking(sessionModelSelection);
     const lastTurnModelRaw =
       lastTurnSelection?.model ||
+      sessionModelSelection?.id ||
       summary._meta?.['vscode.promptCache']?.modelId ||
       null;
+    const sameSessionModel =
+      sessionModelSelection?.id &&
+      lastTurnModelRaw &&
+      canonicalModelIdentity(sessionModelSelection.id) ===
+        canonicalModelIdentity(lastTurnModelRaw);
     const lastTurnThinkingInfo =
-      lastTurnSelection || { thinking: null, thinkingSource: 'host_unexposed' };
+      lastTurnSelection?.thinking
+        ? lastTurnSelection
+        : sameSessionModel && sessionThinking
+          ? {
+              thinking: sessionThinking,
+              thinkingSource:
+                extractModelSelectionThinkingSource(sessionModelSelection),
+            }
+          : lastTurnSelection || {
+              thinking: null,
+              thinkingSource: 'host_unexposed',
+            };
 
     const findEligibleInCatalog = (id) => {
       if (!id || typeof id !== 'string' || !id.trim()) return null;
@@ -1954,11 +2053,14 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
       (opts.thinkingExplicit === undefined &&
         opts.thinking !== undefined &&
         opts.thinking !== null);
+    const hasAuthoritativeThinkingInput =
+      opts.thinking !== undefined &&
+      (opts.thinking !== null || opts.thinkingExplicit === true);
     const inheritedModelEntry = findEligibleInCatalog(lastTurnModelRaw);
 
     if (opts.model) {
       resolvedModel = validateModelPolicy(opts.model, availableModels, { blockedModels });
-      if (opts.thinking !== undefined) {
+      if (hasAuthoritativeThinkingInput) {
         thinking = opts.thinking ? String(opts.thinking).trim().toLowerCase() : null;
       } else if (
         inheritedModelEntry &&
@@ -1977,7 +2079,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
     } else {
       if (inheritedModelEntry) {
         resolvedModel = inheritedModelEntry.id;
-        if (opts.thinking !== undefined) {
+        if (hasAuthoritativeThinkingInput) {
           thinking = opts.thinking ? String(opts.thinking).trim().toLowerCase() : null;
         } else {
           // Inherit this conversation's last-used reasoning tier ONLY when the host
@@ -2004,7 +2106,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
           Boolean(config.defaultModel) &&
           !findEligibleInCatalog(config.defaultModel);
         thinking =
-          opts.thinking !== undefined
+          hasAuthoritativeThinkingInput
             ? (opts.thinking ? String(opts.thinking).trim().toLowerCase() : null)
             : resolveOptionalConfigThinking(
                 resolvedModel,
@@ -2017,7 +2119,7 @@ export async function sendBridgeFollowUp(ref, opts = {}) {
                   : null,
                 availableModels
               );
-        if (opts.thinking === undefined) thinkingExplicit = false;
+        if (!hasAuthoritativeThinkingInput) thinkingExplicit = false;
       }
     }
     const modelSelection = buildModelSelection(resolvedModel, thinking, availableModels);

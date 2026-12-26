@@ -27,6 +27,7 @@ import {
   classifyStatus,
   DEFAULT_MODEL_ID,
   discoverEndpoints,
+  fetchChatTurnWindow,
   findMatchingBlockedModelRule,
   fsPathToVscodeUri,
   INPUT_RESPONSE_SOURCE_META_KEY,
@@ -95,7 +96,11 @@ import {
   truncateWidth,
 } from '../../server/lib/format.mjs';
 import { resolveSessionRef } from '../../server/lib/ref.mjs';
-import { lookupSessionChatsReadOnly, readSdkTranscript } from '../../server/lib/store.mjs';
+import {
+  lookupSessionChatsReadOnly,
+  readSdkTranscript,
+  selectSessionChatRowForTranscript,
+} from '../../server/lib/store.mjs';
 import { runCli } from '../vsc.mjs';
 import { extractBackgroundWork, extractPendingMessages, removeBridgePendingMessage, updateBridgePendingMessage, waitForTurnOnClient } from '../../server/lib/commands.mjs';
 
@@ -548,6 +553,24 @@ test('PipeWebSocket + AhpClient work over a real named pipe (masking, fragments,
               items: [{ resource: 'ahp-session:/1', title: bigTitle, status: 1, modifiedAt: '2026-11-25T10:00:00Z' }],
             },
           }));
+        } else if (msg.method === 'fetchTurns') {
+          clientApi.sendText(JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'action',
+            params: {
+              channel: msg.params.channel,
+              action: {
+                type: 'chat/turnsLoaded',
+                turns: [{ id: 'older-turn' }],
+                turnsNextCursor: undefined,
+              },
+            },
+          }));
+          clientApi.sendText(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {},
+          }));
         }
       };
     },
@@ -584,6 +607,9 @@ test('PipeWebSocket + AhpClient work over a real named pipe (masking, fragments,
       assert.equal(sessions.length, 1);
       assert.ok(sessions[0].title.startsWith('中文测试-'));
       assert.equal(sessions[0].title.length, 70005);
+      const turnPage = await client.fetchTurns('ahp-chat:/paged', 'cursor-1');
+      assert.equal(turnPage.type, 'chat/turnsLoaded');
+      assert.equal(turnPage.turns[0].id, 'older-turn');
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(pongReceived, 'hb');
     } finally {
@@ -592,6 +618,79 @@ test('PipeWebSocket + AhpClient work over a real named pipe (masking, fragments,
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('fetchChatTurnWindow follows AHP cursors, deduplicates pages, and fails closed on cursor loops/errors', async () => {
+  const calls = [];
+  const pages = new Map([
+    ['c3', { turns: [{ id: 't6' }, { id: 't7' }], turnsNextCursor: 'c2' }],
+    ['c2', { turns: [{ id: 't4' }, { id: 't5' }], turnsNextCursor: 'c1' }],
+    ['c1', { turns: [{ id: 't1' }, { id: 't2' }, { id: 't3' }, { id: 't4' }] }],
+  ]);
+  const hydrated = await fetchChatTurnWindow(
+    {
+      async fetchTurns(channel, cursor) {
+        calls.push([channel, cursor]);
+        return pages.get(cursor);
+      },
+    },
+    'ahp-chat:/paged',
+    { turns: [{ id: 't8' }], turnsNextCursor: 'c3' },
+    8,
+  );
+  assert.deepEqual(hydrated.state.turns.map((turn) => turn.id), [
+    't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8',
+  ]);
+  assert.equal(hydrated.historyHasMore, false);
+  assert.equal(hydrated.historyLoadError, null);
+  assert.equal(hydrated.fetchedPages, 3);
+  assert.equal(hydrated.knownTurnCount, 8);
+  assert.deepEqual(calls, [
+    ['ahp-chat:/paged', 'c3'],
+    ['ahp-chat:/paged', 'c2'],
+    ['ahp-chat:/paged', 'c1'],
+  ]);
+
+  const oversizedWindow = await fetchChatTurnWindow(
+    { async fetchTurns() { throw new Error('must not fetch'); } },
+    'ahp-chat:/oversized',
+    { turns: Array.from({ length: 10 }, (_, index) => ({ id: `t${index + 1}` })) },
+    8,
+  );
+  assert.equal(oversizedWindow.knownTurnCount, 10);
+  assert.equal(oversizedWindow.historyHasMore, true);
+  assert.deepEqual(
+    oversizedWindow.state.turns.map((turn) => turn.id),
+    ['t3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'],
+  );
+
+  const loop = await fetchChatTurnWindow(
+    {
+      async fetchTurns() {
+        return { turns: [{ id: 'older' }], turnsNextCursor: 'same' };
+      },
+    },
+    'ahp-chat:/loop',
+    { turns: [{ id: 'latest' }], turnsNextCursor: 'same' },
+    8,
+  );
+  assert.equal(loop.historyHasMore, true);
+  assert.equal(loop.historyLoadError, 'AHP_HISTORY_CURSOR_LOOP');
+  assert.deepEqual(loop.state.turns.map((turn) => turn.id), ['older', 'latest']);
+
+  const failed = await fetchChatTurnWindow(
+    {
+      async fetchTurns() {
+        throw Object.assign(new Error('timeout'), { code: 'AHP_TURN_PAGE_TIMEOUT' });
+      },
+    },
+    'ahp-chat:/failed',
+    { turns: [{ id: 'latest' }], turnsNextCursor: 'c' },
+    8,
+  );
+  assert.equal(failed.historyHasMore, true);
+  assert.equal(failed.historyLoadError, 'AHP_TURN_PAGE_TIMEOUT');
+  assert.equal(failed.state.turns.length, 1);
 });
 
 // ─── 7. Version drift refusal + `vsc new` folder safety + `vsc send` guard ──
@@ -983,6 +1082,16 @@ test('store.mjs reads agent-host.db read-only and parses events.jsonl with Chine
     db.prepare(
       'INSERT INTO chats_v2 VALUES (?, ?, ?, ?, ?, ?)'
     ).run(
+      'ahp-chat://subagent/default/review',
+      'copilotcli:/12345678-1111-2222-3333-444455556666',
+      0,
+      'ahp-chat://default/abc',
+      null,
+      0
+    );
+    db.prepare(
+      'INSERT INTO chats_v2 VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(
       'ahp-chat://default/abc',
       'copilotcli:/12345678-1111-2222-3333-444455556666',
       0,
@@ -993,9 +1102,18 @@ test('store.mjs reads agent-host.db read-only and parses events.jsonl with Chine
     db.close();
 
     const rows = await lookupSessionChatsReadOnly('ahp-session:/12345678-1111-2222-3333-444455556666', { dbPath });
-    assert.equal(rows.length, 1);
+    assert.equal(rows.length, 2);
     assert.equal(rows[0].sdkSessionId, 'sdk-abc-1');
     assert.equal(rows[0].modelId, 'claude-haiku-4.5');
+    assert.equal(
+      selectSessionChatRowForTranscript(
+        rows,
+        'ahp-chat:/ccc11111-0000-0000-0000-000000000099',
+        'ahp-chat:/ccc11111-0000-0000-0000-000000000099',
+      )?.sdkSessionId,
+      'sdk-abc-1',
+      'scheme/canonical chat ID drift must still select the default SDK-backed row',
+    );
 
     const sdkDir = path.join(tmp, 'session-state', 'sdk-abc-1');
     fs.mkdirSync(sdkDir, { recursive: true });
@@ -1005,6 +1123,9 @@ test('store.mjs reads agent-host.db read-only and parses events.jsonl with Chine
       JSON.stringify({ type: 'assistant.message', data: { toolRequests: [{ toolCallId: 't1', name: 'view', arguments: { path: 'README.md' } }], content: '' } }),
       JSON.stringify({ type: 'assistant.message', data: { content: 'OK，中文正常。' } }),
       JSON.stringify({ type: 'assistant.turn_end', data: {} }),
+      JSON.stringify({ type: 'user.message', agentId: 'review-child', id: 'sub-u1', data: { content: 'review the patch' } }),
+      JSON.stringify({ type: 'assistant.message', agentId: 'review-child', data: { content: 'looks good' } }),
+      JSON.stringify({ type: 'assistant.turn_end', agentId: 'review-child', data: {} }),
     ].join('\n'), 'utf8');
 
     const transcript = readSdkTranscript('sdk-abc-1', { stateDir: path.join(tmp, 'session-state'), maxTurns: 5 });
@@ -1014,6 +1135,11 @@ test('store.mjs reads agent-host.db read-only and parses events.jsonl with Chine
     assert.equal(transcript.turns[0].toolCalls[0].name, 'view');
     assert.equal(transcript.turns[0].toolCalls[0].arg, 'README.md');
     assert.equal(transcript.turns[0].assistantParts.join(''), 'OK，中文正常。');
+    assert.equal(
+      transcript.totalTurns,
+      1,
+      'subagent SDK turns must not leak into the parent chat transcript fallback',
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -4046,6 +4172,9 @@ test('host-synced pin overrides survive storage lag then adopt later native VS C
   process.env.VSC_BRIDGE_STATE_DIR = tmp;
   const resource = 'ahp-session:/pin-reconcile';
   try {
+    assert.equal(readUiState().mobileDensity, 'balanced');
+    updateUiState({ mobileDensity: 'compact' });
+    assert.equal(readUiState().mobileDensity, 'compact');
     updateUiState({
       pinStateOverride: {
         sessionUri: resource,

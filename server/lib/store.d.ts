@@ -59,6 +59,11 @@ export function lookupBatchSessionChatsReadOnly(
   sessionUris: readonly string[],
   opts?: { dbPath?: string; allowPythonFallback?: boolean },
 ): Promise<Map<string, ChatDbRow[]>>;
+export function selectSessionChatRowForTranscript(
+  rows: readonly ChatDbRow[],
+  chatUri?: string | null,
+  defaultChatUri?: string | null,
+): ChatDbRow | null;
 export function lookupSessionIdentityAliasesSync(sessionUri: string | null | undefined, opts?: { dbPath?: string }): string[];
 export function lookupBatchSessionIdentityAliasesSync(
   sessionUris: readonly string[],

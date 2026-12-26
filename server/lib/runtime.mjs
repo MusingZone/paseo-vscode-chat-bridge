@@ -53,6 +53,10 @@ export function getSentTurnSelectionsPath() {
   return path.join(getStateDir(), 'sent-turn-selections.json');
 }
 
+export function getNotificationWatchPath() {
+  return path.join(getStateDir(), 'notification-watch-state.json');
+}
+
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -179,6 +183,114 @@ function writeJsonAtomic(filePath, data, errorCode = 'DRAFT_STORAGE_ERROR', labe
       { code: errorCode },
     );
   }
+}
+
+const MAX_NOTIFICATION_WATCH_STATES = 200;
+const NOTIFICATION_WATCH_TTL_MS = 7 * 24 * 60 * 60_000;
+
+function normalizeNotificationWatchRecord(raw) {
+  if (
+    !isPlainObject(raw) ||
+    (raw.phase !== 'running' && raw.phase !== 'completion_pending') ||
+    typeof raw.observedAt !== 'string' ||
+    !raw.observedAt.trim()
+  ) {
+    return null;
+  }
+  const observedMs = Date.parse(raw.observedAt);
+  if (!Number.isFinite(observedMs) || observedMs < Date.now() - NOTIFICATION_WATCH_TTL_MS) return null;
+  const modifiedAt =
+    typeof raw.lastKnownModifiedAt === 'string' && raw.lastKnownModifiedAt.trim()
+      ? raw.lastKnownModifiedAt.trim().slice(0, 64)
+      : null;
+  const lastAttemptAt =
+    typeof raw.lastAttemptAt === 'string' && raw.lastAttemptAt.trim()
+      ? raw.lastAttemptAt.trim().slice(0, 64)
+      : null;
+  const attempts = Number.isInteger(raw.attempts) && raw.attempts >= 0
+    ? Math.min(raw.attempts, 20)
+    : 0;
+  return {
+    phase: raw.phase,
+    observedAt: raw.observedAt.trim().slice(0, 64),
+    lastKnownModifiedAt: modifiedAt,
+    attempts,
+    lastAttemptAt,
+  };
+}
+
+export function readNotificationWatchStates() {
+  const filePath = getNotificationWatchPath();
+  const { exists, data } = readJsonObjectStrict(filePath, 'notification-watch-state.json');
+  if (!exists) return {};
+  if (!isPlainObject(data.sessions)) {
+    throw new BridgeError(
+      'notification-watch-state.json has invalid structure. Existing file was not modified.',
+      { code: 'NOTIFICATION_WATCH_STORAGE_ERROR' },
+    );
+  }
+  const entries = [];
+  for (const [sessionUri, raw] of Object.entries(data.sessions)) {
+    if (
+      !sessionUri ||
+      sessionUri.length > 512 ||
+      FORBIDDEN_OBJECT_KEYS.has(sessionUri)
+    ) {
+      continue;
+    }
+    const record = normalizeNotificationWatchRecord(raw);
+    if (record) entries.push([sessionUri, record]);
+  }
+  entries.sort((a, b) => Date.parse(a[1].observedAt) - Date.parse(b[1].observedAt));
+  return Object.fromEntries(entries.slice(-MAX_NOTIFICATION_WATCH_STATES));
+}
+
+export function writeNotificationWatchStates(states) {
+  const entries = [];
+  if (isPlainObject(states)) {
+    for (const [sessionUri, raw] of Object.entries(states)) {
+      if (
+        !sessionUri ||
+        sessionUri.length > 512 ||
+        FORBIDDEN_OBJECT_KEYS.has(sessionUri)
+      ) {
+        continue;
+      }
+      const record = normalizeNotificationWatchRecord(raw);
+      if (record) entries.push([sessionUri, record]);
+    }
+  }
+  entries.sort((a, b) => Date.parse(a[1].observedAt) - Date.parse(b[1].observedAt));
+  writeJsonAtomic(
+    getNotificationWatchPath(),
+    { version: 1, sessions: Object.fromEntries(entries.slice(-MAX_NOTIFICATION_WATCH_STATES)) },
+    'NOTIFICATION_WATCH_STORAGE_ERROR',
+    'notification watch state',
+  );
+}
+
+export function rememberNotificationWatchRunning(sessionUri, nowIso = new Date().toISOString()) {
+  const normalizedUri = typeof sessionUri === 'string' ? sessionUri.trim() : '';
+  if (
+    !normalizedUri ||
+    normalizedUri.length > 512 ||
+    FORBIDDEN_OBJECT_KEYS.has(normalizedUri) ||
+    (isHermeticTestRuntime() && !process.env.VSC_BRIDGE_STATE_DIR?.trim())
+  ) {
+    return null;
+  }
+  const states = readNotificationWatchStates();
+  const record = {
+    phase: 'running',
+    observedAt: states[normalizedUri]?.phase === 'running'
+      ? states[normalizedUri].observedAt
+      : nowIso,
+    lastKnownModifiedAt: states[normalizedUri]?.lastKnownModifiedAt || null,
+    attempts: states[normalizedUri]?.phase === 'running' ? states[normalizedUri].attempts : 0,
+    lastAttemptAt: states[normalizedUri]?.phase === 'running' ? states[normalizedUri].lastAttemptAt : null,
+  };
+  writeNotificationWatchStates({ ...states, [normalizedUri]: record });
+  return record;
 }
 
 const SENT_TURN_SELECTION_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -661,6 +773,8 @@ let uiStateFileCache = null;
 function cloneUiStateRecord(state) {
   return {
     version: 1,
+    mobileDensity: state.mobileDensity || 'balanced',
+    landscapeKeyboardMode: state.landscapeKeyboardMode || 'focus',
     lastComposerSelection: state.lastComposerSelection ? { ...state.lastComposerSelection } : null,
     thinkingByModel: { ...state.thinkingByModel },
     recentModels: [...state.recentModels],
@@ -1040,6 +1154,8 @@ function normalizeReadingPosition(raw) {
 function normalizeUiStateRecord(raw) {
   const base = {
     version: 1,
+    mobileDensity: 'balanced',
+    landscapeKeyboardMode: 'focus',
     lastComposerSelection: null,
     thinkingByModel: {},
     recentModels: [],
@@ -1053,6 +1169,20 @@ function normalizeUiStateRecord(raw) {
     pcRecentlyOpenedFiles: [],
   };
   if (!isPlainObject(raw)) return base;
+  if (
+    raw.mobileDensity === 'balanced' ||
+    raw.mobileDensity === 'compact' ||
+    raw.mobileDensity === 'conservative'
+  ) {
+    base.mobileDensity = raw.mobileDensity;
+  }
+  if (
+    raw.landscapeKeyboardMode === 'focus' ||
+    raw.landscapeKeyboardMode === 'compact' ||
+    raw.landscapeKeyboardMode === 'legacy'
+  ) {
+    base.landscapeKeyboardMode = raw.landscapeKeyboardMode;
+  }
   base.lastComposerSelection = normalizeComposerSelection(raw.lastComposerSelection);
   if (Array.isArray(raw.recentModels)) {
     const seen = new Set();
@@ -1279,6 +1409,8 @@ export function updateUiState(patch) {
   const current = readRes.state;
   const next = {
     version: 1,
+    mobileDensity: current.mobileDensity || 'balanced',
+    landscapeKeyboardMode: current.landscapeKeyboardMode || 'focus',
     lastComposerSelection: current.lastComposerSelection,
     thinkingByModel: { ...current.thinkingByModel },
     recentModels: [...current.recentModels],
@@ -1292,6 +1424,20 @@ export function updateUiState(patch) {
     pcRecentlyOpenedFiles: [...(current.pcRecentlyOpenedFiles || [])],
   };
   if (isPlainObject(patch)) {
+    if (
+      patch.mobileDensity === 'balanced' ||
+      patch.mobileDensity === 'compact' ||
+      patch.mobileDensity === 'conservative'
+    ) {
+      next.mobileDensity = patch.mobileDensity;
+    }
+    if (
+      patch.landscapeKeyboardMode === 'focus' ||
+      patch.landscapeKeyboardMode === 'compact' ||
+      patch.landscapeKeyboardMode === 'legacy'
+    ) {
+      next.landscapeKeyboardMode = patch.landscapeKeyboardMode;
+    }
     if (typeof patch.recentModel === 'string') {
       const model = patch.recentModel.trim();
       if (model && model.length <= 256) {
@@ -1900,6 +2046,147 @@ export function locatePushHelper() {
     if (fs.existsSync(c)) return c;
   }
   return null;
+}
+
+function resolvePushHelperRunner(pushScript) {
+  const ext = path.extname(pushScript).toLowerCase();
+  const isNodeHelper = ext === '.mjs' || ext === '.js' || ext === '.cjs';
+  const isPythonHelper = ext === '.py';
+  const isPosixShellHelper = process.platform !== 'win32' && ext === '.sh';
+  if (isNodeHelper) {
+    return { runnerBin: process.execPath, needsScriptArg: true, isPythonHelper: false };
+  }
+  if (isPythonHelper) {
+    const python = locatePython();
+    return python
+      ? { runnerBin: python, needsScriptArg: true, isPythonHelper: true }
+      : null;
+  }
+  if (isPosixShellHelper && !isExecutableFile(pushScript)) {
+    return {
+      runnerBin: findInPath(['bash', 'sh']) || '/bin/sh',
+      needsScriptArg: true,
+      isPythonHelper: false,
+    };
+  }
+  return { runnerBin: pushScript, needsScriptArg: false, isPythonHelper: false };
+}
+
+export function supportsReadOnlyPushHealthProbe(pushScript) {
+  if (process.env.VSC_PUSH_HEALTH_SUPPORTED === '1') return true;
+  if (typeof pushScript !== 'string' || !pushScript.trim()) return false;
+  try {
+    const stat = fs.statSync(pushScript);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 1024 * 1024) return false;
+    const source = fs.readFileSync(pushScript, 'utf8');
+    return source.includes('vsc-bridge-readonly-health-v1');
+  } catch {
+    return false;
+  }
+}
+
+export async function probePhonePushHealth({ timeoutMs = 8_000 } = {}) {
+  const checkedAt = new Date().toISOString();
+  const empty = (state, warningCodes = [], helperConfigured = false) => ({
+    state,
+    warningCodes,
+    helperConfigured,
+    tokenCount: 0,
+    liveTokenCount: 0,
+    cachedTokenCount: 0,
+    freshTokenCount: 0,
+    expiredTokenCount: 0,
+    pendingCount: 0,
+    lastAcceptedAt: null,
+    lastReceipt: null,
+    lastFailureAt: null,
+    subscriptionExpiresAt: null,
+    subscriptionExpired: false,
+    notificationsEnabled: null,
+    pluginNotificationsEnabled: null,
+    pluginMuted: false,
+    daemonUp: null,
+    phoneDisplayVerified: false,
+    checkedAt,
+  });
+  if (process.env.VSC_DISABLE_PHONE_PUSH === '1') {
+    return empty('disabled', ['phone_push_disabled']);
+  }
+  if (isHermeticTestRuntime()) {
+    return empty('unavailable', ['test_runtime']);
+  }
+  const pushScript = locatePushHelper();
+  if (!pushScript) {
+    return empty('unavailable', ['helper_missing']);
+  }
+  if (!supportsReadOnlyPushHealthProbe(pushScript)) {
+    return empty('unavailable', ['health_probe_unsupported'], true);
+  }
+  const runner = resolvePushHelperRunner(pushScript);
+  if (!runner) {
+    return empty('error', ['python_missing'], true);
+  }
+  try {
+    const invokeArgs = runner.needsScriptArg ? [pushScript, '--health'] : ['--health'];
+    const { stdout } = await runSilent(runner.runnerBin, invokeArgs, {
+      timeoutMs,
+      env: runner.isPythonHelper ? { PYTHONIOENCODING: 'utf-8' } : undefined,
+    });
+    const raw = JSON.parse(stdout.trim());
+    const registry = raw && typeof raw.tokenRegistry === 'object' && !Array.isArray(raw.tokenRegistry)
+      ? raw.tokenRegistry
+      : {};
+    const asCount = (value) => Number.isFinite(Number(value)) && Number(value) >= 0
+      ? Math.trunc(Number(value))
+      : 0;
+    const asNullableBool = (value) => typeof value === 'boolean' ? value : null;
+    const rawReceipt = typeof raw?.lastOkReceipt === 'string' ? raw.lastOkReceipt : '';
+    const lastReceipt = rawReceipt === 'delivered'
+      ? 'delivered'
+      : rawReceipt === 'pending'
+        ? 'pending'
+        : rawReceipt.startsWith('error:')
+          ? 'error'
+          : null;
+    const warningCodes = Array.isArray(raw?.warningCodes)
+      ? [...new Set(raw.warningCodes.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim().slice(0, 80)))].slice(0, 20)
+      : [];
+    const state = raw?.health === 'healthy' || raw?.health === 'warning' || raw?.health === 'error'
+      ? raw.health
+      : 'warning';
+    if (state === 'warning' && warningCodes.length === 0) warningCodes.push('health_incomplete');
+    return {
+      state,
+      warningCodes,
+      helperConfigured: true,
+      tokenCount: asCount(raw?.tokens),
+      liveTokenCount: asCount(registry.liveTokens),
+      cachedTokenCount: asCount(registry.cachedTokens),
+      freshTokenCount: asCount(registry.freshTokens),
+      expiredTokenCount: asCount(registry.expiredTokens),
+      pendingCount: asCount(raw?.pending),
+      lastAcceptedAt: typeof raw?.lastOk === 'string' && raw.lastOk.trim() ? raw.lastOk.trim().slice(0, 64) : null,
+      lastReceipt,
+      lastFailureAt: typeof raw?.lastFail === 'string' && raw.lastFail.trim() ? raw.lastFail.trim().slice(0, 64) : null,
+      subscriptionExpiresAt:
+        typeof registry.latestExpiresAt === 'string' && registry.latestExpiresAt.trim()
+          ? registry.latestExpiresAt.trim().slice(0, 64)
+          : null,
+      subscriptionExpired: registry.subscriptionExpired === true,
+      notificationsEnabled: asNullableBool(registry.notificationsEnabled),
+      pluginNotificationsEnabled: asNullableBool(registry.pluginNotificationsEnabled),
+      pluginMuted: registry.pluginMuted === true,
+      daemonUp: asNullableBool(raw?.daemonUp),
+      phoneDisplayVerified: false,
+      checkedAt,
+    };
+  } catch (err) {
+    const probeCode =
+      err && typeof err === 'object' && typeof err.code === 'string'
+        ? err.code.toUpperCase()
+        : '';
+    return empty('error', [probeCode === 'ETIMEDOUT' ? 'health_probe_timeout' : 'health_probe_failed'], true);
+  }
 }
 
 // ─── VS Code CLI wrappers ───────────────────────────────────────────────────
@@ -2750,26 +3037,11 @@ export async function sendPhonePush({
   if (!pushScript) {
     return { ok: false, status: 'skipped:push helper not configured', delivery: 'skipped', message };
   }
-  const ext = path.extname(pushScript).toLowerCase();
-  const isNodeHelper = ext === '.mjs' || ext === '.js' || ext === '.cjs';
-  const isPythonHelper = ext === '.py';
-  const isPosixShellHelper = process.platform !== 'win32' && ext === '.sh';
-  let runnerBin = pushScript;
-  let needsScriptArg = false;
-  if (isNodeHelper) {
-    runnerBin = process.execPath;
-    needsScriptArg = true;
-  } else if (isPythonHelper) {
-    const python = locatePython();
-    if (!python) {
-      return { ok: false, status: 'skipped:python not found', delivery: 'skipped', message };
-    }
-    runnerBin = python;
-    needsScriptArg = true;
-  } else if (isPosixShellHelper && !isExecutableFile(pushScript)) {
-    runnerBin = findInPath(['bash', 'sh']) || '/bin/sh';
-    needsScriptArg = true;
+  const runner = resolvePushHelperRunner(pushScript);
+  if (!runner) {
+    return { ok: false, status: 'skipped:python not found', delivery: 'skipped', message };
   }
+  const { runnerBin, needsScriptArg, isPythonHelper } = runner;
   const guidePath = writePushTerminalGuideFile(guideText);
   const fullArgs = buildPushHelperArgs({
     pushScript,

@@ -7,12 +7,14 @@ import {
 import { getStateDir } from "#bridge/runtime";
 import type { SessionSearchMatch, SessionSummary } from "../shared/contracts";
 
-const INDEX_VERSION = 1;
-const INDEX_DIRECTORY = "session-search-index-v1";
+const INDEX_VERSION = 3;
+const INDEX_DIRECTORY = "session-search-index-v2";
 const READ_CHUNK_BYTES = 256 * 1024;
 const MAX_EVENT_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_PROMPT_CHARS = 16 * 1024;
 const MAX_PROMPTS_PER_TRANSCRIPT = 512;
+const MAX_REPLIES_PER_TRANSCRIPT = 512;
+const MAX_REPLY_CHARS = 4 * 1024;
 const SEARCH_WORK_YIELD_INTERVAL_MS = 6;
 const SEARCH_PERSIST_STALE_MS = 30_000;
 const SDK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{5,120}$/;
@@ -21,10 +23,11 @@ interface IndexedPrompt {
   id: string;
   text: string;
   startedAt: string | null;
+  role: "prompt" | "reply";
 }
 
 interface TranscriptSearchRecord {
-  version: 1;
+  version: typeof INDEX_VERSION;
   sdkSessionId: string;
   fileSize: number;
   fileMtimeMs: number;
@@ -46,6 +49,7 @@ export interface SessionSearchDocument {
   prompts: Array<{
     text: string;
     startedAt: string | null;
+    role?: "prompt" | "reply";
   }>;
 }
 
@@ -56,6 +60,14 @@ export interface SessionContentSearchResult {
   warming: boolean;
   tookMs: number;
 }
+
+export type SessionSearchScope =
+  | "all"
+  | "title"
+  | "folder"
+  | "model"
+  | "prompt"
+  | "reply";
 
 const catalogBySession = new Map<string, SearchCatalogEntry>();
 const recordsBySdkSession = new Map<string, TranscriptSearchRecord>();
@@ -94,10 +106,30 @@ function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
-function clampPrompt(value: string): string {
-  return value.length > MAX_PROMPT_CHARS
-    ? value.slice(0, MAX_PROMPT_CHARS)
+function clampPrompt(value: string, maxChars = MAX_PROMPT_CHARS): string {
+  return value.length > maxChars
+    ? value.slice(0, maxChars)
     : value;
+}
+
+// Prompts and replies have separate budgets so chatty agent replies can never
+// evict older user prompts from the index.
+function capIndexedEntries(entries: IndexedPrompt[]): IndexedPrompt[] {
+  let prompts = 0;
+  let replies = 0;
+  const kept: IndexedPrompt[] = [];
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.role === "reply") {
+      if (replies >= MAX_REPLIES_PER_TRANSCRIPT) continue;
+      replies += 1;
+    } else {
+      if (prompts >= MAX_PROMPTS_PER_TRANSCRIPT) continue;
+      prompts += 1;
+    }
+    kept.push(entry);
+  }
+  return kept.reverse();
 }
 
 export function normalizeSessionSearchText(value: string): string {
@@ -293,6 +325,7 @@ export function rankSessionSearchDocuments(
   documents: readonly SessionSearchDocument[],
   limit = 40,
   nowMs = Date.now(),
+  scope: SessionSearchScope = "all",
 ): SessionSearchMatch[] {
   const normalizedQuery = normalizeSessionSearchText(query);
   if (!normalizedQuery) return [];
@@ -314,15 +347,15 @@ export function rankSessionSearchDocuments(
       { value: document.title, field: "title", matchedAt: null, bonus: 24 },
       { value: document.folder ?? "", field: "folder", matchedAt: null, bonus: 8 },
       { value: document.model ?? "", field: "model", matchedAt: null, bonus: 6 },
-      { value: document.resource, field: "id", matchedAt: null, bonus: 12 },
       ...document.prompts.map((prompt) => ({
         value: prompt.text,
-        field: "prompt" as const,
+        field: prompt.role ?? "prompt",
         matchedAt: prompt.startedAt,
         bonus: 18,
       })),
     ];
     for (const candidate of candidates) {
+      if (scope !== "all" && candidate.field !== scope) continue;
       const textScore = scoreSearchText(
         candidate.value,
         normalizedQuery,
@@ -383,14 +416,19 @@ function parseIndexedRecord(raw: unknown): TranscriptSearchRecord | null {
     return null;
   }
   const prompts: IndexedPrompt[] = [];
-  for (const rawPrompt of record.prompts.slice(-MAX_PROMPTS_PER_TRANSCRIPT)) {
+  for (const rawPrompt of record.prompts) {
     if (!rawPrompt || typeof rawPrompt !== "object") continue;
     const prompt = rawPrompt as Record<string, unknown>;
     if (typeof prompt.text !== "string" || !prompt.text.trim()) continue;
+    const role = prompt.role === "reply" ? "reply" : "prompt";
     prompts.push({
       id: typeof prompt.id === "string" ? prompt.id : "",
-      text: clampPrompt(prompt.text),
+      text: clampPrompt(
+        prompt.text,
+        role === "reply" ? MAX_REPLY_CHARS : MAX_PROMPT_CHARS,
+      ),
       startedAt: typeof prompt.startedAt === "string" ? prompt.startedAt : null,
+      role,
     });
   }
   const fileSize =
@@ -402,7 +440,7 @@ function parseIndexedRecord(raw: unknown): TranscriptSearchRecord | null {
       ? Math.max(0, Math.floor(record.indexedOffset))
       : 0;
   return {
-    version: 1,
+    version: INDEX_VERSION,
     sdkSessionId: record.sdkSessionId,
     fileSize,
     fileMtimeMs:
@@ -410,7 +448,7 @@ function parseIndexedRecord(raw: unknown): TranscriptSearchRecord | null {
         ? record.fileMtimeMs
         : 0,
     indexedOffset: Math.min(indexedOffset, fileSize),
-    prompts,
+    prompts: capIndexedEntries(prompts),
   };
 }
 
@@ -444,25 +482,41 @@ async function readCachedRecord(sdkSessionId: string): Promise<TranscriptSearchR
 
 function parsePromptLine(line: Buffer): IndexedPrompt | null {
   const text = line.toString("utf8");
-  if (!/"type"\s*:\s*"user\.message"/.test(text)) return null;
+  if (
+    !/"type"\s*:\s*"user\.message"/.test(text) &&
+    !/"type"\s*:\s*"assistant\.message"/.test(text)
+  ) {
+    return null;
+  }
   try {
     const event = JSON.parse(text) as {
       id?: unknown;
       type?: unknown;
       timestamp?: unknown;
+      agentId?: unknown;
       data?: {
         content?: unknown;
         transformedContent?: unknown;
       };
     };
-    if (event.type !== "user.message") return null;
+    if (event.agentId) return null;
+    const role =
+      event.type === "assistant.message"
+        ? "reply"
+        : event.type === "user.message"
+          ? "prompt"
+          : null;
+    if (!role) return null;
     const raw =
       typeof event.data?.content === "string"
         ? event.data.content
-        : typeof event.data?.transformedContent === "string"
+        : role === "prompt" && typeof event.data?.transformedContent === "string"
           ? event.data.transformedContent
           : "";
-    const prompt = clampPrompt(raw.trim());
+    const prompt = clampPrompt(
+      raw.trim(),
+      role === "reply" ? MAX_REPLY_CHARS : MAX_PROMPT_CHARS,
+    );
     if (!prompt) return null;
     const startedAt =
       typeof event.timestamp === "string" ? event.timestamp : null;
@@ -470,7 +524,7 @@ function parsePromptLine(line: Buffer): IndexedPrompt | null {
       typeof event.id === "string" && event.id
         ? event.id
         : `${startedAt ?? "unknown"}:${prompt.length}:${prompt.slice(0, 80)}`;
-    return { id, text: prompt, startedAt };
+    return { id, text: prompt, startedAt, role };
   } catch {
     return null;
   }
@@ -509,7 +563,7 @@ async function scanTranscript(sdkSessionId: string): Promise<boolean> {
     (stat.size === cached.fileSize && cached.fileMtimeMs !== stat.mtimeMs)
   ) {
     cached = {
-      version: 1,
+      version: INDEX_VERSION,
       sdkSessionId,
       fileSize: 0,
       fileMtimeMs: 0,
@@ -584,16 +638,13 @@ async function scanTranscript(sdkSessionId: string): Promise<boolean> {
     await handle?.close();
   }
 
-  if (nextPrompts.length > MAX_PROMPTS_PER_TRANSCRIPT) {
-    nextPrompts.splice(0, nextPrompts.length - MAX_PROMPTS_PER_TRANSCRIPT);
-  }
   const updated: TranscriptSearchRecord = {
-    version: 1,
+    version: INDEX_VERSION,
     sdkSessionId,
     fileSize: stat.size,
     fileMtimeMs: stat.mtimeMs,
     indexedOffset: safeOffset,
-    prompts: nextPrompts,
+    prompts: capIndexedEntries(nextPrompts),
   };
   recordsBySdkSession.set(sdkSessionId, updated);
   addTranscriptPostings(sdkSessionId, updated);
@@ -778,6 +829,7 @@ function buildSearchDocuments(): SessionSearchDocument[] {
           ? record.prompts.map((prompt) => ({
               text: prompt.text,
               startedAt: prompt.startedAt,
+              role: prompt.role,
             }))
           : [];
       }),
@@ -807,6 +859,7 @@ function promptCandidateSessionUris(query: string): Set<string> {
 export async function searchSessionContent(
   query: string,
   limit = 40,
+  scope: SessionSearchScope = "all",
 ): Promise<SessionContentSearchResult> {
   const startedAtMs = Date.now();
   const candidateSessionUris = promptCandidateSessionUris(query);
@@ -818,7 +871,13 @@ export async function searchSessionContent(
         ? document.prompts
         : [],
   }));
-  const matches = rankSessionSearchDocuments(query, documents, limit, startedAtMs);
+  const matches = rankSessionSearchDocuments(
+    query,
+    documents,
+    limit,
+    startedAtMs,
+    scope,
+  );
   const indexedSessions = [...catalogBySession.values()].filter((entry) =>
     entry.sdkSessionIds.some((sdkSessionId) =>
       recordsBySdkSession.has(sdkSessionId),

@@ -21,6 +21,7 @@ import {
   truncateGraphemes,
 } from "../shared/formatters";
 import { ImeSafeTextInput, type ImeSafeTextInputHandle } from "./ime-text-input";
+import { KeyboardDismissIcon } from "./keyboard-dismiss-icon";
 import { MarkdownView } from "./markdown-view";
 import { useOperationToast as useToast } from "./operation-toast";
 import {
@@ -907,7 +908,7 @@ const ChatInputCard = memo(function ChatInputCard({
             }}
             onPress={handleDismissCardKeyboard}
           >
-            <Icon name="ChevronDown" size={14} color={theme.colors.foreground} />
+            <KeyboardDismissIcon color={theme.colors.foreground} size={16} />
             <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>收起键盘</Text>
           </Pressable>
         ) : (

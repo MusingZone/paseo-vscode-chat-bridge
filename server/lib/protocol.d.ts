@@ -222,6 +222,7 @@ export class AhpClient {
   notify(method: string, params?: Record<string, unknown>): void;
   dispatchAction(channel: string, action: Record<string, unknown>): number;
   dispatchActionAndWait(channel: string, action: Record<string, unknown>, opts?: number | { timeoutMs?: number }): Promise<AhpActionEnvelope>;
+  fetchTurns(channel: string, cursor: string, opts?: { timeoutMs?: number }): Promise<Record<string, unknown>>;
   listSessions(opts?: { strict?: boolean }): Promise<AhpSessionSummary[]>;
   subscribe<T = Record<string, unknown>>(channel: string, opts?: Record<string, unknown>): Promise<AhpSnapshotResponse<T>>;
   unsubscribe(channel: string): void;
@@ -230,6 +231,20 @@ export class AhpClient {
   getProviderModels(provider?: string): AhpModelEntry[];
   close(): void;
 }
+
+export function fetchChatTurnWindow(
+  client: AhpClient,
+  channel: string,
+  initialState: Record<string, unknown>,
+  requestedTurns: number,
+  opts?: { maxPages?: number; timeoutMs?: number },
+): Promise<{
+  state: Record<string, unknown>;
+  historyHasMore: boolean;
+  historyLoadError: string | null;
+  fetchedPages: number;
+  knownTurnCount: number;
+}>;
 
 export function checkProtocolVersion(version: string | null | undefined): ProtocolVersionCheck;
 export function classifyStatus(status: number | undefined): StatusInfo;

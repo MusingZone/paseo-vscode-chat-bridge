@@ -89,6 +89,7 @@ export type HealthNotifySource =
   | "live_tick"
   | "live_transition"
   | "live_initial"
+  | "global_watch"
   | "direct";
 
 export type HealthReasonCode =
@@ -205,6 +206,7 @@ export interface TurnWatchdogOptions {
   maxLifetimeMs?: number;
   maxConsecutiveErrors?: number;
   notifyOnComplete?: boolean;
+  persistNotificationWatchState?: boolean;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
@@ -1748,6 +1750,28 @@ export function evaluateDetailHealth(detail: SessionDetail, opts: HealthEvalOpti
       return health;
     }
 
+    const cancelledHadWork =
+      Boolean(lastTurn.userText?.trim()) ||
+      Boolean(lastTurn.reasoningParts?.some((part) => part.trim())) ||
+      (lastTurn.toolCalls?.length ?? 0) > 0 ||
+      (lastTurn.errors?.length ?? 0) > 0 ||
+      Boolean(failedTool);
+    if (
+      lastTurn.state === "cancelled" &&
+      !replyText &&
+      !cancelledHadWork
+    ) {
+      health = {
+        state: "healthy",
+        label: "",
+        detail: null,
+        reasonCode: "none",
+        agyRun: matchedAgy,
+      };
+      cacheDetailHealthIfPrimary(detail, health, nowMs);
+      return health;
+    }
+
     if (lastTurn.state === "cancelled" && !replyText) {
       const reason = failedTool
         ? `本轮在执行「${failedTool.displayName || failedTool.name}」时被中断，未产生回复。`
@@ -2580,12 +2604,16 @@ function pruneMapCap<K, V>(map: Map<K, V>, max: number): void {
   }
 }
 
-function persistInputPushDelivery(
+function canPersistPhonePushLedger(): boolean {
+  return !isHermeticTestRuntime() || Boolean(process.env.VSC_BRIDGE_STATE_DIR?.trim());
+}
+
+function persistPhonePushDelivery(
   dedupeKey: string,
   delivery: "delivered" | "queued",
   nowMs: number,
 ): void {
-  if (isHermeticTestRuntime()) return;
+  if (!canPersistPhonePushLedger()) return;
   try {
     updateUiState({
       inputPushDelivery: {
@@ -2603,7 +2631,7 @@ function persistInputPushDelivery(
         : err instanceof Error
           ? err.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 80)
           : "unknown";
-    console.warn(`[vscode-chat-bridge] input_push_ledger_write_error code=${code}`);
+    console.warn(`[vscode-chat-bridge] phone_push_ledger_write_error code=${code}`);
   }
 }
 
@@ -2656,7 +2684,7 @@ async function attemptDeliveryTrackedPush(params: {
   if (priorDelivery) {
     return emit(false, false, "suppressed_deduped", { deliveryState: priorDelivery });
   }
-  if (channel === "input" && !isHermeticTestRuntime()) {
+  if (canPersistPhonePushLedger()) {
     const persisted = readUiState().inputPushDeliveries?.[dedupeKey];
     if (persisted) {
       deliveredAlerts.set(dedupeKey, persisted.delivery);
@@ -2740,9 +2768,7 @@ async function attemptDeliveryTrackedPush(params: {
 
       if (delivery === "delivered") {
         deliveredAlerts.set(dedupeKey, "delivered");
-        if (channel === "input") {
-          persistInputPushDelivery(dedupeKey, "delivered", nowMs);
-        }
+        persistPhonePushDelivery(dedupeKey, "delivered", nowMs);
         pruneMapCap(deliveredAlerts, 200);
         failedAlertAttempts.delete(dedupeKey);
         await maybeSendOptInPaseoDesktopNotification();
@@ -2758,9 +2784,7 @@ async function attemptDeliveryTrackedPush(params: {
         // Record as handed off so we do not enqueue duplicates, while reporting
         // `queued_by_helper` distinctly from immediate Expo delivery.
         deliveredAlerts.set(dedupeKey, "queued");
-        if (channel === "input") {
-          persistInputPushDelivery(dedupeKey, "queued", nowMs);
-        }
+        persistPhonePushDelivery(dedupeKey, "queued", nowMs);
         pruneMapCap(deliveredAlerts, 200);
         failedAlertAttempts.delete(dedupeKey);
         await maybeSendOptInPaseoDesktopNotification();
@@ -3286,8 +3310,9 @@ export function computeNextWatchdogDelayMs(
  * deadlines, rechecks automatically if the turn made progress before the first
  * check, retries transiently failed push deliveries boundedly, and stops as
  * soon as the turn completes, is cancelled, alerts, or is disposed.
- * The turn watchdog is per-session and self-stopping; the separate input-only
- * daemon subscription has no stall polling or external process.
+ * The turn watchdog is per-session and self-stopping; the separate lightweight
+ * global attention watch reconstructs running/completed watches after reload
+ * without an external process.
  */
 export function scheduleTurnWatchdog(
   sessionUri: string,

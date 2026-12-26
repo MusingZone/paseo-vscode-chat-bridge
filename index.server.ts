@@ -56,6 +56,7 @@ import {
   clearUsageDashboardCache,
   handleGetUsageDashboard,
 } from "./server/usage-dashboard";
+import { startUsageBackgroundRefresh } from "./server/usage-background-refresh";
 import {
   answerInputRpc,
   chatWatchSub,
@@ -158,6 +159,7 @@ export default function contribute(server: PluginServerContext) {
   const restoreNotificationSender = setPaseoPluginNotificationSender(nativeSend);
   const stopEventLoopLagMonitor = startEventLoopLagMonitor();
   const stopInputAttentionWatch = startInputAttentionWatch();
+  const stopUsageBackgroundRefresh = startUsageBackgroundRefresh();
 
   server.handle(listSessionsRpc, (input) =>
     instrumentRpc("sessions.list", () => handleListSessions(input)));
@@ -246,6 +248,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     stopInputAttentionWatch();
+    stopUsageBackgroundRefresh();
     stopSessionSearchIndex();
     stopEventLoopLagMonitor();
     restoreNotificationSender();

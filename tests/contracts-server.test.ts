@@ -21,7 +21,11 @@ import {
   SessionStatus,
 } from "#bridge/protocol";
 import { extractTurnThinkingInfo, normalizeAhpTurn, orderSessionsForList } from "#bridge/format";
-import { enrichSessionSummaryModels, serializeSessionSummary } from "#bridge/commands";
+import {
+  enrichSessionSummaryModels,
+  extractCurrentSessionModelSelection,
+  serializeSessionSummary,
+} from "#bridge/commands";
 import {
   clearSessionRecencyCacheForTests,
   enrichSessionContentActivity,
@@ -39,6 +43,7 @@ import {
   getUiStatePath,
   locatePushHelper,
   readConfig,
+  readNotificationWatchStates,
   readUiState,
   readUiStateWithStatus,
   reconcileSentTurnSelectionsForSnapshot,
@@ -50,6 +55,7 @@ import {
   setDraftStorageFsForTests,
   setPhonePushTransport,
   setVscodeDeleteSyncTransport,
+  supportsReadOnlyPushHealthProbe,
   updateUiState,
   writeConfig,
   type PhonePushRequest,
@@ -153,13 +159,17 @@ import {
 } from "../server/health-monitor";
 import {
   findLatestAgyQuotaResetEvidence,
+  findLatestAgyQuotaStateEvidence,
   parseAgyQuotaResetCountdown,
+  type AgyQuotaStateEvidence,
 } from "../server/agy-runs";
+import { computeUsageBackgroundRefreshBackoffMs } from "../server/usage-background-refresh";
 import {
   applyAhpActionToDetail,
   applyChatMutationChangeToDetail,
   closeAllActiveSubscriptions,
   detailSnapshotFingerprint,
+  diffSessionNotificationWatchStates,
   diffSessionInputTransitions,
   handleChatWatch,
   handleSessionsWatch,
@@ -177,6 +187,7 @@ import {
   resetSessionSearchIndexForTests,
   searchSessionContent,
   updateSessionSearchCatalog,
+  type SessionSearchDocument,
 } from "../server/session-search-index";
 import {
   rememberInputAttentionWatchEvent,
@@ -205,6 +216,7 @@ import { listAttachments, resolveAttachmentsForSend, selectAttachment } from "..
 import { setImageTransformer, transformImage } from "../server/image-transform";
 import {
   augmentAntigravityQuotaReset,
+  augmentAntigravityQuotaState,
   boundCardFileRefreshWaitMs,
   buildConfiguredBudgetUsageSource,
   clearUsageDashboardCache,
@@ -212,6 +224,8 @@ import {
   evaluateCardFileSource,
   handleGetUsageDashboard,
   mergeAndOrderSourceCards,
+  refreshDueCardFileSourceInBackground,
+  resolveCardFileRefreshTiming,
   setUsageDashboardTestHooks,
 } from "../server/usage-dashboard";
 import { inferToolCallFileTarget } from "../shared/file-links";
@@ -734,6 +748,62 @@ test("terminal authoritative resync preserves richer cancelled, completed, and f
     0,
     "running turns are not fabricated if an authoritative snapshot has not committed them",
   );
+
+  const pagedPrevious = sampleDetail();
+  pagedPrevious.turns = [1, 2, 3, 4, 5].map((turnNumber) => ({
+    id: `paged-${turnNumber}`,
+    turnNumber,
+    startedAt: `2026-12-23T10:00:0${turnNumber}.000Z`,
+    completedAt: `2026-12-23T10:00:0${turnNumber}.500Z`,
+    userText: `question ${turnNumber}`,
+    model: "mai-code-2",
+    thinking: "max",
+    thinkingSource: "explicit" as const,
+    requestedModel: "mai-code-2",
+    requestedThinking: "max",
+    requestedThinkingSource: "explicit" as const,
+    usage: null,
+    toolCalls: [],
+    assistantParts: [`answer ${turnNumber}`],
+    reasoningParts: [],
+    finalAssistantText: `answer ${turnNumber}`,
+    inputRequests: [],
+    errors: [],
+    state: "complete" as const,
+  }));
+  pagedPrevious.totalTurns = 6;
+  pagedPrevious.turnOffset = 0;
+  pagedPrevious.historyHasMore = true;
+  const pagedIncoming: SessionDetail = {
+    ...pagedPrevious,
+    turns: pagedPrevious.turns.slice(-2),
+    turnOffset: 1,
+    totalTurns: 6,
+    historyHasMore: true,
+  };
+  const pagedMerged = mergeAuthoritativeResyncDetail(pagedPrevious, pagedIncoming);
+  assert.deepEqual(
+    pagedMerged.turns.map((turn) => turn.id),
+    ["paged-1", "paged-2", "paged-3", "paged-4", "paged-5"],
+    "a cursor-backed resync must not evict already-loaded terminal history",
+  );
+  assert.equal(pagedMerged.historyHasMore, true);
+
+  const pagedRecovered = mergeAuthoritativeResyncDetail(
+    {
+      ...pagedMerged,
+      historyLoadError: "AHP_TURN_PAGE_TIMEOUT",
+    },
+    {
+      ...pagedMerged,
+      historyLoadError: null,
+    },
+  );
+  assert.equal(
+    pagedRecovered.historyLoadError,
+    null,
+    "a successful authoritative paging retry must clear an older paging error",
+  );
 });
 
 test("applyAhpActionToDetail transitions running -> tool approval -> streaming -> complete cleanly", () => {
@@ -994,6 +1064,57 @@ test("session prompt search ranks CJK, typo, metadata, and recency matches with 
   assert.equal(matches[0].field, "prompt");
   assert.match(matches[0].snippet, /机器失控|网络断开|lab/);
 
+  const mixedFieldDocument: SessionSearchDocument = {
+    resource: "ahp-session:/mixed-fields",
+    title: "lab recovery",
+    folder: "C:\\lab\\recovery",
+    model: "mai-code-2",
+    modifiedAt: "2026-12-20T00:00:00Z",
+    prompts: [
+      {
+        text: "The lab network failure needs a translate bridge fix.",
+        startedAt: "2026-12-20T00:00:00Z",
+        role: "prompt",
+      },
+      {
+        text: "I fixed the lab network issue in the translate bridge.",
+        startedAt: "2026-12-20T00:01:00Z",
+        role: "reply",
+      },
+    ],
+  };
+  const messageOnly = rankSessionSearchDocuments(
+    "lab",
+    [mixedFieldDocument],
+    10,
+    nowMs,
+    "prompt",
+  );
+  assert.equal(
+    messageOnly[0]?.field,
+    "prompt",
+    "message scope must retain prompt matches even when the same session title also matches",
+  );
+  const metadataOnly = rankSessionSearchDocuments(
+    "lab",
+    [mixedFieldDocument],
+    10,
+    nowMs,
+    "title",
+  );
+  assert.equal(metadataOnly[0]?.field, "title");
+  assert.equal(metadataOnly[0]?.sessionUri, messageOnly[0]?.sessionUri);
+
+  const replyOnly = rankSessionSearchDocuments(
+    "translate",
+    [mixedFieldDocument],
+    10,
+    nowMs,
+    "reply",
+  );
+  assert.equal(replyOnly[0]?.field, "reply");
+  assert.match(replyOnly[0]?.snippet ?? "", /translate bridge/);
+
   const typo = rankSessionSearchDocuments(
     "netwrok",
     [
@@ -1088,6 +1209,19 @@ test("session prompt search streams events logs incrementally and preserves full
         data: { content: "昨天 lab 断网以后机器失控，请帮我找回安全的恢复路径。" },
       }),
       JSON.stringify({
+        id: "reply-1",
+        type: "assistant.message",
+        timestamp: "2026-12-20T10:01:00Z",
+        data: { content: "我会先确认控制机连接，再给出安全恢复步骤。" },
+      }),
+      JSON.stringify({
+        id: "subagent-reply-1",
+        type: "assistant.message",
+        agentId: "subagent-search-ignore",
+        timestamp: "2026-12-20T10:01:01Z",
+        data: { content: "SUBAGENT_ONLY_SEARCH_SENTINEL" },
+      }),
+      JSON.stringify({
         id: "tool-large",
         type: "tool.execution_complete",
         data: { output: "x".repeat(9 * 1024 * 1024) },
@@ -1143,7 +1277,7 @@ test("session prompt search streams events logs incrementally and preserves full
   try {
     updateSessionSearchCatalog([summary]);
     const deadline = Date.now() + 8_000;
-    let result = await searchSessionContent("lab 断网 机器失控");
+    let result = await searchSessionContent("lab 断网 机器失控", 40, "prompt");
     while (
       !result.matches.some((match) =>
         match.sessionUri === sessionUri && match.field === "prompt",
@@ -1151,20 +1285,52 @@ test("session prompt search streams events logs incrementally and preserves full
       Date.now() < deadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 30));
-      result = await searchSessionContent("lab 断网 机器失控");
+      result = await searchSessionContent("lab 断网 机器失控", 40, "prompt");
     }
     assert.equal(result.matches[0].sessionUri, sessionUri);
     assert.equal(result.matches[0].field, "prompt");
     assert.equal(result.indexedSessions, 1);
 
+    const replyDeadline = Date.now() + 4_000;
+    let replyResult = await searchSessionContent("安全恢复步骤", 40, "reply");
+    while (
+      !replyResult.matches.some((match) =>
+        match.sessionUri === sessionUri && match.field === "reply",
+      ) &&
+      Date.now() < replyDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      replyResult = await searchSessionContent("安全恢复步骤", 40, "reply");
+    }
+    assert.equal(replyResult.matches[0]?.field, "reply");
+    assert.match(replyResult.matches[0]?.snippet ?? "", /安全恢复步骤/);
+    const subagentResult = await searchSessionContent(
+      "SUBAGENT_ONLY_SEARCH_SENTINEL",
+      40,
+      "reply",
+    );
+    assert.equal(
+      subagentResult.matches.length,
+      0,
+      "subagent assistant replies must not enter main-chat search",
+    );
+
     fs.appendFileSync(
       eventsPath,
-      JSON.stringify({
-        id: "turn-2",
-        type: "user.message",
-        timestamp: "2026-12-20T10:30:00Z",
-        data: { content: "第二次网络恢复后，请重新检查控制机和拼音输入状态。" },
-      }) + "\n",
+      [
+        JSON.stringify({
+          id: "turn-2",
+          type: "user.message",
+          timestamp: "2026-12-20T10:30:00Z",
+          data: { content: "第二次网络恢复后，请重新检查控制机和拼音输入状态。" },
+        }),
+        JSON.stringify({
+          id: "reply-2",
+          type: "assistant.message",
+          timestamp: "2026-12-20T10:31:00Z",
+          data: { content: "控制机已恢复，拼音输入状态已重新核对。" },
+        }),
+      ].join("\n") + "\n",
       "utf8",
     );
     updateSessionSearchCatalog([{
@@ -1172,7 +1338,7 @@ test("session prompt search streams events logs incrementally and preserves full
       modifiedAt: "2026-12-20T10:30:00Z",
     }]);
     const incrementalDeadline = Date.now() + 4_000;
-    let incremental = await searchSessionContent("控制机 拼音输入");
+    let incremental = await searchSessionContent("控制机 拼音输入", 40, "prompt");
     while (
       !incremental.matches.some((match) =>
         match.sessionUri === sessionUri && match.field === "prompt",
@@ -1180,10 +1346,49 @@ test("session prompt search streams events logs incrementally and preserves full
       Date.now() < incrementalDeadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 30));
-      incremental = await searchSessionContent("控制机 拼音输入");
+      incremental = await searchSessionContent("控制机 拼音输入", 40, "prompt");
     }
     assert.equal(incremental.matches[0].sessionUri, sessionUri);
     assert.equal(incremental.matches[0].field, "prompt");
+    const incrementalReply = await searchSessionContent(
+      "控制机 拼音输入",
+      40,
+      "reply",
+    );
+    assert.equal(incrementalReply.matches[0]?.field, "reply");
+
+    fs.appendFileSync(
+      eventsPath,
+      Array.from({ length: 600 }, (_, index) =>
+        JSON.stringify({
+          id: `chatty-reply-${index}`,
+          type: "assistant.message",
+          timestamp: "2026-12-20T11:00:00Z",
+          data: { content: `Intermediate progress note ${index}` },
+        }),
+      ).join("\n") + "\n",
+      "utf8",
+    );
+    updateSessionSearchCatalog([{
+      ...summary,
+      modifiedAt: "2026-12-20T11:00:00Z",
+    }]);
+    const chattyDeadline = Date.now() + 4_000;
+    let chattyReply = await searchSessionContent("progress note 599", 40, "reply");
+    while (
+      !chattyReply.matches.some((match) => /599/.test(match.snippet ?? "")) &&
+      Date.now() < chattyDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      chattyReply = await searchSessionContent("progress note 599", 40, "reply");
+    }
+    assert.match(chattyReply.matches[0]?.snippet ?? "", /599/);
+    const oldestPrompt = await searchSessionContent("lab 断网 机器失控", 40, "prompt");
+    assert.equal(
+      oldestPrompt.matches[0]?.sessionUri,
+      sessionUri,
+      "many agent replies must not evict older user prompts from the index",
+    );
   } finally {
     resetSessionSearchIndexForTests();
     clearSessionIdentityAliasCache();
@@ -1400,6 +1605,54 @@ test("session list input transition diff detects only newly waiting live chats",
     diffSessionInputTransitions(first.next, [{ ...waiting, isArchived: true }]).changed,
     [],
   );
+});
+
+test("notification watch diff persists running turns and recovers missed completions after reload", () => {
+  const running = {
+    resource: "ahp-session:/global-watch",
+    status: SessionStatus.InProgress,
+    statusKey: "running",
+    modifiedAt: "2026-12-26T10:00:00Z",
+    defaultChat: "ahp-chat:/global-watch-main",
+    isArchived: false,
+  } as SessionSummary;
+  const observed = diffSessionNotificationWatchStates(
+    {},
+    [running],
+    "2026-12-26T10:00:01Z",
+  );
+  assert.deepEqual(observed.running, [running.resource]);
+  assert.equal(observed.next[running.resource]?.phase, "running");
+
+  const completed = diffSessionNotificationWatchStates(
+    observed.next,
+    [{ ...running, status: 0, statusKey: "idle", modifiedAt: "2026-12-26T10:00:30Z" }],
+    "2026-12-26T10:00:31Z",
+  );
+  assert.deepEqual(completed.completionPending, [running.resource]);
+  assert.equal(completed.next[running.resource]?.phase, "completion_pending");
+
+  const recovered = diffSessionNotificationWatchStates(
+    completed.next,
+    [{ ...running, status: 0, statusKey: "idle", modifiedAt: "2026-12-26T10:00:30Z" }],
+    "2026-12-26T10:01:00Z",
+  );
+  assert.deepEqual(recovered.completionPending, [running.resource]);
+
+  const waiting = diffSessionNotificationWatchStates(
+    observed.next,
+    [{ ...running, status: SessionStatus.InputNeeded, statusKey: "input" }],
+    "2026-12-26T10:00:31Z",
+  );
+  assert.deepEqual(waiting.next, {});
+  assert.deepEqual(waiting.completionPending, []);
+
+  const archived = diffSessionNotificationWatchStates(
+    observed.next,
+    [{ ...running, isArchived: true }],
+    "2026-12-26T10:00:31Z",
+  );
+  assert.deepEqual(archived.next, {});
 });
 
 test("active-only session attention polls reuse the long-lived watcher cache", async () => {
@@ -1760,6 +2013,227 @@ test("input-attention session watch pushes fresh waiting input without a mounted
   }
 });
 
+test("global attention watch rearms after plugin reload and recovers a completion that happened while disconnected", async () => {
+  clearHealthMonitorState();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-global-watch-reload-"));
+  const entriesDir = path.join(tmp, "entries");
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(entriesDir);
+  fs.mkdirSync(stateDir);
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  const previousEndpointDir = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  process.env.VSC_BRIDGE_STATE_DIR = stateDir;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  writeConfig({ notifyOnStall: true, notifyOnComplete: true });
+
+  const sessionUri = "ahp-session:/global-completion-reload";
+  const chatUri = "ahp-chat:/global-completion-reload";
+  const pipePath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\vsc-global-reload-${crypto.randomUUID()}`
+      : path.join(tmp, "global-reload.sock");
+  const token = "global-reload-token";
+  fs.writeFileSync(
+    path.join(entriesDir, "ep.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "global-watch-reload",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  let turnRunning = true;
+  const startedAt = "2026-12-26T11:00:00Z";
+  let modifiedAt = startedAt;
+  const server = createMockAhpServer(token, (api) => {
+    api.onText = (text) => {
+      const msg = JSON.parse(text) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (msg.method === "initialize") {
+        api.sendText(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] },
+        }));
+      } else if (msg.method === "listSessions") {
+        api.sendText(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            items: [{
+              resource: sessionUri,
+              defaultChat: chatUri,
+              provider: "copilotcli",
+              title: "Global completion recovery",
+              status: turnRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+              modifiedAt,
+              chats: [{
+                resource: chatUri,
+                title: "Main",
+                status: turnRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+              }],
+            }],
+          },
+        }));
+      } else if (msg.method === "subscribe") {
+        const channel = String(msg.params?.channel || "");
+        const sessionState = channel.startsWith("ahp-session:");
+        const turn = {
+          id: "turn-global-reload",
+          startedAt,
+          message: { text: "private task", model: { id: DEFAULT_MODEL_ID } },
+          responseParts: [{ kind: "markdown", content: "private final reply" }],
+          ...(turnRunning ? {} : { state: "complete" }),
+        };
+        api.sendText(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            snapshot: {
+              resource: channel,
+              fromSeq: 1,
+              state: sessionState
+                ? {
+                    title: "Global completion recovery",
+                    status: turnRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                    modifiedAt,
+                    defaultChat: chatUri,
+                    chats: [{
+                      resource: chatUri,
+                      title: "Main",
+                      status: turnRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                    }],
+                    inputNeeded: [],
+                  }
+                : {
+                    status: turnRunning ? SessionStatus.InProgress : SessionStatus.Idle,
+                    modifiedAt,
+                    turns: turnRunning ? [] : [turn],
+                    activeTurn: turnRunning ? turn : undefined,
+                  },
+            },
+          },
+        }));
+      } else if (msg.method === "unsubscribe") {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+      }
+    };
+  });
+
+  let nowMs = Date.parse(startedAt);
+  let timerId = 0;
+  const timers = new Map<number, { fn: () => void; dueMs: number }>();
+  const fakeSetTimer = (fn: () => void, delayMs: number): ReturnType<typeof setTimeout> => {
+    const id = ++timerId;
+    timers.set(id, { fn, dueMs: nowMs + delayMs });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimer = (handle: ReturnType<typeof setTimeout>) => {
+    timers.delete(handle as unknown as number);
+  };
+  const flushTimer = async () => {
+    const next = [...timers.entries()].sort((a, b) => a[1].dueMs - b[1].dueMs)[0];
+    assert.ok(next, "global watchdog timer expected");
+    timers.delete(next[0]);
+    nowMs = next[1].dueMs;
+    next[1].fn();
+    for (let i = 0; i < 15; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const pushes: PhonePushRequest[] = [];
+  const restorePush = setPhonePushTransport((request) => {
+    pushes.push(request);
+    return { ok: true, status: "pushed" };
+  });
+  const abort1 = new AbortController();
+  const abort2 = new AbortController();
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    const firstWatch = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abort1.signal,
+        push: async () => {},
+      },
+      {
+        endpointOptions: { entriesDir },
+        inputAttentionOnly: true,
+        persistNotificationWatchState: true,
+        now: () => nowMs,
+        stallThresholdMs: 1_000,
+        clientToolStallMs: 90_000,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    const initialDeadline = Date.now() + 1_500;
+    while (!timers.size && Date.now() < initialDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(readNotificationWatchStates()[sessionUri]?.phase, "running");
+    await flushTimer();
+    assert.equal(pushes.length, 1, "real stall notification must be sent");
+    assert.equal(
+      readNotificationWatchStates()[sessionUri]?.phase,
+      "running",
+      "a stall alert must not erase the still-running completion recovery lease",
+    );
+
+    abort1.abort();
+    await firstWatch;
+    clearHealthMonitorState();
+    timers.clear();
+    turnRunning = false;
+    modifiedAt = "2026-12-26T11:00:30Z";
+
+    const secondWatch = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abort2.signal,
+        push: async () => {},
+      },
+      {
+        endpointOptions: { entriesDir },
+        inputAttentionOnly: true,
+        persistNotificationWatchState: true,
+        now: () => nowMs,
+        setTimer: fakeSetTimer,
+        clearTimer: fakeClearTimer,
+      },
+    );
+    const recoveryDeadline = Date.now() + 1_500;
+    while (!timers.size && Date.now() < recoveryDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(readNotificationWatchStates()[sessionUri]?.phase, "completion_pending");
+    await flushTimer();
+    assert.equal(pushes.length, 2);
+    assert.match(pushes[1]?.state || "", /已完成回复/);
+    assert.equal(readNotificationWatchStates()[sessionUri], undefined);
+
+    abort2.abort();
+    await secondWatch;
+  } finally {
+    abort1.abort();
+    abort2.abort();
+    restorePush();
+    clearHealthMonitorState();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (previousEndpointDir === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = previousEndpointDir;
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("session list watchers ignore text/tool-delta noise and refresh only for state transitions", () => {
   const action = (type: string) => ({
     method: "action",
@@ -1821,6 +2295,23 @@ test("session list watchers ignore text/tool-delta noise and refresh only for st
   assert.equal(
     shouldRefreshSessionsWatchForNotification(action(ActionType.ChatTurnComplete), true),
     true,
+  );
+  assert.equal(
+    shouldRefreshSessionsWatchForNotification(
+      {
+        method: "action",
+        params: {
+          channel: "ahp-session:/global-watch",
+          action: {
+            type: ActionType.SessionChatUpdated,
+            summary: { status: 0 },
+          },
+        },
+      },
+      true,
+    ),
+    true,
+    "global attention watch must observe idle/status updates, not only InputNeeded summaries",
   );
   assert.equal(
     shouldRefreshSessionsWatchForNotification(action(ActionType.ChatDelta), false),
@@ -3810,6 +4301,40 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
       null,
       "expired countdown evidence must not keep claiming a future reset",
     );
+    const expiredState = findLatestAgyQuotaStateEvidence(
+      Date.parse("2026-12-16T00:00:00Z"),
+      { runsDir },
+    );
+    assert.equal(expiredState.state, "reset_due");
+    assert.equal(expiredState.resetsAt, "2026-12-15T23:05:53.000Z");
+    const recoveredRunDir = path.join(
+      runsDir,
+      "agy-mobile-selection-copy-20261216-071000",
+    );
+    fs.mkdirSync(recoveredRunDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(recoveredRunDir, "run_meta.json"),
+      JSON.stringify({
+        run_id: "agy-mobile-selection-copy-20261216-071000",
+        finished_at: "2026-12-15T23:10:00.000Z",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(recoveredRunDir, "summary.json"),
+      JSON.stringify({
+        status: "ok",
+        detail: "completed",
+      }),
+    );
+    const recoveredState = findLatestAgyQuotaStateEvidence(
+      Date.parse("2026-12-16T00:00:00Z"),
+      { runsDir },
+    );
+    assert.equal(recoveredState.state, "available");
+    assert.equal(
+      recoveredState.successObservedAt,
+      "2026-12-15T23:10:00.000Z",
+    );
 
     const card: UsageSourceCard = {
       id: "intel-ai-portals:antigravity",
@@ -3826,14 +4351,15 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
       windows: [{
         id: "weekly-0",
         label: "Antigravity 最近 7 天用量（估算窗口）",
-        used: 0.04,
+        used: 64.18,
         limit: 50,
-        remaining: 49.96,
-        percentUsed: 0.1,
-        percentRemaining: 99.9,
+        remaining: 0,
+        percentUsed: 128.4,
+        percentRemaining: 0,
         unit: "USD",
         periodLabel: "滚动窗口",
         resetsAt: null,
+        tone: "danger",
       }],
       facts: [
         {
@@ -3851,32 +4377,221 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
     assert.equal(augmented[0]?.facts[0]?.value, "$50/周 · 已用尽");
     assert.equal(augmented[0]?.facts[1]?.id, "agy-weekly-reset-observed");
     assert.equal(augmented[0]?.facts.some((item) => item.id === "estimated-reset"), false);
-    assert.equal(augmented[0]?.windows.length, 0);
+    assert.equal(augmented[0]?.windows.length, 2);
+    assert.equal(augmented[0]?.windows[0]?.id, "cli-weekly-quota");
+    assert.equal(augmented[0]?.windows[0]?.percentRemaining, 0);
+    const estimateWindow = augmented[0]?.windows.find(
+      (item) => item.id === "tokens-rolling-estimate",
+    );
+    assert.equal(estimateWindow?.used, 64.18);
+    assert.equal(estimateWindow?.limit, null);
+    assert.equal(estimateWindow?.percentUsed, null);
+    assert.match(estimateWindow?.label ?? "", /非 CLI 额度/);
     const estimateFact = augmented[0]?.facts.find((item) => item.id === "rolling-estimate");
     assert.equal(estimateFact?.prominence, "secondary");
-    assert.match(estimateFact?.value ?? "", /0\.04.*非 CLI 限额计量/);
+    assert.match(estimateFact?.value ?? "", /64\.18.*非 CLI 限额计量/);
     assert.match(augmented[0]?.facts[1]?.value ?? "", /本机时间/);
     assert.doesNotMatch(augmented[0]?.facts[1]?.value ?? "", /PT/);
-    assert.match(
-      augmented[0]?.limitations.at(-1) ?? "",
-      /不能套入 \$50 算剩余/,
+    assert.ok(
+      augmented[0]?.limitations.some((item) =>
+        /不能套入 \$50 算剩余/.test(item),
+      ),
     );
 
     const noEvidence = augmentAntigravityQuotaReset([card], null)[0];
-    assert.equal(noEvidence?.windows.length, 0);
+    assert.equal(noEvidence?.windows.length, 1);
+    assert.equal(noEvidence?.windows[0]?.used, 64.18);
     assert.equal(
       noEvidence?.facts.find((item) => item.id === "rolling-estimate")?.prominence,
-      "primary",
+      "secondary",
     );
     assert.equal(
       noEvidence?.facts.find((item) => item.id === "cli-limit-status")?.prominence,
       "secondary",
+    );
+    const structured = augmentAntigravityQuotaState(
+      [{
+        ...card,
+        windows: [
+          {
+            id: "cli-weekly-quota",
+            label: "Antigravity CLI 周额度",
+            used: null,
+            limit: null,
+            remaining: null,
+            percentUsed: 87.5,
+            percentRemaining: 12.5,
+            unit: "%",
+            periodLabel: "agy usage 非模型探针",
+            resetsAt: "2026-12-12T12:00:00.000Z",
+            observedAt: "2026-12-09T12:00:00.000Z",
+            tone: "warning",
+          },
+          ...card.windows,
+        ],
+      }],
+      {
+        state: "exhausted",
+        runId: "older-limit",
+        observedAt: "2026-12-09T11:00:00.000Z",
+        resetsAt: "2026-12-12T12:00:00.000Z",
+        remainingSeconds: 259_200,
+        successObservedAt: null,
+      },
+      Date.parse("2026-12-09T12:00:00Z"),
+    )[0];
+    assert.equal(structured?.windows[0]?.id, "cli-weekly-quota");
+    assert.equal(structured?.windows[0]?.percentRemaining, 12.5);
+    assert.match(
+      structured?.facts.find((item) => item.id === "cli-probe-state")?.value ?? "",
+      /剩余 12\.5%/,
+    );
+    const resetDue = augmentAntigravityQuotaState(
+      [card],
+      expiredState,
+      Date.parse("2026-12-16T00:00:00Z"),
+    )[0];
+    assert.equal(resetDue?.windows[0]?.id, "tokens-rolling-estimate");
+    assert.match(
+      resetDue?.facts.find((item) => item.id === "agy-weekly-limit")?.value ?? "",
+      /等待真实成功请求/,
+    );
+    assert.equal(
+      computeUsageBackgroundRefreshBackoffMs(
+        {
+          id: "portal",
+          title: "Portal",
+          kind: "card_file",
+          refreshAfterSeconds: 900,
+          backgroundRefresh: true,
+        },
+        2,
+      ),
+      3_600_000,
+      "background refresh uses bounded exponential backoff",
+    );
+    const adaptiveSpec = {
+      id: "intel-portals",
+      title: "Intel portals",
+      kind: "card_file" as const,
+      refreshAfterSeconds: 3600,
+      exhaustedRefreshAfterSeconds: 86_400,
+      staleAfterSeconds: 21_600,
+    };
+    const exhaustedNowMs = Date.parse("2026-12-23T00:00:00.000Z");
+    const exhaustedTiming = resolveCardFileRefreshTiming(
+      adaptiveSpec,
+      exhaustedNowMs,
+      {
+        state: "exhausted",
+        runId: "weekly-limit",
+        observedAt: "2026-12-22T20:00:00.000Z",
+        resetsAt: "2026-12-26T00:00:00.000Z",
+        remainingSeconds: 259_200,
+        successObservedAt: null,
+      },
+    );
+    assert.equal(exhaustedTiming.refreshAfterSeconds, 86_400);
+    assert.equal(exhaustedTiming.staleAfterMs, 172_800_000);
+    assert.equal(
+      resolveCardFileRefreshTiming(
+        adaptiveSpec,
+        exhaustedNowMs,
+        {
+          state: "exhausted",
+          runId: "weekly-limit",
+          observedAt: "2026-12-22T20:00:00.000Z",
+          resetsAt: "2026-12-23T08:00:00.000Z",
+          remainingSeconds: 28_800,
+          successObservedAt: null,
+        },
+      ).refreshAfterSeconds,
+      28_800,
+      "the next exhausted-state probe must be no later than the real reset",
+    );
+    assert.equal(
+      resolveCardFileRefreshTiming(
+        adaptiveSpec,
+        exhaustedNowMs,
+        {
+          state: "reset_due",
+          runId: "weekly-limit",
+          observedAt: "2026-12-22T20:00:00.000Z",
+          resetsAt: "2026-12-22T23:00:00.000Z",
+          remainingSeconds: 0,
+          successObservedAt: null,
+        },
+      ).refreshAfterSeconds,
+      3600,
+      "after reset time the normal hourly cadence resumes to confirm recovery",
+    );
+    const structuredCliSnapshot = (remaining: number) => ({
+      generatedAt: "2026-12-23T00:00:00.000Z",
+      cards: [{
+        id: "antigravity",
+        title: "Gemini",
+        windows: [{
+          id: "cli-weekly-quota",
+          label: "Antigravity CLI 周额度",
+          used: null,
+          limit: null,
+          remaining: null,
+          percentUsed: 100 - remaining,
+          percentRemaining: remaining,
+          unit: "%",
+          periodLabel: "agy usage 非模型探针",
+          resetsAt: "2026-12-25T00:00:00.000Z",
+          observedAt: "2026-12-23T00:00:00.000Z",
+          tone: "danger" as const,
+        }],
+      }],
+    });
+    const unknownState: AgyQuotaStateEvidence = {
+      state: "unknown",
+      runId: null,
+      observedAt: null,
+      resetsAt: null,
+      remainingSeconds: null,
+      successObservedAt: null,
+    };
+    assert.equal(
+      resolveCardFileRefreshTiming(
+        adaptiveSpec,
+        exhaustedNowMs,
+        unknownState,
+        structuredCliSnapshot(0),
+      ).refreshAfterSeconds,
+      86_400,
+      "a structured CLI zero-remaining summary also activates the daily exhausted cadence",
+    );
+    const nearResetSnapshot = structuredCliSnapshot(0);
+    nearResetSnapshot.cards[0]!.windows[0]!.resetsAt = "2026-12-23T22:00:00.000Z";
+    assert.equal(
+      resolveCardFileRefreshTiming(
+        adaptiveSpec,
+        Date.parse("2026-12-23T11:00:00.000Z"),
+        unknownState,
+        nearResetSnapshot,
+      ).refreshAfterSeconds,
+      22 * 3600,
+      "the reset cap is anchored to snapshot generation, so an exhausted quota is not re-probed halfway to reset",
+    );
+    assert.equal(
+      resolveCardFileRefreshTiming(
+        adaptiveSpec,
+        exhaustedNowMs,
+        unknownState,
+        structuredCliSnapshot(12.5),
+      ).refreshAfterSeconds,
+      3600,
+      "a newer structured CLI positive remaining summary resumes the hourly cadence",
     );
 
     const oldTeamCard: UsageSourceCard = {
       ...card,
       id: "intel-ai-portals:team",
       title: "团队",
+      sourceLabel: "portal-tokens.example.test（预算） · portal-copa.example.test（实际花费/人）",
       windows: [],
       facts: [],
       breakdowns: [
@@ -3903,6 +4618,13 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
               label: "我",
               value: 459.69,
               valueLabel: "$460",
+            },
+            {
+              id: "team-1",
+              label: "示例团队 · 人均",
+              sublabel: "Copa · 14 位贡献者 · $4,110",
+              value: 411,
+              valueLabel: "$411",
             },
           ],
         },
@@ -3953,7 +4675,18 @@ test("Antigravity weekly limit countdown becomes an expiring absolute usage-dash
     );
     assert.equal(sanitizedTeam?.breakdowns?.[0]?.id, "avg-copilot-curS");
     assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[0]?.value, 464.49);
-    assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[0]?.sublabel, "Copa · 当前个人实际花费");
+    assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[0]?.sublabel, "当前个人实际花费");
+    assert.equal(
+      sanitizedTeam?.breakdowns?.[0]?.rows[0]?.share,
+      1,
+      "the largest Copilot spend uses the full comparison bar",
+    );
+    assert.ok(
+      (sanitizedTeam?.breakdowns?.[0]?.rows[1]?.share ?? 1) < 1,
+      "team averages use the same relative scale as personal spend",
+    );
+    assert.equal(sanitizedTeam?.breakdowns?.[0]?.rows[1]?.sublabel, "14 位贡献者 · $4,110");
+    assert.doesNotMatch(sanitizedTeam?.sourceLabel ?? "", /Copa/i);
     assert.match(sanitizedTeam?.breakdowns?.[1]?.title ?? "", /Tokens/);
     assert.equal(
       sanitizedTeam?.breakdowns?.[1]?.rows[0]?.label,
@@ -5042,7 +5775,48 @@ test("health monitor notifies genuine stalls (>200 chars, client-tool, Turn #11 
     assert.match(pushed[2].state, /已中断/);
     assert.doesNotMatch(pushed[2].message, /PRIVATE_SECRET/);
 
-    // 6. User-initiated stop suppresses spurious '已中断' push
+    // 6. AHP session resume can emit a synthetic empty cancelled request with no
+    // user turn or tool work. It is not a conversation interruption and must
+    // never become a phone push.
+    const transientCancelledDetail = makeRunningDetail({
+      resource: "ahp-session:/hm-transient-cancel",
+      status: SessionStatus.Idle,
+      statusKey: "idle",
+      statusLabel: "idle",
+      turns: [
+        {
+          id: "request_transient_resume",
+          turnNumber: 12,
+          startedAt: new Date(t0).toISOString(),
+          userText: "",
+          model: DEFAULT_MODEL_ID,
+          toolCalls: [],
+          assistantParts: [],
+          reasoningParts: [],
+          finalAssistantText: "",
+          inputRequests: [],
+          errors: [],
+          state: "cancelled",
+        },
+      ],
+    });
+    const hTransientCancelled = evaluateDetailHealth(transientCancelledDetail, {
+      nowMs: t0 + 30_000,
+      agyRuns: [],
+    });
+    assert.equal(hTransientCancelled.state, "healthy");
+    assert.equal(hTransientCancelled.reasonCode, "none");
+    assert.equal(
+      await maybeNotifyHealthTransition(
+        transientCancelledDetail,
+        hTransientCancelled,
+        { source: "live_transition", nowMs: t0 + 30_000 },
+      ),
+      false,
+    );
+    assert.equal(pushed.length, 3);
+
+    // 7. User-initiated stop suppresses spurious '已中断' push
     const stoppedDetail = makeRunningDetail({
       resource: "ahp-session:/hm-stopped",
       status: SessionStatus.Idle,
@@ -5059,12 +5833,18 @@ test("health monitor notifies genuine stalls (>200 chars, client-tool, Turn #11 
     markUserStoppedSession(stoppedDetail.resource, t0 + 5_000);
     const hStopped = evaluateDetailHealth(stoppedDetail, { nowMs: t0 + 6_000, agyRuns: [] });
     assert.equal(
+      hStopped.state,
+      "interrupted",
+      "a real cancelled user turn must remain classified as interrupted",
+    );
+    assert.equal(hStopped.reasonCode, "cancelled_empty");
+    assert.equal(
       await maybeNotifyHealthTransition(stoppedDetail, hStopped, { source: "live_transition", nowMs: t0 + 6_000 }),
       false,
     );
     assert.equal(pushed.length, 3);
 
-    // 7. Client-tool stall (>90s) notifies cleanly on single-sample watchdog
+    // 8. Client-tool stall (>90s) notifies cleanly on single-sample watchdog
     const clientToolDetail = makeRunningDetail({
       resource: "ahp-session:/hm-client-tool",
       turns: [
@@ -5094,7 +5874,7 @@ test("health monitor notifies genuine stalls (>200 chars, client-tool, Turn #11 
     assert.equal(pushed.length, 4);
     assert.match(pushed[3].state, /客户端工具/);
 
-    // 8. End-to-end one-shot watchdog + live subscription tick + privacy-safe input push over mock AHP pipe
+    // 9. End-to-end one-shot watchdog + live subscription tick + privacy-safe input push over mock AHP pipe
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-plugin-hm-live-"));
     const entriesDir = path.join(tmp, "entries");
     fs.mkdirSync(entriesDir);
@@ -6324,6 +7104,141 @@ test("in-flight push deduplication prevents concurrent duplicate sends on health
     else process.env.VSC_DISABLE_STALL_PUSH = prevDisableStall;
     if (prevDisableInput === undefined) delete process.env.VSC_DISABLE_INPUT_PUSH;
     else process.env.VSC_DISABLE_INPUT_PUSH = prevDisableInput;
+  }
+});
+
+test("delivered and queued completion pushes remain deduplicated after health-monitor restart", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-push-ledger-"));
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  const previousDisableComplete = process.env.VSC_DISABLE_COMPLETE_PUSH;
+  process.env.VSC_BRIDGE_STATE_DIR = tmp;
+  delete process.env.VSC_DISABLE_COMPLETE_PUSH;
+  writeConfig({ notifyOnComplete: true });
+  clearHealthMonitorState();
+  let transportCalls = 0;
+  const transport = { mode: "pushed" as "pushed" | "queued" };
+  const restoreTransport = setPhonePushTransport(() => {
+    transportCalls += 1;
+    return transport.mode === "pushed"
+      ? { ok: true, status: "pushed" }
+      : { ok: false, status: "queued:expo_unreachable" };
+  });
+  const detail = (id: string): SessionDetail => ({
+    resource: `ahp-session:/${id}`,
+    chatUri: `ahp-chat:/${id}`,
+    defaultChat: `ahp-chat:/${id}`,
+    title: "Push ledger regression",
+    provider: "copilotcli",
+    status: 0,
+    statusKey: "idle",
+    statusLabel: "idle",
+    folder: "C:\\work\\repo",
+    folderName: "repo",
+    workspaceless: false,
+    model: DEFAULT_MODEL_ID,
+    modifiedAt: "2026-12-26T11:00:00Z",
+    createdAt: "2026-12-26T10:00:00Z",
+    chats: [],
+    inputNeeded: [],
+    pendingMessages: [],
+    activeClients: [],
+    turns: [{
+      id: "turn-final",
+      turnNumber: 1,
+      startedAt: "2026-12-26T10:59:00Z",
+      userText: "private prompt",
+      model: DEFAULT_MODEL_ID,
+      toolCalls: [],
+      assistantParts: ["private reply"],
+      reasoningParts: [],
+      finalAssistantText: "private reply",
+      inputRequests: [],
+      errors: [],
+      state: "complete",
+    }],
+    totalTurns: 1,
+    turnOffset: 0,
+    source: "ahp",
+    activity: null,
+  });
+  try {
+    const delivered = await notifyFinalTurnCompleteWithDiagnostic(detail("push-ledger-delivered"), {
+      source: "global_watch",
+      nowMs: Date.parse("2026-12-26T11:00:01Z"),
+    });
+    assert.equal(delivered.diagnostic.decision, "pushed");
+    clearHealthMonitorState();
+    const deliveredAfterRestart = await notifyFinalTurnCompleteWithDiagnostic(
+      detail("push-ledger-delivered"),
+      {
+        source: "global_watch",
+        nowMs: Date.parse("2026-12-26T11:00:02Z"),
+      },
+    );
+    assert.equal(deliveredAfterRestart.diagnostic.decision, "suppressed_deduped");
+    assert.equal(deliveredAfterRestart.diagnostic.deliveryState, "delivered");
+    assert.equal(transportCalls, 1);
+
+    transport.mode = "queued";
+    const queued = await notifyFinalTurnCompleteWithDiagnostic(detail("push-ledger-queued"), {
+      source: "global_watch",
+      nowMs: Date.parse("2026-12-26T11:00:03Z"),
+    });
+    assert.equal(queued.diagnostic.decision, "queued_by_helper");
+    clearHealthMonitorState();
+    const queuedAfterRestart = await notifyFinalTurnCompleteWithDiagnostic(
+      detail("push-ledger-queued"),
+      {
+        source: "global_watch",
+        nowMs: Date.parse("2026-12-26T11:00:04Z"),
+      },
+    );
+    assert.equal(queuedAfterRestart.diagnostic.decision, "suppressed_deduped");
+    assert.equal(queuedAfterRestart.diagnostic.deliveryState, "queued");
+    assert.equal(transportCalls, 2);
+
+    const ui = readUiState();
+    assert.equal(
+      ui.inputPushDeliveries?.["ahp-session:/push-ledger-delivered:turn-final:complete"]?.delivery,
+      "delivered",
+    );
+    assert.equal(
+      ui.inputPushDeliveries?.["ahp-session:/push-ledger-queued:turn-final:complete"]?.delivery,
+      "queued",
+    );
+  } finally {
+    restoreTransport();
+    clearHealthMonitorState();
+    if (previousDisableComplete === undefined) delete process.env.VSC_DISABLE_COMPLETE_PUSH;
+    else process.env.VSC_DISABLE_COMPLETE_PUSH = previousDisableComplete;
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("push health probing is read-only by default and never invokes unknown custom helpers", () => {
+  const prev = process.env.VSC_PUSH_HEALTH_SUPPORTED;
+  delete process.env.VSC_PUSH_HEALTH_SUPPORTED;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-push-health-contract-"));
+  const knownHelper = path.join(tmp, "known-helper.py");
+  const unknownHelper = path.join(tmp, "custom-push.mjs");
+  fs.writeFileSync(knownHelper, 'HEALTH_CONTRACT = "vsc-bridge-readonly-health-v1"\n', "utf8");
+  fs.writeFileSync(unknownHelper, "export function push() {}\n", "utf8");
+  try {
+    assert.equal(
+      supportsReadOnlyPushHealthProbe(knownHelper),
+      true,
+      "the canonical helper declares the read-only --health contract",
+    );
+    assert.equal(supportsReadOnlyPushHealthProbe(unknownHelper), false);
+    assert.equal(supportsReadOnlyPushHealthProbe(null), false);
+    process.env.VSC_PUSH_HEALTH_SUPPORTED = "1";
+    assert.equal(supportsReadOnlyPushHealthProbe("C:\\tools\\custom-push.mjs"), true);
+  } finally {
+    if (prev === undefined) delete process.env.VSC_PUSH_HEALTH_SUPPORTED;
+    else process.env.VSC_PUSH_HEALTH_SUPPORTED = prev;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -19241,6 +20156,17 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
   const unicodePath = path.join(workspaceDir, "笔记 目录", "测试 笔记.md");
   fs.writeFileSync(unicodePath, "第一行中文\n第二行中文\n", "utf8");
 
+  const nestedUiPath = path.join(workspaceDir, "src", "ui.js");
+  const nestedAmbiguousA = path.join(workspaceDir, "src", "shared-name.js");
+  const nestedAmbiguousB = path.join(workspaceDir, "test", "shared-name.js");
+  const unreferencedNestedPath = path.join(workspaceDir, "src", "unreferenced.js");
+  fs.mkdirSync(path.dirname(nestedUiPath), { recursive: true });
+  fs.mkdirSync(path.dirname(nestedAmbiguousB), { recursive: true });
+  fs.writeFileSync(nestedUiPath, "export const nestedUi = true;\n", "utf8");
+  fs.writeFileSync(nestedAmbiguousA, "export const whichOne = 'src';\n", "utf8");
+  fs.writeFileSync(nestedAmbiguousB, "export const whichOne = 'test';\n", "utf8");
+  fs.writeFileSync(unreferencedNestedPath, "export const notReferenced = true;\n", "utf8");
+
   const bigLinesPath = path.join(workspaceDir, "docs", "long.ts");
   fs.writeFileSync(
     bigLinesPath,
@@ -19275,8 +20201,9 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
   fs.writeFileSync(path.join(workspaceDir, "docs", "blob.txt"), Buffer.from([0x61, 0x00, 0x62, 0x00, 0x63]));
   fs.writeFileSync(path.join(workspaceDir, "docs", "archive.zip"), Buffer.from("PK\x03\x04dummy"));
 
-  // Oversized text file (> 4 MiB)
-  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.log"), "A".repeat(4 * 1024 * 1024 + 64), "utf8");
+  fs.writeFileSync(path.join(workspaceDir, "docs", "within-ten-mib.log"), "A".repeat(6 * 1024 * 1024), "utf8");
+  // Oversized text file (> 10 MiB)
+  fs.writeFileSync(path.join(workspaceDir, "docs", "huge.log"), "A".repeat(10 * 1024 * 1024 + 64), "utf8");
 
   // Sensitive files inside workspace + allowed .env.example
   fs.writeFileSync(path.join(workspaceDir, ".env"), "SECRET_KEY=do-not-leak\n", "utf8");
@@ -19293,6 +20220,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
   const externalSecret = path.join(externalDir, "unreferenced.txt");
   fs.writeFileSync(externalReferenced, "# External Report\nAllowed via session reference\n", "utf8");
   fs.writeFileSync(externalSecret, "DO NOT READ EXTERNAL\n", "utf8");
+  fs.writeFileSync(path.join(externalDir, ".env"), "EXTERNAL_TOKEN=hidden\n", "utf8");
 
   // Optional symlink inside workspace pointing to external unreferenced file (skip if OS blocks symlink creation)
   const escapingLink = path.join(workspaceDir, "docs", "escape-link.txt");
@@ -19364,6 +20292,118 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       explicitWorkspaceContextReads,
       0,
       "a tapped workspace-relative path must resolve from the already-known session folder",
+    );
+
+    let basenameContextReads = 0;
+    const rNestedBasename = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: "ui.js",
+          workspaceHint: workspaceDir,
+          allowExternalAbsolute: true,
+        },
+        {
+          resolveSessionContext: async () => {
+            basenameContextReads += 1;
+            return {
+              workspaceRoots: [workspaceDir],
+              referencedPaths: [nestedUiPath],
+            };
+          },
+        },
+      ),
+    );
+    assert.equal(rNestedBasename.ok, true);
+    assert.equal(rNestedBasename.relativePath, "src/ui.js");
+    assert.equal(rNestedBasename.resolvedPath, nestedUiPath);
+    assert.match(rNestedBasename.content ?? "", /nestedUi = true/);
+    assert.equal(
+      basenameContextReads,
+      1,
+      "a missing basename tap should read session references once, not scan the workspace",
+    );
+
+    const rWorkspacelessBasename = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-workspaceless", rawPath: "ui.js" },
+        {
+          resolveSessionContext: async () => ({
+            workspaceRoots: [],
+            referencedPaths: [pathToFileURL(nestedUiPath).href],
+          }),
+        },
+      ),
+    );
+    assert.equal(
+      rWorkspacelessBasename.ok,
+      true,
+      "an exact session reference must disambiguate a basename without a workspace root",
+    );
+    assert.equal(rWorkspacelessBasename.scope, "session_referenced");
+    assert.equal(rWorkspacelessBasename.resolvedPath, nestedUiPath);
+
+    const rAmbiguousBasename = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: "shared-name.js",
+          workspaceHint: workspaceDir,
+          allowExternalAbsolute: true,
+        },
+        {
+          resolveSessionContext: async () => ({
+            workspaceRoots: [workspaceDir],
+            referencedPaths: [nestedAmbiguousA, nestedAmbiguousB],
+          }),
+        },
+      ),
+    );
+    assert.equal(rAmbiguousBasename.ok, false);
+    assert.equal(rAmbiguousBasename.kind, "error");
+    assert.equal(rAmbiguousBasename.errorCode, "AMBIGUOUS_RELATIVE_PATH");
+
+    const rUnreferencedBasename = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: "unreferenced.js",
+          workspaceHint: workspaceDir,
+          allowExternalAbsolute: true,
+        },
+        {
+          resolveSessionContext: async () => ({
+            workspaceRoots: [workspaceDir],
+            referencedPaths: [nestedUiPath],
+          }),
+        },
+      ),
+    );
+    assert.equal(rUnreferencedBasename.ok, false);
+    assert.equal(rUnreferencedBasename.errorCode, "FILE_NOT_FOUND");
+
+    let staleAbsoluteContextReads = 0;
+    const rStaleAbsolute = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-1",
+          rawPath: path.join(workspaceDir, "src", "deleted-ui.js"),
+          allowExternalAbsolute: true,
+        },
+        {
+          resolveSessionContext: async () => {
+            staleAbsoluteContextReads += 1;
+            return { workspaceRoots: [workspaceDir], referencedPaths: [nestedUiPath] };
+          },
+        },
+      ),
+    );
+    assert.equal(rStaleAbsolute.ok, false);
+    assert.equal(rStaleAbsolute.errorCode, "FILE_NOT_FOUND");
+    assert.equal(
+      staleAbsoluteContextReads,
+      0,
+      "a stale absolute path must not be silently remapped by basename",
     );
 
     // 2. Positive: file:/// URL with %20 spaces and percent-encoded Chinese filename
@@ -19538,7 +20578,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     assert.equal(rNoCompressor.kind, "too_large");
     assert.equal(rNoCompressor.errorCode, "IMAGE_TOO_LARGE");
 
-    // 7. Negative: binary detection & >4 MiB text cap & missing file
+    // 7. Bounded text preview: 6 MiB stays previewable; >10 MiB is rejected.
     const rBinBytes = FilePreviewResultSchema.parse(
       await handleFilePreview(
         { sessionUri: "ahp-session:/fp-1", rawPath: "docs/blob.txt" },
@@ -19556,6 +20596,16 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     );
     assert.equal(rBinExt.kind, "binary");
 
+    const rWithinTenMiB = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        { sessionUri: "ahp-session:/fp-1", rawPath: "docs/within-ten-mib.log" },
+        { resolveSessionContext: resolveCtx },
+      ),
+    );
+    assert.equal(rWithinTenMiB.kind, "text");
+    assert.equal(rWithinTenMiB.sizeBytes, 6 * 1024 * 1024);
+    assert.equal(rWithinTenMiB.errorCode, null);
+
     const rHugeLog = FilePreviewResultSchema.parse(
       await handleFilePreview(
         { sessionUri: "ahp-session:/fp-1", rawPath: "docs/huge.log" },
@@ -19564,6 +20614,7 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
     );
     assert.equal(rHugeLog.kind, "too_large");
     assert.equal(rHugeLog.errorCode, "FILE_TOO_LARGE");
+    assert.match(rHugeLog.error ?? "", /10 MB/);
 
     const rMissing = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -19741,7 +20792,8 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
       assert.ok(!(rDocsDir.entries ?? []).some((e) => e.name === "escape-link.txt"));
     }
 
-    // 8d. Fix Round 1 security: external directory mentions MUST NOT grant recursive child read OR external directory listing
+    // 8d. External directory mentions alone still do not grant child access, but an explicit
+    // user tap may browse one directory read-only, like PC Files, with sensitive children hidden.
     const fakeHome = path.join(tmpRoot, "fake-home");
     const fakeHomeDocs = path.join(fakeHome, "Documents");
     const fakeHomeSecret = path.join(fakeHomeDocs, "private-note.txt");
@@ -19781,8 +20833,61 @@ test("handleFilePreview enforces workspace/session scope, sensitive-file denylis
         { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
       ),
     );
-    assert.equal(rExplicitExtDirList.ok, false);
-    assert.equal(rExplicitExtDirList.errorCode, "EXTERNAL_DIRECTORY_BLOCKED");
+    assert.equal(rExplicitExtDirList.ok, true);
+    assert.equal(rExplicitExtDirList.kind, "directory");
+    assert.equal(rExplicitExtDirList.scope, "external");
+    assert.ok(
+      (rExplicitExtDirList.entries ?? []).some(
+        (entry) => entry.name === "unreferenced.txt",
+      ),
+      "explicitly tapped external directories should list ordinary children",
+    );
+    assert.ok(
+      !(rExplicitExtDirList.entries ?? []).some(
+        (entry) => entry.name === ".env",
+      ),
+    );
+
+    const escapingExternalLink = path.join(externalDir, "escape.txt");
+    try {
+      fs.symlinkSync(fakeHomeSecret, escapingExternalLink);
+      const rExplicitExtDirWithSymlink = FilePreviewResultSchema.parse(
+        await handleFilePreview(
+          {
+            sessionUri: "ahp-session:/fp-dir-bypass",
+            rawPath: externalDir,
+            allowExternalAbsolute: true,
+          },
+          { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+        ),
+      );
+      assert.ok(
+        !(rExplicitExtDirWithSymlink.entries ?? []).some(
+          (entry) => entry.name === "escape.txt",
+        ),
+        "external directory browsing must omit symlinks escaping that directory",
+      );
+    } catch {
+      // Symlink creation is platform/privilege dependent.
+    }
+
+    const rExplicitHomeDocsList = FilePreviewResultSchema.parse(
+      await handleFilePreview(
+        {
+          sessionUri: "ahp-session:/fp-dir-bypass",
+          rawPath: "~/Documents",
+          allowExternalAbsolute: true,
+        },
+        { homeDir: fakeHome, resolveSessionContext: dirMentionCtx },
+      ),
+    );
+    assert.equal(rExplicitHomeDocsList.ok, true);
+    assert.equal(rExplicitHomeDocsList.kind, "directory");
+    assert.ok(
+      (rExplicitHomeDocsList.entries ?? []).some(
+        (entry) => entry.name === "private-note.txt",
+      ),
+    );
 
     const rHomeDocsChild = FilePreviewResultSchema.parse(
       await handleFilePreview(
@@ -21003,6 +22108,34 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
 
   const dispatchedActions: Array<{ channel: string; action: Record<string, unknown> }> = [];
   let fusionRunning = false;
+  const gptSessionState = {
+    title: "GPT-5.1 Unexposed Tier Session",
+    defaultChat: "ahp-chat:/c-gpt5",
+    status: SessionStatus.Idle,
+    chats: [{ resource: "ahp-chat:/c-gpt5", status: SessionStatus.Idle }],
+    config: {
+      values: {
+        "vscode.modelConfiguration": {
+          "ahp-chat:/c-gpt5": {
+            current: {
+              id: "gpt-5.1",
+              config: {
+                thinkingLevel: "max",
+                "vscode.modelConfiguration.thinkingLevel.source": "explicit",
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(
+    extractCurrentSessionModelSelection(
+      gptSessionState,
+      "ahp-chat:/c-gpt5",
+    )?.id,
+    "gpt-5.1",
+  );
   let fusionTurn = {
     id: "t-fusion-1",
     state: "complete",
@@ -21071,6 +22204,14 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
               status: SessionStatus.Idle,
               modifiedAt: "2026-12-11T09:00:00Z",
             },
+            {
+              resource: "ahp-session:/chat-paged",
+              defaultChat: "ahp-chat:/c-paged",
+              provider: "copilotcli",
+              title: "Paged History Session",
+              status: SessionStatus.Idle,
+              modifiedAt: "2026-12-11T08:00:00Z",
+            },
           ],
         });
       } else if (msg.method === "subscribe") {
@@ -21102,7 +22243,13 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
             },
           });
         } else if (ch === "ahp-session:/chat-gpt5-unexposed") {
-          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "GPT-5.1 Unexposed Tier Session", defaultChat: "ahp-chat:/c-gpt5", status: SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-gpt5", status: SessionStatus.Idle }] } } });
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: gptSessionState,
+            },
+          });
         } else if (ch === "ahp-chat:/c-gpt5") {
           respond({
             snapshot: {
@@ -21123,6 +22270,8 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
           });
         } else if (ch === "ahp-session:/chat-fusion") {
           respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "Fusion Session", defaultChat: "ahp-chat:/c-fusion", status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-fusion", status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle }] } } });
+        } else if (ch === "ahp-session:/chat-paged") {
+          respond({ snapshot: { resource: ch, fromSeq: 1, state: { title: "Paged History Session", defaultChat: "ahp-chat:/c-paged", status: SessionStatus.Idle, chats: [{ resource: "ahp-chat:/c-paged", status: SessionStatus.Idle }] } } });
         } else if (ch === "ahp-chat:/c-fusion") {
           respond({
             snapshot: {
@@ -21132,6 +22281,24 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
                 status: fusionRunning ? SessionStatus.InProgress : SessionStatus.Idle,
                 turns: fusionRunning ? [] : [fusionTurn],
                 activeTurn: fusionRunning ? { ...fusionTurn, state: "inProgress" } : undefined,
+              },
+            },
+          });
+        } else if (ch === "ahp-chat:/c-paged") {
+          respond({
+            snapshot: {
+              resource: ch,
+              fromSeq: 1,
+              state: {
+                status: SessionStatus.Idle,
+                turnsNextCursor: "page-2",
+                turns: [{
+                  id: "t-paged-6",
+                  state: "complete",
+                  startedAt: "2026-12-11T07:50:00Z",
+                  message: { text: "latest page-six", model: { id: "mai-code-2" } },
+                  parts: [{ kind: "markdown", content: "reply six" }],
+                }],
               },
             },
           });
@@ -21158,6 +22325,47 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
         } else {
           respond({ snapshot: { resource: ch, fromSeq: 1, state: {} } });
         }
+      } else if (msg.method === "fetchTurns") {
+        const ch = String(msg.params?.channel || "");
+        const cursor = String(msg.params?.cursor || "");
+        const page = cursor === "page-2"
+          ? {
+              turns: [3, 4, 5].map((n) => ({
+                id: `t-paged-${n}`,
+                state: "complete",
+                startedAt: `2026-12-11T07:${40 + n}:00Z`,
+                message: { text: `page ${n}`, model: { id: "mai-code-2" } },
+                parts: [{ kind: "markdown", content: `reply ${n}` }],
+              })),
+              turnsNextCursor: "page-1",
+            }
+          : cursor === "page-1"
+            ? {
+                turns: [1, 2].map((n) => ({
+                  id: `t-paged-${n}`,
+                  state: "complete",
+                  startedAt: `2026-12-11T07:${40 + n}:00Z`,
+                  message: { text: `page ${n}`, model: { id: "mai-code-2" } },
+                  parts: [{ kind: "markdown", content: `reply ${n}` }],
+                })),
+              }
+            : null;
+        if (!page) {
+          respond({});
+          return;
+        }
+        api.sendText(JSON.stringify({
+          jsonrpc: "2.0",
+          method: "action",
+          params: {
+            channel: ch,
+            action: {
+              type: "chat/turnsLoaded",
+              ...page,
+            },
+          },
+        }));
+        respond({});
       } else if (msg.method === "dispatchAction") {
         const ch = String(msg.params?.channel || "");
         const action = (msg.params?.action || {}) as Record<string, unknown>;
@@ -21201,10 +22409,56 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(dOpus.detail.thinking, "max");
     assert.equal(dOpus.detail.thinkingSource, "explicit");
 
+    const dPagedWindow = await handleGetSessionDetail({
+      sessionUri: "ahp-session:/chat-paged",
+      turns: 4,
+    });
+    assert.deepEqual(
+      dPagedWindow.detail.turns.map((turn) => turn.id),
+      ["t-paged-3", "t-paged-4", "t-paged-5", "t-paged-6"],
+    );
+    assert.equal(dPagedWindow.detail.historyHasMore, true);
+    assert.equal(dPagedWindow.detail.historyLoadError, null);
+
+    const dPagedFull = await handleGetSessionDetail({
+      sessionUri: "ahp-session:/chat-paged",
+      turns: 50,
+    });
+    assert.deepEqual(
+      dPagedFull.detail.turns.map((turn) => turn.id),
+      [
+        "t-paged-1",
+        "t-paged-2",
+        "t-paged-3",
+        "t-paged-4",
+        "t-paged-5",
+        "t-paged-6",
+      ],
+    );
+    assert.equal(dPagedFull.detail.totalTurns, 6);
+    assert.equal(dPagedFull.detail.historyHasMore, false);
+
     const dGptUnexp = await handleGetSessionDetail({ sessionUri: "ahp-session:/chat-gpt5-unexposed" });
     assert.equal(dGptUnexp.detail.model, "gpt-5.1");
-    assert.equal(dGptUnexp.detail.thinking, null);
-    assert.equal(dGptUnexp.detail.thinkingSource, "host_unexposed");
+    assert.equal(
+      dGptUnexp.detail.thinking,
+      "max",
+      "session-level current model config must keep the composer inheritance truth even if the old turn omitted its tier",
+    );
+    assert.equal(dGptUnexp.detail.thinkingSource, "explicit");
+    assert.equal(dGptUnexp.detail.turns[0]?.thinking, null);
+    assert.equal(dGptUnexp.detail.turns[0]?.thinkingSource, "host_unexposed");
+
+    const sentGptFromSessionConfig = await handleSendFollowUp({
+      requestId: "inherit-gpt-session-config-max",
+      sessionUri: "ahp-session:/chat-gpt5-unexposed",
+      prompt: "continue from the session-level max config",
+      model: "gpt-5.1",
+      thinking: null,
+      thinkingExplicit: false,
+    });
+    assert.equal(sentGptFromSessionConfig.model, "gpt-5.1");
+    assert.equal(sentGptFromSessionConfig.thinking, "max");
 
     rememberSentTurnSelection({
       sessionUri: "ahp-session:/chat-gpt5-unexposed",
@@ -21239,6 +22493,30 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(readUiState().recentModels[0], "gpt-5.1");
     assert.equal(readUiState().thinkingByModel["gpt-5.1"], "max");
 
+    const gptWatchEvents: ChatWatchEvent[] = [];
+    const gptWatchAbort = new AbortController();
+    const gptWatchPromise = handleChatWatch(
+      { sessionUri: "ahp-session:/chat-gpt5-unexposed", maxTurns: 5, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: gptWatchAbort.signal,
+        push: async (event) => {
+          gptWatchEvents.push(ChatWatchEventSchema.parse(event));
+        },
+      },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      const snapshot = gptWatchEvents.find((event) => event.type === "snapshot");
+      assert.ok(snapshot && snapshot.type === "snapshot");
+      assert.equal(snapshot.detail.thinking, "max");
+      assert.equal(snapshot.detail.turns[0]?.thinking, null);
+      assert.equal(snapshot.detail.turns[0]?.thinkingSource, "host_unexposed");
+    } finally {
+      gptWatchAbort.abort();
+      await gptWatchPromise.catch(() => {});
+    }
+
     // 3b-live. Live vsc.chat.watch subscription snapshots MUST preserve per-conversation thinking & thinkingSource (Audit Finding #1)
     const watchEvents: ChatWatchEvent[] = [];
     const watchAbort = new AbortController();
@@ -21264,6 +22542,39 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     } finally {
       watchAbort.abort();
       await watchPromise.catch(() => {});
+    }
+
+    const pagedWatchEvents: ChatWatchEvent[] = [];
+    const pagedWatchAbort = new AbortController();
+    const pagedWatchPromise = handleChatWatch(
+      { sessionUri: "ahp-session:/chat-paged", maxTurns: 50, nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: pagedWatchAbort.signal,
+        push: async (event) => {
+          pagedWatchEvents.push(ChatWatchEventSchema.parse(event));
+        },
+      },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const snapshot = pagedWatchEvents.find((event) => event.type === "snapshot");
+      assert.ok(snapshot && snapshot.type === "snapshot");
+      assert.deepEqual(
+        snapshot.detail.turns.map((turn) => turn.id),
+        [
+          "t-paged-1",
+          "t-paged-2",
+          "t-paged-3",
+          "t-paged-4",
+          "t-paged-5",
+          "t-paged-6",
+        ],
+      );
+      assert.equal(snapshot.detail.historyHasMore, false);
+    } finally {
+      pagedWatchAbort.abort();
+      await pagedWatchPromise.catch(() => {});
     }
 
     // 3c. Live reducer propagates ChatTurnStarted model + reasoning tier cleanly
@@ -21296,6 +22607,36 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     });
     assert.equal(sentOpusSameModel.model, "claude-opus-4.5");
     assert.equal(sentOpusSameModel.thinking, "max");
+
+    const sentOpusNullUnresolved = await handleSendFollowUp({
+      requestId: "inherit-opus-unresolved-null",
+      sessionUri: "ahp-session:/chat-opus-max",
+      prompt: "continue opus while the host tier echo is temporarily missing",
+      model: "claude-opus-4.5",
+      thinking: null,
+      thinkingExplicit: false,
+    });
+    assert.equal(sentOpusNullUnresolved.model, "claude-opus-4.5");
+    assert.equal(
+      sentOpusNullUnresolved.thinking,
+      "max",
+      "an unresolved null tier must not erase an inherited explicit max tier",
+    );
+
+    const sentOpusExplicitNativeDefault = await handleSendFollowUp({
+      requestId: "override-opus-native-default",
+      sessionUri: "ahp-session:/chat-opus-max",
+      prompt: "use the native default tier explicitly",
+      model: "claude-opus-4.5",
+      thinking: null,
+      thinkingExplicit: true,
+    });
+    assert.equal(sentOpusExplicitNativeDefault.model, "claude-opus-4.5");
+    assert.equal(
+      sentOpusExplicitNativeDefault.thinking,
+      null,
+      "an explicit clear remains distinct from a temporarily unresolved UI value",
+    );
 
     // 3d-reasoningEffort. Models advertising ONLY reasoningEffort.enum work symmetrically (Audit Finding #10)
     const effortOnlyModel = {
@@ -21501,6 +22842,9 @@ test("Server model defaults, per-turn reasoning tier extraction, follow-up inher
     assert.equal(gotSettings.automaticDefaultModel, "mai-code-2");
     assert.equal(gotSettings.automaticDefaultThinking, "max");
     assert.equal(gotSettings.pushStatus, "custom");
+    assert.equal(gotSettings.pushHealth?.state, "unavailable");
+    assert.deepEqual(gotSettings.pushHealth?.warningCodes, ["test_runtime"]);
+    assert.equal(gotSettings.pushHealth?.phoneDisplayVerified, false);
     assert.equal(gotSettings.models.find((model) => model.id === "gpt-4.1")?.hiddenInVscode, true);
     assert.equal(gotSettings.modelPreferencesWarning, null);
 
@@ -26453,6 +27797,7 @@ test("card_file usage sources expand helper snapshots, preserve upstream cutoffs
     kind: "card_file" as const,
     file,
     refreshCommand: ["node", "helper.mjs"],
+    backgroundRefresh: true,
     staleAfterSeconds: 3600,
     limitations: ["spec limitation"],
   };
@@ -26489,6 +27834,16 @@ test("card_file usage sources expand helper snapshots, preserve upstream cutoffs
     assert.deepEqual(fresh.map((c) => c.id), ["portal:budget", "portal:quota"]);
     assert.equal(fresh[0].status, "available");
     assert.equal(fresh[0].category, "enterprise_portal");
+    assert.equal(fresh[0].refreshedAt, "2026-12-02T07:50:00.000Z");
+    assert.equal(fresh[0].refreshIntervalSeconds, 1800);
+    const backgroundSchedule = await refreshDueCardFileSourceInBackground(
+      spec,
+      Date.parse(nowIso),
+    );
+    assert.equal(backgroundSchedule.kind, "not_due");
+    if (backgroundSchedule.kind === "not_due") {
+      assert.equal(backgroundSchedule.nextDueInMs, 20 * 60_000);
+    }
     assert.equal(fresh[0].breakdowns?.[0].rows[0].label, "Team A");
     assert.deepEqual(fresh[0].limitations, ["spec limitation"]);
     assert.equal(fresh[1].status, "expired_auth");

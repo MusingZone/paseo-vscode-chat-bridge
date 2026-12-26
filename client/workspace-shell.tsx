@@ -16,7 +16,13 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { getComposeDraftRpc, listSessionsRpc, type SessionSummary } from "../shared/contracts";
+import {
+  getComposeDraftRpc,
+  listSessionsRpc,
+  type LandscapeKeyboardMode,
+  type MobileDensity,
+  type SessionSummary,
+} from "../shared/contracts";
 import {
   sanitizeSessionUriParam,
   shortIdFromUri,
@@ -28,7 +34,10 @@ import {
   recordComposeServerAckVersion,
 } from "./chat-draft-store";
 import { ChatList, resetChatListCacheForTests } from "./chat-list";
+import { useBridgeTranslation } from "./i18n";
 import { clearComposerPreferenceMemoryForTests } from "./composer-model-policy";
+import { useMobileDensityPreference } from "./mobile-density";
+import { useLandscapeKeyboardModePreference } from "./landscape-keyboard";
 import { clearReadingPositionMemoryForTests } from "./reading-position";
 import type { BackPressHandler } from "./dismiss-layer";
 import {
@@ -72,6 +81,8 @@ export interface VscodeChatsShellProps {
   forceListNavigation?: boolean;
   openComposeOnMount?: boolean;
   openUsageOnMount?: boolean;
+  mobileDensity?: MobileDensity;
+  landscapeKeyboardMode?: LandscapeKeyboardMode;
   onOpenSettings?: () => void;
 }
 
@@ -203,8 +214,11 @@ export function VscodeChatsShell({
   forceListNavigation = false,
   openComposeOnMount,
   openUsageOnMount,
+  mobileDensity,
+  landscapeKeyboardMode,
   onOpenSettings,
 }: VscodeChatsShellProps) {
+  const { t } = useBridgeTranslation();
   const effectiveWorkspaceDirectory = workspaceDirectory?.trim() || null;
   const effectiveOpenSettings = onOpenSettings ?? pluginSettingsOpener ?? undefined;
   const hasExplicitRawInitialSession = typeof initialSessionUri === "string";
@@ -259,18 +273,26 @@ export function VscodeChatsShell({
   const [splitListCollapsed, setSplitListCollapsed] = useState(
     () => persistedNavState.splitListCollapsed,
   );
+  const [detailInputActive, setDetailInputActive] = useState(false);
   const [shellMeasuredWidth, setShellMeasuredWidth] = useState(0);
-  const { width: shellWindowWidth } = useWindowDimensions();
+  const { width: shellWindowWidth, height: shellWindowHeight } = useWindowDimensions();
   const usableShellWidth =
     shellMeasuredWidth > 0
       ? shellMeasuredWidth
       : shellWindowWidth > 0
         ? shellWindowWidth
         : 960;
+  const shortNativeLandscape =
+    platform !== "web" &&
+    !compact &&
+    shellWindowHeight > 0 &&
+    shellWindowHeight <= 480;
   const splitListWidth =
-    usableShellWidth >= 720
-      ? 360
-      : Math.min(360, Math.max(300, Math.round(usableShellWidth * 0.42)));
+    shortNativeLandscape
+      ? 300
+      : usableShellWidth >= 720
+        ? 360
+        : Math.min(360, Math.max(300, Math.round(usableShellWidth * 0.42)));
   const nativeMobileSurface = platform !== "web";
   const canShowExpandedSplit =
     !nativeMobileSurface ||
@@ -280,9 +302,20 @@ export function VscodeChatsShell({
   const effectiveSplitListCollapsed =
     !compact &&
     Boolean(selectedSessionUri) &&
-    (splitListCollapsed || !canShowExpandedSplit);
+    (splitListCollapsed ||
+      !canShowExpandedSplit ||
+      (shortNativeLandscape && detailInputActive));
   const forcedSplitListCollapse =
-    effectiveSplitListCollapsed && !canShowExpandedSplit;
+    effectiveSplitListCollapsed &&
+    (!canShowExpandedSplit || (shortNativeLandscape && detailInputActive));
+  const compactForegroundInputPrompt =
+    Boolean(selectedSessionUri) &&
+    (compact || effectiveSplitListCollapsed);
+  const hideForegroundInputPromptBehindList =
+    (!compact &&
+      Boolean(selectedSessionUri) &&
+      !effectiveSplitListCollapsed) ||
+    (compact && !selectedSessionUri);
   const detailAvailableWidth = compact
     ? usableShellWidth
     : Math.max(
@@ -302,7 +335,13 @@ export function VscodeChatsShell({
     [],
   );
   const [foregroundInputPrompt, setForegroundInputPrompt] = useState<SessionSummary | null>(null);
-  const [detailInputActive, setDetailInputActive] = useState(false);
+  const foregroundInputPromptVisible = Boolean(
+    foregroundInputPrompt &&
+      (!selectedSessionUri ||
+        foregroundInputPrompt.resource !== selectedSessionUri) &&
+      !hideForegroundInputPromptBehindList &&
+      !detailInputActive,
+  );
   const dismissedInputKeysRef = useRef<Set<string>>(new Set());
   const childBackHandlerRef = useRef<BackPressHandler | null>(null);
   const registerChildBackHandler = useCallback((fn: BackPressHandler | null) => {
@@ -315,6 +354,9 @@ export function VscodeChatsShell({
 
   const fetchSessions = useRpc(listSessionsRpc);
   const fetchSessionsRef = useRef(fetchSessions);
+  const resolvedMobileDensity = useMobileDensityPreference(mobileDensity);
+  const resolvedLandscapeKeyboardMode =
+    useLandscapeKeyboardModePreference(landscapeKeyboardMode);
 
   useLayoutEffect(() => {
     selectedSessionUriRef.current = selectedSessionUri;
@@ -359,17 +401,25 @@ export function VscodeChatsShell({
     setForegroundInputPrompt(nextPrompt);
   }, [requestGuard]);
 
+  const checkForegroundNeedsInputRef = useRef(checkForegroundNeedsInput);
+  useLayoutEffect(() => {
+    checkForegroundNeedsInputRef.current = checkForegroundNeedsInput;
+  }, [checkForegroundNeedsInput]);
+  const foregroundInitialCheckScopeRef = useRef<string | null>(null);
   useEffect(() => {
-    void checkForegroundNeedsInput();
-  }, [selectedSessionUri, newChatOpen, checkForegroundNeedsInput]);
+    const nextScope = `${selectedSessionUri ?? ""}\0${newChatOpen ? "1" : "0"}`;
+    if (foregroundInitialCheckScopeRef.current === nextScope) return;
+    foregroundInitialCheckScopeRef.current = nextScope;
+    void checkForegroundNeedsInputRef.current();
+  }, [selectedSessionUri, newChatOpen]);
 
   useEffect(() => {
     const timer = setInterval(() => {
-      void checkForegroundNeedsInput();
+      void checkForegroundNeedsInputRef.current();
     }, 5_000);
     (timer as { unref?: () => void })?.unref?.();
     return () => clearInterval(timer);
-  }, [checkForegroundNeedsInput]);
+  }, []);
 
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
@@ -381,13 +431,13 @@ export function VscodeChatsShell({
       if (resumed) {
         // Keep dismissedInputKeysRef intact so pulling down Notification Center /
         // Control Center or copying text does NOT re-pop unchanged dismissed prompts.
-        void checkForegroundNeedsInput();
+        void checkForegroundNeedsInputRef.current();
       }
     });
     return () => {
       sub?.remove?.();
     };
-  }, [checkForegroundNeedsInput, requestGuard]);
+  }, [requestGuard]);
 
   // Sync in-plugin navigation mirror on every state change
   useEffect(() => {
@@ -636,6 +686,14 @@ export function VscodeChatsShell({
         backgroundColor: theme.colors.surface1,
         gap: 8,
       },
+      fgInputBannerCompact: {
+        minHeight: MIN_TOUCH_TARGET + 12,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
       fgInputHeader: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
@@ -651,6 +709,11 @@ export function VscodeChatsShell({
         flexDirection: "row" as const,
         flexWrap: "wrap" as const,
         gap: 8,
+      },
+      fgInputActionsCompact: {
+        flexWrap: "nowrap" as const,
+        flexShrink: 0,
+        gap: 6,
       },
       fgInputSwitchBtn: {
         minHeight: MIN_TOUCH_TARGET,
@@ -675,6 +738,11 @@ export function VscodeChatsShell({
         fontSize: 13,
         fontWeight: "600" as const,
       },
+      fgInputCompactActionText: {
+        color: theme.colors.foreground,
+        fontSize: 12,
+        fontWeight: "600" as const,
+      },
     }),
     [
       theme,
@@ -689,21 +757,42 @@ export function VscodeChatsShell({
       onLayout={handleShellLayout}
       testID={compact ? "vsc-shell-compact" : "vsc-shell-wide"}
     >
-      {foregroundInputPrompt &&
-      (!selectedSessionUri || foregroundInputPrompt.resource !== selectedSessionUri) &&
-      !detailInputActive ? (
+      {foregroundInputPromptVisible && foregroundInputPrompt ? (
         <View
-          style={styles.fgInputBanner}
+          style={[
+            styles.fgInputBanner,
+            compactForegroundInputPrompt ? styles.fgInputBannerCompact : null,
+          ]}
           testID="vsc-shell-needs-input-prompt"
+          accessibilityLabel={
+            compactForegroundInputPrompt
+              ? `${foregroundInputPrompt.title} 需要回答或确认`
+              : undefined
+          }
           accessibilityRole="alert"
         >
-          <View style={styles.fgInputHeader}>
+          <View
+            style={[
+              styles.fgInputHeader,
+              compactForegroundInputPrompt ? { minWidth: 0 } : null,
+            ]}
+          >
             <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
-            <Text style={styles.fgInputTitle} numberOfLines={2}>
-              有对话等待你的回答或工具确认：{foregroundInputPrompt.title}（{shortIdFromUri(foregroundInputPrompt.resource)}），是否切换过去？
+            <Text
+              style={styles.fgInputTitle}
+              numberOfLines={compactForegroundInputPrompt ? 1 : 2}
+            >
+              {compactForegroundInputPrompt
+                ? `待处理 · ${foregroundInputPrompt.title}`
+                : `有对话等待你的回答或工具确认：${foregroundInputPrompt.title}（${shortIdFromUri(foregroundInputPrompt.resource)}），是否切换过去？`}
             </Text>
           </View>
-          <View style={styles.fgInputActions}>
+          <View
+            style={[
+              styles.fgInputActions,
+              compactForegroundInputPrompt ? styles.fgInputActionsCompact : null,
+            ]}
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`立即切换处理 ${foregroundInputPrompt.title}`}
@@ -718,7 +807,16 @@ export function VscodeChatsShell({
                 setSelectedTitle(target.title);
               }}
             >
-              <Text style={styles.newBtnText}>立即切换处理</Text>
+              <Text style={[
+                compactForegroundInputPrompt
+                  ? styles.fgInputCompactActionText
+                  : styles.newBtnText,
+                compactForegroundInputPrompt
+                  ? { color: theme.colors.accentForeground }
+                  : null,
+              ]}>
+                {compactForegroundInputPrompt ? "切换" : "立即切换处理"}
+              </Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
@@ -732,7 +830,15 @@ export function VscodeChatsShell({
                 setForegroundInputPrompt(null);
               }}
             >
-              <Text style={styles.fgInputDismissText}>稍后</Text>
+              <Text
+                style={
+                  compactForegroundInputPrompt
+                    ? styles.fgInputCompactActionText
+                    : styles.fgInputDismissText
+                }
+              >
+                稍后
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -743,6 +849,7 @@ export function VscodeChatsShell({
           onOpenChange={setNewChatOpen}
           theme={theme}
           compact={compact}
+          mobileDensity={resolvedMobileDensity}
           bottomInset={bottomInset}
           preferredFolder={effectiveWorkspaceDirectory}
           onCreated={handleCreated}
@@ -753,6 +860,7 @@ export function VscodeChatsShell({
         <UsageDashboardView
           theme={theme}
           compact={compact}
+          mobileDensity={resolvedMobileDensity}
           bottomInset={bottomInset}
           onBack={() => setUsageOpen(false)}
           onRegisterBackHandler={registerChildBackHandler}
@@ -772,6 +880,7 @@ export function VscodeChatsShell({
               key={`chat-list-${host?.id ?? "default"}`}
               theme={theme}
               compact={compact}
+              mobileDensity={resolvedMobileDensity}
               splitPane={
                 !compact &&
                 Boolean(selectedSessionUri) &&
@@ -809,6 +918,8 @@ export function VscodeChatsShell({
                 key={`chat-detail-${host?.id ?? "default"}`}
                 theme={theme}
                 compact={compact}
+                mobileDensity={resolvedMobileDensity}
+                landscapeKeyboardMode={resolvedLandscapeKeyboardMode}
                 availableWidth={detailAvailableWidth}
                 bottomInset={bottomInset}
                 host={host}
@@ -826,15 +937,16 @@ export function VscodeChatsShell({
                     : () => setSplitListCollapsed((value) => !value)
                 }
                 onListRefreshNeeded={handleDetailListSync}
+                attentionPromptActive={foregroundInputPromptVisible}
                 onInputInteractionActiveChange={setDetailInputActive}
                 onRegisterBackHandler={registerChildBackHandler}
               />
             ) : (
               <View style={styles.emptyDetail} testID="vsc-detail-placeholder">
                 <Icon name="MessageSquareCode" size={34} color={theme.colors.foregroundMuted} />
-                <Text style={styles.emptyTitle}>选择一个 VS Code 对话</Text>
+                <Text style={styles.emptyTitle}>{t("detail.emptyTitle")}</Text>
                 <Text style={styles.emptyBody}>
-                  从左侧列表点选任意对话查看 Markdown 预览、工具调用、回答问题与实时回复，或直接发起一个原生 VS Code 对话。
+                  {t("detail.emptyBody")}
                 </Text>
                 <Pressable
                   accessibilityRole="button"
@@ -843,7 +955,9 @@ export function VscodeChatsShell({
                 >
                   <Icon name="Plus" size={18} color={theme.colors.accentForeground} />
                   <Text style={styles.newBtnText}>
-                    {hasComposeDraft ? "继续新建草稿" : "新建 VS Code 对话"}
+                    {hasComposeDraft
+                      ? t("detail.emptyContinueDraft")
+                      : t("detail.emptyStartNew")}
                   </Text>
                 </Pressable>
               </View>

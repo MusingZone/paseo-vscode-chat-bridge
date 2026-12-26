@@ -152,6 +152,8 @@ export interface BridgeSessionDetail {
   turns: NormalizedTurn[];
   totalTurns?: number;
   turnOffset?: number;
+  historyHasMore?: boolean;
+  historyLoadError?: string | null;
   source: string;
   isPinned?: boolean;
   pinSource?: 'local' | 'vscode' | null;
@@ -298,6 +300,19 @@ export function fetchSessionDetail(
   ref: string,
   opts?: { turns?: number; chat?: string; endpointOptions?: Record<string, unknown> }
 ): Promise<BridgeSessionDetailResult>;
+
+export function extractCurrentSessionModelSelection(
+  sessionState: unknown,
+  chatUri: string,
+): { id: string; config?: Record<string, unknown> } | null;
+
+export function extractModelSelectionThinking(
+  modelSelection: { config?: Record<string, unknown> } | null | undefined,
+): string | null;
+
+export function extractModelSelectionThinkingSource(
+  modelSelection: { config?: Record<string, unknown> } | null | undefined,
+): 'explicit' | 'default' | 'host_unexposed';
 
 export function fetchEligibleModels(opts?: {
   provider?: string;

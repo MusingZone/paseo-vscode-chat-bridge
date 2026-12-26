@@ -7,6 +7,9 @@ import {
   connectWithVersionCheck,
   enrichSessionSummaryModels,
   extractBackgroundWork,
+  extractCurrentSessionModelSelection,
+  extractModelSelectionThinking,
+  extractModelSelectionThinkingSource,
   extractPendingMessages,
   fetchBridgeSessions,
   fetchSessionDetail,
@@ -30,6 +33,7 @@ import {
 import {
   ActionType,
   classifyStatus,
+  fetchChatTurnWindow,
   ROOT_CHANNEL,
   SessionStatus,
   type AhpActionEnvelope,
@@ -41,11 +45,15 @@ import {
   getInFlightReadMutation,
   isHermeticTestRuntime,
   promoteSentPendingSelection,
+  readConfig,
+  readNotificationWatchStates,
   readUiState,
   reconcileSentTurnSelectionsForSnapshot,
   reconcileHostPinStateOverrides,
   reconcileHostReadStateOverride,
   resolveStoredSessionPinState,
+  writeNotificationWatchStates,
+  type NotificationWatchRecord,
 } from "#bridge/runtime";
 import {
   extractToolDetail,
@@ -53,6 +61,7 @@ import {
   lookupSessionChatsReadOnly,
   readSdkTranscript,
   readVscodeAgentPinnedSessionsReadOnly,
+  selectSessionChatRowForTranscript,
   summarizeToolArgs,
 } from "#bridge/store";
 import { enrichSessionContentActivity } from "#bridge/session-recency";
@@ -87,6 +96,7 @@ import {
   mapSessionDetail,
   mapSessionSummariesWithClaims,
   reconcileListWeakAgyMatches,
+  armPhoneWatchdog,
   safeErrorMessage,
 } from "./bridge-handlers";
 import {
@@ -242,6 +252,7 @@ export interface WatchRuntimeOptions {
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   onDiagnostic?: (diag: HealthNotifyDiagnostic) => void;
   inputAttentionOnly?: boolean;
+  persistNotificationWatchState?: boolean;
 }
 
 export function resolveSessionPinState(
@@ -330,11 +341,7 @@ export function shouldRefreshSessionsWatchForNotification(
     return envelope?.action?.requiresResultConfirmation === true;
   }
   if (actionType === ActionType.SessionChatUpdated) {
-    const summary = isRecord(envelope?.action?.summary) ? envelope.action.summary : null;
-    return (
-      typeof summary?.status === "number" &&
-      Boolean(summary.status & SessionStatus.InputNeeded)
-    );
+    return true;
   }
   return Boolean(actionType && INPUT_ATTENTION_ACTION_TYPES.has(actionType));
 }
@@ -602,6 +609,63 @@ export function diffSessionInputTransitions(
     if (previous.get(session.resource) !== signature) changed.push(session.resource);
   }
   return { next, changed };
+}
+
+export function diffSessionNotificationWatchStates(
+  previous: Readonly<Record<string, NotificationWatchRecord>>,
+  sessions: readonly SessionSummary[],
+  nowIso = new Date().toISOString(),
+): {
+  next: Record<string, NotificationWatchRecord>;
+  running: string[];
+  completionPending: string[];
+} {
+  const next: Record<string, NotificationWatchRecord> = {};
+  const running: string[] = [];
+  const completionPending: string[] = [];
+
+  for (const session of sessions) {
+    if (session.isArchived) continue;
+    const prior = previous[session.resource];
+    const lastKnownModifiedAt = session.modifiedAt || prior?.lastKnownModifiedAt || null;
+    if (session.statusKey === "running") {
+      next[session.resource] = {
+        phase: "running",
+        observedAt: nowIso,
+        lastKnownModifiedAt,
+        attempts: prior?.phase === "running" ? prior.attempts : 0,
+        lastAttemptAt: prior?.phase === "running" ? prior.lastAttemptAt : null,
+      };
+      running.push(session.resource);
+      continue;
+    }
+
+    if (session.statusKey === "input") {
+      continue;
+    }
+
+    if (prior?.phase === "running") {
+      next[session.resource] = {
+        phase: "completion_pending",
+        observedAt: nowIso,
+        lastKnownModifiedAt,
+        attempts: 0,
+        lastAttemptAt: null,
+      };
+      completionPending.push(session.resource);
+      continue;
+    }
+
+    if (prior?.phase === "completion_pending") {
+      next[session.resource] = {
+        ...prior,
+        lastKnownModifiedAt,
+      };
+      completionPending.push(session.resource);
+    }
+  }
+
+  return { next, running, completionPending };
 }
 
 function normalizeNonAlertHealthDetail(detail: string | null | undefined): string {
@@ -1068,19 +1132,42 @@ export function mergeAuthoritativeResyncDetail(
   );
   const previousById = new Map(previousTerminal.map((turn) => [turn.id, turn]));
   const incomingIds = new Set(incoming.turns.map((turn) => turn.id));
-  const mergedTurns = incoming.turns.map((turn) => {
+  let mergedTurns = incoming.turns.map((turn) => {
     const prior = previousById.get(turn.id);
     return prior ? mergeTerminalTurn(prior, turn) : turn;
   });
+  if (incoming.historyHasMore) {
+    for (const previousTurn of previousTerminal) {
+      if (!incomingIds.has(previousTurn.id)) {
+        mergedTurns.unshift(previousTurn);
+      }
+    }
+    const seen = new Set<string>();
+    for (let index = mergedTurns.length - 1; index >= 0; index -= 1) {
+      if (seen.has(mergedTurns[index].id)) {
+        mergedTurns.splice(index, 1);
+      } else {
+        seen.add(mergedTurns[index].id);
+      }
+    }
+  }
   const previousLast = previous.turns[previous.turns.length - 1];
   if (
     previousLast &&
     isTerminalTurnState(previousLast.state) &&
-    !incomingIds.has(previousLast.id)
+    !incomingIds.has(previousLast.id) &&
+    !mergedTurns.some((turn) => turn.id === previousLast.id)
   ) {
     mergedTurns.push(previousLast);
   }
   mergedTurns.sort((a, b) => a.turnNumber - b.turnNumber);
+  if (incoming.historyHasMore) {
+    mergedTurns = mergedTurns.map((turn, index) =>
+      turn.turnNumber === index + 1
+        ? turn
+        : { ...turn, turnNumber: index + 1 },
+    );
+  }
 
   const latestSelection = [...mergedTurns]
     .reverse()
@@ -1090,7 +1177,14 @@ export function mergeAuthoritativeResyncDetail(
     ...incoming,
     turns: mergedTurns,
     totalTurns: Math.max(incoming.totalTurns, previous.totalTurns, mergedTurns.length),
-    turnOffset: Math.min(incoming.turnOffset, previous.turnOffset),
+    turnOffset: incoming.historyHasMore
+      ? Math.min(incoming.turnOffset, previous.turnOffset)
+      : incoming.turnOffset,
+    historyHasMore: incoming.historyHasMore ?? previous.historyHasMore,
+    historyLoadError:
+      incoming.historyLoadError === undefined
+        ? previous.historyLoadError
+        : incoming.historyLoadError,
     model: latestSelection?.model ?? incoming.model ?? previous.model,
     thinking: latestSelection ? latestSelection.thinking : incoming.thinking ?? previous.thinking,
     thinkingSource: latestSelection
@@ -2651,7 +2745,7 @@ async function enrichRunningSessionsHealthOnClient(
   return reconcileListWeakAgyMatches(enriched, agyRuns, nowMs);
 }
 
-// ─── Subscription 1: Live VS Code sessions list (mounted-only) ──────────────
+// ─── Subscription 1: Live VS Code sessions list ─────────────────────────────
 
 export async function handleSessionsWatch(
   _input: SubscriptionInput<typeof sessionsWatchSub>,
@@ -2672,6 +2766,27 @@ export async function handleSessionsWatch(
       : DEFAULT_MAX_PUSH_ATTEMPTS;
   let inputBaselineEstablished = false;
   let lastInputStateBySession = new Map<string, string>();
+  let notificationWatchBaselineEstablished = false;
+  let notificationWatchPersistenceBlocked = false;
+  let notificationWatchStates: Record<string, NotificationWatchRecord> = {};
+  const globallyArmedWatchdogs = new Set<string>();
+  const globalAttentionWatch = options?.inputAttentionOnly === true;
+  const notificationWatchPersistenceEnabled =
+    globalAttentionWatch &&
+    (!isHermeticTestRuntime() || options?.persistNotificationWatchState === true);
+  if (notificationWatchPersistenceEnabled) {
+    try {
+      notificationWatchStates = readNotificationWatchStates();
+    } catch (err) {
+      notificationWatchPersistenceBlocked = true;
+      console.warn(
+        "[vscode-chat-bridge] notification_watch_state_read_error code=" +
+          (err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code || "unknown").slice(0, 80)
+            : "unknown"),
+      );
+    }
+  }
   let activeCleanup: (() => void) | null = null;
 
   const abortAll = () => {
@@ -2684,6 +2799,58 @@ export async function handleSessionsWatch(
 
   let consecutiveFailures = 0;
   let hasEmittedInitialSnapshot = false;
+
+  const persistNotificationWatchStates = (
+    next: Record<string, NotificationWatchRecord>,
+  ) => {
+    notificationWatchStates = next;
+    if (!notificationWatchPersistenceEnabled || notificationWatchPersistenceBlocked) return;
+    try {
+      writeNotificationWatchStates(next);
+    } catch (err) {
+      notificationWatchPersistenceBlocked = true;
+      console.warn(
+        "[vscode-chat-bridge] notification_watch_state_write_error code=" +
+          (err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code || "unknown").slice(0, 80)
+            : "unknown"),
+      );
+    }
+  };
+
+  const settleNotificationWatchState = (
+    sessionUri: string,
+    diagnostic: HealthNotifyDiagnostic,
+  ) => {
+    options?.onDiagnostic?.(diagnostic);
+    const terminalDecisions = new Set<HealthNotifyDiagnostic["decision"]>([
+      "pushed",
+      "queued_by_helper",
+      "suppressed_deduped",
+      "suppressed_disabled",
+      "suppressed_config",
+      "suppressed_stage_chat",
+      "suppressed_waiting_input",
+      "suppressed_user_stopped",
+      "suppressed_not_running",
+    ]);
+    if (!terminalDecisions.has(diagnostic.decision)) return;
+    const current = notificationWatchStates[sessionUri];
+    if (!current) return;
+    if (
+      current.phase === "running" &&
+      diagnostic.channel === "health" &&
+      diagnostic.healthState !== "interrupted" &&
+      diagnostic.decision !== "suppressed_user_stopped" &&
+      diagnostic.decision !== "suppressed_disabled"
+    ) {
+      return;
+    }
+    const next = { ...notificationWatchStates };
+    delete next[sessionUri];
+    persistNotificationWatchStates(next);
+    globallyArmedWatchdogs.delete(sessionUri);
+  };
 
   try {
     while (!signal.aborted) {
@@ -2880,6 +3047,57 @@ export async function handleSessionsWatch(
         reportSlowListPhase("health", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
         updateSessionSearchCatalog(mapped);
+        if (globalAttentionWatch) {
+          const summaryByUri = new Map(mapped.map((session) => [session.resource, session]));
+          const priorNotificationWatchStates = notificationWatchStates;
+          const notificationDiff = diffSessionNotificationWatchStates(
+            priorNotificationWatchStates,
+            mapped,
+            new Date(nowFn()).toISOString(),
+          );
+          persistNotificationWatchStates(notificationDiff.next);
+
+          const armGlobalWatchdog = (
+            sessionUri: string,
+            initialDelayMs?: number,
+          ) => {
+            const summary = summaryByUri.get(sessionUri);
+            if (!summary || globallyArmedWatchdogs.has(sessionUri)) return;
+            globallyArmedWatchdogs.add(sessionUri);
+            armPhoneWatchdog(
+              sessionUri,
+              summary.defaultChat ?? null,
+              endpointOptions,
+              {
+                ...(initialDelayMs === undefined ? {} : { initialDelayMs }),
+                persistNotificationWatchState: false,
+                stallThresholdMs: options?.stallThresholdMs,
+                clientToolStallMs: options?.clientToolStallMs,
+                retryDelayMs: inputRetryDelayMs,
+                now: nowFn,
+                setTimer: setWatchTimer,
+                clearTimer: clearWatchTimer,
+                onDiagnostic: (diag) => settleNotificationWatchState(sessionUri, diag),
+              },
+            );
+          };
+
+          const firstNotificationSnapshot = !notificationWatchBaselineEstablished;
+          for (const sessionUri of notificationDiff.running) {
+            const prior = priorNotificationWatchStates[sessionUri];
+            if (firstNotificationSnapshot || prior?.phase !== "running") {
+              armGlobalWatchdog(sessionUri);
+            }
+          }
+          for (const sessionUri of notificationDiff.completionPending) {
+            const prior = priorNotificationWatchStates[sessionUri];
+            if (firstNotificationSnapshot || prior?.phase !== "completion_pending") {
+              globallyArmedWatchdogs.delete(sessionUri);
+              armGlobalWatchdog(sessionUri, 250);
+            }
+          }
+          notificationWatchBaselineEstablished = true;
+        }
         const inputDiff = diffSessionInputTransitions(lastInputStateBySession, mapped);
         if (inputBaselineEstablished || options?.inputAttentionOnly) {
           for (const sessionUri of inputDiff.changed) {
@@ -3134,10 +3352,18 @@ export async function handleSessionsWatch(
 export function startInputAttentionWatch(
   options?: Omit<WatchRuntimeOptions, "inputAttentionOnly">,
 ): () => void {
+  const cfg = readConfig();
+  const inputDisabled = process.env.VSC_DISABLE_INPUT_PUSH === "1";
+  const completeDisabled =
+    process.env.VSC_DISABLE_COMPLETE_PUSH === "1" ||
+    cfg.notifyOnComplete !== true;
+  const stallDisabled =
+    process.env.VSC_DISABLE_STALL_PUSH === "1" ||
+    cfg.notifyOnStall === false;
   if (
     isHermeticTestRuntime() ||
     process.env.VSC_DISABLE_PHONE_PUSH === "1" ||
-    process.env.VSC_DISABLE_INPUT_PUSH === "1"
+    (inputDisabled && completeDisabled && stallDisabled)
   ) {
     return () => {};
   }
@@ -3230,6 +3456,7 @@ async function buildDetailSnapshotOnClient(
     chats?: AhpChatSummary[];
     activeClients?: Array<{ clientId?: string; tools?: unknown[] }>;
     inputNeeded?: InputNeededRecord[];
+    config?: unknown;
   };
 
   const chats = Array.isArray(sessState.chats) && sessState.chats.length > 0
@@ -3295,7 +3522,7 @@ async function buildDetailSnapshotOnClient(
       chatSub = await client.subscribe(targetChat, { view: { turns: maxTurns } });
     }
     chatSnapshotServerSeq = snapshotSequence(chatSub?.snapshot);
-    const chatState = chatSub?.snapshot?.state as {
+    let chatState = chatSub?.snapshot?.state as {
       modifiedAt?: string;
       turns?: Array<Record<string, unknown>>;
       activeTurn?: Record<string, unknown>;
@@ -3304,11 +3531,24 @@ async function buildDetailSnapshotOnClient(
       turnCount?: number;
       turnOffset?: number;
       turnsOffset?: number;
+      turnsNextCursor?: string;
       status?: number;
       steeringMessage?: unknown;
       queuedMessages?: unknown[];
     } | undefined;
     if (chatState) {
+      const paged = await fetchChatTurnWindow(
+        client,
+        targetChat,
+        chatState,
+        maxTurns,
+      );
+      chatState = paged.state as typeof chatState;
+      detail = {
+        ...detail,
+        historyHasMore: paged.historyHasMore,
+        historyLoadError: paged.historyLoadError,
+      };
       const mergedPending = collectPendingInputs(
         sessState as Record<string, unknown>,
         chatState as Record<string, unknown>,
@@ -3331,9 +3571,21 @@ async function buildDetailSnapshotOnClient(
         maxTurns,
       });
       const rawTurns = allRawTurns.slice(-maxTurns);
-      const normalized = rawTurns.map((t) => normalizeAhpTurn(t, { active: false }));
+      const normalized = rawTurns.map((turn) =>
+        applySentTurnSelectionProvenance(
+          summary.resource,
+          normalizeAhpTurn(turn, { active: false }),
+          targetChat,
+        ),
+      );
       if (chatState.activeTurn) {
-        normalized.push(normalizeAhpTurn(chatState.activeTurn, { active: true }));
+        normalized.push(
+          applySentTurnSelectionProvenance(
+            summary.resource,
+            normalizeAhpTurn(chatState.activeTurn, { active: true }),
+            targetChat,
+          ),
+        );
       }
       const activeCount = chatState.activeTurn ? 1 : 0;
       const hostTotal =
@@ -3344,7 +3596,13 @@ async function buildDetailSnapshotOnClient(
             : typeof chatState.turnCount === "number"
               ? chatState.turnCount
               : null;
-      const totalTurns = Math.max(hostTotal ?? 0, allRawTurns.length + activeCount, normalized.length);
+      const totalTurns = Math.max(
+        hostTotal ?? 0,
+        paged.knownTurnCount + activeCount + (
+          chatState.turnsNextCursor ? 1 : 0
+        ),
+        normalized.length,
+      );
       const hostOffset =
         typeof chatState.turnOffset === "number"
           ? chatState.turnOffset
@@ -3367,12 +3625,27 @@ async function buildDetailSnapshotOnClient(
         turns: mappedTurns,
         sessionUsage: computeSessionUsage(mappedTurns),
       };
+      const sessionModelSelection = extractCurrentSessionModelSelection(
+        sessState,
+        targetChat,
+      );
       for (let i = detail.turns.length - 1; i >= 0; i -= 1) {
         const selection = resolveTurnSelection(detail.turns[i]);
         if (selection.model) {
+          const sessionThinking =
+            sessionModelSelection?.id &&
+            sessionModelSelection.id.trim().toLowerCase() ===
+              selection.model.trim().toLowerCase()
+              ? extractModelSelectionThinking(sessionModelSelection)
+              : null;
           detail.model = selection.model;
-          detail.thinking = selection.thinking;
-          detail.thinkingSource = selection.thinkingSource;
+          detail.thinking = selection.thinking || sessionThinking || null;
+          detail.thinkingSource =
+            selection.thinking
+              ? selection.thinkingSource
+              : sessionThinking
+                ? extractModelSelectionThinkingSource(sessionModelSelection)
+                : selection.thinkingSource;
           break;
         }
       }
@@ -3388,43 +3661,51 @@ async function buildDetailSnapshotOnClient(
   if (detail.turns.length === 0 || !detail.model) {
     const dbRows = await lookupSessionChatsReadOnly(summary.resource);
     if (dbRows.length > 0) {
-      const primaryRow = (targetChat && dbRows.find((r) => r.chatUri === targetChat)) || dbRows[0];
-      if (!detail.model && primaryRow.modelId) {
-        detail.model = primaryRow.modelId;
-        detail.thinking = null;
-        detail.thinkingSource = "host_unexposed";
-      }
-      if (detail.turns.length === 0) {
-        const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
-        if (transcript) {
-          if (!detail.model && transcript.model) {
-            detail.model = transcript.model;
-            detail.thinking = transcript.thinking ?? null;
-            detail.thinkingSource = transcript.thinkingSource ?? "host_unexposed";
-          }
-          if (transcript.turns.length > 0) {
-            const totalTurns =
-              typeof transcript.totalTurns === "number"
-                ? Math.max(transcript.totalTurns, transcript.turns.length)
-                : transcript.turns.length;
-            const turnOffset = Math.max(0, totalTurns - transcript.turns.length);
-            const fallbackTurns = transcript.turns.map((turn, idx) =>
-              mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
-            );
-            detail = {
-              ...detail,
-              source: "events.jsonl",
-              totalTurns,
-              turnOffset,
-              turns: fallbackTurns,
-            };
-            for (let i = fallbackTurns.length - 1; i >= 0; i -= 1) {
-              const selection = resolveTurnSelection(fallbackTurns[i]);
-              if (selection.model) {
-                detail.model = selection.model;
-                detail.thinking = selection.thinking;
-                detail.thinkingSource = selection.thinkingSource;
-                break;
+      const primaryRow = selectSessionChatRowForTranscript(
+        dbRows,
+        targetChat,
+        detail.defaultChat,
+      );
+      if (primaryRow) {
+        if (!detail.model && primaryRow.modelId) {
+          detail.model = primaryRow.modelId;
+          detail.thinking = null;
+          detail.thinkingSource = "host_unexposed";
+        }
+        if (detail.turns.length === 0) {
+          const transcript = readSdkTranscript(primaryRow.sdkSessionId, { maxTurns });
+          if (transcript) {
+            if (!detail.model && transcript.model) {
+              detail.model = transcript.model;
+              detail.thinking = transcript.thinking ?? null;
+              detail.thinkingSource = transcript.thinkingSource ?? "host_unexposed";
+            }
+            if (transcript.turns.length > 0) {
+              const totalTurns =
+                typeof transcript.totalTurns === "number"
+                  ? Math.max(transcript.totalTurns, transcript.turns.length)
+                  : transcript.turns.length;
+              const turnOffset = Math.max(0, totalTurns - transcript.turns.length);
+              const fallbackTurns = transcript.turns.map((turn, idx) =>
+                mapNormalizedTurn(detail.resource, detail.chatUri, turn, turnOffset + idx + 1),
+              );
+              detail = {
+                ...detail,
+                source: "events.jsonl",
+                totalTurns,
+                turnOffset,
+                historyHasMore: false,
+                historyLoadError: null,
+                turns: fallbackTurns,
+              };
+              for (let i = fallbackTurns.length - 1; i >= 0; i -= 1) {
+                const selection = resolveTurnSelection(fallbackTurns[i]);
+                if (selection.model) {
+                  detail.model = selection.model;
+                  detail.thinking = selection.thinking;
+                  detail.thinkingSource = selection.thinkingSource;
+                  break;
+                }
               }
             }
           }

@@ -112,6 +112,98 @@ function pcFileMatchesQuery(item: PcFileItem, query: string): boolean {
 const CHAT_FILE_PAGE_SIZE = 50;
 const GLOBAL_FILE_PAGE_SIZE = 80;
 
+type ChatFileKind = "all" | "document" | "data" | "image" | "code" | "other";
+type ChatFileSort = "document-first" | "recent";
+
+const CHAT_FILE_KIND_ORDER: readonly ChatFileKind[] = [
+  "all",
+  "document",
+  "data",
+  "image",
+  "code",
+  "other",
+];
+
+function chatFileKindLabel(
+  kind: ChatFileKind,
+  labels: Record<ChatFileKind, string>,
+): string {
+  return labels[kind];
+}
+
+const DOCUMENT_EXTENSIONS = new Set([
+  "md", "markdown", "mdx", "txt", "rtf", "pdf", "doc", "docx", "ppt",
+  "pptx", "odt", "odp", "html", "htm", "xhtml",
+]);
+const DATA_EXTENSIONS = new Set([
+  "csv", "tsv", "json", "jsonl", "jsonc", "xml", "yaml", "yml", "toml",
+  "ini", "cfg", "conf", "properties", "log", "sql", "xls", "xlsx",
+  "ods", "parquet",
+]);
+const IMAGE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "svg",
+  "tif", "tiff", "avif",
+]);
+const CODE_EXTENSIONS = new Set([
+  "asm", "astro", "bash", "bat", "c", "cc", "cjs", "cmake", "cpp", "cs",
+  "cxx", "dart", "diff", "dockerfile", "ex", "exs", "go", "gradle",
+  "groovy", "h", "hcl", "hh", "hpp", "hxx", "java", "js", "jsx", "kt",
+  "kts", "lua", "m", "mjs", "mm", "nix", "patch", "php", "pl", "pm",
+  "ps1", "psd1", "psm1", "py", "r", "rb", "rs", "scala", "scss", "sh",
+  "svelte", "swift", "tf", "tfvars", "ts", "tsx", "vue", "zsh",
+]);
+
+export function classifyChatFileKind(item: Pick<PcFileItem, "extension" | "name">): ChatFileKind {
+  const extension = item.extension.trim().replace(/^\./, "").toLocaleLowerCase();
+  const lowerName = item.name.trim().toLocaleLowerCase();
+  if (
+    /^(?:readme|license|licence|notice|changelog|contributing|authors|code_of_conduct)(?:\.|$)/.test(
+      lowerName,
+    )
+  ) {
+    return "document";
+  }
+  if (lowerName === "dockerfile" || lowerName.startsWith("dockerfile.")) {
+    return "code";
+  }
+  if (lowerName === "cmakelists.txt") return "code";
+  if (DOCUMENT_EXTENSIONS.has(extension)) return "document";
+  if (DATA_EXTENSIONS.has(extension)) return "data";
+  if (IMAGE_EXTENSIONS.has(extension)) return "image";
+  if (CODE_EXTENSIONS.has(extension)) return "code";
+  return "other";
+}
+
+function chatFileKindRank(kind: ChatFileKind): number {
+  return kind === "document"
+    ? 0
+    : kind === "data"
+      ? 1
+      : kind === "image"
+        ? 2
+        : kind === "code"
+          ? 3
+          : 4;
+}
+
+export function sortChatFiles(
+  items: readonly PcFileItem[],
+  sort: ChatFileSort,
+): PcFileItem[] {
+  return items.slice().sort((left, right) => {
+    if (sort === "document-first") {
+      const typeDelta =
+        chatFileKindRank(classifyChatFileKind(left)) -
+        chatFileKindRank(classifyChatFileKind(right));
+      if (typeDelta !== 0) return typeDelta;
+    }
+    return (
+      (Date.parse(right.modifiedAt) || 0) -
+      (Date.parse(left.modifiedAt) || 0)
+    );
+  });
+}
+
 export function pcItemToPreviewTarget(item: PcFileItem): ParsedFileLinkRef {
   return {
     raw: item.path,
@@ -165,11 +257,13 @@ function PcFileRow({
   theme,
   compact,
   onPress,
+  disabled = false,
 }: {
   item: PcFileItem;
   theme: PluginTheme;
   compact: boolean;
   onPress: (item: PcFileItem) => void;
+  disabled?: boolean;
 }) {
   const { t } = useBridgeTranslation();
   const versionText = item.versions?.length
@@ -179,7 +273,9 @@ function PcFileRow({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`预览 ${item.foldedName}`}
+      accessibilityState={{ disabled }}
       testID={`vsc-pc-file-row-${item.name}`}
+      disabled={disabled}
       style={{
         minHeight: MIN_TOUCH_TARGET + 8,
         paddingHorizontal: compact ? 11 : 13,
@@ -189,6 +285,7 @@ function PcFileRow({
         gap: 10,
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
+        opacity: disabled ? 0.58 : 1,
       }}
       onPress={() => onPress(item)}
     >
@@ -317,6 +414,17 @@ export function PcChatFilesSheet({
   onOpen: (item: PcFileItem) => void;
 }) {
   const { t } = useBridgeTranslation();
+  const chatFileKindLabels = useMemo<Record<ChatFileKind, string>>(
+    () => ({
+      all: t("files.kindAll"),
+      document: t("files.kindDocument"),
+      data: t("files.kindData"),
+      image: t("files.kindImage"),
+      code: t("files.kindCode"),
+      other: t("files.kindOther"),
+    }),
+    [t],
+  );
   const [localQuery, setLocalQuery] = useState("");
   const query = controlledQuery ?? localQuery;
   const setQuery = onQueryChange ?? setLocalQuery;
@@ -340,27 +448,43 @@ export function PcChatFilesSheet({
       ? availableSheetHeight
       : Math.round(effectiveOverlayHeight * 0.78);
   const [visibleLimit, setVisibleLimit] = useState(CHAT_FILE_PAGE_SIZE);
+  const [kind, setKind] = useState<ChatFileKind>("all");
+  const [sort, setSort] = useState<ChatFileSort>("document-first");
   const groups = result?.groups ?? [];
   const totalCount = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const kindCounts = useMemo(() => {
+    const counts: Record<ChatFileKind, number> = {
+      all: 0,
+      document: 0,
+      data: 0,
+      image: 0,
+      code: 0,
+      other: 0,
+    };
+    for (const group of groups) {
+      for (const item of group.items) {
+        counts.all += 1;
+        counts[classifyChatFileKind(item)] += 1;
+      }
+    }
+    return counts;
+  }, [groups]);
   const filteredGroups = useMemo(() => {
     const normalized = query.trim();
     return groups
       .map((group) => ({
         ...group,
-        items: group.items
-          .filter((item) =>
-            !normalized ||
-            pcFileMatchesQuery(item, normalized),
-          )
-          .slice()
-          .sort(
-            (left, right) =>
-              (Date.parse(right.modifiedAt) || 0) -
-              (Date.parse(left.modifiedAt) || 0),
+        items: sortChatFiles(
+          group.items.filter(
+            (item) =>
+              (kind === "all" || classifyChatFileKind(item) === kind) &&
+              (!normalized || pcFileMatchesQuery(item, normalized)),
           ),
+          sort,
+        ),
       }))
       .filter((group) => group.items.length > 0);
-  }, [groups, query]);
+  }, [groups, kind, query, sort]);
   const filteredCount = filteredGroups.reduce(
     (sum, group) => sum + group.items.length,
     0,
@@ -384,6 +508,8 @@ export function PcChatFilesSheet({
     if (!open) {
       setQuery("");
       setVisibleLimit(CHAT_FILE_PAGE_SIZE);
+      setKind("all");
+      setSort("document-first");
     }
   }, [open, result?.generatedAt]);
   const handleOverlayLayout = useCallback((event: LayoutChangeEvent) => {
@@ -403,7 +529,7 @@ export function PcChatFilesSheet({
   }, [keyboardVisible, onClose, query]);
   useEffect(() => {
     setVisibleLimit(CHAT_FILE_PAGE_SIZE);
-  }, [query, result?.generatedAt]);
+  }, [kind, query, result?.generatedAt, sort]);
   if (!open) return null;
   return (
     <View
@@ -554,6 +680,139 @@ export function PcChatFilesSheet({
                 </Text>
               </View>
             ) : null}
+            {!compactKeyboardChrome ? (
+            <>
+            <View
+              accessibilityRole="toolbar"
+              testID="vsc-chat-files-kind-filter"
+              style={{
+                flexDirection: "row",
+                gap: 6,
+                paddingTop: 7,
+                flexWrap: "nowrap",
+              }}
+            >
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ gap: 6 }}
+              >
+                {CHAT_FILE_KIND_ORDER.filter(
+                  (itemKind) =>
+                    itemKind === "all" ||
+                    itemKind === kind ||
+                    kindCounts[itemKind] > 0,
+                ).map((itemKind) => {
+                  const selected = itemKind === kind;
+                  return (
+                    <Pressable
+                      key={itemKind}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      testID={`vsc-chat-files-kind-${itemKind}`}
+                      style={{
+                        minHeight: MIN_TOUCH_TARGET,
+                        paddingHorizontal: 11,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: selected
+                          ? theme.colors.surface2
+                          : theme.colors.surface1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                      }}
+                      onPress={() => setKind(itemKind)}
+                    >
+                      <Text
+                        style={{
+                          color: selected
+                            ? theme.colors.accent
+                            : theme.colors.foreground,
+                          fontSize: 12.5,
+                          fontWeight: selected ? "700" : "600",
+                        }}
+                      >
+                        {chatFileKindLabel(itemKind, chatFileKindLabels)}
+                      </Text>
+                      <Text
+                        style={{
+                          color: selected
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        {kindCounts[itemKind]}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingTop: 6,
+                gap: 8,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11.5,
+                }}
+                numberOfLines={1}
+              >
+                {kind === "all"
+                  ? t("files.kindAll")
+                  : `${chatFileKindLabel(kind, chatFileKindLabels)} · ${filteredCount}`}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("files.sortToggle")}
+                testID="vsc-chat-files-sort"
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: 9,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                }}
+                onPress={() =>
+                  setSort((current) =>
+                    current === "document-first" ? "recent" : "document-first",
+                  )
+                }
+              >
+                <Icon
+                  name={sort === "document-first" ? "ArrowDownAZ" : "Clock"}
+                  size={14}
+                  color={theme.colors.foreground}
+                />
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {sort === "document-first"
+                    ? t("files.sortDocumentFirst")
+                    : t("files.sortRecent")}
+                </Text>
+              </Pressable>
+            </View>
+            </>
+            ) : null}
             </View>
         <ScrollView
           nestedScrollEnabled
@@ -580,6 +839,7 @@ export function PcChatFilesSheet({
                       theme={theme}
                       compact={compact}
                       onPress={onOpen}
+                      disabled={searching}
                     />
                   ))}
                 </View>

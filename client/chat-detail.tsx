@@ -44,7 +44,9 @@ import {
   type ChatSummary,
   type ChatWatchEvent,
   type InputNeededItem,
+  type LandscapeKeyboardMode,
   type MessageAttachment,
+  type MobileDensity,
   type ModelOption,
   type PcFileItem,
   type PendingMessage,
@@ -176,6 +178,13 @@ import {
   resolveFollowUpModelAndThinking,
 } from "./composer-model-policy";
 import { advertisedFusionStatus, advertisedRoutingTierLabel, buildModelPickerGroups, modelThinkingLabel } from "./model-picker";
+import { DEFAULT_MOBILE_DENSITY } from "./mobile-density";
+import {
+  DEFAULT_LANDSCAPE_KEYBOARD_MODE,
+  resolveLandscapeFollowUpMode,
+  resolveLandscapeKeyboardBottomPadding,
+} from "./landscape-keyboard";
+import { ModelCatalogDisclosure } from "./model-catalog-status";
 import {
   DismissBackdrop,
   OverlayDismissRegion,
@@ -202,6 +211,7 @@ import {
   pcItemToPreviewTarget,
 } from "./pc-files-screen";
 import { InputRequestPanel } from "./input-request-panel";
+import { KeyboardDismissIcon } from "./keyboard-dismiss-icon";
 import {
   resolveBottomSafeAreaPadding,
   resolveSoftKeyboardActive,
@@ -317,6 +327,8 @@ export function formatQuestionDraftPreview(state: QuestionDraftState): string {
 export interface ChatDetailProps {
   theme: PluginTheme;
   compact: boolean;
+  mobileDensity?: MobileDensity;
+  landscapeKeyboardMode?: LandscapeKeyboardMode;
   availableWidth?: number | null;
   bottomInset?: number | null;
   host?: PluginScreenProps["host"] | null;
@@ -328,6 +340,7 @@ export interface ChatDetailProps {
   listPaneToggleDisabled?: boolean;
   onToggleListPane?: () => void;
   onListRefreshNeeded?: () => void;
+  attentionPromptActive?: boolean;
   onInputInteractionActiveChange?: (active: boolean) => void;
   onRegisterBackHandler?: (handler: BackPressHandler | null) => void;
 }
@@ -1070,6 +1083,8 @@ export function mergeStableDetail(
     prev.createdAt === incoming.createdAt &&
     prev.totalTurns === incoming.totalTurns &&
     prev.turnOffset === incoming.turnOffset &&
+    Boolean(prev.historyHasMore) === Boolean(incoming.historyHasMore) &&
+    (prev.historyLoadError ?? null) === (incoming.historyLoadError ?? null) &&
     prev.source === incoming.source &&
     prev.activity === incoming.activity &&
     turns === prev.turns &&
@@ -1114,6 +1129,8 @@ export function isStableControlSurfaceDuringTextInput(
     previous.title !== next.title ||
     previous.totalTurns !== next.totalTurns ||
     previous.turnOffset !== next.turnOffset ||
+    Boolean(previous.historyHasMore) !== Boolean(next.historyHasMore) ||
+    (previous.historyLoadError ?? null) !== (next.historyLoadError ?? null) ||
     previous.turns.length !== next.turns.length ||
     !areChatsEqual(previous.chats, next.chats) ||
     !areInputNeededEqual(previous.inputNeeded, next.inputNeeded) ||
@@ -1213,6 +1230,7 @@ interface TurnCardProps {
   turn: Turn;
   idx: number;
   turnNumber: number;
+  turnNumberRelative?: boolean;
   provider: string;
   routingTierLabel?: string;
   fusionRouter?: boolean;
@@ -1246,6 +1264,7 @@ const TurnCard = memo(function TurnCard({
   turn,
   idx,
   turnNumber,
+  turnNumberRelative,
   provider,
   routingTierLabel,
   fusionRouter,
@@ -1446,7 +1465,7 @@ const TurnCard = memo(function TurnCard({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <SelectableOutputText
-            text={`第 ${turnNumber} 轮`}
+            text={turnNumberRelative ? `近期第 ${turnNumber} 轮` : `第 ${turnNumber} 轮`}
             selectionColor={theme.colors.accent}
             onSelectionActiveChange={onSelectionActiveChange}
             style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "700" }}
@@ -2470,6 +2489,8 @@ const isSameSessionScope = (cur: ChatDetailScope, tok: ChatDetailScope): boolean
 export function ChatDetail({
   theme,
   compact,
+  mobileDensity = DEFAULT_MOBILE_DENSITY,
+  landscapeKeyboardMode = DEFAULT_LANDSCAPE_KEYBOARD_MODE,
   availableWidth = null,
   bottomInset = null,
   host = null,
@@ -2481,6 +2502,7 @@ export function ChatDetail({
   listPaneToggleDisabled = false,
   onToggleListPane,
   onListRefreshNeeded,
+  attentionPromptActive = false,
   onInputInteractionActiveChange,
   onRegisterBackHandler,
 }: ChatDetailProps) {
@@ -2590,7 +2612,8 @@ export function ChatDetail({
         limit: 200,
         ...(chatFilesRpcQuery ? { query: chatFilesRpcQuery } : {}),
       }),
-    staleTime: 30_000,
+    staleTime: 0,
+    refetchOnMount: "always",
     enabled: chatFilesSheetOpen,
     placeholderData: (previousData) => previousData,
   });
@@ -4727,10 +4750,14 @@ export function ChatDetail({
       detail?.provider?.toLowerCase() === "copilotcli",
     refetch: composeOptionsQuery.refetch,
   });
-  const modelCatalogNote = useMemo(() => {
+  const modelCatalogSummary = useMemo(() => {
     const catalog = composeOptionsQuery.data?.modelCatalog;
     if (!catalog) return null;
-    const summary = summarizeModelCatalog(catalog);
+    return summarizeModelCatalog(catalog);
+  }, [composeOptionsQuery.data?.modelCatalog]);
+  const modelCatalogNote = useMemo(() => {
+    const summary = modelCatalogSummary;
+    if (!summary) return null;
     return t("modelCatalog.note", {
       observedAt: summary.observedAt,
       providerCount: summary.providerCount,
@@ -4742,7 +4769,13 @@ export function ChatDetail({
           })
         : "",
     });
-  }, [composeOptionsQuery.data?.modelCatalog, t]);
+  }, [modelCatalogSummary, t]);
+  const compactModelCatalogNote = modelCatalogSummary
+    ? t("modelCatalog.compact", modelCatalogSummary)
+    : null;
+  const modelCatalogChipLabel = modelCatalogSummary
+    ? t("modelCatalog.chip", modelCatalogSummary)
+    : t("modelCatalog.infoChip");
 
   const blockedModels = composeOptionsQuery.data?.blockedModels ?? [];
   useLayoutEffect(() => {
@@ -4912,7 +4945,11 @@ export function ChatDetail({
 
         if (loadingOlderRef.current) {
           const pendingOlder = loadingOlderRef.current;
-          if (
+          if (next.detail.historyLoadError) {
+            loadingOlderRef.current = null;
+            setLoadingOlderTurns(false);
+            setLoadOlderFailed(true);
+          } else if (
             next.detail.turnOffset < pendingOlder.prevTurnOffset ||
             next.detail.turns.length > pendingOlder.prevTurnCount ||
             next.detail.turnOffset === 0 ||
@@ -5527,6 +5564,21 @@ export function ChatDetail({
     );
   }, [resolvedFollowUp, eligibleModels, effectiveFollowUpModelId]);
 
+  const detailThinkingFallback =
+    detail?.thinking &&
+    detail.thinkingSource !== "host_unexposed" &&
+    (!effectiveFollowUpModelId ||
+      !detail.model ||
+      effectiveFollowUpModelId.toLowerCase() === detail.model.toLowerCase())
+      ? detail.thinking
+      : null;
+  const visibleFollowUpThinking =
+    followUpThinkingExplicit || editingPending
+      ? followUpThinking
+      : resolvedFollowUp?.thinking ??
+        detailThinkingFallback ??
+        followUpThinking;
+
   const followUpModelStatusNote = useMemo(() => {
     if (!resolvedFollowUp || !resolvedFollowUp.model) return null;
     if (resolvedFollowUp.fellBackFrom) {
@@ -5879,10 +5931,12 @@ export function ChatDetail({
       }
 
       const validThinking =
-        selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
-          ? followUpThinking
+        selectedModelObj &&
+        visibleFollowUpThinking &&
+        selectedModelObj.thinkingLevels.includes(visibleFollowUpThinking)
+          ? visibleFollowUpThinking
           : null;
-      const convertedThinkingExplicit = followUpThinkingExplicit || Boolean(validThinking);
+      const convertedThinkingExplicit = followUpThinkingExplicit;
 
       // Case 1: No competing ordinary follow-up draft exists — convert directly
       // into the chat's normal follow-up draft without disrupting IME typing.
@@ -8084,7 +8138,38 @@ export function ChatDetail({
   const [scrollCollapsed, setScrollCollapsed] = useState(false);
   const [headerManualExpand, setHeaderManualExpand] = useState(false);
   const [snapHeaderMotion, setSnapHeaderMotion] = useState(false);
-  const headerCollapsed = !headerManualExpand && (scrollCollapsed || isKeyboardActive);
+  const shortWideViewport =
+    !compact && safeWindowHeight > 0 && safeWindowHeight <= 480;
+  const shortWideKeyboard =
+    shortWideViewport && isKeyboardActive;
+  const landscapeFollowUpKeyboardMode = resolveLandscapeFollowUpMode({
+    preference: landscapeKeyboardMode,
+    shortWideViewport,
+    keyboardActive: isKeyboardActive,
+    composerOpen,
+    inputFocused,
+  });
+  const landscapeFocusComposer =
+    landscapeFollowUpKeyboardMode === "focus";
+  const landscapeCompactComposer =
+    landscapeFollowUpKeyboardMode === "compact";
+  const landscapeAdaptiveKeyboard =
+    landscapeFocusComposer || landscapeCompactComposer;
+  const landscapeKeyboardBottomPadding =
+    resolveLandscapeKeyboardBottomPadding({
+      mode: landscapeFollowUpKeyboardMode,
+      keyboardVisible,
+      keyboardHeight,
+    });
+  const headerCollapsed =
+    shortWideKeyboard ||
+    (!headerManualExpand &&
+      (
+        shortWideViewport ||
+        scrollCollapsed ||
+        isKeyboardActive ||
+        (compact && attentionPromptActive)
+      ));
   const lastScrollYRef = useRef(0);
   const scrollAnchorYRef = useRef(0);
   const scrollDirectionRef = useRef<"up" | "down" | null>(null);
@@ -8802,6 +8887,11 @@ export function ChatDetail({
     recordCurrentReadingPosition,
   ]);
 
+  const handleExpandHeaderInPlace = useCallback(() => {
+    dismissAllTransientOverlays();
+    setHeaderManualExpand(true);
+  }, [dismissAllTransientOverlays]);
+
   const handleExpandHeaderToTop = useCallback(() => {
     const nowMs = Date.now();
     const activeProg =
@@ -8868,7 +8958,7 @@ export function ChatDetail({
     scrollDirectionRef.current = null;
     headerToggleCooldownUntilRef.current = nowMs + 450;
     setScrollCollapsed(false);
-    setHeaderManualExpand(kbWasActive);
+    setHeaderManualExpand(kbWasActive || attentionPromptActive);
     flushDeferredAfterGesture();
     scrollRef.current?.scrollTo?.({ y: 0, animated: true });
     recordCurrentReadingPosition({
@@ -8884,6 +8974,7 @@ export function ChatDetail({
     setScrollGestureActiveNow,
     dismissAllTransientOverlays,
     isKeyboardActive,
+    attentionPromptActive,
     handleDismissKeyboard,
     flushDeferredAfterGesture,
     recordCurrentReadingPosition,
@@ -9536,12 +9627,35 @@ export function ChatDetail({
   const scheduleAnswerReveal = useCallback((delayMs = 80) => {
     if (Platform.OS === "web") return;
     if (answerRevealTimerRef.current) clearTimeout(answerRevealTimerRef.current);
-    answerRevealTimerRef.current = setTimeout(() => {
+    const settleAttempt = (attempt: number) => {
       answerRevealTimerRef.current = null;
       const input = focusedAnswerInputRef.current;
       const scroll = scrollRef.current;
-      const viewport = scroll?.getNativeScrollRef?.();
-      if (!input?.measureInWindow || !scroll || !viewport || !answerInputFocusedRef.current ||
+      const nativeViewport = scroll?.getNativeScrollRef?.();
+      const directViewport = scroll as unknown as {
+        measureInWindow?: (
+          callback: (x: number, y: number, width: number, height: number) => void,
+        ) => void;
+      } | null;
+      const viewport =
+        directViewport &&
+        typeof directViewport.measureInWindow === "function"
+          ? directViewport
+          : nativeViewport;
+      const retry = () => {
+        if (
+          attempt >= 3 ||
+          !answerInputFocusedRef.current ||
+          textSelectingRef.current ||
+          isScrollInteractionActiveNow()
+        ) {
+          return;
+        }
+        answerRevealTimerRef.current = setTimeout(() => {
+          settleAttempt(attempt + 1);
+        }, 120);
+      };
+      if (!input?.measureInWindow || !scroll || !viewport?.measureInWindow || !answerInputFocusedRef.current ||
           textSelectingRef.current || isScrollInteractionActiveNow()) return;
       viewport.measureInWindow((_x, viewportTop, _width, viewportHeight) => {
         input.measureInWindow?.((_ix, inputTop, _iw, inputHeight) => {
@@ -9560,12 +9674,18 @@ export function ChatDetail({
               : inputBottom > visibleBottom
                 ? inputBottom - visibleBottom
                 : 0;
-          if (Math.abs(delta) < 1) return;
+          if (Math.abs(delta) < 1) {
+            retry();
+            return;
+          }
           const maxY = lastMeasuredHeightRef.current > 0
             ? Math.max(0, lastMeasuredHeightRef.current - viewportHeight)
             : Number.POSITIVE_INFINITY;
           const targetY = Math.min(maxY, Math.max(0, lastScrollYRef.current + delta));
-          if (Math.abs(targetY - lastScrollYRef.current) < 1) return;
+          if (Math.abs(targetY - lastScrollYRef.current) < 1) {
+            retry();
+            return;
+          }
           const nowMs = Date.now();
           restoredProgrammaticEchoRef.current = enqueuePendingRestoreEcho(
             restoredProgrammaticEchoRef.current,
@@ -9585,9 +9705,11 @@ export function ChatDetail({
           scrollDirectionRef.current = null;
           headerToggleCooldownUntilRef.current = nowMs + 250;
           scroll.scrollTo({ y: targetY, animated: false });
+          retry();
         });
       });
-    }, delayMs);
+    };
+    answerRevealTimerRef.current = setTimeout(() => settleAttempt(0), delayMs);
   }, [isScrollInteractionActiveNow]);
 
   const handleAnswerInputFocus = useCallback((input: ImeSafeTextInputHandle | null) => {
@@ -9909,10 +10031,15 @@ export function ChatDetail({
     const nextMaxTurns = Math.min(MAX_LOADABLE_TURNS, maxTurns + 10);
     const hasUnloadedWithinCap = Boolean(
       curDetail &&
-        (curDetail.turnOffset > 0 || curDetail.totalTurns > curDetail.turns.length) &&
+        (Boolean(curDetail.historyHasMore) ||
+          curDetail.turnOffset > 0 ||
+          curDetail.totalTurns > curDetail.turns.length) &&
         curDetail.turns.length < maxTurns,
     );
-    const canRetryAtCurrentMax = loadOlderFailed || hasUnloadedWithinCap;
+    const canRetryAtCurrentMax =
+      loadOlderFailed ||
+      Boolean(curDetail?.historyLoadError) ||
+      hasUnloadedWithinCap;
     if (nextMaxTurns === maxTurns && !canRetryAtCurrentMax) return;
     loadingOlderRef.current = {
       targetMaxTurns: nextMaxTurns,
@@ -10031,8 +10158,10 @@ export function ChatDetail({
       rotateSendRequestIdForTarget(sendTargetKey);
       if (editingPendingRef.current) {
         const validThink =
-          selectedModelObj && followUpThinking && selectedModelObj.thinkingLevels.includes(followUpThinking)
-            ? followUpThinking
+          selectedModelObj &&
+          visibleFollowUpThinking &&
+          selectedModelObj.thinkingLevels.includes(visibleFollowUpThinking)
+            ? visibleFollowUpThinking
             : null;
         schedulePendingEditAutoSave(
           editingPendingRef.current,
@@ -10072,7 +10201,7 @@ export function ChatDetail({
       rotateSendRequestIdForTarget,
       sendTargetKey,
       selectedModelObj,
-      followUpThinking,
+      visibleFollowUpThinking,
       followUpThinkingExplicit,
       followUpModel,
       schedulePendingEditAutoSave,
@@ -10154,11 +10283,14 @@ export function ChatDetail({
   const filteredTurnEntries = useMemo(() => {
     const turns = detail?.turns ?? [];
     const baseOffset = detail?.turnOffset ?? 0;
+    const relativeNumbering = Boolean(detail?.historyHasMore);
     const rawQuery = normalizedSearchQuery;
     const entries = turns.map((turn, idx) => ({
       turn,
       idx,
-      turnNumber: turn.turnNumber || baseOffset + idx + 1,
+      turnNumber: relativeNumbering
+        ? idx + 1
+        : turn.turnNumber || baseOffset + idx + 1,
     }));
     if (!rawQuery) return entries;
     return entries.filter(({ turn }) => {
@@ -10185,6 +10317,7 @@ export function ChatDetail({
   }, [
     detail?.turns,
     detail?.turnOffset,
+    detail?.historyHasMore,
     normalizedSearchQuery,
     searchToolDetailsQuery.data,
   ]);
@@ -10684,15 +10817,27 @@ export function ChatDetail({
       followUpThinkingExplicit || editingPending
         ? followUpThinking
         : (resolvedFollowUp?.thinking ?? followUpThinking);
+    const selectedModelMatchesCurrentChat = Boolean(
+      selectedModelObj?.id &&
+      detail?.model &&
+      selectedModelObj.id.trim().toLowerCase() ===
+        detail.model.trim().toLowerCase(),
+    );
     const chosenThinking: string | null | undefined = selectedModelObj
       ? effectiveThinkingForSend && selectedModelObj.thinkingLevels.includes(effectiveThinkingForSend)
         ? effectiveThinkingForSend
-        : null
+        : selectedModelObj.thinkingLevels.length === 0 ||
+          followUpThinkingExplicit ||
+          editingPending ||
+          !selectedModelMatchesCurrentChat
+          ? null
+          : undefined
       : !followUpThinkingExplicit && !followUpModel
         ? undefined
         : followUpThinking;
     const chosenThinkingExplicit =
       followUpThinkingExplicit ||
+      Boolean(editingPending) ||
       resolvedFollowUp?.thinkingStatus === "inherited_explicit";
 
     let activeOrigin: PendingMessageOrigin | null = null;
@@ -11821,6 +11966,19 @@ export function ChatDetail({
         minWidth: 0,
         overflow: "hidden" as const,
       },
+      modelTierBadge: {
+        flexShrink: 0,
+        paddingHorizontal: 5,
+        paddingVertical: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: theme.colors.accent,
+        backgroundColor: theme.colors.surface2,
+        color: theme.colors.accent,
+        fontSize: 11,
+        lineHeight: 14,
+        fontWeight: "700" as const,
+      },
       followupOverlaySheetAnchor: {
         position: "absolute" as const,
         left: pad,
@@ -12133,6 +12291,11 @@ export function ChatDetail({
     Math.max(112, pendingDisplayItems.length * 116 + 10),
     pendingListMaxHeight,
   );
+  const dockedBannerItemCount =
+    pendingDisplayItems.length +
+    removedPendingRecords.length +
+    (!activePreservedEditId ? preservedEdits.length : 0) +
+    conflictSnapshots.length;
   useEffect(() => {
     // Reset expanded state whenever visible queue becomes empty (covers both authoritative
     // N -> 0 AND optimistic-only 1 -> 0 rollback/consumption!) so future items start compact.
@@ -13086,6 +13249,7 @@ export function ChatDetail({
       50;
   const showFollowUpThinkingUnavailableNote =
     Boolean(selectedModelObj && followUpThinkingCount === 0) &&
+    mobileDensity === "conservative" &&
     !followUpCompactChrome &&
     !(compact && kavViewportHeight > 60 && kavViewportHeight < 420);
   const followUpSheetBottomOffset = computeOverlaySheetBottomOffset({
@@ -13100,7 +13264,14 @@ export function ChatDetail({
     }),
     footerPresentBelow: false,
   });
-  const followUpRowHeight = followUpCompactChrome ? 46 : 54;
+  const followUpRowHeight =
+    mobileDensity === "compact"
+      ? 46
+      : followUpCompactChrome
+        ? 46
+        : mobileDensity === "balanced"
+          ? 52
+          : 54;
   const followupModelMetrics = useMemo(
     () =>
       computeOverlaySheetMetrics({
@@ -13111,7 +13282,10 @@ export function ChatDetail({
         itemCount:
           filteredModels.length +
           (followUpCompactChrome ? 0 : modelGroups.length) +
-          (composeOptionsQuery.data?.modelPreferencesWarning ? 1 : 0),
+          (mobileDensity === "conservative" &&
+          composeOptionsQuery.data?.modelPreferencesWarning
+            ? 1
+            : 0),
         rowHeight: followUpRowHeight,
         chromeHeight: computeFollowUpPickerChromeHeight({
           thinkingLevelsCount: followUpThinkingCount,
@@ -13137,6 +13311,7 @@ export function ChatDetail({
       filteredModels.length,
       modelGroups.length,
       composeOptionsQuery.data?.modelPreferencesWarning,
+      mobileDensity,
       followUpRowHeight,
       followUpThinkingCount,
       followUpCompactChrome,
@@ -13147,7 +13322,10 @@ export function ChatDetail({
   );
   const isFollowUpListScrollable =
     (filteredModels.length + (followUpCompactChrome ? 0 : modelGroups.length) +
-      (composeOptionsQuery.data?.modelPreferencesWarning ? 1 : 0)) *
+      (mobileDensity === "conservative" &&
+      composeOptionsQuery.data?.modelPreferencesWarning
+        ? 1
+        : 0)) *
       followUpRowHeight > followupModelMetrics.listHeight;
   const stagesDrawerMaxHeight = useMemo(
     () =>
@@ -13176,8 +13354,15 @@ export function ChatDetail({
         testID="vsc-header-motion-shell"
         style={
           headerMotion.shellAnimatedStyle
-            ? [styles.headerShell, headerMotion.shellAnimatedStyle]
-            : styles.headerShell
+            ? [
+                styles.headerShell,
+                headerMotion.shellAnimatedStyle,
+                landscapeFocusComposer ? { display: "none" } : null,
+              ]
+            : [
+                styles.headerShell,
+                landscapeFocusComposer ? { display: "none" } : null,
+              ]
         }
       >
       <OverlayDismissRegion
@@ -13254,23 +13439,62 @@ export function ChatDetail({
             ) : null}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="回到顶部并展开顶部详情栏"
-              accessibilityState={{ expanded: false }}
+              accessibilityLabel={
+                shortWideKeyboard
+                  ? "输入中，先收起键盘可展开标题"
+                  : shortWideViewport
+                    ? `${title}；展开完整标题，不移动阅读位置`
+                  : "回到顶部并展开顶部详情栏"
+              }
+              accessibilityState={{
+                expanded: false,
+                disabled: shortWideKeyboard,
+              }}
+              disabled={shortWideKeyboard}
               testID="vsc-header-expand-toggle"
               style={[
                 styles.collapsedExpandBtn,
                 { overflow: "hidden", gap: collapsedLayout.gap },
+                shortWideKeyboard ? { opacity: 0.72 } : null,
               ]}
-              onPress={handleExpandHeaderToTop}
+              onPress={
+                shortWideViewport
+                  ? handleExpandHeaderInPlace
+                  : handleExpandHeaderToTop
+              }
             >
               <View style={[styles.statusDot, { backgroundColor: effectiveToneColor, flexShrink: 0 }]} />
-              <Text
-                style={[styles.title, styles.titleCollapsed, { flex: 1, minWidth: 44 }]}
-                numberOfLines={1}
-                ellipsizeMode="tail"
-              >
-                {title}
-              </Text>
+              {shortWideViewport ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    minWidth: 0,
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.collapsedExpandHintText,
+                      { color: theme.colors.foregroundMuted },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {isKeyboardActive ? "输入中" : "展开标题"}
+                  </Text>
+                  {!isKeyboardActive ? (
+                    <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />
+                  ) : null}
+                </View>
+              ) : (
+                <Text
+                  style={[styles.title, styles.titleCollapsed, { flex: 1, minWidth: 44 }]}
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                >
+                  {title}
+                </Text>
+              )}
               {detail && detail.inputNeeded.length > 0 ? (
                 <View
                   testID="vsc-header-collapsed-input-badge"
@@ -13365,29 +13589,77 @@ export function ChatDetail({
                 </View>
               ) : null}
             </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="回到顶部并展开顶部详情栏"
-              accessibilityState={{ expanded: false }}
-              style={[
-                styles.collapsedExpandHint,
-                !collapsedLayout.showExpandLabel ? { paddingHorizontal: 0 } : null,
-              ]}
-              testID="vsc-header-expand-btn"
-              onPress={handleExpandHeaderToTop}
-            >
-              <Icon name="ChevronUp" size={15} color={theme.colors.foregroundMuted} />
-              {collapsedLayout.showExpandLabel ? (
-                <Text style={styles.collapsedExpandHintText} numberOfLines={1}>
-                  回顶
-                </Text>
-              ) : null}
-            </Pressable>
+            {!landscapeAdaptiveKeyboard ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="回到顶部并展开顶部详情栏"
+                accessibilityState={{ expanded: false }}
+                style={[
+                  styles.collapsedExpandHint,
+                  !collapsedLayout.showExpandLabel ? { paddingHorizontal: 0 } : null,
+                ]}
+                testID="vsc-header-expand-btn"
+                onPress={handleExpandHeaderToTop}
+              >
+                <Icon name="ChevronUp" size={15} color={theme.colors.foregroundMuted} />
+                {collapsedLayout.showExpandLabel ? (
+                  <Text style={styles.collapsedExpandHintText} numberOfLines={1}>
+                    回顶
+                  </Text>
+                ) : null}
+              </Pressable>
+            ) : null}
             <View
               style={[styles.toolActions, { flexShrink: 0, gap: collapsedLayout.gap }]}
               testID="vsc-collapsed-toolbar-actions"
             >
-              {chatFileCount > 0 ? (
+              {shortWideKeyboard &&
+              !confirmingRemovePending &&
+              dockedBannerItemCount > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`收起键盘并查看 ${dockedBannerItemCount} 项排队或恢复内容`}
+                  testID="vsc-short-landscape-pending"
+                  style={[
+                    styles.compactToolbarBtn,
+                    {
+                      minWidth: MIN_TOUCH_TARGET,
+                      minHeight: MIN_TOUCH_TARGET,
+                      flexDirection: "row",
+                      gap: 3,
+                    },
+                  ]}
+                  onPress={() => {
+                    handleDismissKeyboard();
+                    if (pendingDisplayItems.length > 0) {
+                      setPendingListExpanded(true);
+                    }
+                  }}
+                >
+                  <Icon name="ListPlus" size={15} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      color: theme.colors.accent,
+                      fontSize: 11,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {dockedBannerItemCount}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {isKeyboardActive ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起键盘"
+                  testID="vsc-detail-dismiss-keyboard"
+                  style={[styles.compactToolbarBtn, { minWidth: MIN_TOUCH_TARGET }]}
+                  onPress={handleDismissKeyboard}
+                >
+                  <KeyboardDismissIcon color={theme.colors.foreground} />
+                </Pressable>
+              ) : null}
+              {chatFileCount > 0 && !landscapeAdaptiveKeyboard ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={
@@ -13428,7 +13700,7 @@ export function ChatDetail({
                   ) : null}
                 </Pressable>
               ) : null}
-              {!compact ? (
+              {!compact && !shortWideViewport ? (
                 <>
                   <Pressable
                     accessibilityRole="button"
@@ -13531,6 +13803,18 @@ export function ChatDetail({
                 >
                   <Icon name="ChevronLeft" size={18} color={theme.colors.foreground} />
                   {showExpandedBackLabel ? <Text style={styles.backText}>列表</Text> : null}
+                </Pressable>
+              ) : null}
+              {shortWideViewport && headerManualExpand ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起完整标题"
+                  testID="vsc-header-collapse-title"
+                  style={[styles.backBtn, { paddingHorizontal: 8 }]}
+                  onPress={() => setHeaderManualExpand(false)}
+                >
+                  <Icon name="ChevronDown" size={17} color={theme.colors.foreground} />
+                  <Text style={styles.backText}>收起标题</Text>
                 </Pressable>
               ) : null}
               <View style={styles.titleWrap}>
@@ -14570,13 +14854,33 @@ export function ChatDetail({
         </AnimatedCollapsiblePanel>
 
         <KeyboardAvoidingView
-          style={styles.kav}
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-          keyboardVerticalOffset={keyboardVerticalOffset}
+          testID="vsc-chat-kav"
+          style={[
+            styles.kav,
+            landscapeAdaptiveKeyboard && landscapeKeyboardBottomPadding > 0
+              ? { paddingBottom: landscapeKeyboardBottomPadding }
+              : null,
+          ]}
+          behavior={
+            landscapeAdaptiveKeyboard
+              ? undefined
+              : Platform.OS === "ios"
+                ? "padding"
+                : undefined
+          }
+          keyboardVerticalOffset={
+            landscapeAdaptiveKeyboard ? 0 : keyboardVerticalOffset
+          }
         >
         <View style={styles.kavInner} onLayout={handleKavLayout} testID="vsc-kav-inner">
         {waitingForFirstDetail ? (
-          <View style={styles.bodyWrap}>
+          <View
+            testID="vsc-detail-body"
+            style={[
+              styles.bodyWrap,
+              landscapeFocusComposer ? { display: "none" } : null,
+            ]}
+          >
             {openingPreview?.watchId === subInput.watchId ? (
               <ScrollView
                 testID="vsc-detail-preview"
@@ -14707,7 +15011,13 @@ export function ChatDetail({
           </View>
         ) : (
           <>
-            <View style={styles.bodyWrap}>
+            <View
+              testID="vsc-detail-body"
+              style={[
+                styles.bodyWrap,
+                landscapeFocusComposer ? { display: "none" } : null,
+              ]}
+            >
             {searchOpen ? (
               <View style={styles.chatSearchBar} testID="vsc-chat-search-bar">
                 <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
@@ -14862,7 +15172,9 @@ export function ChatDetail({
                 </View>
               ) : null}
 
-              {detail && detail.inputNeeded.length > 0 ? (
+              {detail &&
+              detail.inputNeeded.length > 0 &&
+              !(answerInputFocused && isKeyboardActive) ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="跳转到待处理问题或确认区"
@@ -14882,6 +15194,7 @@ export function ChatDetail({
               {detail
                 ? (() => {
                     const hasUnloadedOlderTurns =
+                      Boolean(detail.historyHasMore) ||
                       detail.turnOffset > 0 ||
                       detail.totalTurns > detail.turns.length ||
                       (detail.totalTurns === 0 &&
@@ -14912,28 +15225,40 @@ export function ChatDetail({
                       );
                     }
                     return (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityState={{ busy: loadingOlderTurns, disabled: loadingOlderTurns }}
-                        disabled={loadingOlderTurns}
-                        testID="vsc-load-older"
-                        style={[
-                          styles.btn,
-                          { alignSelf: "center" },
-                          loadingOlderTurns ? styles.btnDisabled : null,
-                        ]}
-                        onPress={handleLoadOlder}
-                      >
-                        <Text style={styles.btnText}>
-                          {loadingOlderTurns
-                            ? "正在加载更早的轮次…"
-                            : loadOlderFailed
-                              ? "加载更早轮次失败或超时，点击重试"
-                              : detail.totalTurns > detail.turns.length
-                                ? `加载更早的轮次（当前第 ${detail.turnOffset + 1}–${detail.turnOffset + detail.turns.length} 轮 / 共 ${detail.totalTurns} 轮）`
-                                : `加载更早的轮次（当前显示最近 ${maxTurns} 轮）`}
-                        </Text>
-                      </Pressable>
+                      <View style={{ alignItems: "center", gap: 6 }}>
+                        {detail.historyLoadError ? (
+                          <Text
+                            testID="vsc-load-older-error"
+                            style={styles.metaText}
+                          >
+                            旧轮次分页未完整：{detail.historyLoadError}
+                          </Text>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ busy: loadingOlderTurns, disabled: loadingOlderTurns }}
+                          disabled={loadingOlderTurns}
+                          testID="vsc-load-older"
+                          style={[
+                            styles.btn,
+                            { alignSelf: "center" },
+                            loadingOlderTurns ? styles.btnDisabled : null,
+                          ]}
+                          onPress={handleLoadOlder}
+                        >
+                          <Text style={styles.btnText}>
+                            {loadingOlderTurns
+                              ? "正在加载更早的轮次…"
+                              : loadOlderFailed || detail.historyLoadError
+                                ? "旧轮次加载不完整，点击重试"
+                                : detail.historyHasMore
+                                  ? `加载更早的轮次（已显示最近 ${detail.turns.length} 轮，较早轮次仍未加载）`
+                                  : detail.totalTurns > detail.turns.length
+                                    ? `加载更早的轮次（当前第 ${detail.turnOffset + 1}–${detail.turnOffset + detail.turns.length} 轮 / 共 ${detail.totalTurns} 轮）`
+                                    : `加载更早的轮次（当前显示最近 ${maxTurns} 轮）`}
+                          </Text>
+                        </Pressable>
+                      </View>
                     );
                   })()
                 : null}
@@ -14958,6 +15283,7 @@ export function ChatDetail({
                         turn={turn}
                         idx={idx}
                         turnNumber={turnNumber}
+                        turnNumberRelative={Boolean(detail.historyHasMore)}
                         provider={detail.provider}
                         fusionRouter={advertisedFusionStatus(composeOptionsQuery.data?.models, turn.requestedModel)}
                         routingTierLabel={advertisedRoutingTierLabel(
@@ -15173,7 +15499,7 @@ export function ChatDetail({
               {detail && detail.inputNeeded.length > 0 ? (
                 <InputRequestPanel
                   theme={theme}
-                  compact={compact}
+                  compact={compact || shortWideViewport}
                   sessionUri={sessionUri}
                   chatUri={detail.chatUri ?? selectedChatUri}
                   items={detail.inputNeeded}
@@ -15199,7 +15525,12 @@ export function ChatDetail({
             </ScrollView>
             </OutputTextLayoutBoundary>
 
-            {detail && !readOnlyDetail && detail.inputNeeded.length > 0 && !isNearBottom ? (
+            {detail &&
+            !readOnlyDetail &&
+            detail.inputNeeded.length > 0 &&
+            !answerInputFocused &&
+            !isKeyboardActive &&
+            !isNearBottom ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="跳转到待处理问题或工具确认"
@@ -15232,11 +15563,7 @@ export function ChatDetail({
           >
             {(() => {
               if (!detail || wireRecovering || isViewingStageChat) return null;
-              const secondaryBannerItemCount =
-                pendingDisplayItems.length +
-                removedPendingRecords.length +
-                (!activePreservedEditId ? preservedEdits.length : 0) +
-                conflictSnapshots.length;
+              const secondaryBannerItemCount = dockedBannerItemCount;
               const extraDraftBannerCount = secondaryBannerItemCount - pendingDisplayItems.length;
               const pendingQueueSummary = formatPendingQueueSummary(pendingQueue, {
                 expanded: pendingListExpanded,
@@ -15247,6 +15574,13 @@ export function ChatDetail({
                 isKeyboardActive &&
                 !confirmingRemovePending &&
                 secondaryBannerItemCount > 0;
+              if (
+                shortWideKeyboard &&
+                !confirmingRemovePending &&
+                secondaryBannerItemCount > 0
+              ) {
+                return null;
+              }
               if (collapseSecondaryBannersForKeyboard) {
                 const summaryLabel =
                   pendingQueueSummary?.compactKeyboardLabel ??
@@ -16104,11 +16438,18 @@ export function ChatDetail({
           <View
             style={[
               styles.footerBar,
+              landscapeAdaptiveKeyboard
+                ? {
+                    paddingTop: 4,
+                    paddingBottom: 4,
+                    gap: 6,
+                  }
+                : null,
               answerInputFocused && isKeyboardActive ? { display: "none" } : null,
             ]}
             testID="vsc-followup-bar"
           >
-            {duplicateExecutionWarning ? (
+            {duplicateExecutionWarning && !landscapeAdaptiveKeyboard ? (
               <View
                 style={styles.alertCard}
                 testID="vsc-pending-already-executed-notice"
@@ -16193,7 +16534,7 @@ export function ChatDetail({
               </Pressable>
             ) : !composerOpen ? (
               <View style={{ gap: 8 }}>
-                {draftLoadError ? (
+                {draftLoadError && !landscapeAdaptiveKeyboard ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
                       {formatDraftLoadErrorMessage(draftLoadError, "chat")}
@@ -16215,7 +16556,7 @@ export function ChatDetail({
                     </View>
                   </View>
                 ) : null}
-                {draftSaveWarning ? (
+                {draftSaveWarning && !landscapeAdaptiveKeyboard ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-save-warning">
                     <Text style={styles.btnDangerText}>{draftSaveWarning.message}</Text>
                     {draftSaveWarning.serverDraft ? (
@@ -16323,7 +16664,7 @@ export function ChatDetail({
                       style={[styles.btn, { paddingHorizontal: 12, flexShrink: 0 }]}
                       onPress={handleDismissKeyboard}
                     >
-                      <Icon name="ChevronDown" size={16} color={theme.colors.foreground} />
+                      <KeyboardDismissIcon color={theme.colors.foreground} size={17} />
                       <Text style={styles.btnText} numberOfLines={1}>收起键盘</Text>
                     </Pressable>
                   </View>
@@ -16372,8 +16713,12 @@ export function ChatDetail({
                     模型：{selectedModelObj?.id || effectiveFollowUpModelId}
                     {selectedModelObj && selectedModelObj.thinkingLevels.length === 0
                       ? " · Host 未暴露可调思考档位（按模型默认）"
-                      : followUpThinking && selectedModelObj?.thinkingLevels.includes(followUpThinking)
-                        ? ` · thinking: ${followUpThinking}`
+                      : visibleFollowUpThinking
+                        ? ` · thinking: ${
+                            selectedModelObj
+                              ? modelThinkingLabel(selectedModelObj, visibleFollowUpThinking)
+                              : visibleFollowUpThinking
+                          }`
                         : selectedModelObj?.defaultThinking
                           ? ` · 模型默认档位 (${selectedModelObj.defaultThinking})`
                           : " · 模型默认档位"}
@@ -16385,7 +16730,26 @@ export function ChatDetail({
                   </Text>
                 ) : null}
                 {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
-                {uncertainSendBannerNode}
+                {landscapeAdaptiveKeyboard &&
+                (draftLoadError || draftSaveWarning || duplicateExecutionWarning) ? (
+                  <Text
+                    style={styles.btnDangerText}
+                    numberOfLines={1}
+                    testID="vsc-landscape-composer-warning"
+                  >
+                    有草稿或同步警告，收起键盘后查看详情
+                  </Text>
+                ) : null}
+                {landscapeAdaptiveKeyboard && uncertainSend ? (
+                  <Text
+                    style={styles.btnDangerText}
+                    numberOfLines={1}
+                    testID="vsc-landscape-send-uncertain"
+                  >
+                    上一次发送仍需确认，收起键盘查看
+                  </Text>
+                ) : null}
+                {landscapeAdaptiveKeyboard ? null : uncertainSendBannerNode}
                 <View style={styles.confirmRow}>
                   {isTurnRunning && confirmingSendMode === "send" ? (
                     <>
@@ -16475,19 +16839,47 @@ export function ChatDetail({
                 </View>
               </View>
             ) : (
-              <View style={{ gap: 8 }} testID="vsc-followup-editor">
+              <View
+                style={{
+                  gap: landscapeAdaptiveKeyboard ? 6 : 8,
+                  ...(landscapeFocusComposer
+                    ? {
+                        flexDirection: "row-reverse" as const,
+                        alignItems: "center" as const,
+                        minWidth: 0,
+                      }
+                    : {}),
+                }}
+                testID="vsc-followup-editor"
+              >
                 {/* Top bar above input: when keyboard is open/focused, collapses model into a small chip
                     and places submit/save buttons + dismiss-keyboard (⌄) directly above the input so
                     the keyboard can NEVER cover submit controls. */}
-                <View style={styles.modelRow}>
+                <View
+                  style={[
+                    styles.modelRow,
+                    landscapeFocusComposer
+                      ? {
+                          flexShrink: 0,
+                          gap: 4,
+                        }
+                      : null,
+                  ]}
+                >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={isModelPickerVisible ? "收起模型选择列表" : "展开模型选择列表"}
+                    accessibilityLabel={`${
+                      isModelPickerVisible ? "收起" : "展开"
+                    }模型选择列表，当前 ${
+                      selectedModelObj?.name || effectiveFollowUpModelId || "默认模型"
+                    }${visibleFollowUpThinking ? `，档位 ${visibleFollowUpThinking}` : ""}`}
                     accessibilityState={{ expanded: isModelPickerVisible }}
                     testID="vsc-followup-model-toggle"
                     style={[
                       styles.modelChip,
-                      isKeyboardActive
+                      landscapeFocusComposer
+                        ? { paddingHorizontal: 8, maxWidth: 128 }
+                        : isKeyboardActive
                         ? { paddingHorizontal: 8, maxWidth: "48%" }
                         : { maxWidth: "100%" },
                     ]}
@@ -16522,10 +16914,18 @@ export function ChatDetail({
                       ellipsizeMode="tail"
                     >
                       {selectedModelObj?.name || effectiveFollowUpModelId || "默认模型"}
-                      {followUpThinking && selectedModelObj?.thinkingLevels.includes(followUpThinking)
-                        ? ` · ${modelThinkingLabel(selectedModelObj, followUpThinking)}`
-                        : ""}
                     </Text>
+                    {visibleFollowUpThinking ? (
+                      <Text
+                        testID="vsc-followup-model-tier"
+                        style={styles.modelTierBadge}
+                        numberOfLines={1}
+                      >
+                        {selectedModelObj
+                          ? modelThinkingLabel(selectedModelObj, visibleFollowUpThinking)
+                          : visibleFollowUpThinking}
+                      </Text>
+                    ) : null}
                     <View style={{ flexShrink: 0 }}>
                       <Icon
                         name={isModelPickerVisible ? "ChevronUp" : "ChevronDown"}
@@ -16537,6 +16937,28 @@ export function ChatDetail({
 
                   {isKeyboardActive ? (
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {landscapeAdaptiveKeyboard ? (
+                        <AttachmentPicker
+                          workspaceFolder={
+                            streamState.detail && !streamState.detail.workspaceless
+                              ? streamState.detail.folder
+                              : null
+                          }
+                          attachments={followUpImageAttachments}
+                          onChange={(next) => {
+                            bumpChatPromptDraftEpoch(sessionUri);
+                            setFollowUpImageAttachments(next);
+                            rotateSendRequestIdForTarget(sendTargetKey);
+                          }}
+                          theme={theme}
+                          compact
+                          triggerVariant="icon"
+                          hideSelectedChips
+                          onInputInteractionActivity={markTextInputInteractionActivity}
+                          onInputInteractionEnd={endTextInputInteraction}
+                          onInputCompositionActiveChange={setTextInputCompositionActive}
+                        />
+                      ) : null}
                       {editingPending ? (
                         <>
                           <Pressable
@@ -16662,7 +17084,7 @@ export function ChatDetail({
                         style={styles.dismissKbBtn}
                         onPress={handleDismissKeyboard}
                       >
-                        <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+                        <KeyboardDismissIcon color={theme.colors.foregroundMuted} size={17} />
                       </Pressable>
                     </View>
                   ) : (
@@ -16684,14 +17106,14 @@ export function ChatDetail({
                           style={styles.dismissKbBtn}
                           onPress={handleDismissKeyboard}
                         >
-                          <Icon name="ChevronDown" size={16} color={theme.colors.foregroundMuted} />
+                          <KeyboardDismissIcon color={theme.colors.foregroundMuted} size={17} />
                         </Pressable>
                       ) : null}
                     </View>
                   )}
                 </View>
 
-                {draftLoadError ? (
+                {draftLoadError && !landscapeAdaptiveKeyboard ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-load-error" accessibilityRole="alert">
                     <Text style={styles.btnDangerText}>
                       {formatDraftLoadErrorMessage(draftLoadError, "chat")}
@@ -16714,7 +17136,7 @@ export function ChatDetail({
                   </View>
                 ) : null}
 
-                {draftSaveWarning ? (
+                {draftSaveWarning && !landscapeAdaptiveKeyboard ? (
                   <View style={styles.alertInfoCard} testID="vsc-draft-save-warning">
                     <Text style={styles.btnDangerText}>{draftSaveWarning.message}</Text>
                     {draftSaveWarning.serverDraft ? (
@@ -16789,12 +17211,30 @@ export function ChatDetail({
                   </View>
                 ) : null}
 
-                <View style={styles.composerInputWrap} testID="vsc-followup-input-wrap">
+                <View
+                  style={[
+                    styles.composerInputWrap,
+                    landscapeFocusComposer
+                      ? { flex: 1, minWidth: 120 }
+                      : null,
+                  ]}
+                  testID="vsc-followup-input-wrap"
+                >
                   <ImeSafeTextInput
                     {...followUpTextInputInteractionProps}
                     accessibilityLabel="输入追问内容"
                     testID="vsc-followup-input"
-                    style={styles.composerInput}
+                    style={[
+                      styles.composerInput,
+                      landscapeAdaptiveKeyboard
+                        ? {
+                            minHeight: 52,
+                            maxHeight: 76,
+                            padding: 8,
+                            lineHeight: 18,
+                          }
+                        : null,
+                    ]}
                     multiline
                     placeholder={
                       editingPending
@@ -16846,7 +17286,7 @@ export function ChatDetail({
                           editingPending,
                           text,
                           followUpModel,
-                          validThink,
+                          visibleFollowUpThinking,
                           followUpThinkingExplicit,
                         );
                         return;
@@ -16881,7 +17321,9 @@ export function ChatDetail({
                     }}
                   />
                 </View>
-                {!editingPending && !activePreservedEditId ? (
+                {!editingPending &&
+                !activePreservedEditId &&
+                !landscapeAdaptiveKeyboard ? (
                   <AttachmentPicker
                     workspaceFolder={
                       streamState.detail && !streamState.detail.workspaceless
@@ -16901,8 +17343,29 @@ export function ChatDetail({
                     onInputCompositionActiveChange={setTextInputCompositionActive}
                   />
                 ) : null}
-                {sendError ? <Text style={styles.btnDangerText}>{sendError}</Text> : null}
-                {uncertainSendBannerNode}
+                {!landscapeFocusComposer && sendError ? (
+                  <Text style={styles.btnDangerText}>{sendError}</Text>
+                ) : null}
+                {landscapeCompactComposer &&
+                (draftLoadError || draftSaveWarning || duplicateExecutionWarning) ? (
+                  <Text
+                    style={styles.btnDangerText}
+                    numberOfLines={1}
+                    testID="vsc-landscape-composer-warning"
+                  >
+                    有草稿或同步警告，收起键盘后查看详情
+                  </Text>
+                ) : null}
+                {landscapeCompactComposer && uncertainSend ? (
+                  <Text
+                    style={styles.btnDangerText}
+                    numberOfLines={1}
+                    testID="vsc-landscape-send-uncertain"
+                  >
+                    上一次发送仍需确认，收起键盘查看
+                  </Text>
+                ) : null}
+                {landscapeAdaptiveKeyboard ? null : uncertainSendBannerNode}
 
                 {/* Place non-keyboard contextual notices BELOW the TextInput so focusing or
                     long-pressing the input never shifts the TextInput's Y coordinate upward. */}
@@ -17295,6 +17758,7 @@ export function ChatDetail({
                 style={[styles.btn, { minHeight: MIN_TOUCH_TARGET }]}
                 onPress={handleDismissKeyboard}
               >
+                <KeyboardDismissIcon color={theme.colors.foreground} size={17} />
                 <Text style={styles.btnText}>收起键盘</Text>
               </Pressable>
             </View>
@@ -17387,6 +17851,24 @@ export function ChatDetail({
                   }}
                   onChangeText={setModelQuery}
                 />
+                {mobileDensity !== "conservative" &&
+                (modelCatalogSummary ||
+                  composeOptionsQuery.data?.modelPreferencesWarning ||
+                  (selectedModelObj && selectedModelObj.thinkingLevels.length === 0)) ? (
+                  <ModelCatalogDisclosure
+                    density={mobileDensity}
+                    theme={theme}
+                    compactLabel={modelCatalogChipLabel}
+                    details={[
+                      modelCatalogNote,
+                      selectedModelObj && followUpThinkingCount === 0
+                        ? "当前模型未暴露可调思考档位，将按模型默认配置运行。"
+                        : null,
+                    ].filter(Boolean).join(" ")}
+                    warning={composeOptionsQuery.data?.modelPreferencesWarning}
+                    testID="vsc-followup-model-catalog-disclosure"
+                  />
+                ) : null}
                 {followUpCompactChrome ? (
                   <Pressable
                     accessibilityRole="button"
@@ -17407,11 +17889,11 @@ export function ChatDetail({
                     <>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityState={{ selected: !followUpThinking }}
+                        accessibilityState={{ selected: !visibleFollowUpThinking }}
                         testID="vsc-followup-think-default"
                         style={[
                           styles.thinkingChip,
-                          !followUpThinking ? styles.thinkingChipActive : null,
+                          !visibleFollowUpThinking ? styles.thinkingChipActive : null,
                         ]}
                         onPress={() => {
                           userTouchedFollowUpRef.current = true;
@@ -17458,7 +17940,7 @@ export function ChatDetail({
                           style={{
                             fontSize: 12,
                             fontWeight: "600",
-                            color: !followUpThinking
+                            color: !visibleFollowUpThinking
                               ? theme.colors.accentForeground
                               : theme.colors.foreground,
                           }}
@@ -17469,7 +17951,7 @@ export function ChatDetail({
                         </Text>
                       </Pressable>
                       {selectedModelObj.thinkingLevels.map((lvl) => {
-                        const active = followUpThinking === lvl;
+                        const active = visibleFollowUpThinking === lvl;
                         return (
                           <Pressable
                             key={lvl}
@@ -17582,15 +18064,17 @@ export function ChatDetail({
                   maxHeight: followupModelMetrics.maxListHeight,
                 }}
               >
-                {modelCatalogNote ? (
+                {compactModelCatalogNote && mobileDensity === "conservative" ? (
                   <Text
                     style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
                     testID="vsc-followup-model-catalog-status"
                   >
-                    {modelCatalogNote}
+                    {compactModelCatalogNote}
                   </Text>
                 ) : null}
-                {composeOptionsQuery.data?.modelPreferencesWarning && !followUpCompactChrome ? (
+                {composeOptionsQuery.data?.modelPreferencesWarning &&
+                mobileDensity === "conservative" &&
+                !followUpCompactChrome ? (
                   <Text
                     style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
                     testID="vsc-followup-model-preferences-warning"
@@ -17635,7 +18119,11 @@ export function ChatDetail({
                                 justifyContent: "space-between",
                                 gap: 8,
                               },
-                              followUpCompactChrome ? { paddingVertical: 5 } : null,
+                              mobileDensity === "compact"
+                                ? { paddingVertical: 5, gap: 0 }
+                                : followUpCompactChrome
+                                  ? { paddingVertical: 5 }
+                                  : null,
                               active ? { backgroundColor: theme.colors.surface2 } : null,
                             ]}
                             onPress={() => {
@@ -17724,13 +18212,15 @@ export function ChatDetail({
                               <Text style={styles.btnText} numberOfLines={1}>
                                 {m.name} {m.isDefault ? "· 默认" : ""}
                               </Text>
-                              <Text style={styles.idChipText} numberOfLines={1}>
-                                {followUpCompactChrome && index === 0 ? `${group.label} · ` : ""}
-                                {m.id}
-                                {m.thinkingLevels.length > 0
-                                  ? ` · ${m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join("/")}`
-                                  : ""}
-                              </Text>
+                              {mobileDensity !== "compact" ? (
+                                <Text style={styles.idChipText} numberOfLines={1}>
+                                  {followUpCompactChrome && index === 0 ? `${group.label} · ` : ""}
+                                  {mobileDensity === "conservative" ? `${m.id} · ` : ""}
+                                  {m.thinkingLevels.length > 0
+                                    ? m.thinkingLevels.map((level) => modelThinkingLabel(m, level)).join(" / ")
+                                    : "按模型默认配置"}
+                                </Text>
+                              ) : null}
                             </View>
                             {active ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
                           </Pressable>
@@ -17739,7 +18229,9 @@ export function ChatDetail({
                     </View>
                   ))
                 )}
-                {composeOptionsQuery.data?.modelPreferencesWarning && followUpCompactChrome ? (
+                {composeOptionsQuery.data?.modelPreferencesWarning &&
+                mobileDensity === "conservative" &&
+                followUpCompactChrome ? (
                   <Text
                     style={[styles.metaText, { paddingHorizontal: 10, paddingVertical: 8 }]}
                     testID="vsc-followup-model-preferences-warning"
@@ -17781,6 +18273,10 @@ export function ChatDetail({
           navigation={navigation}
           theme={theme}
           compact={compact}
+          availableWidth={availableWidth}
+          listPaneCollapsed={listPaneCollapsed}
+          listPaneToggleDisabled={listPaneToggleDisabled}
+          onToggleListPane={onToggleListPane}
           onInsertToComposer={!isViewingStageChat && !readOnlyDetail ? handleInsertToComposer : undefined}
         />
         <FilePreviewModal
@@ -17792,6 +18288,10 @@ export function ChatDetail({
           navigation={navigation}
           theme={theme}
           compact={compact}
+          availableWidth={availableWidth}
+          listPaneCollapsed={listPaneCollapsed}
+          listPaneToggleDisabled={listPaneToggleDisabled}
+          onToggleListPane={onToggleListPane}
           pcFile={pcReaderFile}
           pinnedPcPaths={chatFilesQuery.data?.pinned?.map((item) => item.path) ?? []}
           onTogglePcPin={handleTogglePcFilePin}

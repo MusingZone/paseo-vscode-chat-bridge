@@ -24,6 +24,7 @@ import {
   setSessionPinnedRpc,
   setSessionReadRpc,
   type SessionSearchMatch,
+  type MobileDensity,
   type SessionSummary,
   type SessionsWatchEvent,
 } from "../shared/contracts";
@@ -60,10 +61,16 @@ import {
   type CachedListSnapshot,
   type ClientLocalAckOverride,
 } from "./chat-list-sync";
-import { ImeSafeTextInput, useTextInputInteractionFence } from "./ime-text-input";
+import {
+  ImeSafeTextInput,
+  type ImeSafeTextInputHandle,
+  useTextInputInteractionFence,
+} from "./ime-text-input";
 import { useBridgeTranslation } from "./i18n";
 import { useOperationToast as useToast } from "./operation-toast";
 import { useLatestRequestGuard } from "./request-guard";
+import { DEFAULT_MOBILE_DENSITY } from "./mobile-density";
+import { KeyboardDismissIcon } from "./keyboard-dismiss-icon";
 import { MIN_TOUCH_TARGET, MONO_FONT, statusColor } from "./styles";
 
 const VSCODE_LAUNCH_AFTER_FAILED_RETRIES = 7;
@@ -72,6 +79,7 @@ export interface ChatListProps {
   theme: PluginTheme;
   compact: boolean;
   splitPane?: boolean;
+  mobileDensity?: MobileDensity;
   selectedSessionUri: string | null;
   workspaceDirectory?: string | null;
   refreshNonce: number;
@@ -109,6 +117,7 @@ const INITIAL_STATE: SnapshotState = {
 
 interface ContentSearchState {
   query: string;
+  scopes: Array<"prompt" | "reply">;
   matches: SessionSearchMatch[];
   indexedSessions: number;
   totalSessions: number;
@@ -123,6 +132,184 @@ export function shouldSearchSessionPromptHistory(query: string): boolean {
     return [...trimmed].length >= 1;
   }
   return [...trimmed].length >= 2;
+}
+
+export type ChatSearchField =
+  | "title"
+  | "folder"
+  | "model"
+  | "prompt"
+  | "reply";
+export type ChatSearchScope = ChatSearchField | "all";
+
+export interface ChatSearchPlan {
+  sessions: SessionSummary[];
+  matchByResource: Map<string, SessionSearchMatch>;
+  counts: Record<ChatSearchField, number>;
+  selectedCount: number;
+  totalCount: number;
+}
+
+function metadataFieldScore(value: string, query: string, weight: number): number {
+  const normalizedValue = value.trim().toLocaleLowerCase();
+  if (!normalizedValue || !query) return 0;
+  if (normalizedValue === query) return weight + 300;
+  if (normalizedValue.startsWith(query)) return weight + 190;
+  if (normalizedValue.includes(query)) return weight + 90;
+  return 0;
+}
+
+export function scoreSessionMetadataMatch(
+  session: SessionSummary,
+  query: string,
+): number {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) return 0;
+  return Math.max(
+    metadataFieldScore(session.title || "", normalizedQuery, 700),
+    metadataFieldScore(session.folderName || "", normalizedQuery, 560),
+    metadataFieldScore(session.folder || "", normalizedQuery, 520),
+    metadataFieldScore(session.model || "", normalizedQuery, 320),
+  );
+}
+
+function metadataMatchesForSession(
+  session: SessionSummary,
+  query: string,
+): SessionSearchMatch[] {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) return [];
+  const values: Array<[ChatSearchField, string, number]> = [
+    ["title", session.title || "", 700],
+    ["folder", session.folderName || session.folder || "", 560],
+    ["model", session.model || "", 320],
+  ];
+  const matches: SessionSearchMatch[] = [];
+  for (const [field, value, weight] of values) {
+    const score = metadataFieldScore(value, normalizedQuery, weight);
+    if (score > 0) {
+      matches.push({
+        sessionUri: session.resource,
+        score,
+        field,
+        snippet: value,
+        matchedAt: null,
+      });
+    }
+  }
+  return matches;
+}
+
+export function buildChatSearchPlan(
+  sessions: readonly SessionSummary[],
+  query: string,
+  scope: ChatSearchScope,
+  contentMatches: readonly SessionSearchMatch[],
+): ChatSearchPlan {
+  const normalizedQuery = query.trim();
+  const emptyCounts: Record<ChatSearchField, number> = {
+    title: 0,
+    folder: 0,
+    model: 0,
+    prompt: 0,
+    reply: 0,
+  };
+  if (!normalizedQuery) {
+    return {
+      sessions: [...sessions],
+      matchByResource: new Map(),
+      counts: emptyCounts,
+      selectedCount: 0,
+      totalCount: sessions.length,
+    };
+  }
+
+  const byResource = new Map(sessions.map((session) => [session.resource, session]));
+  const matchesByResource = new Map<
+    string,
+    Map<ChatSearchField, SessionSearchMatch>
+  >();
+  const recordMatch = (match: SessionSearchMatch) => {
+    if (
+      !byResource.has(match.sessionUri) ||
+      match.field === "prompt" && scope !== "all" && scope !== "prompt" ||
+      match.field === "reply" && scope !== "all" && scope !== "reply"
+    ) {
+      return;
+    }
+    const perField = matchesByResource.get(match.sessionUri) ?? new Map();
+    const previous = perField.get(match.field);
+    if (!previous || match.score > previous.score) {
+      perField.set(match.field, match);
+      matchesByResource.set(match.sessionUri, perField);
+    }
+  };
+
+  for (const session of sessions) {
+    for (const match of metadataMatchesForSession(session, normalizedQuery)) {
+      recordMatch(match);
+    }
+  }
+
+  for (const match of contentMatches) {
+    if (match.field !== "prompt" && match.field !== "reply") continue;
+    recordMatch(match);
+  }
+
+  const counts = { ...emptyCounts };
+  for (const perField of matchesByResource.values()) {
+    for (const field of perField.keys()) counts[field] += 1;
+  }
+
+  const fieldPriority: Record<ChatSearchField, number> = {
+    title: 5,
+    folder: 4,
+    model: 3,
+    prompt: 2,
+    reply: 1,
+  };
+  const matchByResource = new Map<string, SessionSearchMatch>();
+  for (const [resource, perField] of matchesByResource) {
+    const candidates = [...perField.values()].filter(
+      (match) => scope === "all" || match.field === scope,
+    );
+    const best = candidates.sort(
+      (left, right) =>
+        (fieldPriority[right.field] - fieldPriority[left.field]) ||
+        (right.score - left.score),
+    )[0];
+    if (best) matchByResource.set(resource, best);
+  }
+
+  const selectedSessions = sessions.filter((session) => matchByResource.has(session.resource));
+  selectedSessions.sort((left, right) => {
+    const leftMatch = matchByResource.get(left.resource);
+    const rightMatch = matchByResource.get(right.resource);
+    const leftPriority = leftMatch ? fieldPriority[leftMatch.field] : 0;
+    const rightPriority = rightMatch ? fieldPriority[rightMatch.field] : 0;
+    if (leftPriority !== rightPriority) return rightPriority - leftPriority;
+    if ((leftMatch?.score ?? 0) !== (rightMatch?.score ?? 0)) {
+      return (rightMatch?.score ?? 0) - (leftMatch?.score ?? 0);
+    }
+    if (left.statusKey === "input" && right.statusKey !== "input") return -1;
+    if (right.statusKey === "input" && left.statusKey !== "input") return 1;
+    const runningDelta =
+      (left.statusKey === "running" ? 0 : 1) -
+      (right.statusKey === "running" ? 0 : 1);
+    if (runningDelta !== 0) return runningDelta;
+    return (
+      (Date.parse(sessionContentActivityAt(right) || "") || 0) -
+      (Date.parse(sessionContentActivityAt(left) || "") || 0)
+    );
+  });
+
+  return {
+    sessions: selectedSessions,
+    matchByResource,
+    counts,
+    selectedCount: selectedSessions.length,
+    totalCount: matchesByResource.size,
+  };
 }
 
 export function resetChatListCacheForTests(): void {
@@ -253,6 +440,7 @@ const SessionRow = memo(function SessionRow({
   onTogglePinned,
   onOpenActions,
 }: SessionRowProps) {
+  const { t } = useBridgeTranslation();
   const swipeX = useRef(new Animated.Value(0)).current;
   const suppressPressUntilRef = useRef(0);
   const health = item.health;
@@ -272,6 +460,17 @@ const SessionRow = memo(function SessionRow({
       : statusDisplayLabel(item.statusKey);
   const ago = formatRelativeTimeZh(sessionContentActivityAt(item));
   const shortId = shortIdFromUri(item.resource);
+  const searchFieldLabel = searchMatch
+    ? searchMatch.field === "title"
+      ? t("list.searchScopeTitle")
+      : searchMatch.field === "folder"
+        ? t("list.searchScopeWorkspace")
+        : searchMatch.field === "model"
+          ? t("list.searchScopeModel")
+          : searchMatch.field === "prompt"
+            ? t("list.searchScopePrompt")
+            : t("list.searchScopeReply")
+    : null;
   const healthTone =
     isUnacknowledgedInterrupted
       ? theme.colors.statusDanger
@@ -451,7 +650,26 @@ const SessionRow = memo(function SessionRow({
         ) : null}
       </View>
 
-      {searchMatch?.field === "prompt" ? (
+      {searchFieldLabel ? (
+        <View
+          testID={`vsc-session-search-field-${shortId}`}
+          style={{
+            alignSelf: "flex-start",
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: theme.colors.accent,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "700" }}>
+            {searchFieldLabel}
+          </Text>
+        </View>
+      ) : null}
+
+      {(searchMatch?.field === "prompt" || searchMatch?.field === "reply") ? (
         <Text
           testID={`vsc-session-search-snippet-${shortId}`}
           style={{
@@ -656,6 +874,7 @@ export function ChatList({
   theme,
   compact,
   splitPane = false,
+  mobileDensity = DEFAULT_MOBILE_DENSITY,
   selectedSessionUri,
   workspaceDirectory,
   refreshNonce,
@@ -730,12 +949,17 @@ export function ChatList({
   }, [saveUiState, setSessionPinned, setSessionRead]);
   const [localQuery, setLocalQuery] = useState("");
   const [searchResetRev, setSearchResetRev] = useState(0);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchInputRef = useRef<ImeSafeTextInputHandle>(null);
+  const searchFocusedRef = useRef(false);
   const [localFilter, setLocalFilter] = useState<SessionFilterMode>("all");
   const [splitOptionsOpen, setSplitOptionsOpen] = useState(false);
+  const compactHeader = splitPane || (compact && mobileDensity !== "conservative");
   useEffect(() => {
-    if (!splitPane) setSplitOptionsOpen(false);
-  }, [splitPane]);
+    if (!compactHeader) setSplitOptionsOpen(false);
+  }, [compactHeader]);
   const [localOnlyWorkspaceFolder, setLocalOnlyWorkspaceFolder] = useState(false);
+  const [searchScope, setSearchScope] = useState<ChatSearchScope>("title");
   const [contentSearch, setContentSearch] = useState<ContentSearchState | null>(null);
   const [contentSearchPending, setContentSearchPending] = useState(false);
   const searchRequestSeqRef = useRef(0);
@@ -747,16 +971,28 @@ export function ChatList({
   const setFilter = onFilterChange ?? setLocalFilter;
   const onlyWorkspaceFolder = controlledOnlyWorkspaceFolder ?? localOnlyWorkspaceFolder;
   const setOnlyWorkspaceFolder = onOnlyWorkspaceFolderChange ?? setLocalOnlyWorkspaceFolder;
-  const promptSearchEnabled = shouldSearchSessionPromptHistory(query);
+  const contentSearchScopes =
+    searchScope === "all"
+      ? (["prompt", "reply"] as const)
+      : searchScope === "prompt" || searchScope === "reply"
+        ? ([searchScope] as const)
+        : [];
+  const promptSearchEnabled =
+    contentSearchScopes.length > 0 &&
+    shouldSearchSessionPromptHistory(query);
   useLayoutEffect(() => {
     searchSessionsRef.current = searchSessions;
   }, [searchSessions]);
 
   useEffect(() => {
+    if (!query.trim()) setSearchScope("title");
+  }, [query]);
+
+  useEffect(() => {
     const normalized = query.trim();
     const sequence = searchRequestSeqRef.current + 1;
     searchRequestSeqRef.current = sequence;
-    if (!shouldSearchSessionPromptHistory(normalized)) {
+    if (!promptSearchEnabled) {
       setContentSearch(null);
       setContentSearchPending(false);
       return;
@@ -770,21 +1006,37 @@ export function ChatList({
     const run = async (attempt: number) => {
       if (cancelled || searchRequestSeqRef.current !== sequence) return;
       try {
-        const result = await searchSessionsRef.current({
-          query: normalized,
-          limit: 80,
-        });
+        const results = await Promise.all(
+          contentSearchScopes.map((scope) =>
+            searchSessionsRef.current({
+              query: normalized,
+              limit: 80,
+              scope,
+            }),
+          ),
+        );
         if (cancelled || searchRequestSeqRef.current !== sequence) return;
+        const matches = results.flatMap((result) =>
+          Array.isArray(result.matches) ? result.matches : [],
+        );
+        const warming = results.some((result) => result.warming === true);
         setContentSearch({
           query: normalized,
-          matches: Array.isArray(result.matches) ? result.matches : [],
-          indexedSessions: Number(result.indexedSessions) || 0,
-          totalSessions: Number(result.totalSessions) || 0,
-          warming: result.warming === true,
+          scopes: [...contentSearchScopes],
+          matches,
+          indexedSessions: Math.max(
+            0,
+            ...results.map((result) => Number(result.indexedSessions) || 0),
+          ),
+          totalSessions: Math.max(
+            0,
+            ...results.map((result) => Number(result.totalSessions) || 0),
+          ),
+          warming,
           error: false,
         });
-        setContentSearchPending(result.warming === true && attempt < 120);
-        if (result.warming === true && attempt < 120) {
+        setContentSearchPending(warming && attempt < 120);
+        if (warming && attempt < 120) {
           pollTimer = setTimeout(() => {
             void run(attempt + 1);
           }, attempt < 10 ? 900 : 1_500);
@@ -793,6 +1045,7 @@ export function ChatList({
         if (cancelled || searchRequestSeqRef.current !== sequence) return;
         setContentSearch({
           query: normalized,
+          scopes: [],
           matches: [],
           indexedSessions: 0,
           totalSessions: 0,
@@ -810,12 +1063,23 @@ export function ChatList({
       if (debounceTimer) clearTimeout(debounceTimer);
       if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [query]);
+  }, [query, promptSearchEnabled, searchScope]);
 
   const clearSearch = useCallback(() => {
     setQuery("");
-    setSearchResetRev((n) => n + 1);
+    setSearchScope("title");
+    if (searchInputRef.current) {
+      searchInputRef.current.clear();
+    } else {
+      setSearchResetRev((n) => n + 1);
+    }
   }, [setQuery]);
+  const dismissSearchKeyboard = useCallback(() => {
+    searchInputRef.current?.blur();
+    Keyboard.dismiss();
+    searchFocusedRef.current = false;
+    setSearchFocused(false);
+  }, []);
 
   const requestGuard = useLatestRequestGuard(refreshNonce);
   const deferredSessionsEventRef = useRef<SessionsWatchEvent | null>(null);
@@ -1069,12 +1333,12 @@ export function ChatList({
   const flatListRef = useRef<FlatList<SessionSummary>>(null);
   const [focusedInputUri, setFocusedInputUri] = useState<string | null>(null);
   const pendingFocusOnInputRef = useRef(true);
-  const searchFocusedRef = useRef(false);
   useEffect(() => {
     if (typeof Keyboard?.addListener !== "function") return;
     const onHide = () => {
       if (!requestGuard.isMounted()) return;
       searchFocusedRef.current = false;
+      setSearchFocused(false);
       endTextInputInteraction();
     };
     const subs = [
@@ -1282,60 +1546,53 @@ export function ChatList({
 
   // Keep actionable needs-input sessions first, but do not promote Starred sessions:
   // Star is a filter/state in Paseo, while VS Code Agents retains its native pin behavior.
-  const searchMatchByResource = useMemo(() => {
-    if (!contentSearch || contentSearch.query !== query.trim()) return new Map<string, SessionSearchMatch>();
-    return new Map(contentSearch.matches.map((match) => [match.sessionUri, match]));
-  }, [contentSearch, query]);
-
-  const filteredSessions = useMemo(() => {
-    const structuralBase = filterSessionSummaries(sessionsWithLocalRead, {
-      query: "",
+  const structuralSessions = useMemo(
+    () =>
+      filterSessionSummaries(sessionsWithLocalRead, {
+        query: "",
+        filter,
+        folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
+      }),
+    [
+      sessionsWithLocalRead,
       filter,
-      folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
-    });
+      onlyWorkspaceFolder,
+      workspaceDirectory,
+    ],
+  );
+
+  const searchPlan = useMemo(() => {
     const normalizedQuery = query.trim();
-    const localMatches = normalizedQuery
-      ? new Set(
-          filterSessionSummaries(sessionsWithLocalRead, {
-            query: normalizedQuery,
-            filter,
-            folderPath: onlyWorkspaceFolder ? workspaceDirectory : null,
-          }).map((session) => session.resource),
-        )
-      : null;
-    const base = normalizedQuery
-      ? structuralBase.filter(
-          (session) =>
-            localMatches?.has(session.resource) ||
-            searchMatchByResource.has(session.resource),
-        )
-      : structuralBase;
-    if (normalizedQuery) {
-      return [...base].sort((left, right) => {
-        const leftScore = searchMatchByResource.get(left.resource)?.score ?? 0;
-        const rightScore = searchMatchByResource.get(right.resource)?.score ?? 0;
-        if (rightScore !== leftScore) return rightScore - leftScore;
-        if (left.statusKey === "input" && right.statusKey !== "input") return -1;
-        if (right.statusKey === "input" && left.statusKey !== "input") return 1;
-        const priority =
-          (left.statusKey === "running" ? 0 : 1) -
-          (right.statusKey === "running" ? 0 : 1);
-        if (priority !== 0) return priority;
-        return (
-          (Date.parse(sessionContentActivityAt(right) || "") || 0) -
-          (Date.parse(sessionContentActivityAt(left) || "") || 0)
-        );
-      });
+    if (!normalizedQuery) {
+      return buildChatSearchPlan(structuralSessions, "", searchScope, []);
     }
-    return orderSessionSummariesForList(base);
-  }, [
-    sessionsWithLocalRead,
-    query,
-    filter,
-    onlyWorkspaceFolder,
-    workspaceDirectory,
-    searchMatchByResource,
-  ]);
+    const promptMatches =
+      contentSearch?.query === normalizedQuery
+        ? contentSearch.matches
+        : [];
+    return buildChatSearchPlan(
+      structuralSessions,
+      normalizedQuery,
+      searchScope,
+      promptMatches,
+    );
+  }, [contentSearch, query, searchScope, structuralSessions]);
+  const filteredSessions = query.trim()
+    ? searchPlan.sessions
+    : orderSessionSummariesForList(structuralSessions);
+  const searchMatchByResource = searchPlan.matchByResource;
+  const loadedContentScopes =
+    contentSearch?.query === query.trim()
+      ? new Set(contentSearch.scopes)
+      : new Set<"prompt" | "reply">();
+  const allContentLoaded =
+    loadedContentScopes.has("prompt") && loadedContentScopes.has("reply");
+  const contentSearchLabel =
+    searchScope === "prompt"
+      ? t("list.searchScopePrompt")
+      : searchScope === "reply"
+        ? t("list.searchScopeReply")
+        : `${t("list.searchScopePrompt")} + ${t("list.searchScopeReply")}`;
 
   const styles = useMemo(() => {
     const pad = compact ? 12 : 16;
@@ -1346,10 +1603,10 @@ export function ChatList({
         backgroundColor: theme.colors.surface0,
       },
       header: {
-        paddingHorizontal: splitPane ? 8 : pad,
-        paddingTop: splitPane ? 8 : pad,
-        paddingBottom: splitPane ? 7 : 10,
-        gap: splitPane ? 6 : 10,
+        paddingHorizontal: compactHeader ? 8 : pad,
+        paddingTop: compactHeader ? 8 : pad,
+        paddingBottom: compactHeader ? 7 : 10,
+        gap: compactHeader ? 6 : 10,
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
@@ -1397,10 +1654,13 @@ export function ChatList({
       splitPrimaryBtn: {
         minWidth: MIN_TOUCH_TARGET,
         minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: hasDraft && mobileDensity !== "compact" ? 10 : 0,
         borderRadius: 9,
         backgroundColor: theme.colors.accent,
+        flexDirection: "row" as const,
         alignItems: "center" as const,
         justifyContent: "center" as const,
+        gap: hasDraft && mobileDensity !== "compact" ? 5 : 0,
       },
       titleBlock: {
         flex: 1,
@@ -1541,6 +1801,27 @@ export function ChatList({
         borderColor: theme.colors.statusWarning,
         backgroundColor: theme.colors.surface1,
         gap: 8,
+      },
+      pinnedInputBannerCompact: {
+        marginHorizontal: 8,
+        marginTop: 8,
+        minHeight: MIN_TOUCH_TARGET,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface1,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
+      pinnedInputCompactTitle: {
+        flex: 1,
+        minWidth: 0,
+        color: theme.colors.foreground,
+        fontSize: 12,
+        fontWeight: "600" as const,
       },
       pinnedInputTop: {
         flexDirection: "row" as const,
@@ -1765,7 +2046,7 @@ export function ChatList({
         fontWeight: "700" as const,
       },
     };
-  }, [theme, compact, splitPane]);
+  }, [theme, compact, compactHeader, hasDraft, mobileDensity]);
 
   const liveBadge = useMemo(() => {
     if (subscription.status === "error") {
@@ -2358,6 +2639,7 @@ export function ChatList({
                   <Text style={styles.actionSheetMeta}>返回对话操作</Text>
                 </Pressable>
                 <ImeSafeTextInput
+                  ref={searchInputRef}
                   {...textInputInteractionProps}
                   accessibilityLabel="重命名对话"
                   testID="vsc-session-action-rename-input"
@@ -2564,7 +2846,7 @@ export function ChatList({
           </Modal.Content>
         </Modal>
       ) : null}
-      {splitPane && splitOptionsOpen ? (
+      {compactHeader && splitOptionsOpen ? (
         <Modal
           open
           title="对话筛选与列表操作"
@@ -2705,24 +2987,40 @@ export function ChatList({
         </Modal>
       ) : null}
       <View style={styles.header} testID="vsc-chat-list-header">
-        {splitPane ? (
-          <View style={styles.splitTopRow} testID="vsc-chat-list-split-top-row">
+        {compactHeader ? (
+          <View
+            style={styles.splitTopRow}
+            testID={splitPane ? "vsc-chat-list-split-top-row" : "vsc-chat-list-compact-top-row"}
+          >
             <View style={styles.splitSearchRow}>
               <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+              {mobileDensity === "balanced" && !splitPane ? (
+                <View
+                  style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: liveBadge.color }}
+                  accessibilityLabel={liveBadge.label}
+                  testID="vsc-chat-list-live-dot"
+                />
+              ) : null}
               <ImeSafeTextInput
                 {...textInputInteractionProps}
-                accessibilityLabel="搜索对话、消息、目录或模型"
+                accessibilityLabel="按标题、工作区、模型、我的提问或模型回复搜索"
                 testID="vsc-list-search"
                 style={[styles.searchInput, { minHeight: MIN_TOUCH_TARGET - 2, paddingVertical: 6 }]}
-                placeholder="搜索对话…"
+                placeholder={
+                  mobileDensity === "compact"
+                    ? t("list.searchPlaceholderShort")
+                    : t("list.searchPlaceholderCompact")
+                }
                 placeholderTextColor={theme.colors.foregroundMuted}
                 initialValue={query}
                 resetRevision={searchResetRev}
                 onFocus={() => {
                   searchFocusedRef.current = true;
+                  setSearchFocused(true);
                 }}
                 onBlur={() => {
                   searchFocusedRef.current = false;
+                  setSearchFocused(false);
                 }}
                 onChangeText={setQuery}
               />
@@ -2735,6 +3033,17 @@ export function ChatList({
                   onPress={clearSearch}
                 >
                   <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ) : null}
+              {searchFocused ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起键盘"
+                  testID="vsc-list-dismiss-keyboard"
+                  style={styles.clearBtn}
+                  onPress={dismissSearchKeyboard}
+                >
+                  <KeyboardDismissIcon color={theme.colors.foregroundMuted} size={18} />
                 </Pressable>
               ) : null}
             </View>
@@ -2770,6 +3079,11 @@ export function ChatList({
                 onPress={onOpenNewChat}
               >
                 <Icon name={hasDraft ? "FileText" : "Plus"} size={18} color={theme.colors.accentForeground} />
+                {hasDraft && mobileDensity !== "compact" ? (
+                  <Text style={[styles.chipText, { color: theme.colors.accentForeground }]}>
+                    草稿
+                  </Text>
+                ) : null}
               </Pressable>
             </View>
           </View>
@@ -2836,19 +3150,22 @@ export function ChatList({
         <View style={styles.searchRow}>
           <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
           <ImeSafeTextInput
+            ref={searchInputRef}
             {...textInputInteractionProps}
-            accessibilityLabel="搜索对话、消息、目录或模型"
+            accessibilityLabel="按标题、工作区、模型、我的提问或模型回复搜索"
             testID="vsc-list-search"
             style={styles.searchInput}
-            placeholder="搜索对话、消息、目录或模型…"
+            placeholder={t("list.searchPlaceholderFull")}
             placeholderTextColor={theme.colors.foregroundMuted}
             initialValue={query}
             resetRevision={searchResetRev}
             onFocus={() => {
               searchFocusedRef.current = true;
+              setSearchFocused(true);
             }}
             onBlur={() => {
               searchFocusedRef.current = false;
+              setSearchFocused(false);
             }}
             onChangeText={setQuery}
           />
@@ -2863,9 +3180,113 @@ export function ChatList({
               <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
             </Pressable>
           ) : null}
+          {searchFocused ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起键盘"
+              testID="vsc-list-dismiss-keyboard"
+              style={styles.clearBtn}
+              onPress={dismissSearchKeyboard}
+            >
+              <KeyboardDismissIcon color={theme.colors.foregroundMuted} size={18} />
+            </Pressable>
+          ) : null}
         </View>
           </>
         )}
+        {query.trim() ? (
+          <ScrollView
+            horizontal
+            accessibilityRole="toolbar"
+            testID="vsc-list-search-scope"
+            keyboardShouldPersistTaps="handled"
+            showsHorizontalScrollIndicator={false}
+            style={{ marginTop: 7 }}
+            contentContainerStyle={{ gap: 6, paddingRight: 2 }}
+          >
+            {([
+              [
+                "title",
+                t("list.searchScopeTitle"),
+                searchPlan.counts.title,
+              ],
+              [
+                "folder",
+                t("list.searchScopeWorkspace"),
+                searchPlan.counts.folder,
+              ],
+              [
+                "model",
+                t("list.searchScopeModel"),
+                searchPlan.counts.model,
+              ],
+              [
+                "prompt",
+                t("list.searchScopePrompt"),
+                loadedContentScopes.has("prompt")
+                  ? searchPlan.counts.prompt
+                  : "…",
+              ],
+              [
+                "reply",
+                t("list.searchScopeReply"),
+                loadedContentScopes.has("reply")
+                  ? searchPlan.counts.reply
+                  : "…",
+              ],
+              [
+                "all",
+                t("list.searchScopeAll"),
+                allContentLoaded ? searchPlan.totalCount : "…",
+              ],
+            ] as const).map(([scope, label, count]) => {
+              const selected = searchScope === scope;
+              return (
+                <Pressable
+                  key={scope}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`${label} ${count}`}
+                  testID={`vsc-list-search-scope-${scope}`}
+                  style={{
+                    minHeight: MIN_TOUCH_TARGET,
+                    paddingHorizontal: 10,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: selected
+                      ? theme.colors.surface2
+                      : theme.colors.surface1,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                  onPress={() => setSearchScope(scope)}
+                >
+                  <Text
+                    style={{
+                      color: selected ? theme.colors.accent : theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: selected ? "700" : "600",
+                    }}
+                  >
+                    {label}
+                  </Text>
+                  <Text
+                    style={{
+                      color: selected
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                    }}
+                  >
+                    {count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
         {promptSearchEnabled && contentSearch ? (
           <Text
             testID="vsc-list-search-status"
@@ -2877,10 +3298,10 @@ export function ChatList({
             }}
           >
             {contentSearch.error
-              ? "消息内容搜索暂时不可用；仍可搜索标题、目录和模型。"
+              ? `${contentSearchLabel}搜索暂时不可用；仍可搜索标题、工作区和模型。`
               : contentSearchPending || contentSearch.warming
-                ? `正在搜索消息内容 · ${contentSearch.indexedSessions}/${contentSearch.totalSessions} 个对话`
-                : `已搜索全部 ${contentSearch.totalSessions} 个对话`}
+                ? `正在搜索${contentSearchLabel} · ${contentSearch.indexedSessions}/${contentSearch.totalSessions} 个对话`
+                : `已搜索${contentSearchLabel} · ${contentSearch.totalSessions} 个对话`}
           </Text>
         ) : promptSearchEnabled && contentSearchPending ? (
           <Text
@@ -2892,11 +3313,11 @@ export function ChatList({
               marginTop: -4,
             }}
           >
-            正在搜索消息内容…
+            {`正在搜索${contentSearchLabel}…`}
           </Text>
         ) : null}
 
-        {!splitPane ? (
+        {!splitPane && mobileDensity !== "compact" ? (
         <ScrollView
           horizontal
           testID="vsc-chat-list-filters"
@@ -3011,7 +3432,33 @@ export function ChatList({
         ) : null}
       </View>
 
-      {latestInputSession ? (
+      {latestInputSession && splitPane ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`立即处理 ${latestInputSession.title}`}
+          testID="vsc-needs-input-banner"
+          style={styles.pinnedInputBannerCompact}
+          onPress={() => handleSelectSessionRow(latestInputSession)}
+        >
+          <View testID="vsc-needs-input-banner-compact">
+            <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+          </View>
+          <Text style={styles.pinnedInputCompactTitle} numberOfLines={1}>
+            待处理 {inputCount} · {latestInputSession.title}
+          </Text>
+          <Text
+            style={{
+              color: theme.colors.statusWarning,
+              fontSize: 12,
+              fontWeight: "700",
+              flexShrink: 0,
+            }}
+          >
+            处理
+          </Text>
+          <Icon name="ChevronRight" size={14} color={theme.colors.statusWarning} />
+        </Pressable>
+      ) : latestInputSession ? (
         <View style={styles.pinnedInputBanner} testID="vsc-needs-input-banner" accessibilityRole="alert">
           <View style={styles.pinnedInputTop}>
             <View style={styles.pinnedInputTitleRow}>
@@ -3171,9 +3618,15 @@ export function ChatList({
             <Text style={styles.centerTitle}>没有匹配的对话</Text>
             <Text style={styles.centerBody}>
               {query || filter !== "all" || onlyWorkspaceFolder
-                ? contentSearchPending || contentSearch?.warming
-                  ? "正在继续搜索消息内容，已有匹配会即时显示。"
-                  : "尝试换个关键词，或清空搜索和筛选条件。"
+                ? searchScope === "title" || searchScope === "folder" || searchScope === "model"
+                  ? "所选对话字段没有匹配。可切换标题、工作区或模型，也可查我的提问和模型回复。"
+                  : contentSearchPending || contentSearch?.warming
+                    ? "正在继续搜索对话内容，已有匹配会即时显示。"
+                    : searchScope === "prompt"
+                      ? "没有匹配的用户提问。可切换到模型回复或其他范围。"
+                      : searchScope === "reply"
+                      ? "没有匹配的模型回复。可切换到我的提问或其他范围。"
+                      : "尝试换个关键词，或清空搜索和筛选条件。"
                 : "目前没有可显示的 VS Code 对话，可以点右上角“新建”。"}
             </Text>
             {query || filter !== "all" || onlyWorkspaceFolder ? (

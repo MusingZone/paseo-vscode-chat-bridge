@@ -102,6 +102,7 @@ import {
   resetCachedListSnapshotForTests,
 } from "../client/chat-list-sync";
 import {
+  buildChatSearchPlan,
   canCaptureChatRowSwipe,
   ChatList,
   resetChatListCacheForTests,
@@ -119,12 +120,19 @@ import {
 import { InputRequestPanel } from "../client/input-request-panel";
 import {
   FilePreviewModal,
+  markdownFenceForSource,
   prepareHtmlForPcFrame,
   runtimeHtmlFrameComponent,
   selectPcHtmlInitialMode,
+  sourceFenceLanguage,
 } from "../client/file-preview-modal";
 import { WebHtmlFrame } from "../client/web";
-import { PcChatFilesSheet, PcFilesScreen } from "../client/pc-files-screen";
+import {
+  classifyChatFileKind,
+  PcChatFilesSheet,
+  PcFilesScreen,
+  sortChatFiles,
+} from "../client/pc-files-screen";
 import { OperationToastProvider, useOperationToast } from "../client/operation-toast";
 import {
   MODEL_CATALOG_DAILY_REFRESH_MS,
@@ -137,6 +145,11 @@ import {
   resetMeasuredKeyboardOffsetCacheForTests,
   resolveSoftKeyboardActive,
 } from "../client/keyboard-layout";
+import {
+  normalizeLandscapeKeyboardMode,
+  resolveLandscapeFollowUpMode,
+  resolveLandscapeKeyboardBottomPadding,
+} from "../client/landscape-keyboard";
 import { bridgeMessages } from "../client/i18n";
 import { parseBlockedModelsInput, VscodeBridgeSettingsScreen } from "../client/settings-screen";
 import {
@@ -232,6 +245,7 @@ import type {
   PcFileItem,
   PcFilesListResult,
   SessionDetail,
+  SessionSearchMatch,
   SessionSummary,
   SessionsWatchEvent,
   ToolCall,
@@ -250,6 +264,7 @@ interface TestHarness {
   onCopy?: (text: string) => void | Promise<void>;
   onToast?: (ev: { level: string; msg: string; opts?: { variant?: string } }) => void;
   disableScrollRef?: boolean;
+  disableNativeScrollRef?: boolean;
   onScrollToEnd?: (ev: { testID?: string; opts?: { animated?: boolean } }) => void;
   onScrollTo?: (ev: { testID?: string; opts?: { y?: number; animated?: boolean } }) => void;
   onFlatListScrollToOffset?: (ev: { testID?: string; opts?: { offset?: number; animated?: boolean } }) => void;
@@ -473,6 +488,7 @@ const SAMPLE_DETAIL: SessionDetail = {
       isResultConfirmation: false,
     },
   ],
+  pendingMessages: [],
   turns: [
     {
       id: "turn-1",
@@ -2947,6 +2963,191 @@ test("Chat file drawer searches, pages, and keeps modification-time descending o
   }
 });
 
+test("Chat file drawer filters by stable semantic kinds and supports document-first or recent sorting", async () => {
+  const base = (name: string, extension: string, minute: number): PcFileItem => ({
+    path: `C:\\repo\\${name}`,
+    name,
+    foldedName: name,
+    extension,
+    sizeBytes: minute + 1,
+    modifiedAt: new Date(Date.UTC(2026, 11, 26, 0, minute)).toISOString(),
+    sensitive: false,
+    source: "chat_reference",
+    sessionUri: "ahp-session:/kind-filter",
+    sessionTitle: "类型筛选",
+  });
+  const items = [
+    base("main.ts", "ts", 9),
+    base("acceptance.md", "md", 1),
+    base("metrics.csv", "csv", 8),
+    base("screenshot.png", "png", 7),
+    base("README", "", 6),
+    base("report.pdf", "pdf", 2),
+  ];
+  assert.deepEqual(
+    items.map(classifyChatFileKind),
+    ["code", "document", "data", "image", "document", "document"],
+  );
+  assert.deepEqual(
+    sortChatFiles(items, "document-first").map((item) => item.name),
+    [
+      "README",
+      "report.pdf",
+      "acceptance.md",
+      "metrics.csv",
+      "screenshot.png",
+      "main.ts",
+    ],
+  );
+  assert.deepEqual(
+    sortChatFiles(items, "recent").map((item) => item.name),
+    [
+      "main.ts",
+      "metrics.csv",
+      "screenshot.png",
+      "README",
+      "report.pdf",
+      "acceptance.md",
+    ],
+  );
+
+  const result: PcFilesListResult = {
+    ok: true,
+    groups: [{
+      sessionUri: "ahp-session:/kind-filter",
+      title: "类型筛选",
+      modifiedAt: items[0].modifiedAt,
+      items,
+      truncated: false,
+    }],
+    pinned: [],
+    recentlyOpened: [],
+    quickRoots: [],
+    generatedAt: "2026-12-26T00:00:00Z",
+    warning: null,
+  };
+  const view = renderWithQuery(
+    React.createElement(PcChatFilesSheet, {
+      open: true,
+      result,
+      theme: DARK_THEME,
+      compact: true,
+      onClose: () => {},
+      onOpen: () => {},
+    }),
+  );
+  try {
+    const rowIds = () =>
+      [...new Set(view.renderer.root
+        .findAll(
+          (node) =>
+            typeof node.props?.testID === "string" &&
+            node.props.testID.startsWith("vsc-pc-file-row-"),
+        )
+        .map((node) => String(node.props.testID)))];
+    assert.deepEqual(rowIds().slice(0, 3), [
+      "vsc-pc-file-row-README",
+      "vsc-pc-file-row-report.pdf",
+      "vsc-pc-file-row-acceptance.md",
+    ]);
+    assert.equal(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-chat-files-sort" }),
+      ),
+      "文档优先",
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-chat-files-kind-document" })
+        .props.onPress();
+    });
+    assert.deepEqual(rowIds(), [
+      "vsc-pc-file-row-README",
+      "vsc-pc-file-row-report.pdf",
+      "vsc-pc-file-row-acceptance.md",
+    ]);
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-chat-files-kind-document" }),
+      ),
+      /文档.*3/,
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-chat-files-kind-code" })
+        .props.onPress();
+    });
+    assert.deepEqual(rowIds(), ["vsc-pc-file-row-main.ts"]);
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-chat-files-kind-all" })
+        .props.onPress();
+      view.renderer.root
+        .findByProps({ testID: "vsc-chat-files-sort" })
+        .props.onPress();
+    });
+    assert.equal(rowIds()[0], "vsc-pc-file-row-main.ts");
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-chat-files-sort" }),
+      ),
+      /最近修改/,
+    );
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
+test("Chat file drawer locks placeholder rows while the current index is revalidating", () => {
+  const item: PcFileItem = {
+    path: "C:\\repo\\src\\stale-check.ts",
+    name: "stale-check.ts",
+    foldedName: "stale-check.ts",
+    extension: "ts",
+    sizeBytes: 42,
+    modifiedAt: "2026-12-26T00:00:00.000Z",
+    sensitive: false,
+    source: "chat_reference",
+    sessionUri: "ahp-session:/stale-check",
+    sessionTitle: "Stale check",
+  };
+  const result: PcFilesListResult = {
+    ok: true,
+    groups: [{
+      sessionUri: item.sessionUri,
+      title: item.sessionTitle ?? "Stale check",
+      modifiedAt: item.modifiedAt,
+      items: [item],
+      truncated: false,
+    }],
+    pinned: [],
+    recentlyOpened: [],
+    quickRoots: [],
+    generatedAt: item.modifiedAt,
+    warning: null,
+  };
+  const view = renderWithQuery(
+    React.createElement(PcChatFilesSheet, {
+      open: true,
+      result,
+      searching: true,
+      theme: DARK_THEME,
+      compact: true,
+      onClose: () => {},
+      onOpen: () => {},
+    }),
+  );
+  try {
+    const row = view.renderer.root.findByProps({
+      testID: "vsc-pc-file-row-stale-check.ts",
+    });
+    assert.equal(row.props.disabled, true);
+    assert.equal(row.props.accessibilityState.disabled, true);
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
 test("Chat file search stays mounted through empty results and short extension terms keep exact boundaries", async () => {
   const stableItems: PcFileItem[] = [
     {
@@ -3158,6 +3359,16 @@ test("Chat file drawer stays above the keyboard and does not close on active bac
       0,
       "tight keyboard layout prioritizes the search row and results over removable chrome",
     );
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-files-kind-filter" }).length,
+      0,
+      "ultra-short keyboard layout temporarily hides secondary type filters",
+    );
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-files-sort" }).length,
+      0,
+      "ultra-short keyboard layout keeps sort controls out of the constrained search chrome",
+    );
     assert.ok(
       view.renderer.root.findByProps({ testID: "vsc-chat-files-search" }),
       "the search input remains visible above the simulated keyboard",
@@ -3269,16 +3480,130 @@ test("ChatList ordering ignores metadata-only recency while keeping active input
   );
 });
 
-test("ChatList searches prompt history asynchronously, ranks content hits, and keeps the native search input mounted", async () => {
+test("Chat search scope separates title, workspace, model, user prompts, and model replies", () => {
+  const titleMatch = {
+    ...SAMPLE_SESSIONS[0],
+    resource: "ahp-session:/search-title",
+    title: "Translate Browser Toast",
+    folder: "C:\\work\\alpha",
+    folderName: "alpha",
+  };
+  const workspaceMatch = {
+    ...SAMPLE_SESSIONS[1],
+    resource: "ahp-session:/search-workspace",
+    title: "Unrelated title",
+    folder: "C:\\Codes\\translate-anywhere",
+    folderName: "translate-anywhere",
+  };
+  const contentOnly = {
+    ...SAMPLE_SESSIONS[0],
+    resource: "ahp-session:/search-content",
+    title: "BtG regression",
+    folder: "C:\\work\\validation",
+    folderName: "validation",
+  };
+  const matches: SessionSearchMatch[] = [
+    {
+      sessionUri: contentOnly.resource,
+      score: 990,
+      field: "prompt",
+      snippet: "The translate helper failed after the UI change.",
+      matchedAt: "2026-12-26T00:00:00Z",
+    },
+    {
+      sessionUri: workspaceMatch.resource,
+      score: 300,
+      field: "reply",
+      snippet: "I reviewed translate behavior.",
+      matchedAt: "2026-12-25T00:00:00Z",
+    },
+  ];
+
+  const title = buildChatSearchPlan(
+    [contentOnly, workspaceMatch, titleMatch],
+    "translate",
+    "title",
+    matches,
+  );
+  assert.deepEqual(
+    title.sessions.map((session) => session.resource),
+    [titleMatch.resource],
+    "title scope must exclude workspace and content-only rows",
+  );
+  assert.equal(title.matchByResource.get(titleMatch.resource)?.field, "title");
+
+  const workspace = buildChatSearchPlan(
+    [contentOnly, workspaceMatch, titleMatch],
+    "translate",
+    "folder",
+    matches,
+  );
+  assert.deepEqual(
+    workspace.sessions.map((session) => session.resource),
+    [workspaceMatch.resource],
+  );
+
+  const prompt = buildChatSearchPlan(
+    [contentOnly, workspaceMatch, titleMatch],
+    "translate",
+    "prompt",
+    matches,
+  );
+  assert.deepEqual(
+    prompt.sessions.map((session) => session.resource),
+    [contentOnly.resource],
+    "prompt scope must exclude model reply hits and metadata-only rows",
+  );
+
+  const reply = buildChatSearchPlan(
+    [contentOnly, workspaceMatch, titleMatch],
+    "translate",
+    "reply",
+    matches,
+  );
+  assert.deepEqual(
+    reply.sessions.map((session) => session.resource),
+    [workspaceMatch.resource],
+  );
+
+  const all = buildChatSearchPlan(
+    [contentOnly, workspaceMatch, titleMatch],
+    "translate",
+    "all",
+    matches,
+  );
+  assert.deepEqual(
+    all.sessions.map((session) => session.resource),
+    [titleMatch.resource, workspaceMatch.resource, contentOnly.resource],
+    "All must put title/workspace/model matches before even a higher-scoring content-only match",
+  );
+  assert.equal(all.counts.title, 1);
+  assert.equal(all.counts.folder, 1);
+  assert.equal(all.counts.prompt, 1);
+  assert.equal(all.counts.reply, 1);
+  assert.equal(all.totalCount, 3);
+});
+
+test("ChatList exposes field scopes and lazy-loads user prompt and model reply searches", async () => {
   assert.equal(shouldSearchSessionPromptHistory("a"), false);
   assert.equal(shouldSearchSessionPromptHistory("la"), true);
   assert.equal(shouldSearchSessionPromptHistory("断"), true);
   assert.equal(shouldSearchSessionPromptHistory("  "), false);
-  const searchCalls: Array<{ query: string; limit?: number }> = [];
+  const searchCalls: Array<{
+    query: string;
+    limit?: number;
+    scope?: "all" | "title" | "folder" | "model" | "prompt" | "reply";
+  }> = [];
   setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
     rpc: async (method, input) => {
       if (method === "vsc.sessions.search") {
-        const request = input as { query: string; limit?: number };
+        const request = input as {
+          query: string;
+          limit?: number;
+          scope?: "all" | "title" | "folder" | "model" | "prompt" | "reply";
+        };
         searchCalls.push(request);
         return {
           query: request.query,
@@ -3286,8 +3611,11 @@ test("ChatList searches prompt history asynchronously, ranks content hits, and k
             {
               sessionUri: SAMPLE_SESSIONS[1].resource,
               score: 180,
-              field: "prompt",
-              snippet: "昨天 lab 断网后机器失控，需要重新接管控制机。",
+              field: request.scope === "reply" ? "reply" : "prompt",
+              snippet:
+                request.scope === "reply"
+                  ? "模型回复：先检查控制机状态，再重新接管。"
+                  : "昨天 lab 断网后机器失控，需要重新接管控制机。",
               matchedAt: "2026-11-24T10:00:00Z",
             },
           ],
@@ -3333,7 +3661,39 @@ test("ChatList searches prompt history asynchronously, ranks content hits, and k
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 260));
     });
+    assert.equal(
+      searchCalls.length,
+      0,
+      "the default title scope must not launch an asynchronous content index scan",
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-search-scope" }));
+    const titleScope = view.renderer.root.findByProps({
+      testID: "vsc-list-search-scope-title",
+    });
+    assert.equal(
+      flattenStyle(titleScope.props.style).minHeight,
+      44,
+      "search scope remains a phone-sized touch target",
+    );
+    assert.match(collectNodeText(titleScope), /标题/);
+    assert.equal(
+      titleScope.props.accessibilityState.selected,
+      true,
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-search-scope-folder" }));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-search-scope-model" }));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-search-scope-reply" }));
+    const mountedInputBeforeScopeChange = findNativeInput(view.renderer.root, "vsc-list-search");
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-list-search-scope-prompt" })
+        .props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
     assert.equal(searchCalls.length, 1);
+    assert.equal(searchCalls[0]?.scope, "prompt");
     assert.ok(view.renderer.root.findByProps({
       testID: "vsc-session-row-2222bbbb",
     }));
@@ -3343,15 +3703,32 @@ test("ChatList searches prompt history asynchronously, ranks content hits, and k
       }).props.children,
       "昨天 lab 断网后机器失控，需要重新接管控制机。",
     );
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({
+          testID: "vsc-session-search-field-2222bbbb",
+        }),
+      ),
+      /我的提问/,
+    );
     const afterSearchInput = findNativeInput(view.renderer.root, "vsc-list-search");
-    assert.equal(afterSearchInput, originalInput, "search results must not remount the active native input");
+    assert.equal(
+      afterSearchInput,
+      originalInput,
+      "search scope and results must not remount the active native input",
+    );
+    assert.equal(
+      afterSearchInput,
+      mountedInputBeforeScopeChange,
+      "switching scope must keep the same IME-safe input node",
+    );
     assert.equal(
       afterSearchInput.props.placeholder,
-      "搜索对话、消息、目录或模型…",
+      "搜索标题、工作区、模型、我的提问或模型回复…",
     );
     assert.equal(
       view.renderer.root.findByProps({ testID: "vsc-list-search-status" }).props.children,
-      "已搜索全部 2 个对话",
+      "已搜索我的提问 · 2 个对话",
     );
     assert.equal(
       view.renderer.root.findAllByProps({
@@ -3359,6 +3736,41 @@ test("ChatList searches prompt history asynchronously, ranks content hits, and k
       }).length,
       0,
       "content search must filter unrelated sessions by server-ranked matches",
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-list-search-scope-reply" })
+        .props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    assert.equal(searchCalls[1]?.scope, "reply");
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({
+          testID: "vsc-session-search-field-2222bbbb",
+        }),
+      ),
+      /模型回复/,
+    );
+    assert.match(
+      view.renderer.root.findByProps({
+        testID: "vsc-session-search-snippet-2222bbbb",
+      }).props.children,
+      /模型回复/,
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-list-search-scope-title" })
+        .props.onPress();
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({
+        testID: "vsc-session-row-2222bbbb",
+      }).length,
+      0,
+      "Title scope must immediately remove prompt-only results",
     );
   } finally {
     act(() => view.renderer.unmount());
@@ -4517,6 +4929,127 @@ test("Model picker groups visible models and remembers each model's accepted tie
   }
 });
 
+test("mobile density modes compact model catalog details and preserve canonical model rows", async () => {
+  clearMemoryComposeDraft();
+  const models: ModelOption[] = [
+    {
+      id: "alpha",
+      name: "Alpha",
+      policyState: "enabled",
+      isDefault: true,
+      thinkingLevels: ["high", "max"],
+      defaultThinking: "high",
+      group: "Copilot",
+    },
+    {
+      id: "beta",
+      name: "Beta",
+      policyState: "enabled",
+      isDefault: false,
+      thinkingLevels: ["low"],
+      defaultThinking: "low",
+      group: "Copilot",
+    },
+  ];
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    rpc: async (method) => {
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "alpha",
+          defaultThinking: "high",
+          recentModels: ["alpha"],
+          thinkingByModel: {},
+          blockedModels: [],
+          models,
+          folders: [],
+          modelCatalog: {
+            observedAt: "2026-12-23T00:30:00Z",
+            requestedProvider: "copilotcli",
+            advertisedCount: 2,
+            policyEligibleCount: 2,
+            policyBlockedCount: 0,
+            providers: [{
+              provider: "copilotcli",
+              displayName: "Copilot",
+              advertisedCount: 2,
+              policyEligibleCount: 2,
+              policyBlockedCount: 0,
+              policyBlockedExamples: [],
+            }],
+          },
+        };
+      }
+      if (method === "vsc.draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      return {};
+    },
+  });
+
+  for (const density of ["balanced", "compact", "conservative"] as const) {
+    const view = renderWithQuery(
+      React.createElement(NewChatComposer, {
+        open: true,
+        theme: DARK_THEME,
+        compact: true,
+        mobileDensity: density,
+        onOpenChange: () => {},
+        onCreated: () => {},
+      }),
+    );
+    try {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      act(() => {
+        view.renderer.root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress();
+      });
+      const canonical = view.renderer.root.findByProps({ testID: "vsc-new-model-opt-alpha" });
+      if (density === "compact") {
+        assert.equal(canonical.findAllByType(Text).length, 1);
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-new-model-catalog-disclosure" }));
+        assert.equal(
+          view.renderer.root.findAllByProps({ testID: "vsc-new-model-catalog-status" }).length,
+          0,
+        );
+      } else if (density === "balanced") {
+        assert.equal(canonical.findAllByType(Text).length, 2);
+        assert.doesNotMatch(collectNodeText(canonical), /\balpha\b/);
+        const disclosure = view.renderer.root.find(
+          (node) =>
+            node.props.testID === "vsc-new-model-catalog-disclosure" &&
+            typeof node.props.onPress === "function",
+        );
+        act(() => disclosure.props.onPress());
+        assert.match(
+          collectNodeText(
+            view.renderer.root.findByProps({
+              testID: "vsc-new-model-catalog-disclosure-details",
+            }),
+          ),
+          /打开、回到前台及每日/,
+        );
+      } else {
+        assert.equal(canonical.findAllByType(Text).length, 2);
+        assert.match(collectNodeText(canonical), /\balpha\b/);
+        assert.match(
+          collectNodeText(
+            view.renderer.root.findByProps({ testID: "vsc-new-model-catalog-status" }),
+          ),
+          /2 个模型/,
+        );
+      }
+    } finally {
+      act(() => view.renderer.unmount());
+    }
+  }
+});
+
 test("model/thinking hydration, truthful DeepSeek notice, and propagation work across New Chat and follow-up/steer/queue/edit", async () => {
   const deepseekId = "custom-provider/default-chat";
   const claudeId = "claude-opus-4.5";
@@ -4693,9 +5226,9 @@ test("model/thinking hydration, truthful DeepSeek notice, and propagation work a
   act(() => {
     renderer.root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress();
   });
-  const claudeNewBtn = renderer.root
-    .findAllByType("Pressable" as never)
-    .find((p) => p.findAllByType("Text" as never).some((t) => String(t.props.children).includes(claudeId)));
+  const claudeNewBtn = renderer.root.findByProps({
+    testID: `vsc-new-model-opt-${claudeId}`,
+  });
   assert.ok(claudeNewBtn);
   act(() => {
     claudeNewBtn.props.onPress();
@@ -4708,9 +5241,9 @@ test("model/thinking hydration, truthful DeepSeek notice, and propagation work a
   act(() => {
     renderer.root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress();
   });
-  const dsNewBtn = renderer.root
-    .findAllByType("Pressable" as never)
-    .find((p) => p.findAllByType("Text" as never).some((t) => String(t.props.children).includes(deepseekId)));
+  const dsNewBtn = renderer.root.findByProps({
+    testID: `vsc-new-model-opt-${deepseekId}`,
+  });
   assert.ok(dsNewBtn);
   act(() => {
     dsNewBtn.props.onPress();
@@ -4783,7 +5316,23 @@ test("model/thinking hydration, truthful DeepSeek notice, and propagation work a
   act(() => {
     renderer.root.findByProps({ testID: "vsc-followup-model-toggle" }).props.onPress();
   });
-  assert.ok(renderer.root.findByProps({ testID: "vsc-followup-thinking-unavailable" }));
+  assert.equal(renderer.root.findAllByProps({ testID: "vsc-followup-thinking-unavailable" }).length, 0);
+  act(() => {
+    renderer.root
+      .find((node) =>
+        node.props.testID === "vsc-followup-model-catalog-disclosure" &&
+        typeof node.props.onPress === "function",
+      )
+      .props.onPress();
+  });
+  assert.match(
+    collectNodeText(
+      renderer.root.findByProps({
+        testID: "vsc-followup-model-catalog-disclosure-details",
+      }),
+    ),
+    /按模型默认配置运行/,
+  );
   assertAllTextThemed(renderer.root, DARK_THEME);
   act(() => {
     findNativeInput(renderer.root, "vsc-followup-input").props.onChangeText("切回 DeepSeek 排队");
@@ -8420,6 +8969,29 @@ test("Mobile round-2 Issue 3 regression: ChatList pins needs-input banner & resp
     detailView.renderer.root.findByProps({ testID: "vsc-shell-needs-input-prompt" }),
     "shell viewing an idle chat must prompt when another chat needs input on mount",
   );
+  const compactPhoneAttention = detailView.renderer.root.findByProps({
+    testID: "vsc-shell-needs-input-prompt",
+  });
+  assert.equal(
+    flattenStyle(compactPhoneAttention.props.style).flexDirection,
+    "row",
+    "portrait phones use one compact attention row instead of the full two-line banner",
+  );
+  assert.equal(
+    Number(flattenStyle(compactPhoneAttention.props.style).minHeight),
+    56,
+  );
+  assert.match(collectNodeText(compactPhoneAttention), /待处理/);
+  assert.match(collectNodeText(compactPhoneAttention), /切换/);
+  assert.doesNotMatch(collectNodeText(compactPhoneAttention), /有对话等待|（need-bbb/);
+  assert.ok(
+    detailView.renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }),
+    "the detail header must yield space while another chat's input prompt is visible",
+  );
+  assert.equal(
+    detailView.renderer.root.findAllByProps({ testID: "vsc-detail-header-top" }).length,
+    0,
+  );
   assertAllTextThemed(detailView.renderer.root, DARK_THEME);
 
   // Dismiss via 稍后 -> unchanged foreground resume MUST NOT nag/re-pop!
@@ -10179,6 +10751,9 @@ test("Accept2 New Issue #2 & non-blocking #1 regression: VscodeChatsShell multi-
   await act(async () => {
     await new Promise((r) => setTimeout(r, 35));
   });
+  act(() => {
+    shellView.renderer.root.findByProps({ testID: "vsc-chat-list-collapse" }).props.onPress();
+  });
 
   // Scenario 1: B (10:05) shows first; dismissing B MUST NOT hide C (10:04) on next check
   assert.match(promptTextOf(shellView.renderer.root), /需输入会话B/);
@@ -10286,6 +10861,9 @@ test("Accept2 New Issue #2 & non-blocking #1 regression: VscodeChatsShell multi-
     "in-flight removal on session A should disable session A's remove button",
   );
   // Switch to session B in wide mode BEFORE session A's RPC resolves
+  act(() => {
+    shellView.renderer.root.findByProps({ testID: "vsc-chat-list-expand" }).props.onPress();
+  });
   await act(async () => {
     shellView.renderer.root.findByProps({ testID: "vsc-session-row-multib22" }).props.onPress();
     await new Promise((r) => setTimeout(r, 25));
@@ -14688,13 +15266,13 @@ test("Batch-2 D: Comprehensive frontend audit fixes — stale compose draft non-
     await new Promise((r) => setTimeout(r, 35));
   });
   assert.ok(savedComposeCalls >= 1);
-  assert.ok(
-    shellView.renderer.root
-      .findByProps({ testID: "vsc-list-new-chat" })
-      .findAllByType("Text" as never)
-      .some((t) => String(t.props.children).includes("新建")),
+  const coldNewButton = shellView.renderer.root.findByProps({ testID: "vsc-list-new-chat" });
+  assert.doesNotMatch(
+    collectNodeText(coldNewButton),
+    /草稿/,
     "discarded compose draft MUST NOT be resurrected by stale initialDraftQuery cache",
   );
+  assert.match(String(coldNewButton.props.accessibilityLabel), /新建/);
   act(() => {
     shellView.renderer.unmount();
   });
@@ -17114,7 +17692,7 @@ test("Rework2-T3: Empty-queue in-flight never shows '0 条', streaming ChatDelta
   });
 });
 
-test("answer focus reveals the field, leaves the composer mounted, and respects selection", async () => {
+test("answer focus reveals the field without a native ScrollView ref, leaves the composer mounted, and respects selection", async () => {
   clearAllMemoryChatDrafts();
   const emitKb = (globalThis as Record<string, unknown>).__VSC_EMIT_KEYBOARD__ as (t: string, ev?: unknown) => void;
   const resetKb = (globalThis as Record<string, unknown>).__VSC_RESET_KEYBOARD__ as () => void;
@@ -17125,6 +17703,7 @@ test("answer focus reveals the field, leaves the composer mounted, and respects 
   setHarness({
     windowWidth: 390,
     windowHeight: 844,
+    disableNativeScrollRef: true,
     onMeasureInWindow: ({ testID }) => {
       if (testID === "vsc-detail-scroll") return { x: 0, y: 120, width: 390, height: 300 };
       if (testID === "vsc-q-text-q1") return { x: 20, y: 390, width: 350, height: 84 };
@@ -17177,6 +17756,16 @@ test("answer focus reveals the field, leaves the composer mounted, and respects 
     });
     assert.ok(scrollCalls.some((y) => y > 0), "the covered answer is brought into the visible viewport");
     assert.equal(flattenStyle(view.renderer.root.findByProps({ testID: "vsc-followup-bar" }).props.style).display, "none");
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-detail-input-jump-banner" }).length,
+      0,
+      "the stale jump banner leaves while the native answer field owns focus",
+    );
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-input-jump-pill" }).length,
+      0,
+      "the stale floating jump pill leaves while the native answer field owns focus",
+    );
     assert.equal(findNativeInput(view.renderer.root, "vsc-followup-input"), composer, "composer stays mounted");
     const beforeSelection = scrollCalls.length;
     await act(async () => {
@@ -17456,6 +18045,146 @@ test("Rework2-T5: vsc-load-older replaces clickable button with cap notice at 50
   act(() => {
     renderer.unmount();
   });
+});
+
+test("ChatDetail keeps paged AHP history visible and reports incomplete cursor pages honestly", async () => {
+  clearAllMemoryChatDrafts();
+  const sessionUri = "ahp-session:/paged-history";
+  const chatUri = "ahp-chat:/paged-history";
+  let pushEvent: ((event: ChatWatchEvent) => void) | null = null;
+  const turns = Array.from({ length: 8 }, (_, index) => ({
+    ...SAMPLE_DETAIL.turns[0],
+    id: `paged-${index + 1}`,
+    turnNumber: index + 1,
+    userText: `近期问题 ${index + 1}`,
+    finalAssistantText: `近期回复 ${index + 1}`,
+  }));
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.chat-draft.save") {
+        return { saved: true, reason: "ok", currentRevision: 1 };
+      }
+      throw new Error(`unexpected rpc: ${method}`);
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        pushEvent = onEvent as (event: ChatWatchEvent) => void;
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            defaultChat: chatUri,
+            chatUri,
+            status: 8,
+            statusKey: "idle",
+            inputNeeded: [],
+            pendingMessages: [],
+            turns,
+            totalTurns: 8,
+            turnOffset: 0,
+            historyHasMore: true,
+            historyLoadError: null,
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-23T10:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    assert.ok(
+      view.renderer.root.findAllByProps({ testID: "vsc-load-older" }).length > 0,
+      "a cursor must remain actionable even when loaded turn count matches the request",
+    );
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-load-older" })),
+      /已显示最近 8 轮/,
+    );
+    assert.match(collectNodeText(view.renderer.root), /近期第 1 轮/);
+
+    act(() => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: {
+          ...SAMPLE_DETAIL,
+          resource: sessionUri,
+          defaultChat: chatUri,
+          chatUri,
+          status: 8,
+          statusKey: "idle",
+          inputNeeded: [],
+          pendingMessages: [],
+          turns,
+          totalTurns: 8,
+          turnOffset: 0,
+          historyHasMore: true,
+          historyLoadError: "AHP_TURN_PAGE_TIMEOUT",
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-23T10:00:01Z",
+      });
+    });
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-load-older-error" })),
+      /AHP_TURN_PAGE_TIMEOUT/,
+    );
+    assert.match(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-load-older" })),
+      /点击重试/,
+    );
+
+    act(() => {
+      pushEvent?.({
+        type: "snapshot",
+        detail: {
+          ...SAMPLE_DETAIL,
+          resource: sessionUri,
+          defaultChat: chatUri,
+          chatUri,
+          status: 8,
+          statusKey: "idle",
+          inputNeeded: [],
+          pendingMessages: [],
+          turns,
+          totalTurns: 8,
+          turnOffset: 0,
+          historyHasMore: true,
+          historyLoadError: null,
+        },
+        fallback: false,
+        versionWarning: null,
+        updatedAt: "2026-12-23T10:00:02Z",
+      });
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-load-older-error" }).length,
+      0,
+      "a successful paging retry must remove the previous visible error",
+    );
+    assert.doesNotMatch(
+      collectNodeText(view.renderer.root.findByProps({ testID: "vsc-load-older" })),
+      /点击重试/,
+    );
+  } finally {
+    act(() => view.renderer.unmount());
+  }
 });
 
 test("Rework2-T6: 390x844 & 360x800 collapsed header flex-priority layout keeps expand & stop outside overflow:hidden with zero truncated health badge", async () => {
@@ -19461,9 +20190,9 @@ test("Rework4-T1 (Happy-path NewChatComposer matrix: B1a/B1b/B1c, defaults, work
         act(() => { root.findByProps({ testID: "vsc-new-workspaceless" }).props.onPress(); });
         act(() => { findNativeInput(root, "vsc-new-prompt-input").props.onChangeText("无工作区切模型任务"); });
         act(() => { root.findByProps({ testID: "vsc-new-model-toggle" }).props.onPress(); });
-        const claudeRow = root
-          .findAllByType("Pressable" as never)
-          .find((p) => collectNodeText(p).includes("claude-opus-4.5"));
+        const claudeRow = root.findAllByProps({
+          testID: "vsc-new-model-opt-claude-opus-4.5",
+        }).find((node) => typeof node.props.onPress === "function");
         assert.ok(claudeRow, "expected claude-opus-4.5 option in model picker");
         act(() => { claudeRow!.props.onPress(); });
         act(() => { root.findByProps({ testID: "vsc-thinking-max" }).props.onPress(); });
@@ -22868,6 +23597,111 @@ test("New-chat overview plus inline follow-up send confirmation remains policy-a
     act(() => {
       detailView.renderer.unmount();
     });
+  }
+});
+
+test("Follow-up model chip shows inherited max before the model catalog finishes loading", async () => {
+  const options = createDeferred<{
+    connected: true;
+    hostError: null;
+    provider: "copilotcli";
+    defaultModel: string;
+    defaultThinking: string;
+    blockedModels: string[];
+    models: ModelOption[];
+    folders: [];
+  }>();
+  const sessionUri = "ahp-session:/visible-max-before-catalog";
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.compose.options") return options.promise;
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.chat-draft.save") {
+        return { saved: true, reason: "ok", currentRevision: 1 };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            resource: sessionUri,
+            model: "mai-code-2",
+            thinking: "max",
+            thinkingSource: "explicit",
+            status: SessionStatus.Idle,
+            statusKey: "idle",
+            statusLabel: "idle",
+            inputNeeded: [],
+            pendingMessages: [],
+            turns: [],
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-26T10:20:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const modelLabel = view.renderer.root.findByProps({
+      testID: "vsc-followup-model-label",
+    });
+    const modelTier = view.renderer.root.findByProps({
+      testID: "vsc-followup-model-tier",
+    });
+    assert.match(collectNodeText(modelLabel), /mai-code-2/i);
+    assert.doesNotMatch(
+      collectNodeText(modelLabel),
+      /max/i,
+      "the ellipsized model-name segment must not carry the tier at its tail",
+    );
+    assert.match(collectNodeText(modelTier), /max/i);
+    assert.equal(
+      flattenStyle(modelTier.props.style).flexShrink,
+      0,
+      "the inherited tier must remain visible when the model name is truncated",
+    );
+  } finally {
+    options.resolve({
+      connected: true,
+      hostError: null,
+      provider: "copilotcli",
+      defaultModel: "mai-code-2",
+      defaultThinking: "max",
+      blockedModels: [],
+      models: [{
+        id: "mai-code-2",
+        name: "MAI Code 2",
+        policyState: "enabled",
+        thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
+        isDefault: true,
+        hiddenInVscode: false,
+      }],
+      folders: [],
+    });
+    act(() => view.renderer.unmount());
   }
 });
 
@@ -31447,7 +32281,13 @@ test("ChatList warm re-entry cache renders cached sessions on frame 1 before liv
     .findAllByType("Text" as never)
     .map((n) => (Array.isArray(n.props.children) ? n.props.children.join("") : String(n.props.children ?? "")))
     .join(" ");
-  assert.match(frame1Texts, /同步最新状态中/);
+  assert.match(
+    String(
+      v2.renderer.root.findByProps({ testID: "vsc-chat-list-live-dot" }).props
+        .accessibilityLabel,
+    ),
+    /同步最新状态中/,
+  );
 
   // 3. Disconnected event immediately surfaces error banner (never masked by warm cache!)
   act(() => {
@@ -31463,7 +32303,13 @@ test("ChatList warm re-entry cache renders cached sessions on frame 1 before liv
     .map((n) => (Array.isArray(n.props.children) ? n.props.children.join("") : String(n.props.children ?? "")))
     .join(" ");
   assert.match(discTexts, /VS Code host offline/, "warm cache must never hide disconnect/error state");
-  assert.doesNotMatch(discTexts, /同步最新状态中/);
+  assert.doesNotMatch(
+    String(
+      v2.renderer.root.findByProps({ testID: "vsc-chat-list-live-dot" }).props
+        .accessibilityLabel,
+    ),
+    /同步最新状态中/,
+  );
 
   act(() => {
     v2.renderer.unmount();
@@ -33023,7 +33869,24 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
     assert.equal(Number(sheetStyle.maxHeight), 171, "320x568 keyboard-open sheet fits strictly inside 179px body");
     assert.equal(Number(scrollStyle.height), 107, "compactChrome leaves 107px (>= 2 full model rows) inside 171px sheet");
     const newListText = collectNodeText(ncView.renderer.root.findByProps({ testID: "vsc-new-model-scroll" }));
-    assert.ok(newListText.indexOf("Compact Test Model 1") < newListText.indexOf("模型偏好读取失败"));
+    assert.match(newListText, /Compact Test Model 1/);
+    assert.doesNotMatch(newListText, /模型偏好读取失败/);
+    act(() => {
+      ncView.renderer.root
+        .find((node) =>
+          node.props.testID === "vsc-new-model-catalog-disclosure" &&
+          typeof node.props.onPress === "function",
+        )
+        .props.onPress();
+    });
+    assert.match(
+      collectNodeText(
+        ncView.renderer.root.findByProps({
+          testID: "vsc-new-model-catalog-disclosure-details",
+        }),
+      ),
+      /模型偏好读取失败/,
+    );
 
     // Closing picker restores footer bar cleanly
     act(() => {
@@ -33122,7 +33985,24 @@ test("FixRound1-1: Compact phone / Display Zoom keyboard-open model pickers acti
       `320x568 keyboard-open follow-up model list MUST stay >= 60px (got ${fuScrollStyle.height})`,
     );
     const followUpListText = collectNodeText(cdView.renderer.root.findByProps({ testID: "vsc-followup-model-scroll" }));
-    assert.ok(followUpListText.indexOf("Compact Test Model 1") < followUpListText.indexOf("模型偏好读取失败"));
+    assert.match(followUpListText, /Compact Test Model 1/);
+    assert.doesNotMatch(followUpListText, /模型偏好读取失败/);
+    act(() => {
+      cdView.renderer.root
+        .find((node) =>
+          node.props.testID === "vsc-followup-model-catalog-disclosure" &&
+          typeof node.props.onPress === "function",
+        )
+        .props.onPress();
+    });
+    assert.match(
+      collectNodeText(
+        cdView.renderer.root.findByProps({
+          testID: "vsc-followup-model-catalog-disclosure-details",
+        }),
+      ),
+      /模型偏好读取失败/,
+    );
 
     // Extreme landscape keyboard (150px) hides thinking chips temporarily so model list stays >= 70px
     act(() => {
@@ -34154,6 +35034,131 @@ test("PC HTML desktop preview bypasses host HtmlFrame navigation detection while
   } finally {
     act(() => modal.renderer.unmount());
     (Platform as { OS: string }).OS = previousOs;
+  }
+});
+
+test("landscape PC file preview keeps the split-list toggle and remounts HTML on width changes", async () => {
+  const path = "C:\\reports\\landscape-report.html";
+  setHarness({
+    windowWidth: 484,
+    windowHeight: 390,
+    rpc: async (method, input) => {
+      assert.equal(method, "vsc.pc-files.preview");
+      return {
+        ok: true,
+        kind: "html",
+        resolvedPath: (input as { path: string }).path,
+        displayPath: (input as { path: string }).path,
+        relativePath: null,
+        fileName: "landscape-report.html",
+        extension: "html",
+        mimeType: "text/html",
+        sizeBytes: 120,
+        modifiedAt: null,
+        encoding: "utf-8",
+        totalLines: 1,
+        startLine: 1,
+        endLine: 1,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated: false,
+        content: "<html><head></head><body><main>Landscape report</main></body></html>",
+        imageDataUrl: null,
+        scope: "external",
+        error: null,
+        errorCode: null,
+      };
+    },
+  });
+  let toggleCount = 0;
+  const baseProps = {
+    open: true,
+    onClose: () => {},
+    sessionUri: "pc-files:global",
+    theme: DARK_THEME,
+    compact: false,
+    target: {
+      raw: path,
+      path,
+      displayLabel: "landscape-report.html",
+      lineStart: null,
+      lineEnd: null,
+      isAbsolute: true,
+      isFileUrl: false,
+      isHomeRelative: false,
+      sourceType: "bare" as const,
+    },
+    pcFile: {
+      path,
+      name: "landscape-report.html",
+      foldedName: "landscape-report.html",
+      extension: "html",
+      sizeBytes: 120,
+      modifiedAt: "2026-12-23T00:00:00Z",
+      sensitive: false,
+      source: "recent_open" as const,
+      sessionUri: null,
+      sessionTitle: null,
+      versions: [],
+    },
+    listPaneCollapsed: false,
+    listPaneToggleDisabled: false,
+    onToggleListPane: () => {
+      toggleCount += 1;
+    },
+  };
+  const modal = renderWithQuery(
+    React.createElement(FilePreviewModal, { ...baseProps, availableWidth: 484 }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const frameBefore = modal.renderer.root.findByType("HtmlFrame" as never);
+    assert.equal(frameBefore.props.fill, undefined);
+    assert.deepEqual(frameBefore.props.autoHeight, { min: 80, max: 1400 });
+    const frameWrap = flattenStyle(
+      modal.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }).props.style,
+    );
+    assert.equal(frameWrap.width, "100%");
+    assert.equal(frameWrap.overflow, "hidden");
+    const toggle = modal.renderer.root.findByProps({
+      testID: "vsc-file-preview-list-collapse",
+    });
+    assert.equal(flattenStyle(toggle.props.style).minWidth, 44);
+    act(() => toggle.props.onPress());
+    assert.equal(toggleCount, 1);
+    act(() => {
+      modal.renderer.root.findByProps({ testID: "vsc-pc-file-fullscreen" }).props.onPress();
+    });
+    assert.ok(
+      modal.renderer.root.findByProps({ testID: "vsc-file-preview-list-collapse" }),
+      "immersive PC-file reading keeps a split-list toggle above the document",
+    );
+    act(() => {
+      modal.renderer.root.findByProps({ testID: "vsc-pc-file-exit-fullscreen" }).props.onPress();
+    });
+    await act(async () => {
+      modal.renderer.update(
+        React.createElement(
+          QueryClientProvider,
+          { client: modal.qc },
+          React.createElement(FilePreviewModal, {
+            ...baseProps,
+            availableWidth: 844,
+          }),
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const frameAfter = modal.renderer.root.findByType("HtmlFrame" as never);
+    assert.notEqual(
+      frameAfter,
+      frameBefore,
+      "width changes must remount the host HtmlFrame instead of retaining stale rotation dimensions",
+    );
+  } finally {
+    act(() => modal.renderer.unmount());
   }
 });
 
@@ -35547,6 +36552,102 @@ test("Phase2-UI: MarkdownView interactive file links, per-block code copy, offic
   act(() => {
     modalView.renderer.unmount();
   });
+});
+
+test("FilePreviewModal reuses Paseo Markdown syntax highlighting for source files and preserves plain-source fallback", async () => {
+  assert.equal(sourceFenceLanguage("example.ts", "ts"), "ts");
+  assert.equal(sourceFenceLanguage("Dockerfile", ""), "dockerfile");
+  assert.equal(sourceFenceLanguage("CMakeLists.txt", "txt"), "cmake");
+  assert.equal(sourceFenceLanguage("notes.txt", "txt"), null);
+  const fenced = markdownFenceForSource(
+    'const example = "```";\nexport { example };',
+    "example.ts",
+    "ts",
+  );
+  assert.ok(fenced);
+  assert.match(fenced ?? "", /^````ts\n/);
+  assert.match(fenced ?? "", /export \{ example \};\n````$/);
+
+  setHarness({
+    rpc: async (method) => {
+      if (method !== "vsc.file.preview") throw new Error(`unexpected rpc: ${method}`);
+      return {
+        ok: true,
+        kind: "text",
+        resolvedPath: "C:\\repo\\src\\example.ts",
+        displayPath: "src/example.ts",
+        relativePath: "src/example.ts",
+        fileName: "example.ts",
+        extension: "ts",
+        mimeType: "text/plain",
+        sizeBytes: 84,
+        modifiedAt: "2026-12-26T00:00:00Z",
+        encoding: "utf-8",
+        totalLines: 2,
+        startLine: 1,
+        endLine: 2,
+        highlightStartLine: null,
+        highlightEndLine: null,
+        truncated: false,
+        content: 'const example = "```";\nexport { example };',
+        imageDataUrl: null,
+        scope: "workspace",
+        error: null,
+        errorCode: null,
+      };
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(FilePreviewModal, {
+      open: true,
+      onClose: () => {},
+      target: {
+        raw: "src/example.ts",
+        path: "src/example.ts",
+        displayLabel: "example.ts",
+        lineStart: null,
+        lineEnd: null,
+        isAbsolute: false,
+        isFileUrl: false,
+        isHomeRelative: false,
+        sourceType: "link",
+      },
+      sessionUri: "ahp-session:/syntax-preview",
+      workspaceFolder: "C:\\repo",
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const highlighted = view.renderer.root.findByProps({
+      testID: "vsc-file-preview-syntax-highlight",
+    });
+    const hostMarkdown = highlighted.findByType("HostMarkdown" as never);
+    assert.match(String(hostMarkdown.props.markdown), /^````ts\n/);
+    assert.match(String(hostMarkdown.props.markdown), /export \{ example \};/);
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-file-source-text" }).length,
+      0,
+      "syntax-highlight mode should not duplicate the plain source block",
+    );
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-file-preview-source-presentation" })
+        .props.onPress();
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({
+        testID: "vsc-file-preview-syntax-highlight",
+      }).length,
+      0,
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-file-source-text" }));
+  } finally {
+    act(() => view.renderer.unmount());
+  }
 });
 
 test("Phase2-UI: ChatDetail end-to-end file preview from reply & tool chip, tool detail expand, quote/copy, in-chat search, and BackHandler priority", async () => {
@@ -37176,10 +38277,10 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
     assert.equal(registeredSettings.length, 1);
     assert.equal(registeredSettings[0].id, "settings");
     assert.equal(registeredCommands.some((c) => c.id === "open-vscode-settings"), true);
-    assert.equal(
+    assert.deepEqual(
       registeredScreens.find((screen) => screen.id === "chats")?.title,
-      "\u200b",
-      "the fixed Paseo screen header must not duplicate the plugin's own title text",
+      bridgeMessages.message("app.title"),
+      "Paseo's fixed screen header now owns the localized plugin title",
     );
 
     // Check translation dictionary completeness & EN vs ZH label resolution
@@ -37217,7 +38318,11 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
     // ChatList renders English header & settings gear button that calls client.openSettings("settings")
     setHarness({ locale: "en", subscribe: () => () => {} });
     const shellEn = renderWithQuery(
-      React.createElement(VscodeChatsShell, { theme: DARK_THEME, compact: true }),
+      React.createElement(VscodeChatsShell, {
+        theme: DARK_THEME,
+        compact: true,
+        mobileDensity: "conservative",
+      }),
     );
     assert.match(collectNodeText(shellEn.renderer.root.findByProps({ testID: "vsc-chat-list" })), /VS Code Chats/);
     act(() => {
@@ -37245,6 +38350,9 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
     );
 
     const savedSettingsPayloads: Array<Record<string, unknown>> = [];
+    const savedDensityPayloads: Array<Record<string, unknown>> = [];
+    let currentMobileDensity = "balanced";
+    let currentLandscapeKeyboardMode = "focus";
     const mockCatalog = [
       // Simulate real buildSettingsSnapshot where mapEligibleModels marks configured defaultModel as isDefault:true,
       // while hostDefaultModel points to the real host default "gpt-5.1" (Audit Finding #2)!
@@ -37267,6 +38375,28 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
       notifyOnStall: true,
       enablePaseoDesktopNotifications: false,
       pushStatus: "custom" as const,
+      pushHealth: {
+        state: "warning" as const,
+        warningCodes: ["subscription_expired"],
+        helperConfigured: true,
+        tokenCount: 1,
+        liveTokenCount: 1,
+        cachedTokenCount: 1,
+        freshTokenCount: 0,
+        expiredTokenCount: 1,
+        pendingCount: 0,
+        lastAcceptedAt: "2026-12-26T12:25:10.000Z",
+        lastReceipt: "delivered" as const,
+        lastFailureAt: null,
+        subscriptionExpiresAt: "2026-12-24T02:54:33.208Z",
+        subscriptionExpired: true,
+        notificationsEnabled: true,
+        pluginNotificationsEnabled: true,
+        pluginMuted: false,
+        daemonUp: true,
+        phoneDisplayVerified: false as const,
+        checkedAt: "2026-12-26T12:30:00.000Z",
+      },
       models: mockCatalog,
       modelCatalog: {
         observedAt: "2026-12-22T09:40:00.000Z",
@@ -37310,6 +38440,32 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
         locale: "en",
         rpc: async (method, input) => {
           if (method === "vsc.settings.get") return currentSnap;
+          if (method === "vsc.ui-state.get") {
+            return {
+              ok: true,
+              state: {
+                version: 1,
+                mobileDensity: currentMobileDensity,
+                landscapeKeyboardMode: currentLandscapeKeyboardMode,
+                lastComposerSelection: null,
+                thinkingByModel: {},
+                recentModels: [],
+                readingPositions: {},
+              },
+              error: null,
+            };
+          }
+          if (method === "vsc.ui-state.save") {
+            const inp = input as Record<string, unknown>;
+            savedDensityPayloads.push(inp);
+            if (typeof inp.mobileDensity === "string") {
+              currentMobileDensity = inp.mobileDensity;
+            }
+            if (typeof inp.landscapeKeyboardMode === "string") {
+              currentLandscapeKeyboardMode = inp.landscapeKeyboardMode;
+            }
+            return { saved: true, error: null };
+          }
           if (method === "vsc.settings.save") {
             const inp = input as Record<string, unknown>;
             savedSettingsPayloads.push(inp);
@@ -37345,8 +38501,34 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
         await new Promise((r) => setTimeout(r, 35));
       });
 
+      const pushHealthRow = settingsView.renderer.root.findByProps({
+        testID: "vsc-settings-push-health",
+      });
+      assert.match(String(pushHealthRow.props.hint), /subscription is stale or expired/i);
+      assert.match(String(pushHealthRow.props.hint), /does not prove|not that the iPhone displayed/i);
+
       const modelSelect = settingsView.renderer.root.findByProps({ testID: "vsc-settings-default-model" });
       assert.equal(modelSelect.props.value, "claude-opus-4.5");
+      assert.equal(
+        settingsView.renderer.root.findByProps({ testID: "vsc-settings-mobile-density" }).props.value,
+        "balanced",
+      );
+      assert.equal(
+        settingsView.renderer.root.findByProps({
+          testID: "vsc-settings-landscape-keyboard",
+        }).props.value,
+        "focus",
+      );
+      act(() => {
+        settingsView.renderer.root
+          .findByProps({ testID: "vsc-settings-mobile-density" })
+          .props.onValueChange("compact");
+      });
+      act(() => {
+        settingsView.renderer.root
+          .findByProps({ testID: "vsc-settings-landscape-keyboard" })
+          .props.onValueChange("compact");
+      });
       assert.ok(
         (modelSelect.props.options as Array<{ label: string; value: string }>).some(
           (o) => o.value === "__auto__" && o.label.includes("gpt-5.1"),
@@ -37388,6 +38570,11 @@ test("Plugin Settings UI & Paseo Localization: VscodeBridgeSettingsScreen persis
         await new Promise((r) => setTimeout(r, 25));
       });
       assert.equal(savedSettingsPayloads.length, 1);
+      assert.equal(savedDensityPayloads.at(-1)?.mobileDensity, "compact");
+      assert.equal(
+        savedDensityPayloads.at(-1)?.landscapeKeyboardMode,
+        "compact",
+      );
       assert.equal(savedSettingsPayloads[0].defaultModel, null);
       assert.equal(savedSettingsPayloads[0].defaultThinking, null);
       assert.deepEqual(savedSettingsPayloads[0].blockedModels, ["blocked-alpha", "blocked-beta", "^auto", "^router-x"]);
@@ -39320,6 +40507,10 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
       await new Promise((r) => setTimeout(r, 30));
     });
     await act(async () => {
+      shell.renderer.root.findByProps({ testID: "vsc-list-split-options" }).props.onPress();
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    await act(async () => {
       shell.renderer.root.findByProps({ testID: "vsc-list-usage" }).props.onPress();
       await new Promise((r) => setTimeout(r, 40));
     });
@@ -39355,11 +40546,15 @@ test("Workstream 5 UI: UsageDashboardView, UsageDashboardPanel, UsageDashboardSc
     assert.equal(shell.renderer.root.findAllByProps({ testID: "vsc-usage-source-status-portal-team" }).length, 0);
     assert.match(
       collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-provenance-portal-team" })),
-      /portal-tokens\.example\.test.*业务数据截至/,
+      /业务数据截至/,
     );
     assert.doesNotMatch(
       collectNodeText(shell.renderer.root.findByProps({ testID: "vsc-usage-source-provenance-portal-team" })),
-      /滞后/,
+      /滞后|portal-copa|Copa/,
+    );
+    assert.ok(
+      shell.renderer.root.findByProps({ testID: "vsc-usage-fact-bar-portal-team-team" }),
+      "percentage facts in the balanced mode render a matching progress bar",
     );
     assert.ok(shell.renderer.root.findByProps({ testID: "vsc-usage-source-status-portal-tokens" }));
     assert.match(
@@ -40928,7 +42123,6 @@ test("UsageBreakdownBlock renders ranked bars, highlights the user's row and col
   assert.equal(expandedCount, 7);
   assertAllTextThemed(root, DARK_THEME);
   await act(async () => renderer.unmount());
-
   const notes = collectUsageNotes([
     {
       id: "portal:team",
@@ -40973,6 +42167,55 @@ test("UsageBreakdownBlock renders ranked bars, highlights the user's row and col
   assert.ok(notes.includes("Over baseline"));
   assert.ok(notes.includes("Bars show relative spend only."));
   assert.ok(notes.length <= 3, "trimmed to at most 3 notes");
+});
+
+test("UsageBreakdownBlock keeps Copilot spend bars comparable and hides Copa from visible rows", async () => {
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      <UsageBreakdownBlock
+        breakdown={{
+          id: "avg-copilot-curS",
+          title: "GitHub Copilot：本月实际花费 / 贡献者",
+          rows: [
+            {
+              id: "me",
+              label: "我",
+              sublabel: "当前个人实际花费",
+              value: 1032.71,
+              valueLabel: "$1,032.71",
+              highlight: true,
+            },
+            {
+              id: "team-1",
+              label: "Val Feature · 人均",
+              sublabel: "Copa · 14 位贡献者 · $10,155",
+              value: 725.36,
+              valueLabel: "$725.36",
+            },
+          ],
+        }}
+        cardId="portal:team"
+        theme={DARK_THEME}
+      />,
+    );
+  });
+  const root = renderer.root;
+  const fillWidth = (rowId: string) => {
+    const row = root.findByProps({
+      testID: `vsc-usage-breakdown-portal:team-avg-copilot-curS-row-${rowId}`,
+    });
+    const fill = row.findAll((node) => {
+      const width = flattenStyle(node.props.style).width;
+      return typeof width === "string" && width.endsWith("%");
+    })[0];
+    return String(flattenStyle(fill.props.style).width);
+  };
+  assert.equal(fillWidth("me"), "100%");
+  assert.ok(parseFloat(fillWidth("team-1")) < 100);
+  assert.doesNotMatch(collectNodeText(root), /Copa/i);
+  assert.match(collectNodeText(root), /14 位贡献者 · \$10,155/);
+  await act(async () => renderer.unmount());
 });
 
 test("UsageDashboard keeps over-baseline percentages visible while capping only the visual bar", async () => {
@@ -41050,6 +42293,128 @@ test("UsageDashboard keeps over-baseline percentages visible while capping only 
     );
   } finally {
     act(() => renderer.renderer.unmount());
+  }
+});
+
+test("UsageDashboard shows the Gemini estimated amount separately from an exhausted CLI limit", async () => {
+  const resetsAt = new Date(Date.now() + 90 * 60_000).toISOString();
+  const snapshot: UsageDashboardSnapshot = {
+    period: "30d",
+    updatedAt: "2026-12-23T08:00:00Z",
+    configHintPath: "usage-sources.json",
+    sourcesCompleteness: "complete",
+    pendingSourcesMessage: null,
+    localTelemetry: null,
+    sources: [
+      {
+        id: "intel-ai-portals:antigravity",
+        title: "Gemini",
+        subtitle: "Antigravity · CLI 周额度已用尽",
+        category: "enterprise_portal",
+        provider: "gemini",
+        status: "available",
+        statusLabel: "正常可用",
+        statusMessage: null,
+        observedAt: "2026-12-23T07:50:00Z",
+        refreshedAt: new Date(Date.now() - 60_000).toISOString(),
+        refreshIntervalSeconds: 900,
+        sourceLabel: "portal-tokens.example.test（配额/用量）",
+        limitations: [],
+        windows: [
+          {
+            id: "cli-weekly-quota",
+            label: "Antigravity CLI 周额度",
+            used: null,
+            limit: null,
+            remaining: null,
+            percentUsed: 100,
+            percentRemaining: 0,
+            unit: "%",
+            periodLabel: "真实限额拒绝已确认",
+            resetsAt,
+            observedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+            tone: "danger",
+          },
+          {
+            id: "tokens-rolling-estimate",
+            label: "Tokens 近 7 天估算花费（非 CLI 额度）",
+            used: 64.18,
+            limit: null,
+            remaining: null,
+            percentUsed: null,
+            percentRemaining: null,
+            unit: "USD",
+            periodLabel: "12-17 至 12-23 PT · 6 个完整日 + 今日",
+            resetsAt: null,
+            tone: "default",
+          },
+        ],
+        facts: [
+          {
+            id: "agy-weekly-limit",
+            label: "Antigravity CLI 周额度",
+            value: "$50/周 · 已用尽",
+            tone: "danger",
+            prominence: "primary",
+          },
+        ],
+      },
+    ],
+  };
+  setHarness({
+    rpc: async (method) => {
+      if (method === "vsc.usage.dashboard") return snapshot;
+      return {};
+    },
+  });
+  const rendered = renderWithQuery(
+    React.createElement(UsageDashboardView, {
+      theme: DARK_THEME,
+      compact: true,
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    const amount = collectNodeText(
+      rendered.renderer.root.findByProps({
+        testID: "vsc-usage-window-intel-ai-portals:antigravity-tokens-rolling-estimate",
+      }),
+    );
+    assert.match(amount, /\$64\.18/);
+    assert.match(amount, /非 CLI 额度.*12-17 至 12-23 PT/s);
+    const cliQuota = collectNodeText(
+      rendered.renderer.root.findByProps({
+        testID: "vsc-usage-window-intel-ai-portals:antigravity-cli-weekly-quota",
+      }),
+    );
+    assert.match(cliQuota, /100%.*剩余 0%.*约 .*后/s);
+    assert.equal(
+      rendered.renderer.root.findAllByProps({
+        testID: "vsc-usage-window-bar-intel-ai-portals:antigravity-tokens-rolling-estimate",
+      }).length,
+      0,
+      "the estimated dollar amount must not be presented as a CLI-cap percentage bar",
+    );
+    assert.match(
+      collectNodeText(
+        rendered.renderer.root.findByProps({
+          testID: "vsc-usage-facts-intel-ai-portals:antigravity",
+        }),
+      ),
+      /\$50\/周.*已用尽/,
+    );
+    assert.match(
+      collectNodeText(
+        rendered.renderer.root.findByProps({
+          testID: "vsc-usage-source-provenance-intel-ai-portals:antigravity",
+        }),
+      ),
+      /本地探针.*周期 15 分钟.*业务数据截至/s,
+    );
+  } finally {
+    act(() => rendered.renderer.unmount());
   }
 });
 
@@ -44686,7 +46051,11 @@ test("mobile orientation switches to a collapsible split view without closing th
     const listPaneStyle = flattenStyle(
       view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }).props.style,
     );
-    assert.equal(listPaneStyle.width, 360, "landscape keeps the prior 360px list baseline");
+    assert.equal(
+      listPaneStyle.width,
+      300,
+      "short landscape narrows the list so the selected chat keeps most of the width",
+    );
     assert.equal(listPaneStyle.borderRightWidth, 1);
     assert.equal(view.renderer.root.findByType(ChatList).props.compact, false);
     assert.equal(view.renderer.root.findByType(ChatDetail).props.compact, false);
@@ -44751,20 +46120,35 @@ test("mobile orientation switches to a collapsible split view without closing th
       view.renderer.root.findByProps({ testID: "vsc-file-preview-overlay" }),
       "rotating the phone must resize the preview in place instead of closing it",
     );
+    const previewCollapse = view.renderer.root.findByProps({
+      testID: "vsc-file-preview-list-collapse",
+    });
+    assert.equal(flattenStyle(previewCollapse.props.style).minWidth, 44);
+    assert.equal(flattenStyle(previewCollapse.props.style).minHeight, 44);
+    const landscapeHtmlFrame = flattenStyle(
+      view.renderer.root.findByProps({ testID: "vsc-pc-file-html-frame" }).props.style,
+    );
+    assert.equal(landscapeHtmlFrame.width, "100%");
+    assert.equal(landscapeHtmlFrame.overflow, "hidden");
+    assert.equal(view.renderer.root.findByType("HtmlFrame" as never).props.fill, undefined);
+    assert.deepEqual(view.renderer.root.findByType("HtmlFrame" as never).props.autoHeight, {
+      min: 80,
+      max: 1400,
+    });
     assert.equal(
       previewRequests,
       1,
       "orientation must not remount the modal or refetch/reset its document",
     );
     act(() => {
-      view.renderer.root.findByProps({ testID: "vsc-chat-list-collapse" }).props.onPress();
+      previewCollapse.props.onPress();
     });
     assert.equal(
       view.renderer.root.findAllByProps({ testID: "vsc-chat-list-pane" }).length,
       0,
       "collapse must remove the list pane while retaining a detail-header expand action",
     );
-    assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-expand" }));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-file-preview-list-expand" }));
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-file-preview-overlay" }));
     assert.equal(previewRequests, 1);
     liveHarness.windowWidth = 390;
@@ -44804,9 +46188,14 @@ test("mobile orientation switches to a collapsible split view without closing th
       "the user's collapsed list choice must survive portrait-to-landscape round trips",
     );
     act(() => {
-      view.renderer.root.findByProps({ testID: "vsc-chat-list-expand" }).props.onPress();
+      view.renderer.root.findByProps({ testID: "vsc-file-preview-list-expand" }).props.onPress();
     });
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }));
+    assert.equal(
+      flattenStyle(view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }).props.style)
+        .width,
+      300,
+    );
     assert.ok(view.renderer.root.findByProps({ testID: "vsc-file-preview-overlay" }));
     liveHarness.windowWidth = 568;
     liveHarness.windowHeight = 320;
@@ -44839,6 +46228,656 @@ test("mobile orientation switches to a collapsible split view without closing th
     );
   } finally {
     act(() => view.renderer.unmount());
+  }
+});
+
+test("mobile density modes reclaim the duplicate list header without hiding required actions", async () => {
+  setHarness({
+    windowWidth: 390,
+    windowHeight: 844,
+    rpc: async (method) => {
+      if (method === "vsc.ui-state.get") {
+        return {
+          ok: true,
+          state: {
+            version: 1,
+            lastComposerSelection: null,
+            thinkingByModel: {},
+            recentModels: [],
+            readingPositions: {},
+          },
+          error: null,
+        };
+      }
+      if (method === "vsc.sessions.list") {
+        return {
+          connected: true,
+          fallback: false,
+          hostError: null,
+          sessions: SAMPLE_SESSIONS,
+          updatedAt: "2026-12-23T00:00:00Z",
+        };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.sessions.watch") {
+        onEvent({
+          type: "snapshot",
+          codeVersion: "1.150.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: SAMPLE_SESSIONS.length,
+          sessions: SAMPLE_SESSIONS,
+          updatedAt: "2026-12-23T00:00:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  for (const density of ["balanced", "compact", "conservative"] as const) {
+    const view = renderWithQuery(
+      React.createElement(VscodeChatsShell, {
+        theme: DARK_THEME,
+        compact: true,
+        forceListNavigation: true,
+        mobileDensity: density,
+        onOpenSettings: () => {},
+      }),
+    );
+    try {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      if (density === "conservative") {
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-full-top-row" }));
+        assert.equal(
+          view.renderer.root.findAllByProps({ testID: "vsc-chat-list-compact-top-row" }).length,
+          0,
+        );
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-settings" }));
+      } else {
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-compact-top-row" }));
+        assert.equal(
+          view.renderer.root.findAllByProps({ testID: "vsc-chat-list-full-top-row" }).length,
+          0,
+        );
+        act(() => {
+          view.renderer.root.findByProps({ testID: "vsc-list-split-options" }).props.onPress();
+        });
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-settings" }));
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-list-usage" }));
+        act(() => {
+          view.renderer.root.findByProps({ testID: "vsc-split-filter-all" }).props.onPress();
+        });
+      }
+      if (density === "compact") {
+        assert.equal(
+          view.renderer.root.findAllByProps({ testID: "vsc-chat-list-filters" }).length,
+          0,
+        );
+      } else {
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-filters" }));
+      }
+      if (density === "balanced") {
+        assert.ok(view.renderer.root.findByProps({ testID: "vsc-chat-list-live-dot" }));
+      }
+      const search = findNativeInput(view.renderer.root, "vsc-list-search");
+      assert.equal(
+        search.props.placeholder,
+        density === "compact" ? "搜索…" : density === "conservative"
+          ? "搜索标题、工作区、模型、我的提问或模型回复…"
+          : "按范围搜索…",
+      );
+    } finally {
+      act(() => view.renderer.unmount());
+    }
+  }
+});
+
+test("short landscape keeps input-needed navigation compact and the detail scroll usable", async () => {
+  const current = SAMPLE_SESSIONS[0];
+  const otherInput: SessionSummary = {
+    ...SAMPLE_SESSIONS[1],
+    resource: "ahp-session:/waiting-landscape",
+    defaultChat: "ahp-chat:/waiting-landscape",
+    title: "另一台会话等待你确认",
+    status: 24,
+    statusKey: "input",
+    statusLabel: "needs input",
+    active: true,
+    modifiedAt: "2026-12-23T00:40:00Z",
+  };
+  const currentDetail: SessionDetail = {
+    ...SAMPLE_DETAIL,
+    resource: current.resource,
+    defaultChat: current.defaultChat,
+    chatUri: current.defaultChat,
+    title: current.title,
+    inputNeeded: [
+      ...SAMPLE_DETAIL.inputNeeded,
+      {
+        id: "short-landscape-answer",
+        kind: "chatInput",
+        chatUri: current.defaultChat,
+        label: "回答一项问题",
+        turnId: "short-landscape-turn",
+        requestId: "short-landscape-request",
+        questions: [{
+          id: "q-short-landscape",
+          kind: "text",
+          message: "需要继续处理吗？",
+        }],
+      },
+    ],
+    pendingMessages: [
+      {
+        id: "short-landscape-queued",
+        kind: "queued",
+        text: "前面那条已排队消息",
+        model: null,
+        thinking: null,
+      },
+    ],
+  };
+  const sessions = [current, otherInput];
+  let keyboardDismissCalls = 0;
+  const scrollToEvents: Array<{ testID?: string; opts?: { y?: number } }> = [];
+  setHarness({
+    windowWidth: 844,
+    windowHeight: 390,
+    onKeyboardDismiss: () => {
+      keyboardDismissCalls += 1;
+    },
+    onScrollTo: (event) => {
+      scrollToEvents.push(event);
+    },
+    rpc: async (method) => {
+      if (method === "vsc.sessions.list") {
+        return {
+          connected: true,
+          fallback: false,
+          hostError: null,
+          sessions,
+          updatedAt: "2026-12-23T00:41:00Z",
+        };
+      }
+      if (method === "vsc.session.detail") {
+        return {
+          connected: true,
+          fallback: false,
+          hostError: null,
+          detail: currentDetail,
+        };
+      }
+      if (method === "vsc.ui-state.get") {
+        return {
+          ok: true,
+          state: {
+            version: 1,
+            mobileDensity: "balanced",
+            lastComposerSelection: null,
+            thinkingByModel: {},
+            recentModels: [],
+            readingPositions: {},
+          },
+          error: null,
+        };
+      }
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      return {};
+    },
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.sessions.watch") {
+        onEvent({
+          type: "snapshot",
+          codeVersion: "1.150.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: sessions.length,
+          sessions,
+          updatedAt: "2026-12-23T00:41:00Z",
+        });
+      } else if (method === "vsc.chat.watch") {
+        onEvent({
+          type: "snapshot",
+          detail: currentDetail,
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-23T00:41:00Z",
+        });
+      }
+      return () => {};
+    },
+  });
+
+  const view = renderWithQuery(
+    React.createElement(VscodeChatsShell, {
+      theme: DARK_THEME,
+      compact: false,
+      platform: "ios",
+      initialSessionUri: current.resource,
+      mobileDensity: "balanced",
+    }),
+  );
+  try {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 45));
+    });
+    const listPane = view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" });
+    assert.equal(flattenStyle(listPane.props.style).width, 300);
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-shell-needs-input-prompt" }).length,
+      0,
+      "the expanded list already owns attention, so a duplicate full-width shell prompt must not push the detail down",
+    );
+    const compactInputBanner = view.renderer.root.findByProps({
+      testID: "vsc-needs-input-banner",
+    });
+    assert.ok(
+      compactInputBanner.findByProps({ testID: "vsc-needs-input-banner-compact" }),
+      "landscape list uses the one-row needs-input banner",
+    );
+    assert.ok(
+      Number(flattenStyle(compactInputBanner.props.style).minHeight) <= 48,
+      "the compact needs-input row preserves at least 44px targets without consuming portrait-card height",
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }));
+    assert.doesNotMatch(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-header-expand-toggle" }),
+      ),
+      /需确认的合成任务/,
+      "short landscape must not show an awkward half-title beside compact actions",
+    );
+    assert.match(
+      collectNodeText(
+        view.renderer.root.findByProps({ testID: "vsc-header-expand-toggle" }),
+      ),
+      /展开标题/,
+      "the title slot becomes an explicit action rather than a blank or clipped fragment",
+    );
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-detail-refresh" }).length,
+      0,
+      "low-priority refresh leaves the short collapsed bar for overflow",
+    );
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-detail-scroll-bottom" }).length,
+      0,
+      "jump-bottom leaves the short collapsed bar for overflow",
+    );
+    const titleBeforeKeyboard = view.renderer.root.findByProps({
+      testID: "vsc-header-expand-toggle",
+    });
+    act(() => titleBeforeKeyboard.props.onPress());
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-detail-header-top" }),
+      "the title can be expanded deliberately before keyboard use",
+    );
+    const listSearch = findNativeInput(view.renderer.root, "vsc-list-search");
+    act(() => listSearch.props.onFocus?.({}));
+    const dismissKeyboard = view.renderer.root.findByProps({
+      testID: "vsc-list-dismiss-keyboard",
+    });
+    assert.equal(flattenStyle(dismissKeyboard.props.style).minWidth, 44);
+    assert.equal(flattenStyle(dismissKeyboard.props.style).minHeight, 44);
+    assert.deepEqual(
+      dismissKeyboard.findAllByType("Icon" as never).map((node) => node.props.name),
+      ["Keyboard", "ChevronDown"],
+      "keyboard dismissal uses a recognizable keyboard + down cue",
+    );
+    act(() => dismissKeyboard.props.onPress());
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-list-dismiss-keyboard" }).length,
+      0,
+      "the explicit dismiss action hides immediately even when native keyboardDidHide is delayed",
+    );
+    assert.equal(keyboardDismissCalls, 1);
+    keyboardDismissCalls = 0;
+    const answerInput = findNativeInput(
+      view.renderer.root,
+      "vsc-q-text-q-short-landscape",
+    );
+    act(() => {
+      answerInput.props.onFocus?.({});
+    });
+    const emitKb = (globalThis as Record<string, unknown>).__VSC_EMIT_KEYBOARD__ as (
+      event: string,
+      payload?: unknown,
+    ) => void;
+    act(() => {
+      emitKb("keyboardDidShow", {
+        endCoordinates: { height: 210, screenY: 180 },
+      });
+    });
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-chat-list-pane" }).length,
+      0,
+      "answer-input keyboard mode gives the detail the full landscape width",
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }));
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-detail-header-top" }).length,
+      0,
+      "an open detail keyboard always wins over a previously expanded title",
+    );
+    const keyboardTitle = view.renderer.root.findByProps({
+      testID: "vsc-header-expand-toggle",
+    });
+    assert.equal(keyboardTitle.props.disabled, true);
+    assert.match(collectNodeText(keyboardTitle), /输入中/);
+    const shortLandscapePending = view.renderer.root.findByProps({
+      testID: "vsc-short-landscape-pending",
+    });
+    assert.equal(flattenStyle(shortLandscapePending.props.style).minWidth, 44);
+    assert.equal(flattenStyle(shortLandscapePending.props.style).minHeight, 44);
+    assert.match(collectNodeText(shortLandscapePending), /1/);
+    assert.equal(
+      view.renderer.root.findAllByProps({ testID: "vsc-pending-messages" }).length,
+      0,
+      "queued content becomes a toolbar badge instead of a full-width row while the keyboard is open",
+    );
+    const detailDismiss = view.renderer.root.findByProps({
+      testID: "vsc-detail-dismiss-keyboard",
+    });
+    assert.equal(flattenStyle(detailDismiss.props.style).minWidth, 44);
+    assert.deepEqual(
+      detailDismiss.findAllByType("Icon" as never).map((node) => node.props.name),
+      ["Keyboard", "ChevronDown"],
+    );
+    act(() => {
+      detailDismiss.props.onPress();
+      emitKb("keyboardDidHide", {});
+    });
+    assert.equal(
+      keyboardDismissCalls,
+      1,
+      "answer inputs use the same fixed short-landscape keyboard exit as composer inputs",
+    );
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-chat-list-pane" }),
+      "the list returns automatically after the answer keyboard closes",
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-pending-messages" }));
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-detail-input-needed" }));
+    const answerInputAgain = findNativeInput(
+      view.renderer.root,
+      "vsc-q-text-q-short-landscape",
+    );
+    act(() => {
+      answerInputAgain.props.onFocus?.({});
+      emitKb("keyboardDidShow", {
+        endCoordinates: { height: 210, screenY: 180 },
+      });
+    });
+    act(() => {
+      view.renderer.root
+        .findByProps({ testID: "vsc-short-landscape-pending" })
+        .props.onPress();
+      emitKb("keyboardDidHide", {});
+    });
+    assert.equal(
+      keyboardDismissCalls,
+      2,
+      "the counted queue action dismisses the keyboard before revealing its detail",
+    );
+    assert.ok(
+      view.renderer.root.findByProps({ testID: "vsc-pending-list-scroll" }),
+      "the counted queue action expands queued content only after the keyboard closes",
+    );
+    assert.equal(
+      view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }).props.scrollEnabled,
+      true,
+      "short landscape must retain a usable, scrollable detail body",
+    );
+
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-chat-list-collapse" }).props.onPress();
+    });
+    const shellPrompt = view.renderer.root.findByProps({
+      testID: "vsc-shell-needs-input-prompt",
+    });
+    assert.equal(
+      Number(flattenStyle(shellPrompt.props.style).minHeight),
+      56,
+      "when the list is collapsed, the remaining switch prompt uses one compact row",
+    );
+    assert.match(collectNodeText(shellPrompt), /切换/);
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-detail-scroll" }));
+    const titlePress = view.renderer.root.findByProps({
+      testID: "vsc-header-expand-toggle",
+    });
+    const scrollCallsBeforeTitle = scrollToEvents.length;
+    act(() => titlePress.props.onPress());
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-detail-header-top" }));
+    assert.match(collectNodeText(view.renderer.root), /需确认的合成任务/);
+    assert.equal(
+      scrollToEvents.length,
+      scrollCallsBeforeTitle,
+      "expanding the title must preserve the reading position; only the separate 回顶 action may scroll",
+    );
+    act(() => {
+      view.renderer.root.findByProps({ testID: "vsc-header-collapse-title" }).props.onPress();
+    });
+    assert.ok(view.renderer.root.findByProps({ testID: "vsc-header-collapsed-bar" }));
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
+test("short landscape follow-up exposes C focus, A compact, and legacy keyboard modes without changing portrait", async () => {
+  const originalOs = (Platform as { OS: string }).OS;
+  (Platform as { OS: string }).OS = "ios";
+  try {
+    assert.equal(normalizeLandscapeKeyboardMode("unexpected"), "focus");
+    assert.equal(
+      resolveLandscapeFollowUpMode({
+        preference: "focus",
+        shortWideViewport: false,
+        keyboardActive: true,
+        composerOpen: true,
+        inputFocused: true,
+      }),
+      "inactive",
+      "portrait must stay completely outside the landscape keyboard modes",
+    );
+    assert.equal(
+      resolveLandscapeKeyboardBottomPadding({
+        mode: "legacy",
+        keyboardVisible: true,
+        keyboardHeight: 210,
+      }),
+      0,
+    );
+    assert.equal(
+      resolveLandscapeKeyboardBottomPadding({
+        mode: "focus",
+        keyboardVisible: true,
+        keyboardHeight: 210,
+      }),
+      210,
+    );
+
+    const sessionUri = "ahp-session:/landscape-followup-modes";
+    const chatUri = "ahp-chat:/landscape-followup-modes";
+    const detail: SessionDetail = {
+      ...SAMPLE_DETAIL,
+      resource: sessionUri,
+      defaultChat: chatUri,
+      chatUri,
+      status: 8,
+      statusKey: "idle",
+      inputNeeded: [],
+      pendingMessages: [],
+      model: "mai-code-2",
+      thinking: "max",
+    };
+    const emitKb = (globalThis as Record<string, unknown>).__VSC_EMIT_KEYBOARD__ as (
+      event: string,
+      payload?: unknown,
+    ) => void;
+
+    for (const mode of ["focus", "compact", "legacy"] as const) {
+      setHarness({
+        windowWidth: 844,
+        windowHeight: 390,
+        rpc: async (method) => {
+          if (method === "vsc.chat-draft.get") {
+            return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+          }
+          if (method === "vsc.ui-state.get") {
+            return {
+              ok: true,
+              state: {
+                version: 1,
+                mobileDensity: "balanced",
+                landscapeKeyboardMode: mode,
+                lastComposerSelection: null,
+                thinkingByModel: {},
+                recentModels: [],
+                readingPositions: {},
+              },
+              error: null,
+            };
+          }
+          if (method === "vsc.compose.options") {
+            return {
+              connected: true,
+              hostError: null,
+              defaultModel: "mai-code-2",
+              defaultThinking: "max",
+              models: [
+                {
+                  id: "mai-code-2",
+                  name: "MAI Code 2",
+                  policyState: "enabled",
+                  isDefault: true,
+                  thinkingLevels: ["max"],
+                  defaultThinking: "max",
+                },
+              ],
+              folders: [],
+            };
+          }
+          return {};
+        },
+        subscribe: (method, _input, onEvent) => {
+          if (method === "vsc.chat.watch") {
+            onEvent({
+              type: "snapshot",
+              detail,
+              fallback: false,
+              versionWarning: null,
+              updatedAt: "2026-12-24T01:00:00Z",
+            });
+          }
+          return () => {};
+        },
+      });
+      const view = renderWithQuery(
+        React.createElement(ChatDetail, {
+          theme: DARK_THEME,
+          compact: false,
+          sessionUri,
+          landscapeKeyboardMode: mode,
+        }),
+      );
+      try {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        });
+        act(() => {
+          view.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress();
+        });
+        const input = findNativeInput(view.renderer.root, "vsc-followup-input");
+        act(() => {
+          input.props.onFocus?.({});
+          emitKb("keyboardDidShow", {
+            endCoordinates: { height: 210, screenY: 180 },
+          });
+        });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        });
+
+        const bodyStyle = flattenStyle(
+          view.renderer.root.findByProps({ testID: "vsc-detail-body" }).props.style,
+        );
+        const kav = view.renderer.root.findByProps({ testID: "vsc-chat-kav" });
+        const kavStyle = flattenStyle(kav.props.style);
+        const headerStyle = flattenStyle(
+          view.renderer.root.findByProps({
+            testID: "vsc-header-motion-shell",
+          }).props.style,
+        );
+        const editorStyle = flattenStyle(
+          view.renderer.root.findByProps({
+            testID: "vsc-followup-editor",
+          }).props.style,
+        );
+        const inputStyle = flattenStyle(
+          view.renderer.root.findByProps({ testID: "vsc-followup-input" }).props.style,
+        );
+        const modelTier = view.renderer.root.findByProps({
+          testID: "vsc-followup-model-tier",
+        });
+        assert.match(collectNodeText(modelTier), /max/i);
+        assert.equal(
+          flattenStyle(modelTier.props.style).flexShrink,
+          0,
+          `${mode} mode must never truncate the inherited reasoning tier`,
+        );
+
+        if (mode === "focus") {
+          assert.equal(headerStyle.display, "none");
+          assert.equal(editorStyle.flexDirection, "row-reverse");
+          assert.equal(bodyStyle.display, "none");
+          assert.equal(kavStyle.paddingBottom, 210);
+          assert.equal(kav.props.behavior, undefined);
+          assert.equal(
+            view.renderer.root.findAllByProps({ testID: "vsc-header-expand-btn" }).length,
+            0,
+          );
+        } else if (mode === "compact") {
+          assert.notEqual(headerStyle.display, "none");
+          assert.notEqual(editorStyle.flexDirection, "row-reverse");
+          assert.notEqual(bodyStyle.display, "none");
+          assert.equal(kavStyle.paddingBottom, 210);
+          assert.equal(kav.props.behavior, undefined);
+        } else {
+          assert.notEqual(headerStyle.display, "none");
+          assert.notEqual(editorStyle.flexDirection, "row-reverse");
+          assert.notEqual(bodyStyle.display, "none");
+          assert.equal(kavStyle.paddingBottom, undefined);
+          assert.equal(kav.props.behavior, "padding");
+          assert.ok(
+            view.renderer.root.findByProps({ testID: "vsc-header-expand-btn" }),
+          );
+        }
+        assert.equal(
+          inputStyle.minHeight,
+          mode === "legacy" ? 88 : 52,
+        );
+        assert.equal(
+          inputStyle.maxHeight,
+          mode === "legacy" ? 168 : 76,
+        );
+        assert.ok(
+          view.renderer.root.findByProps({ testID: "vsc-attachment-open" }),
+          `${mode} mode must retain the attachment action`,
+        );
+      } finally {
+        act(() => view.renderer.unmount());
+      }
+    }
+  } finally {
+    (Platform as { OS: string }).OS = originalOs;
   }
 });
 
