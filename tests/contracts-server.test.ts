@@ -28992,6 +28992,24 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
       { entriesDir },
     );
     await new Promise((r) => setTimeout(r, 40));
+    // Settle before sampling: pending resync/delta timers (≤240 ms each) from earlier steps
+    // must not land inside the echo window on slow CI runners.
+    const waitForQuietStream = async (quietMs = 400, timeoutMs = 5_000) => {
+      const deadline = Date.now() + timeoutMs;
+      let seen = detailEvents.length;
+      let quietSince = Date.now();
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+        if (detailEvents.length !== seen) {
+          seen = detailEvents.length;
+          quietSince = Date.now();
+        } else if (Date.now() - quietSince >= quietMs) {
+          return;
+        }
+      }
+      throw new Error("chat watch stream never went quiet");
+    };
+    await waitForQuietStream();
     const afterPeer = detailEvents.filter((e) => e.type === "snapshot").at(-1);
     assert.equal(
       afterPeer?.type === "snapshot" ? (afterPeer.detail.pendingMessages?.length ?? 0) : -1,
@@ -29020,8 +29038,19 @@ test("handleChatWatch immediately publishes 1st and 2nd queued follow-ups from h
         }),
       );
     }
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(detailEvents.length, countBeforeEcho, "duplicate late AHP echo must not emit redundant snapshot");
+    // Longer than any resync/delta timer, so an echo-triggered snapshot cannot slip past.
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(
+      detailEvents.length,
+      countBeforeEcho,
+      `duplicate late AHP echo must not emit redundant snapshot: ${JSON.stringify(
+        detailEvents.slice(countBeforeEcho).map((e) =>
+          e.type === "snapshot"
+            ? { type: e.type, seq: e.snapshotSeq, pending: e.detail.pendingMessages?.map((pm) => pm.id) }
+            : { type: e.type },
+        ),
+      )}`,
+    );
 
     // 5. Removing item #1 via handleRemovePendingMessage immediately updates watch stream to 1 item
     const rmRes = await handleRemovePendingMessage(
