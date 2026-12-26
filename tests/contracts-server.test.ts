@@ -20134,7 +20134,10 @@ test("PC files normalize typed paths, reject device namespaces, fold versions, g
 });
 
 test("handleFilePreview enforces workspace/session scope, sensitive-file denylist, traversal/UNC/device/symlink blocks, binary & size caps, directory browsing, image preview, and line windowing", async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-file-preview-"));
+  // Canonicalize so expectations match realpath'd results when TEMP uses an 8.3 short name (e.g. RUNNER~1 on CI).
+  const tmpRoot = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "vsc-file-preview-")),
+  );
   const workspaceDir = path.join(tmpRoot, "workspace");
   const externalDir = path.join(tmpRoot, "external");
   fs.mkdirSync(path.join(workspaceDir, "docs"), { recursive: true });
