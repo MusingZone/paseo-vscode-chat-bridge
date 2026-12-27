@@ -1274,7 +1274,7 @@ export const ImeSafeTextInput = forwardRef<ImeSafeTextInputHandle, ImeSafeTextIn
         cancelPendingCaretReveal();
         updateSelectionActive(false);
         onBlurRef.current?.(e);
-        onInteractionActivityRef.current?.();
+        onInteractionEndRef.current?.();
       },
       [updateSelectionActive, updateCompositionActive, cancelPendingCaretReveal],
     );

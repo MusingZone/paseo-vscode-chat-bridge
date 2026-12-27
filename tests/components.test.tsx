@@ -83,6 +83,7 @@ import {
   recordRemovedPendingForTests,
   reducePendingQueueState,
   REMOVED_PENDING_RETENTION_MS,
+  shouldAcceptedSendOwnComposerUi,
   type PendingQueueMachineEvent,
   type PendingQueueMachineState,
 } from "../client/chat-detail";
@@ -547,7 +548,7 @@ test("ChatDetail exposes requested-vs-actual model mismatches instead of silentl
   const sessionUri = "ahp-session:/model-mismatch";
   const requested = ["customendpoint", "test-vendor/model-pro"].join("/");
   setHarness({
-    rpc: async (method) => {
+    rpc: async (method, input) => {
       if (method === "vsc.compose.options") {
         return {
           connected: true,
@@ -655,6 +656,145 @@ test("ChatDetail exposes requested-vs-actual model mismatches instead of silentl
   } finally {
     act(() => view.renderer.unmount());
   }
+});
+
+test("healthy connected list and detail revalidate on foreground resume", async () => {
+  resetChatListCacheForTests();
+  let listRefreshes = 0;
+  setHarness({
+    rpc: async () => ({}),
+    subscribe: (method, _input, onEvent) => {
+      if (method === "vsc.sessions.watch") {
+        onEvent({
+          type: "snapshot",
+          codeVersion: "1.150.0",
+          protocolVersion: "1.2.0",
+          fallback: false,
+          versionWarning: null,
+          totalCount: SAMPLE_SESSIONS.length,
+          sessions: SAMPLE_SESSIONS,
+          updatedAt: "2026-12-27T03:00:00.000Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const listView = renderWithQuery(
+    React.createElement(ChatList, {
+      theme: DARK_THEME,
+      compact: false,
+      selectedSessionUri: null,
+      refreshNonce: 0,
+      onRequestRefresh: () => {
+        listRefreshes += 1;
+      },
+      onSelectSession: () => {},
+      onOpenNewChat: () => {},
+    }),
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const emitAppState = (globalThis as Record<string, unknown>)
+    .__VSC_EMIT_APPSTATE__ as (state: string) => void;
+  await act(async () => {
+    emitAppState("background");
+    emitAppState("active");
+    await Promise.resolve();
+  });
+  assert.equal(
+    listRefreshes,
+    1,
+    "healthy connected list state must still refresh after phone foreground resume",
+  );
+  act(() => {
+    listView.renderer.unmount();
+  });
+  listView.qc.clear();
+
+  const detailSubInputs: Array<{ nonce?: number }> = [];
+  setHarness({
+    rpc: async (method, input) => {
+      if (method === "vsc.compose.options") {
+        return {
+          connected: true,
+          hostError: null,
+          provider: "copilotcli",
+          defaultModel: "mai-code-2",
+          defaultThinking: "max",
+          blockedModels: [],
+          models: [{
+            id: "mai-code-2",
+            name: "MAI Code 2",
+            policyState: "enabled",
+            isDefault: true,
+            thinkingLevels: ["max"],
+            defaultThinking: "max",
+          }],
+          folders: [],
+        };
+      }
+      if (method === "vsc.chat-draft.get") {
+        return { draft: null, currentRevision: 0, currentUpdatedAt: null };
+      }
+      if (method === "vsc.ui-state.get") {
+        return { ok: true, state: { version: 1 }, readingPosition: null };
+      }
+      return {};
+    },
+    subscribe: (method, input, onEvent) => {
+      if (method === "vsc.chat.watch") {
+        detailSubInputs.push(input as { nonce?: number });
+        onEvent({
+          type: "snapshot",
+          detail: {
+            ...SAMPLE_DETAIL,
+            defaultChat: SAMPLE_DETAIL.chatUri,
+            status: SessionStatus.Idle,
+            statusKey: "idle",
+            statusLabel: "idle",
+            active: false,
+            inputNeeded: [],
+            turns: [{
+              ...SAMPLE_DETAIL.turns[0],
+              state: "complete",
+              toolCalls: [],
+            }],
+          },
+          fallback: false,
+          versionWarning: null,
+          updatedAt: "2026-12-27T03:00:01.000Z",
+        });
+      }
+      return () => {};
+    },
+  });
+  const detailView = renderWithQuery(
+    React.createElement(ChatDetail, {
+      theme: DARK_THEME,
+      compact: true,
+      sessionUri: SAMPLE_DETAIL.resource,
+    }),
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const detailBaseline = detailSubInputs.length;
+  await act(async () => {
+    emitAppState("background");
+    emitAppState("active");
+    await Promise.resolve();
+  });
+  assert.equal(
+    detailSubInputs.length,
+    detailBaseline + 1,
+    "healthy connected detail must establish a fresh authoritative stream after resume",
+  );
+  act(() => {
+    detailView.renderer.unmount();
+  });
+  detailView.qc.clear();
+  emitAppState("active");
 });
 
 test("ChatDetail shows truthful timing and latest-call throughput across output, tools, input, reconnect, and completion", async () => {
@@ -17700,6 +17840,7 @@ test("answer focus reveals the field without a native ScrollView ref, leaves the
   const sessionUri = "ahp-session:/answer-visible";
   const chatUri = "ahp-chat:/answer-visible";
   const scrollCalls: number[] = [];
+  const answerRpcInputs: unknown[] = [];
   setHarness({
     windowWidth: 390,
     windowHeight: 844,
@@ -17712,10 +17853,21 @@ test("answer focus reveals the field without a native ScrollView ref, leaves the
     onScrollTo: ({ testID, opts }) => {
       if (testID === "vsc-detail-scroll" && typeof opts?.y === "number") scrollCalls.push(opts.y);
     },
-    rpc: async (method) => {
+    rpc: async (method, input) => {
       if (method === "vsc.chat-draft.get") return { draft: null, currentRevision: 0 };
       if (method === "vsc.chat-draft.save") return { saved: true, reason: "ok", currentRevision: 1 };
       if (method === "vsc.ui-state.get") return { ok: true, state: { version: 1 }, readingPosition: null };
+      if (method === "vsc.input.answer") {
+        answerRpcInputs.push(input);
+        return {
+          resource: sessionUri,
+          chatUri,
+          inputRequestId: "answer-request",
+          response: "accept",
+          message: "已收到回答",
+          deduplicated: false,
+        };
+      }
       return {};
     },
     subscribe: (method, _input, onEvent) => {
@@ -17754,7 +17906,10 @@ test("answer focus reveals the field without a native ScrollView ref, leaves the
       emitKb("keyboardDidShow", { endCoordinates: { height: 300 } });
       await new Promise((resolve) => setTimeout(resolve, 150));
     });
-    assert.ok(scrollCalls.some((y) => y > 0), "the covered answer is brought into the visible viewport");
+    assert.ok(
+      scrollCalls.some((y) => y >= 100),
+      "the focused answer must move toward the keyboard edge and reserve space for actions",
+    );
     assert.equal(flattenStyle(view.renderer.root.findByProps({ testID: "vsc-followup-bar" }).props.style).display, "none");
     assert.equal(
       view.renderer.root.findAllByProps({ testID: "vsc-detail-input-jump-banner" }).length,
@@ -17767,6 +17922,15 @@ test("answer focus reveals the field without a native ScrollView ref, leaves the
       "the stale floating jump pill leaves while the native answer field owns focus",
     );
     assert.equal(findNativeInput(view.renderer.root, "vsc-followup-input"), composer, "composer stays mounted");
+    const keyboardSubmit = view.renderer.root.findByProps({
+      testID: "vsc-answer-keyboard-submit",
+    });
+    assert.equal(
+      Number(flattenStyle(keyboardSubmit.props.style).minHeight),
+      44,
+      "the keyboard submit action remains a phone-sized target",
+    );
+    assert.match(collectNodeText(keyboardSubmit), /提交回答/);
     const beforeSelection = scrollCalls.length;
     await act(async () => {
       answer.props.onChangeText("回答内容");
@@ -17783,6 +17947,22 @@ test("answer focus reveals the field without a native ScrollView ref, leaves the
     });
     assert.notEqual(flattenStyle(view.renderer.root.findByProps({ testID: "vsc-followup-bar" }).props.style).display, "none");
     assert.equal(findNativeInput(view.renderer.root, "vsc-followup-input"), composer);
+    await act(async () => {
+      answer.props.onFocus?.({});
+      emitKb("keyboardDidShow", { endCoordinates: { height: 300 } });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    await act(async () => {
+      view.renderer.root.findByProps({
+        testID: "vsc-answer-keyboard-submit",
+      }).props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    assert.equal(
+      answerRpcInputs.length,
+      1,
+      "the fixed keyboard action submits the active answer without requiring a scroll",
+    );
   } finally {
     act(() => { view.renderer.unmount(); resetKb(); });
   }
@@ -17863,6 +18043,10 @@ test("Rework2-T4: ChatInputCard syncs focus off on footer dismiss & keyboardDidH
   });
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-input-dismiss-keyboard" }));
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-footer-dismiss-keyboard" }));
+  assert.ok(
+    shell.renderer.root.findByProps({ testID: "vsc-answer-keyboard-submit" }),
+    "focused multi-question answers must expose the same fixed submit action",
+  );
 
   // 2. Focus Q2 BEFORE Q1 fires late onBlur -> Q1's stale blur MUST NOT clear focus!
   act(() => {
@@ -17905,6 +18089,11 @@ test("Rework2-T4: ChatInputCard syncs focus off on footer dismiss & keyboardDidH
     shell.renderer.root.findByProps({ testID: "vsc-input-cancel-req-multi-1" }).props.onPress();
   });
   assert.ok(shell.renderer.root.findByProps({ testID: "vsc-input-cancel-confirm" }));
+  assert.equal(
+    shell.renderer.root.findAllByProps({ testID: "vsc-answer-keyboard-submit" }).length,
+    0,
+    "cancel confirmation must not leave a competing keyboard submit action",
+  );
   act(() => {
     shell.renderer.root.findByProps({ testID: "vsc-toolbar-more" }).props.onPress();
   });
@@ -43875,6 +44064,53 @@ test("Draft read error classification & stale save-warning clearing pure matrix"
   );
 });
 
+test("accepted-send composer ownership ignores blur but protects active/newly remounted IME", () => {
+  assert.equal(
+    shouldAcceptedSendOwnComposerUi({
+      sentComposerMountId: "mount-1",
+      currentComposerMountId: "mount-1",
+      sentComposerInteractionEpoch: 4,
+      currentComposerInteractionEpoch: 4,
+      compositionActive: false,
+    }),
+    true,
+    "an ordinary ended interaction remains owned by the accepted send",
+  );
+  assert.equal(
+    shouldAcceptedSendOwnComposerUi({
+      sentComposerMountId: "mount-1",
+      currentComposerMountId: "mount-1",
+      sentComposerInteractionEpoch: 4,
+      currentComposerInteractionEpoch: 5,
+      compositionActive: false,
+    }),
+    false,
+    "a newer same-mount interaction must veto closing the composer",
+  );
+  assert.equal(
+    shouldAcceptedSendOwnComposerUi({
+      sentComposerMountId: "mount-1",
+      currentComposerMountId: "mount-2",
+      sentComposerInteractionEpoch: 4,
+      currentComposerInteractionEpoch: 1,
+      compositionActive: false,
+    }),
+    true,
+    "a fresh mount showing the unchanged sent draft must still be cleaned",
+  );
+  assert.equal(
+    shouldAcceptedSendOwnComposerUi({
+      sentComposerMountId: "mount-1",
+      currentComposerMountId: "mount-2",
+      sentComposerInteractionEpoch: 4,
+      currentComposerInteractionEpoch: 5,
+      compositionActive: true,
+    }),
+    false,
+    "an active composition in a remounted composer must never be closed by an old send",
+  );
+});
+
 test("QueueDraftResurrection: accepted queue/steer/send drafts never resurrect across snapshots, unmount/re-entry, stale GETs, delayed saves, peer/stage switches, and uncertain probes", async (t) => {
   const trackMount = <T extends { renderer: { unmount: () => void } }>(list: Array<{ renderer: { unmount: () => void } }>, view: T): T => {
     list.push(view);
@@ -43969,6 +44205,7 @@ test("QueueDraftResurrection: accepted queue/steer/send drafts never resurrect a
     act(() => { v1.renderer.root.findByProps({ testID: "vsc-open-followup" }).props.onPress(); });
     act(() => { findNativeInput(v1.renderer.root, "vsc-followup-input").props.onChangeText("排队先到快照"); });
     act(() => { v1.renderer.root.findByProps({ testID: "vsc-followup-queue" }).props.onPress(); });
+    act(() => { findNativeInput(v1.renderer.root, "vsc-followup-input").props.onBlur?.({}); });
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     assert.ok(capturedClientPendingId, "T1: send must supply deterministic clientPendingId");
 
@@ -47068,7 +47305,7 @@ test("accepted follow-up renews the live stream and releases stale deferred snap
   }
 });
 
-test("operation notifications use a narrow navigation-safe layer without intercepting taps", () => {
+test("operation notifications participate in layout below navigation without covering attention banners or buttons", () => {
   const hostNotices: unknown[] = [];
   setHarness({
     onToast: (notice) => hostNotices.push(notice),
@@ -47095,7 +47332,19 @@ test("operation notifications use a narrow navigation-safe layer without interce
         compact: true,
         platform: "ios",
       },
-      React.createElement(ToastProbe),
+      React.createElement(
+        View,
+        { testID: "vsc-toast-content-probe", style: { flex: 1 } },
+        React.createElement(
+          View,
+          { testID: "vsc-shell-needs-input-prompt" },
+          React.createElement(
+            Pressable,
+            { testID: "vsc-shell-switch-needs-input" },
+          ),
+        ),
+        React.createElement(ToastProbe),
+      ),
     ),
   );
   try {
@@ -47110,12 +47359,27 @@ test("operation notifications use a narrow navigation-safe layer without interce
     });
     const layerStyle = flattenStyle(layer.props.style);
     const toastStyle = flattenStyle(toast.props.style);
+    const content = view.renderer.root.findByProps({
+      testID: "vsc-operation-toast-content",
+    });
     assert.equal(layer.props.pointerEvents, "none");
-    assert.equal(layerStyle.position, "absolute");
-    assert.equal(layerStyle.top, 68);
-    assert.equal(layerStyle.bottom, undefined);
+    assert.equal(layerStyle.position, undefined);
+    assert.equal(layerStyle.flexShrink, 0);
+    assert.equal(flattenStyle(content.props.style).flex, 1);
     assert.equal(toastStyle.maxWidth, 320);
     assert.match(collectNodeText(toast), /已发送/);
+    assert.ok(
+      view.renderer.root.findByProps({
+        testID: "vsc-shell-needs-input-prompt",
+      }),
+      "the attention banner remains in the same ordinary layout flow as its buttons",
+    );
+    assert.ok(
+      view.renderer.root.findByProps({
+        testID: "vsc-shell-switch-needs-input",
+      }),
+      "the banner action remains present below the non-overlay toast row",
+    );
     assert.equal(
       hostNotices.length,
       0,

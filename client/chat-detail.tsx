@@ -210,7 +210,10 @@ import {
   PcChatFilesSheet,
   pcItemToPreviewTarget,
 } from "./pc-files-screen";
-import { InputRequestPanel } from "./input-request-panel";
+import {
+  InputRequestPanel,
+  type AnswerKeyboardAction,
+} from "./input-request-panel";
 import { KeyboardDismissIcon } from "./keyboard-dismiss-icon";
 import {
   resolveBottomSafeAreaPadding,
@@ -1220,6 +1223,24 @@ const INITIAL_DETAIL_STATE: DetailStreamState = {
   receivedOnce: false,
   requestedMaxTurns: null,
 };
+
+export function shouldAcceptedSendOwnComposerUi(params: {
+  sentComposerMountId?: string;
+  currentComposerMountId: string;
+  sentComposerInteractionEpoch?: number;
+  currentComposerInteractionEpoch: number;
+  compositionActive: boolean;
+}): boolean {
+  if (params.compositionActive) return false;
+  const sentFromAnotherMount =
+    params.sentComposerMountId !== undefined &&
+    params.sentComposerMountId !== params.currentComposerMountId;
+  if (sentFromAnotherMount) return true;
+  return (
+    params.sentComposerInteractionEpoch === undefined ||
+    params.sentComposerInteractionEpoch === params.currentComposerInteractionEpoch
+  );
+}
 
 // ─── Memoized Turn Card (prevents completed turns from re-rendering on deltas)
 
@@ -3109,6 +3130,8 @@ export function ChatDetail({
   );
   const [inputFocused, setInputFocused] = useState(false);
   const [answerInputFocused, setAnswerInputFocused] = useState(false);
+  const [answerKeyboardAction, setAnswerKeyboardAction] =
+    useState<AnswerKeyboardAction | null>(null);
   const [modelSearchFocused, setModelSearchFocused] = useState(false);
   const inputFocusedRef = useRef(false);
   const answerInputFocusedRef = useRef(false);
@@ -5418,18 +5441,6 @@ export function ChatDetail({
     };
   }, [loadingOlderTurns, requestGuard]);
 
-  const needsResumeRetryRef = useRef(false);
-  const needsResumeRetry = Boolean(
-    streamState.disconnectedReason ||
-      streamState.fallback ||
-      subscription.status === "error" ||
-      subscription.status === "closed" ||
-      draftSaveWarning?.retryAfterReconnect ||
-      draftLoadError?.retryAfterReconnect,
-  );
-  useLayoutEffect(() => {
-    needsResumeRetryRef.current = needsResumeRetry;
-  }, [needsResumeRetry]);
   useEffect(() => {
     if (typeof AppState?.addEventListener !== "function") return;
     let prev = AppState.currentState ?? "active";
@@ -5443,7 +5454,8 @@ export function ChatDetail({
       }
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
-      if (resumed && needsResumeRetryRef.current) {
+      if (resumed) {
+        endTextInputInteraction();
         const activeSessionUri = currentSessionUriRef.current;
         const warning = getMemoryDraftSaveWarning(activeSessionUri);
         if (warning?.kind === "error" && warning.retryAfterReconnect) {
@@ -5470,7 +5482,7 @@ export function ChatDetail({
     return () => {
       sub?.remove?.();
     };
-  }, [bumpNonce, requestGuard]);
+  }, [bumpNonce, endTextInputInteraction, requestGuard]);
 
   const hasInputNeeded = Boolean(detail && detail.inputNeeded.length > 0);
   useEffect(() => {
@@ -5482,6 +5494,7 @@ export function ChatDetail({
         answerRevealTimerRef.current = null;
       }
       setAnswerInputFocused(false);
+      setAnswerKeyboardAction(null);
       if (innerInputSelectingRef.current) {
         innerInputSelectingRef.current = false;
         const stillSelecting = recomputeTextSelectingRef();
@@ -5492,6 +5505,18 @@ export function ChatDetail({
       }
     }
   }, [hasInputNeeded, recomputeTextSelectingRef]);
+
+  const handleAnswerKeyboardActionChange = useCallback(
+    (itemId: string, action: AnswerKeyboardAction | null) => {
+      setAnswerKeyboardAction((current) => {
+        if (action) {
+          return action;
+        }
+        return current?.itemId === itemId ? null : current;
+      });
+    },
+    [],
+  );
 
   // If the pending message being edited was consumed by the running turn
   // (removed from detail.pendingMessages by a snapshot), transition smoothly
@@ -6644,16 +6669,13 @@ export function ChatDetail({
       const latestForTarget = getMemoryChatDraft(params.targetSessionUri);
       const fallbackMeta = params.preSendFallbackDraft;
       let clearedActiveComposerDraft = false;
-      const composerUiStillOwnedBySend =
-        (
-          params.sentComposerMountId !== undefined &&
-          params.sentComposerMountId !== composerMountId
-        ) ||
-        ((
-          params.sentComposerInteractionEpoch === undefined ||
-          params.sentComposerInteractionEpoch === composerInteractionEpochRef.current
-        ) &&
-        !followUpCompositionActiveRef.current);
+      const composerUiStillOwnedBySend = shouldAcceptedSendOwnComposerUi({
+        sentComposerMountId: params.sentComposerMountId,
+        currentComposerMountId: composerMountId,
+        sentComposerInteractionEpoch: params.sentComposerInteractionEpoch,
+        currentComposerInteractionEpoch: composerInteractionEpochRef.current,
+        compositionActive: followUpCompositionActiveRef.current,
+      });
 
       if (params.consumedPreservedEditId) {
         const peId = params.consumedPreservedEditId;
@@ -9663,16 +9685,21 @@ export function ChatDetail({
               textSelectingRef.current || isScrollInteractionActiveNow() ||
               viewportHeight <= 0 || inputHeight <= 0) return;
           const margin = 12;
+          const actionReserve = Math.min(76, Math.max(48, viewportHeight * 0.2));
           const availableHeight = Math.max(0, viewportHeight - margin * 2);
           const visibleTop = viewportTop + margin;
           const visibleBottom = viewportTop + viewportHeight - margin;
+          const desiredInputBottom = Math.max(
+            visibleTop,
+            visibleBottom - actionReserve,
+          );
           const inputBottom = inputTop + inputHeight;
           const delta = inputHeight > availableHeight
             ? inputBottom - visibleBottom
             : inputTop < visibleTop
               ? inputTop - visibleTop
-              : inputBottom > visibleBottom
-                ? inputBottom - visibleBottom
+              : Math.abs(inputBottom - desiredInputBottom) > 1
+                ? inputBottom - desiredInputBottom
                 : 0;
           if (Math.abs(delta) < 1) {
             retry();
@@ -11847,6 +11874,16 @@ export function ChatDetail({
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
         backgroundColor: theme.colors.surface0,
+        gap: 8,
+      },
+      answerKeyboardDock: {
+        flexShrink: 0,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "flex-end" as const,
+        paddingHorizontal: pad,
+        paddingTop: 4,
+        paddingBottom: 8,
         gap: 8,
       },
       composerInputWrap: {
@@ -15518,6 +15555,7 @@ export function ChatDetail({
                   onInputFocus={handleAnswerInputFocus}
                   onInputBlur={handleAnswerInputBlur}
                   onInputLayoutChange={handleAnswerInputLayoutChange}
+                  onKeyboardActionChange={handleAnswerKeyboardActionChange}
                   onOpenFileLink={handleOpenFileLink}
                   onResolved={handleInputResolved}
                 />
@@ -17750,7 +17788,46 @@ export function ChatDetail({
             )}
           </View>
           {answerInputFocused && isKeyboardActive ? (
-            <View style={{ alignItems: "flex-end", paddingHorizontal: 10 }}>
+            <View
+              style={styles.answerKeyboardDock}
+              testID="vsc-answer-keyboard-dock"
+            >
+              {answerKeyboardAction ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={answerKeyboardAction.label}
+                  accessibilityState={{
+                    disabled:
+                      answerKeyboardAction.pending ||
+                      answerKeyboardAction.submitted,
+                    busy: answerKeyboardAction.pending,
+                  }}
+                  testID="vsc-answer-keyboard-submit"
+                  disabled={
+                    answerKeyboardAction.pending ||
+                    answerKeyboardAction.submitted
+                  }
+                  style={[
+                    styles.btn,
+                    styles.btnPrimary,
+                    answerKeyboardAction.pending ||
+                    answerKeyboardAction.submitted
+                      ? styles.btnDisabled
+                      : null,
+                    { flex: 1 },
+                  ]}
+                  onPress={answerKeyboardAction.submit}
+                >
+                  <Icon
+                    name="Send"
+                    size={15}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text style={styles.btnPrimaryText}>
+                    {answerKeyboardAction.label}
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="收起键盘"

@@ -44,6 +44,7 @@ import {
   normalizeDirKey,
   pathBasenameCrossPlatform,
   ROOT_CHANNEL,
+  SessionStatus,
   validateModelPolicy,
   vscodeUriToFsPath,
   type AhpChatSummary,
@@ -1086,6 +1087,119 @@ export function mapNormalizedTurn(
   };
 }
 
+export function reconcileSessionDetailTerminalStatus(detail: SessionDetail): SessionDetail {
+  const latestTurn =
+    detail.turns.length > 0 ? detail.turns[detail.turns.length - 1] : undefined;
+  if (
+    !latestTurn ||
+    (latestTurn.state !== "complete" &&
+      latestTurn.state !== "cancelled" &&
+      latestTurn.state !== "error")
+  ) {
+    return detail;
+  }
+
+  const targetChatUri = detail.chatUri ?? detail.defaultChat ?? null;
+  const targetIsPrimary =
+    !detail.defaultChat ||
+    !detail.chatUri ||
+    detail.chatUri === detail.defaultChat;
+  const terminalChatBits =
+    latestTurn.state === "error" ? SessionStatus.Error : SessionStatus.Idle;
+  const hasTargetInput = Boolean(
+    targetChatUri &&
+    detail.inputNeeded.some(
+      (item) => !item.chatUri || item.chatUri === targetChatUri,
+    ),
+  );
+  const hasAttachedBackgroundWork = (detail.backgroundWork?.length ?? 0) > 0;
+  const hasExplicitBackgroundEvidence =
+    hasAttachedBackgroundWork ||
+    Boolean(detail.health?.agyRun?.runId);
+  const syntheticBackgroundWait =
+    detail.health?.state === "background_waiting" &&
+    detail.health.reasonCode === "background_work_waiting" &&
+    !hasExplicitBackgroundEvidence;
+  const effectiveHealth = syntheticBackgroundWait ? null : detail.health;
+  let chats = detail.chats;
+  if (targetChatUri && !hasTargetInput && !hasAttachedBackgroundWork) {
+    const targetIndex = chats.findIndex((chat) => chat.resource === targetChatUri);
+    if (targetIndex >= 0 && chats[targetIndex].statusKey === "running") {
+      const previous = chats[targetIndex];
+      const preserved =
+        (previous.status ?? 0) &
+        (SessionStatus.IsRead | SessionStatus.IsArchived);
+      const nextChatBits = preserved | terminalChatBits;
+      const nextChatStatus = classifyStatus(nextChatBits);
+      chats = chats.slice();
+      chats[targetIndex] = {
+        ...previous,
+        status: nextChatBits,
+        statusKey: nextChatStatus.key,
+        statusLabel: nextChatStatus.word,
+      };
+    }
+  }
+
+  const nextActive = computeSessionOngoing({
+    statusKey: detail.statusKey,
+    chats,
+    health: effectiveHealth,
+    hasPendingInput: detail.inputNeeded.length > 0,
+    hasBackgroundWork: hasAttachedBackgroundWork,
+    authoritativePrimaryChat: targetIsPrimary
+      ? {
+          chatUri: targetChatUri,
+          hasActiveTurn: false,
+          lastTurnState: latestTurn.state,
+        }
+      : null,
+  });
+
+  let status = detail.status;
+  let statusKey = detail.statusKey;
+  let statusLabel = detail.statusLabel;
+  if (detail.statusKey === "running") {
+    const desiredBits =
+      detail.inputNeeded.length > 0 || chats.some((chat) => chat.statusKey === "input")
+        ? SessionStatus.InputNeeded
+        : nextActive
+          ? SessionStatus.InProgress
+          : chats.some((chat) => chat.statusKey === "error") ||
+              latestTurn.state === "error"
+            ? SessionStatus.Error
+            : SessionStatus.Idle;
+    const preserved =
+      detail.status &
+      (SessionStatus.IsRead | SessionStatus.IsArchived);
+    const nextStatus = preserved | desiredBits;
+    const classified = classifyStatus(nextStatus);
+    status = nextStatus;
+    statusKey = classified.key;
+    statusLabel = classified.word;
+  }
+
+  if (
+    chats === detail.chats &&
+    status === detail.status &&
+    statusKey === detail.statusKey &&
+    statusLabel === detail.statusLabel &&
+    detail.health === effectiveHealth &&
+    Boolean(detail.active) === nextActive
+  ) {
+    return detail;
+  }
+  return {
+    ...detail,
+    chats,
+    status,
+    statusKey,
+    statusLabel,
+    health: effectiveHealth,
+    active: nextActive,
+  };
+}
+
 export function mapSessionDetail(
   detail: BridgeSessionDetail,
   activity: string | null = null,
@@ -1219,7 +1333,7 @@ export function mapSessionDetail(
         }
       : null,
   });
-  return mapped;
+  return reconcileSessionDetailTerminalStatus(mapped);
 }
 
 export function mapEligibleModels(

@@ -1355,13 +1355,6 @@ export function ChatList({
   const listScrollOffsetYRef = useRef(0);
   const lastAutoScrolledInputKeyRef = useRef<string | null>(null);
 
-  const needsResumeRetry = Boolean(
-    state.disconnectedReason ||
-      state.fallback ||
-      subscription.status === "error" ||
-      subscription.status === "closed",
-  );
-  const needsResumeRetryRef = useRef(needsResumeRetry);
   const onRequestRefreshRef = useRef(onRequestRefresh);
 
   const sessionsWithLocalRead = useMemo(() => {
@@ -1415,11 +1408,10 @@ export function ChatList({
 
   useLayoutEffect(() => {
     queryRef.current = query;
-    needsResumeRetryRef.current = needsResumeRetry;
     onRequestRefreshRef.current = onRequestRefresh;
     latestInputUriRef.current = latestInputSession?.resource ?? null;
     latestInputKeyRef.current = latestInputKey;
-  }, [query, needsResumeRetry, onRequestRefresh, latestInputSession, latestInputKey]);
+  }, [query, onRequestRefresh, latestInputSession, latestInputKey]);
 
   const launchVscode = useRpc(launchVscodeRpc);
   const [launchingVscode, setLaunchingVscode] = useState(false);
@@ -1520,21 +1512,20 @@ export function ChatList({
       const resumed = (prev === "background" || prev === "inactive") && next === "active";
       prev = next;
       if (resumed) {
+        endTextInputInteraction();
         if (latestInputUriRef.current && latestInputKeyRef.current) {
           if (lastAutoScrolledInputKeyRef.current !== latestInputKeyRef.current) {
             setFocusedInputUri(latestInputUriRef.current);
           }
           tryAutoScrollToTopForInput(latestInputKeyRef.current);
         }
-        if (needsResumeRetryRef.current) {
-          onRequestRefreshRef.current();
-        }
+        onRequestRefreshRef.current();
       }
     });
     return () => {
       sub?.remove?.();
     };
-  }, [tryAutoScrollToTopForInput, requestGuard]);
+  }, [endTextInputInteraction, tryAutoScrollToTopForInput, requestGuard]);
 
   const workspaceHasChats = useMemo(() => {
     if (!workspaceDirectory) return false;

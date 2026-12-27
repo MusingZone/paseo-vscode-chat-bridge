@@ -119,6 +119,7 @@ import {
   mapSessionSummary,
   mapSessionSummariesWithClaims,
   recentPrimarySessionModels,
+  reconcileSessionDetailTerminalStatus,
   reconcileListWeakAgyMatches,
   resolveSentTurnRequestedModel,
   resolveSentTurnRequestedThinking,
@@ -177,6 +178,7 @@ import {
   resolveSessionPinState,
   sessionListRefreshDelayForNotification,
   shouldRefreshSessionsWatchForNotification,
+  terminalListProbeForNotification,
 } from "../server/subscriptions";
 import {
   collectSessionPreviewContextFromDetail,
@@ -803,6 +805,213 @@ test("terminal authoritative resync preserves richer cancelled, completed, and f
     pagedRecovered.historyLoadError,
     null,
     "a successful authoritative paging retry must clear an older paging error",
+  );
+});
+
+test("terminal detail reconciliation prevents stale running summaries without hiding real work", () => {
+  const base = sampleDetail();
+  const terminalTurn: Turn = {
+    id: "terminal-status",
+    turnNumber: 1,
+    startedAt: "2026-12-27T01:00:00.000Z",
+    completedAt: "2026-12-27T01:00:10.000Z",
+    userText: "finish",
+    model: "mai-code-2",
+    thinking: "max",
+    thinkingSource: "explicit",
+    toolCalls: [],
+    assistantParts: ["done"],
+    reasoningParts: [],
+    finalAssistantText: "done",
+    inputRequests: [],
+    errors: [],
+    state: "complete",
+  };
+  const staleRunning: SessionDetail = {
+    ...base,
+    defaultChat: base.chatUri,
+    status: SessionStatus.InProgress | SessionStatus.IsRead,
+    statusKey: "running",
+    statusLabel: "running",
+    active: true,
+    chats: base.chats.map((chat) => ({
+      ...chat,
+      status: SessionStatus.InProgress | SessionStatus.IsRead,
+      statusKey: "running",
+      statusLabel: "running",
+    })),
+    turns: [terminalTurn],
+    totalTurns: 1,
+  };
+
+  const complete = reconcileSessionDetailTerminalStatus(staleRunning);
+  assert.equal(complete.statusKey, "idle");
+  assert.equal(complete.active, false);
+  assert.equal(complete.chats[0].statusKey, "idle");
+  assert.equal(
+    Boolean(complete.status & SessionStatus.IsRead),
+    true,
+    "terminal reconciliation must preserve host read state",
+  );
+
+  const staleSyntheticWait = reconcileSessionDetailTerminalStatus({
+    ...staleRunning,
+    health: {
+      state: "background_waiting",
+      label: "后台运行中",
+      detail: "本轮回复已结束，对话仍在等待后台任务完成通知。",
+      reasonCode: "background_work_waiting",
+    },
+  });
+  assert.equal(staleSyntheticWait.statusKey, "idle");
+  assert.equal(staleSyntheticWait.active, false);
+  assert.equal(
+    staleSyntheticWait.health,
+    null,
+    "a terminal turn plus an old running bit must not invent background work without an actual work/run record",
+  );
+
+  const background = reconcileSessionDetailTerminalStatus({
+    ...staleRunning,
+    backgroundWork: [{
+      id: "bg-live",
+      kind: "shell",
+      label: "still running",
+      command: "verify",
+      startedAt: "2026-12-27T01:00:11.000Z",
+    }],
+  });
+  assert.equal(background.statusKey, "running");
+  assert.equal(background.active, true);
+  assert.equal(
+    background.chats[0].statusKey,
+    "running",
+    "attached background work must veto a false completed row",
+  );
+
+  const peerInput = reconcileSessionDetailTerminalStatus({
+    ...staleRunning,
+    chats: [
+      ...staleRunning.chats,
+      {
+        resource: "ahp-chat:/peer-needs-input",
+        title: "Worker",
+        status: SessionStatus.InputNeeded,
+        statusKey: "input",
+        statusLabel: "input",
+        modifiedAt: "2026-12-27T01:00:12.000Z",
+      },
+    ],
+  });
+  assert.equal(peerInput.statusKey, "input");
+  assert.equal(peerInput.active, true);
+  assert.equal(
+    peerInput.chats[0].statusKey,
+    "idle",
+    "only the terminal primary chat closes while peer input remains active",
+  );
+
+  const genuinelyRunning: SessionDetail = {
+    ...staleRunning,
+    turns: [{ ...terminalTurn, state: "running", completedAt: undefined }],
+  };
+  assert.equal(
+    reconcileSessionDetailTerminalStatus(genuinelyRunning),
+    genuinelyRunning,
+    "a genuinely running latest turn must not be rewritten as terminal",
+  );
+});
+
+test("terminal resync merge keeps a completed event authoritative over a lagging host snapshot", () => {
+  const previous = sampleDetail();
+  const chatUri = previous.chatUri!;
+  const completed: Turn = {
+    id: "merge-terminal",
+    turnNumber: 1,
+    startedAt: "2026-12-27T02:00:00.000Z",
+    completedAt: "2026-12-27T02:00:08.000Z",
+    userText: "finish this",
+    model: "mai-code-2",
+    thinking: "max",
+    thinkingSource: "explicit",
+    toolCalls: [],
+    assistantParts: ["done"],
+    finalAssistantText: "done",
+    inputRequests: [],
+    errors: [],
+    state: "complete",
+  };
+  const previousLive: SessionDetail = {
+    ...previous,
+    defaultChat: chatUri,
+    status: SessionStatus.Idle | SessionStatus.IsRead,
+    statusKey: "idle",
+    statusLabel: "idle",
+    active: false,
+    turns: [completed],
+    totalTurns: 1,
+  };
+  const staleHost: SessionDetail = {
+    ...previousLive,
+    status: SessionStatus.InProgress | SessionStatus.IsRead,
+    statusKey: "running",
+    statusLabel: "running",
+    active: true,
+    chats: previousLive.chats.map((chat) => ({
+      ...chat,
+      status: SessionStatus.InProgress | SessionStatus.IsRead,
+      statusKey: "running",
+      statusLabel: "running",
+    })),
+    turns: [{ ...completed, completedAt: undefined, state: "running" }],
+  };
+
+  const merged = mergeAuthoritativeResyncDetail(previousLive, staleHost);
+  assert.equal(merged.turns.at(-1)?.state, "complete");
+  assert.equal(merged.statusKey, "idle");
+  assert.equal(merged.active, false);
+  assert.equal(merged.chats[0].statusKey, "idle");
+});
+
+test("terminal list notifications expose only final chat transitions for convergence probes", () => {
+  const action = (type: string) => ({
+    method: "action",
+    params: {
+      channel: "ahp-chat:/terminal-probe",
+      action: { type, turnId: "turn-terminal" },
+    },
+  });
+  assert.deepEqual(
+    terminalListProbeForNotification(action(ActionType.ChatTurnComplete)),
+    { chatUri: "ahp-chat:/terminal-probe", state: "complete" },
+  );
+  assert.deepEqual(
+    terminalListProbeForNotification(action(ActionType.ChatTurnCancelled)),
+    { chatUri: "ahp-chat:/terminal-probe", state: "cancelled" },
+  );
+  assert.deepEqual(
+    terminalListProbeForNotification(action(ActionType.ChatError)),
+    { chatUri: "ahp-chat:/terminal-probe", state: "error" },
+  );
+  assert.deepEqual(
+    terminalListProbeForNotification(action("chat/backgroundWorkRemoved")),
+    { chatUri: "ahp-chat:/terminal-probe", state: "complete" },
+    "drained background work must re-arm terminal convergence even after a long-lived run",
+  );
+  assert.deepEqual(
+    terminalListProbeForNotification(action("chat/backgroundWorkCompleted")),
+    { chatUri: "ahp-chat:/terminal-probe", state: "complete" },
+  );
+  assert.equal(terminalListProbeForNotification(action(ActionType.ChatDelta)), null);
+  assert.equal(
+    terminalListProbeForNotification({
+      method: "action",
+      params: {
+        channel: "root",
+        action: { type: ActionType.ChatTurnComplete },
+      },
+    }),
+    null,
   );
 });
 
@@ -2491,6 +2700,204 @@ test("mounted session list watcher serializes slow scans and coalesces state tra
       "state transitions must collapse into exactly one serialized follow-up host scan",
     );
     assert.ok(snapshots.length >= 1);
+    abort.abort();
+    await watchPromise;
+  } finally {
+    abort.abort();
+    closeAllActiveSubscriptions();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (previousEndpointDir === undefined) delete process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+    else process.env.VSC_BRIDGE_ENDPOINTS_DIR = previousEndpointDir;
+    if (previousStateDir === undefined) delete process.env.VSC_BRIDGE_STATE_DIR;
+    else process.env.VSC_BRIDGE_STATE_DIR = previousStateDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mounted session list converges terminal state after a lagging Host summary", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-list-terminal-"));
+  const entriesDir = path.join(tmp, "entries");
+  const pipePath = `\\\\.\\pipe\\vsc-list-terminal-${process.pid}-${Date.now()}`;
+  const token = "synthetic-list-terminal-token";
+  fs.mkdirSync(entriesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(entriesDir, "list-terminal.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      type: "editor",
+      pid: process.pid,
+      instanceId: "list-terminal",
+      protocolVersion: "1.2.0",
+      connectionToken: token,
+      endpoint: { type: "socket", path: pipePath },
+    }),
+  );
+
+  const previousEndpointDir = process.env.VSC_BRIDGE_ENDPOINTS_DIR;
+  const previousStateDir = process.env.VSC_BRIDGE_STATE_DIR;
+  process.env.VSC_BRIDGE_ENDPOINTS_DIR = entriesDir;
+  process.env.VSC_BRIDGE_STATE_DIR = path.join(tmp, "state");
+  const sessionUri = "ahp-session:/terminal-list-session";
+  const chatUri = "ahp-chat:/terminal-list-chat";
+  let probeCalls = 0;
+  const activeApi: { current: MockClientApi | null } = { current: null };
+  const server = createMockAhpServer(token, (api) => {
+    activeApi.current = api;
+    api.onText = (raw) => {
+      const message = JSON.parse(raw) as {
+        id?: number;
+        method: string;
+        params?: Record<string, unknown>;
+      };
+      const reply = (result: unknown) => {
+        api.sendText(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+      };
+      if (message.method === "initialize") {
+        reply({ protocolVersion: "1.2.0", serverSeq: 1, snapshots: [] });
+        return;
+      }
+      if (message.method === "listSessions") {
+        reply({
+          items: [{
+            resource: sessionUri,
+            defaultChat: chatUri,
+            provider: "copilotcli",
+            title: "Lagging terminal",
+            status: SessionStatus.InProgress | SessionStatus.IsRead,
+            modifiedAt: "2026-12-27T03:00:00.000Z",
+            workingDirectories: [],
+            chats: [{
+              resource: chatUri,
+              title: "Main",
+              status: SessionStatus.InProgress | SessionStatus.IsRead,
+            }],
+          }],
+        });
+        return;
+      }
+      if (message.method === "subscribe") {
+        const channel = String(message.params?.channel || message.params?.resource || "");
+        if (channel === chatUri) {
+          probeCalls += 1;
+          const terminal = probeCalls >= 2;
+          reply({
+            snapshot: {
+              resource: chatUri,
+              fromSeq: probeCalls,
+              state: terminal
+                ? {
+                    modifiedAt: "2026-12-27T03:00:01.000Z",
+                    turns: [{
+                      id: "turn-terminal-list",
+                      state: "complete",
+                      startedAt: "2026-12-27T02:59:55.000Z",
+                      completedAt: "2026-12-27T03:00:01.000Z",
+                      userMessage: { text: "finish" },
+                      responseParts: [{ kind: "markdown", content: "done" }],
+                    }],
+                  }
+                : {
+                    modifiedAt: "2026-12-27T02:59:59.000Z",
+                    activeTurn: {
+                      id: "turn-terminal-list",
+                      state: "running",
+                      startedAt: "2026-12-27T02:59:55.000Z",
+                      userMessage: { text: "finish" },
+                    },
+                  },
+            },
+          });
+          return;
+        }
+        reply({
+          snapshot: {
+            resource: channel,
+            state: {
+              status: SessionStatus.InProgress,
+              chats: [],
+            },
+          },
+        });
+        return;
+      }
+      if (message.method === "unsubscribe") {
+        reply({});
+      }
+    };
+  });
+  const abort = new AbortController();
+  const events: SessionsWatchEvent[] = [];
+  await new Promise<void>((resolve) => server.listen(pipePath, resolve));
+  try {
+    const watchPromise = handleSessionsWatch(
+      { nonce: 0 },
+      {
+        paseo: {} as never,
+        signal: abort.signal,
+        push: async (event) => {
+          events.push(SessionsWatchEventSchema.parse(event));
+        },
+      },
+      {
+        endpointOptions: { entriesDir },
+        pinSyncTickMs: 10_000,
+      },
+    );
+    const initialDeadline = Date.now() + 3_000;
+    while (events.length === 0 && Date.now() < initialDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const latestInitial = events.at(-1);
+    assert.equal(latestInitial?.type, "snapshot");
+    if (latestInitial?.type === "snapshot") {
+      assert.equal(latestInitial.sessions[0].statusKey, "running");
+    }
+
+    activeApi.current?.sendText(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "action",
+      params: {
+        channel: chatUri,
+        serverSeq: 10,
+        action: {
+          type: ActionType.ChatTurnComplete,
+          turnId: "turn-terminal-list",
+        },
+      },
+    }));
+
+    const terminalDeadline = Date.now() + 4_000;
+    let terminalSnapshot: Extract<SessionsWatchEvent, { type: "snapshot" }> | null = null;
+    while (Date.now() < terminalDeadline) {
+      const candidate = [...events].reverse().find(
+        (event) =>
+          event.type === "snapshot" &&
+          event.sessions[0]?.resource === sessionUri &&
+          event.sessions[0]?.statusKey === "idle",
+      );
+      if (candidate?.type === "snapshot") {
+        terminalSnapshot = candidate;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const latestSnapshot = [...events].reverse().find(
+      (event) => event.type === "snapshot" && event.sessions[0],
+    );
+    const lastSession =
+      latestSnapshot?.type === "snapshot" ? latestSnapshot.sessions[0] : null;
+    assert.ok(
+      terminalSnapshot,
+      `terminal completion must converge after the first stale Host probe; probes=${probeCalls}; statuses=${events
+        .filter((event) => event.type === "snapshot")
+        .map((event) => event.sessions[0]?.statusKey)
+        .join(",")}; last=${JSON.stringify(lastSession)}`,
+    );
+    assert.equal(terminalSnapshot?.sessions[0].active, false);
+    assert.ok(
+      probeCalls >= 2,
+      "the watcher must retry the authoritative chat probe instead of accepting one stale result",
+    );
     abort.abort();
     await watchPromise;
   } finally {

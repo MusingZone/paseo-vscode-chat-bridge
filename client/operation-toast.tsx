@@ -108,27 +108,16 @@ export function OperationToastProvider({
   return (
     <OperationToastContext.Provider value={api}>
       <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
-        {children}
         {notice ? (
           <View
             pointerEvents="none"
             testID="vsc-operation-toast-layer"
             style={{
-              position: "absolute",
-              zIndex: 3000,
-              elevation: 3000,
-              ...(mobile
-                ? {
-                    top: compact ? 68 : 64,
-                    left: 12,
-                    right: 12,
-                    alignItems: "center" as const,
-                  }
-                : {
-                    top: 64,
-                    right: 18,
-                    alignItems: "flex-end" as const,
-                  }),
+              flexShrink: 0,
+              paddingHorizontal: mobile ? 12 : 18,
+              paddingTop: mobile ? 6 : 8,
+              paddingBottom: mobile ? 6 : 8,
+              alignItems: mobile ? ("center" as const) : ("flex-end" as const),
             }}
           >
             <View
@@ -173,6 +162,12 @@ export function OperationToastProvider({
             </View>
           </View>
         ) : null}
+        <View
+          testID="vsc-operation-toast-content"
+          style={{ flex: 1, minHeight: 0 }}
+        >
+          {children}
+        </View>
       </View>
     </OperationToastContext.Provider>
   );

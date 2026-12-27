@@ -32,6 +32,14 @@ import {
 import { useLatestRequestGuard, type RequestToken } from "./request-guard";
 import { createClientRequestId, MIN_TOUCH_TARGET, MONO_FONT } from "./styles";
 
+export interface AnswerKeyboardAction {
+  itemId: string;
+  label: string;
+  pending: boolean;
+  submitted: boolean;
+  submit: () => void;
+}
+
 export interface InputRequestPanelProps {
   theme: PluginTheme;
   compact: boolean;
@@ -59,6 +67,10 @@ export interface InputRequestPanelProps {
   onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
   onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
   onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
+  onKeyboardActionChange?: (
+    itemId: string,
+    action: AnswerKeyboardAction | null,
+  ) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
@@ -139,6 +151,10 @@ interface ChatInputCardProps {
   onInputFocus?: (input: ImeSafeTextInputHandle | null) => void;
   onInputBlur?: (input: ImeSafeTextInputHandle | null) => void;
   onInputLayoutChange?: (input: ImeSafeTextInputHandle | null) => void;
+  onKeyboardActionChange?: (
+    itemId: string,
+    action: AnswerKeyboardAction | null,
+  ) => void;
   onOpenFileLink?: (ref: ParsedFileLinkRef) => void;
   onResolved: () => void;
 }
@@ -163,6 +179,7 @@ const ChatInputCard = memo(function ChatInputCard({
   onInputFocus,
   onInputBlur,
   onInputLayoutChange,
+  onKeyboardActionChange,
   onOpenFileLink,
   onResolved,
 }: ChatInputCardProps) {
@@ -224,6 +241,7 @@ const ChatInputCard = memo(function ChatInputCard({
   const setConfirmingCancelRef = useRef(setConfirmingCancel);
   const onDraftChangeRef = useRef(onDraftChange);
   const onResolvedRef = useRef(onResolved);
+  const onKeyboardActionChangeRef = useRef(onKeyboardActionChange);
 
   useLayoutEffect(() => {
     draftsRef.current = drafts;
@@ -236,6 +254,7 @@ const ChatInputCard = memo(function ChatInputCard({
     setConfirmingCancelRef.current = setConfirmingCancel;
     onDraftChangeRef.current = onDraftChange;
     onResolvedRef.current = onResolved;
+    onKeyboardActionChangeRef.current = onKeyboardActionChange;
   }, [
     drafts,
     onInputFocus,
@@ -247,6 +266,7 @@ const ChatInputCard = memo(function ChatInputCard({
     setConfirmingCancel,
     onDraftChange,
     onResolved,
+    onKeyboardActionChange,
   ]);
 
   const cardInputFocused =
@@ -601,6 +621,44 @@ const ChatInputCard = memo(function ChatInputCard({
 
     submitDecision("accept", answers);
   };
+
+  const handleSubmitRef = useRef(handleSubmit);
+  useLayoutEffect(() => {
+    handleSubmitRef.current = handleSubmit;
+  }, [handleSubmit]);
+  useEffect(() => {
+    const itemId = item.id;
+    if (!cardInputFocused || confirmingCancel) {
+      onKeyboardActionChangeRef.current?.(itemId, null);
+      return;
+    }
+    const pending = submitMutation.isPending || pendingAction === "accept";
+    const submitted = Boolean(submittedDecisionKey?.startsWith("accept:"));
+    onKeyboardActionChangeRef.current?.(itemId, {
+      itemId,
+      label: pending
+        ? "正在提交…"
+        : submitted
+          ? "已提交"
+          : hasQuestions
+            ? "提交回答"
+            : "确认 / 同意",
+      pending,
+      submitted,
+      submit: () => handleSubmitRef.current(),
+    });
+    return () => {
+      onKeyboardActionChangeRef.current?.(itemId, null);
+    };
+  }, [
+    cardInputFocused,
+    confirmingCancel,
+    hasQuestions,
+    item.id,
+    pendingAction,
+    submitMutation.isPending,
+    submittedDecisionKey,
+  ]);
 
   const styles = useMemo(
     () => ({
@@ -2051,6 +2109,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
   onInputFocus,
   onInputBlur,
   onInputLayoutChange,
+  onKeyboardActionChange,
   onOpenFileLink,
   onResolved,
 }: InputRequestPanelProps) {
@@ -2144,6 +2203,7 @@ export const InputRequestPanel = memo(function InputRequestPanel({
               onInputFocus={onInputFocus}
               onInputBlur={onInputBlur}
               onInputLayoutChange={onInputLayoutChange}
+              onKeyboardActionChange={onKeyboardActionChange}
               onOpenFileLink={onOpenFileLink}
               onResolved={onResolved}
             />

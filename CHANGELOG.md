@@ -5,6 +5,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-28
+
+### Fixed
+- **Chat completion now converges in the already-open phone UI:** terminal turns and explicit chat/turn evidence can no longer be overwritten by a lagging AHP `running` summary, including the false `background_waiting` state previously inferred from that stale bit alone. Mounted list watches force-reprobe terminal chats through a bounded retry window and use a low-frequency running-state safety refresh, while list/detail subscriptions always re-establish an authoritative baseline after app foreground resume. Genuine attached background work, delegated runs, active peer chats, and pending inputs remain ongoing.
+- **Accepted sends no longer remain as ghost drafts:** tapping Send/Steer/Queue may blur the composer before VS Code's authoritative snapshot or RPC acknowledgement arrives. Blur now ends input protection without being misclassified as a newer user edit, so the exact accepted prompt clears from the mounted composer, memory, and disk together; genuine newer edits and active/remounted IME composition still remain untouched.
+- **Keyboard answers keep the submit action visible:** focused `ask_user` / input-request fields now reserve space for the action row and render a fixed **提交回答** action beside **收起键盘** above the soft keyboard. The dock submits through the same validation, draft, dedupe, and error paths as the in-card button instead of introducing a second send implementation.
+- **Operation notices no longer cover pending-input actions:** in-plugin success/warning/error notices now participate in normal layout below the host screen header instead of using an absolute `top: 68` overlay. The cross-chat waiting-input banner and its Switch/Later buttons move as a unit beneath the notice, so the same notice can never hide 44 px controls on short portrait or landscape screens.
+
 ## [0.9.9] - 2026-12-26
 
 ### Added
@@ -305,7 +313,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone zero-dependency `vsc` CLI (`cli/vsc.mjs`, `cli/vsc.cmd`):** Terminal and `--json` commands (`ls`, `show`, `tail`, `wait`, `new`, `send`, `queue`, `answer`, `approve`, `deny`, `stop`, `models`, `folders`, `config`, `help`) with CJK-aware narrow terminal layout and read-only storage fallback.
 - **Automated tests & privacy checks:** Hermetic plugin and CLI test suites (`npm test`), live protocol contract verifier (`npm run contract`), and CI-enforced repository privacy scanner (`tools/privacy-scan.mjs`).
 
-[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.9...HEAD
+[Unreleased]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.10...HEAD
+[0.9.10]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/MusingZone/paseo-vscode-chat-bridge/compare/v0.9.6...v0.9.7

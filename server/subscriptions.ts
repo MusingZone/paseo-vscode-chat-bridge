@@ -95,6 +95,7 @@ import {
   mapNormalizedToolCall,
   mapSessionDetail,
   mapSessionSummariesWithClaims,
+  reconcileSessionDetailTerminalStatus,
   reconcileListWeakAgyMatches,
   armPhoneWatchdog,
   safeErrorMessage,
@@ -182,6 +183,9 @@ const LIST_OUTPUT_ONLY_ACTION_TYPES = new Set<string>([
   ActionType.ChatToolCallDelta,
 ]);
 const LIST_PROGRESS_REFRESH_MS = 3_000;
+const TERMINAL_LIST_SETTLE_DELAYS_MS = [900, 1_800, 4_000] as const;
+const RUNNING_LIST_SAFETY_REFRESH_MS = 15_000;
+const TERMINAL_LIST_EVIDENCE_TTL_MS = 30_000;
 const SLOW_LIST_PHASE_WARN_MS = 500;
 export const DEFAULT_RECONNECT_BACKOFF_MS: readonly number[] = [1500, 3000, 6000, 12000, 20000, 30000];
 export const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
@@ -359,6 +363,52 @@ export function sessionListRefreshDelayForNotification(
   return actionType && HIGH_VOLUME_LIST_ACTION_TYPES.has(actionType)
     ? LIST_PROGRESS_REFRESH_MS
     : LIST_DEBOUNCE_MS;
+}
+
+export function terminalListProbeForNotification(
+  message: { method?: unknown; params?: unknown },
+): { chatUri: string; state: "complete" | "cancelled" | "error" } | null {
+  if (message.method !== "action") return null;
+  const envelope = asAhpActionEnvelope(message.params);
+  const chatUri = envelope?.channel?.startsWith("ahp-chat:/")
+    ? envelope.channel
+    : null;
+  const action = envelope?.action;
+  if (!chatUri || !action) return null;
+  if (action.type === ActionType.ChatTurnComplete) {
+    return { chatUri, state: "complete" };
+  }
+  if (action.type === ActionType.ChatTurnCancelled) {
+    return { chatUri, state: "cancelled" };
+  }
+  if (action.type === ActionType.ChatError) {
+    return { chatUri, state: "error" };
+  }
+  const lowerActionType = action.type.toLowerCase();
+  if (
+    lowerActionType.startsWith("chat/backgroundwork") &&
+    (lowerActionType.endsWith("removed") || lowerActionType.endsWith("completed"))
+  ) {
+    return { chatUri, state: "complete" };
+  }
+  return null;
+}
+
+function invalidatesTerminalListProbe(message: { method?: unknown; params?: unknown }): string | null {
+  if (message.method !== "action") return null;
+  const envelope = asAhpActionEnvelope(message.params);
+  if (!envelope?.channel?.startsWith("ahp-chat:/")) return null;
+  const action = envelope.action;
+  if (!action) return null;
+  if (
+    action.type === ActionType.ChatTurnStarted ||
+    action.type === ActionType.ChatInputRequested ||
+    action.type === ActionType.ChatToolCallReady ||
+    action.type === ActionType.ChatToolCallAuthRequired
+  ) {
+    return envelope.channel;
+  }
+  return null;
 }
 
 function asAhpActionEnvelope(params: unknown): LiveAhpActionEnvelope | null {
@@ -568,6 +618,7 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.resource,
         s.title,
         s.status,
+        s.statusKey,
         s.active ? "1" : "0",
         s.isRead === false ? "0" : "1",
         s.isArchived ? "1" : "0",
@@ -591,6 +642,16 @@ function sessionsFingerprint(sessions: readonly SessionSummary[]): string {
         s.health?.agyRun?.activeStage ?? "",
         s.health?.agyRun?.steps ?? "",
         s.health?.agyRun?.toolSteps ?? "",
+        (s.chats ?? [])
+          .map((chat) =>
+            [
+              chat.resource,
+              chat.status,
+              chat.statusKey,
+              chat.modifiedAt ?? "",
+            ].join(":"),
+          )
+          .join(","),
       ].join("~"),
     )
     .join("|");
@@ -1173,7 +1234,7 @@ export function mergeAuthoritativeResyncDetail(
     .reverse()
     .map(resolveTurnSelection)
     .find((selection) => selection.model);
-  return {
+  return reconcileSessionDetailTerminalStatus({
     ...incoming,
     turns: mergedTurns,
     totalTurns: Math.max(incoming.totalTurns, previous.totalTurns, mergedTurns.length),
@@ -1190,7 +1251,7 @@ export function mergeAuthoritativeResyncDetail(
     thinkingSource: latestSelection
       ? latestSelection.thinkingSource
       : incoming.thinkingSource ?? previous.thinkingSource,
-  };
+  });
 }
 
 function upsertInputNeeded(list: SessionDetail["inputNeeded"], item: SessionDetail["inputNeeded"][number]): void {
@@ -2573,6 +2634,7 @@ async function enrichRunningSessionsHealthOnClient(
     stallThresholdMs?: number;
     clientToolStallMs?: number;
     nowMs?: number;
+    forceProbeChatUris?: ReadonlySet<string>;
   },
 ): Promise<SessionSummary[]> {
   const nowMs = opts?.nowMs ?? Date.now();
@@ -2585,10 +2647,22 @@ async function enrichRunningSessionsHealthOnClient(
   for (let i = 0; i < sessions.length; i += 1) {
     const s = sessions[i];
     if (s.statusKey !== "running") continue;
-    const chatUri = s.defaultChat || s.chats.find((c) => c.isDefault)?.resource || s.chats[0]?.resource || null;
+    const forcedChatUri =
+      (s.defaultChat && opts?.forceProbeChatUris?.has(s.defaultChat)
+        ? s.defaultChat
+        : null) ||
+      s.chats.find((chat) => opts?.forceProbeChatUris?.has(chat.resource))?.resource ||
+      null;
+    const chatUri =
+      forcedChatUri ||
+      s.defaultChat ||
+      s.chats.find((c) => c.isDefault)?.resource ||
+      s.chats[0]?.resource ||
+      null;
     if (!chatUri) continue;
     const cacheAge = getCachedSessionHealthAgeMs(s.resource, nowMs);
     if (
+      !forcedChatUri &&
       s.health?.state === "delegated_running" &&
       s.health?.agyRun?.matchConfidence === "exact" &&
       cacheAge !== null &&
@@ -2600,6 +2674,7 @@ async function enrichRunningSessionsHealthOnClient(
     const idleMs = Number.isFinite(modMs) ? Math.max(0, nowMs - modMs) : 0;
     const hasWeakAgy = Boolean(s.health?.agyRun && s.health.agyRun.matchConfidence !== "exact");
     const needsProbe =
+      Boolean(forcedChatUri) ||
       s.health?.state === "stalled" ||
       (s.health?.state === "background_waiting" && (cacheAge === null || cacheAge >= LIST_HEALTH_CACHE_FRESH_MS)) ||
       (hasWeakAgy && (cacheAge === null || cacheAge >= LIST_HEALTH_CACHE_FRESH_MS)) ||
@@ -2733,10 +2808,20 @@ async function enrichRunningSessionsHealthOnClient(
           lastTurnState: turns.length > 0 ? turns[turns.length - 1].state : null,
         },
       });
-      enriched[idx] = {
-        ...session,
+      const reconciled = reconcileSessionDetailTerminalStatus({
+        ...probeDetail,
         active: nextActive,
         health: nextHealth,
+      });
+      enriched[idx] = {
+        ...session,
+        status: reconciled.status,
+        statusKey: reconciled.statusKey,
+        statusLabel: reconciled.statusLabel,
+        active: Boolean(reconciled.active),
+        chats: reconciled.chats,
+        modifiedAt: reconciled.modifiedAt,
+        health: reconciled.health,
       };
     } catch {
       // Best-effort probe: keep summary-level health if evaluation fails
@@ -2947,6 +3032,8 @@ export async function handleSessionsWatch(
       let debounceTimer: ReturnType<typeof setTimeout> | null = null;
       let debounceDueAtMs = 0;
       let pinSyncTimer: ReturnType<typeof setInterval> | null = null;
+      let terminalSettleTimer: ReturnType<typeof setTimeout> | null = null;
+      let runningSafetyTimer: ReturnType<typeof setTimeout> | null = null;
       let attemptClosed = false;
       let listFetchSeq = 0;
       let listRefreshInFlight = false;
@@ -2954,6 +3041,14 @@ export async function handleSessionsWatch(
       let lastPushedFingerprint: string | null = null;
       let lastPinFingerprint: string | null = null;
       const inputPushCoordinators = new Map<string, InputPushRetryCoordinator>();
+      const pendingTerminalProbes = new Map<
+        string,
+        {
+          state: "complete" | "cancelled" | "error";
+          observedAtMs: number;
+          attempts: number;
+        }
+      >();
 
       const closeAttempt = () => {
         if (attemptClosed) return;
@@ -2966,6 +3061,14 @@ export async function handleSessionsWatch(
         if (pinSyncTimer) {
           clearInterval(pinSyncTimer);
           pinSyncTimer = null;
+        }
+        if (terminalSettleTimer !== null) {
+          clearWatchTimer(terminalSettleTimer);
+          terminalSettleTimer = null;
+        }
+        if (runningSafetyTimer !== null) {
+          clearWatchTimer(runningSafetyTimer);
+          runningSafetyTimer = null;
         }
         for (const coordinator of inputPushCoordinators.values()) {
           coordinator.cancel();
@@ -3037,12 +3140,22 @@ export async function handleSessionsWatch(
         );
         reportSlowListPhase("map-claims", phaseStartedAtMs);
         phaseStartedAtMs = Date.now();
+        const nowTerminalProbeAtMs = nowFn();
+        for (const [chatUri, probe] of pendingTerminalProbes) {
+          if (nowTerminalProbeAtMs - probe.observedAtMs > TERMINAL_LIST_EVIDENCE_TTL_MS) {
+            pendingTerminalProbes.delete(chatUri);
+          }
+        }
+        const forceProbeChatUris = options?.inputAttentionOnly
+          ? undefined
+          : new Set(pendingTerminalProbes.keys());
         const mapped = options?.inputAttentionOnly
           ? baseMapped
           : await enrichRunningSessionsHealthOnClient(client, baseMapped, agyRuns, {
               ...(typeof options?.stallThresholdMs === "number" ? { stallThresholdMs: options.stallThresholdMs } : {}),
               ...(typeof options?.clientToolStallMs === "number" ? { clientToolStallMs: options.clientToolStallMs } : {}),
               nowMs,
+              forceProbeChatUris,
             });
         reportSlowListPhase("health", phaseStartedAtMs);
         if (attemptClosed || signal.aborted || seq !== listFetchSeq) return false;
@@ -3144,6 +3257,44 @@ export async function handleSessionsWatch(
         }
         inputBaselineEstablished = true;
         lastInputStateBySession = inputDiff.next;
+        if (!options?.inputAttentionOnly) {
+          const pendingByChatUri = new Map<string, SessionSummary>();
+          for (const session of mapped) {
+            for (const chat of session.chats) {
+              if (pendingTerminalProbes.has(chat.resource)) {
+                pendingByChatUri.set(chat.resource, session);
+              }
+            }
+          }
+          for (const chatUri of [...pendingTerminalProbes.keys()]) {
+            const session = pendingByChatUri.get(chatUri);
+            const chat = session?.chats.find((candidate) => candidate.resource === chatUri);
+            if (!session || !chat || chat.statusKey !== "running") {
+              pendingTerminalProbes.delete(chatUri);
+            }
+          }
+          const hasRunning =
+            mapped.some((session) =>
+              session.active ||
+              session.statusKey === "running" ||
+              session.chats.some((chat) => chat.statusKey === "running"),
+            );
+          if (hasRunning && runningSafetyTimer === null) {
+            const handle = setWatchTimer(() => {
+              runningSafetyTimer = null;
+              void requestFreshList(false).catch((err) => {
+                if (!attemptClosed && !signal.aborted) {
+                  finishRef?.(safeErrorMessage(err));
+                }
+              });
+            }, RUNNING_LIST_SAFETY_REFRESH_MS);
+            (handle as { unref?: () => void })?.unref?.();
+            runningSafetyTimer = handle;
+          } else if (!hasRunning && runningSafetyTimer !== null) {
+            clearWatchTimer(runningSafetyTimer);
+            runningSafetyTimer = null;
+          }
+        }
         const fp = sessionsFingerprint(mapped);
         if (!force && fp === lastPushedFingerprint) {
           return true;
@@ -3185,6 +3336,7 @@ export async function handleSessionsWatch(
 
       let disconnectReason: string | null = null;
       let closedEarly = false;
+      let finishRef: ((reason: string | null) => void) | null = null;
       const offEarlyClose = client.onClose(() => {
         closedEarly = true;
       });
@@ -3239,6 +3391,51 @@ export async function handleSessionsWatch(
               });
             }, delayMs);
           };
+          const scheduleTerminalSettleRefresh = () => {
+            if (
+              attemptClosed ||
+              signal.aborted ||
+              pendingTerminalProbes.size === 0 ||
+              terminalSettleTimer !== null
+            ) {
+              return;
+            }
+            let delayIndex = 0;
+            for (const probe of pendingTerminalProbes.values()) {
+              delayIndex = Math.max(delayIndex, probe.attempts);
+            }
+            const delayMs =
+              TERMINAL_LIST_SETTLE_DELAYS_MS[
+                Math.min(delayIndex, TERMINAL_LIST_SETTLE_DELAYS_MS.length - 1)
+              ];
+            terminalSettleTimer = setWatchTimer(() => {
+              terminalSettleTimer = null;
+              for (const probe of pendingTerminalProbes.values()) {
+                probe.attempts = Math.min(
+                  probe.attempts + 1,
+                  TERMINAL_LIST_SETTLE_DELAYS_MS.length,
+                );
+              }
+              void requestFreshList(false)
+                .then(() => {
+                  if (
+                    pendingTerminalProbes.size > 0 &&
+                    [...pendingTerminalProbes.values()].some(
+                      (probe) => probe.attempts < TERMINAL_LIST_SETTLE_DELAYS_MS.length,
+                    )
+                  ) {
+                    scheduleTerminalSettleRefresh();
+                  }
+                })
+                .catch((err) => {
+                  if (!attemptClosed && !signal.aborted) {
+                    finish(safeErrorMessage(err));
+                  }
+                });
+            }, delayMs);
+            (terminalSettleTimer as { unref?: () => void })?.unref?.();
+          };
+          finishRef = finish;
           const offAck = subscribeFailureAckChanges(() => {
             if (attemptClosed || signal.aborted) return;
             void requestFreshList(false).catch((err) => {
@@ -3264,11 +3461,30 @@ export async function handleSessionsWatch(
             });
           });
           const offNotif = client.onNotification((msg) => {
+            const terminal = options?.inputAttentionOnly
+              ? null
+              : terminalListProbeForNotification(msg);
+            if (terminal) {
+              const existing = pendingTerminalProbes.get(terminal.chatUri);
+              if (!existing || existing.state !== terminal.state) {
+                pendingTerminalProbes.set(terminal.chatUri, {
+                  state: terminal.state,
+                  observedAtMs: nowFn(),
+                  attempts: 0,
+                });
+              }
+            } else if (!options?.inputAttentionOnly) {
+              const invalidatedChatUri = invalidatesTerminalListProbe(msg);
+              if (invalidatedChatUri) {
+                pendingTerminalProbes.delete(invalidatedChatUri);
+              }
+            }
             const delayMs = sessionListRefreshDelayForNotification(
               msg,
               Boolean(options?.inputAttentionOnly),
             );
             if (delayMs !== null) scheduleRefresh(delayMs);
+            if (terminal) scheduleTerminalSettleRefresh();
           });
           const offClose = client.onClose(() => {
             finish(signal.aborted ? null : "与 VS Code Agent Host 的连接已断开");
@@ -3299,6 +3515,7 @@ export async function handleSessionsWatch(
         }
         disconnectReason = safeErrorMessage(err);
       } finally {
+        finishRef = null;
         offEarlyClose();
         closeAttempt();
         activeCleanup = null;
@@ -4367,11 +4584,11 @@ export async function handleChatWatch(
                   }
                 : null,
             });
-            liveDetail = {
+            liveDetail = reconcileSessionDetailTerminalStatus({
               ...liveDetail,
               active: nextActive,
               health: nextHealth,
-            };
+            });
             // Cancel watchdog when the chat is no longer running (unless resync is pending or still waiting on attached background/delegated work)
             const lastTurn = liveDetail.turns.length > 0 ? liveDetail.turns[liveDetail.turns.length - 1] : undefined;
             if (lastTurn?.state === "running") {
