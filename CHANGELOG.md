@@ -5,6 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-28
+
+### Added
+- **Auto Tasks module:** a new **Auto Tasks** screen shows the local auto-tasks host's health and an owner queue (items waiting for you, such as a reviewed pull request or an issue reply draft) next to the full task list. Each item opens its report, bilingual reply draft and findings. Phone pushes from the repository maintainer now deep-link to that exact item, with the old terminal view kept as a fallback.
+- **Guarded owner actions:** posting a reply, redrafting, retrying, merging, closing, resolving or ignoring an item uses a two-step preview/confirm flow. Confirmation tokens are single-use, expire after five minutes and are bound to the item revision and the exact payload; every request is recorded once in an exclusive ledger and an append-only audit log, and the result is read back from the host before success is reported. Public or irreversible actions show the exact text or impact before you confirm.
+
+### Security
+- Owner actions call the maintainer script with an argument array and never through `cmd.exe`, so a redraft note cannot be interpreted as shell syntax.
+
 ## [0.9.10] - 2026-12-28
 
 ### Fixed

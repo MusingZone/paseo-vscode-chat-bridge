@@ -1,6 +1,6 @@
 {
   "name": "paseo-vscode-chat-bridge",
-  "version": "0.9.10",
+  "version": "0.10.0",
   "description": "Paseo plugin for native VS Code chats, usage, PC files, and guarded Auto Tasks, plus a zero-dependency Node CLI.",
   "license": "MIT",
   "author": "MusingZone <musingzone@gmail.com>",
