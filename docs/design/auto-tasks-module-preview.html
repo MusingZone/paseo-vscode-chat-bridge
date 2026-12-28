@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>自动任务模块设计预览</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f6f9;
+      --surface: #ffffff;
+      --surface-2: #edf1f6;
+      --ink: #172033;
+      --muted: #687386;
+      --line: #d8dee8;
+      --accent: #5b65f5;
+      --accent-soft: #eceeff;
+      --ok: #16825d;
+      --ok-soft: #e4f5ee;
+      --warn: #b36b00;
+      --warn-soft: #fff1d6;
+      --danger: #bd2c3e;
+      --danger-soft: #ffe8eb;
+      --shadow: 0 14px 38px rgba(27, 38, 62, .12);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1118;
+        --surface: #171c25;
+        --surface-2: #202733;
+        --ink: #edf2fb;
+        --muted: #aab4c4;
+        --line: #303949;
+        --accent: #9aa3ff;
+        --accent-soft: #252c54;
+        --ok: #5fd2a3;
+        --ok-soft: #17382c;
+        --warn: #f4b75d;
+        --warn-soft: #3f2d12;
+        --danger: #ff8c9c;
+        --danger-soft: #4a2028;
+        --shadow: 0 16px 42px rgba(0, 0, 0, .34);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-width: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      overflow-x: hidden;
+    }
+    a { color: inherit; }
+    button, input, textarea, label, summary, a {
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+    .top {
+      padding: 18px 16px 12px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(14px);
+    }
+    .top h1 {
+      font-size: 17px;
+      line-height: 1.3;
+      margin: 0 0 4px;
+    }
+    .top p {
+      color: var(--muted);
+      font-size: 12px;
+      margin: 0;
+    }
+    .jumpbar {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .jumpbar::-webkit-scrollbar { display: none; }
+    .jumpbar a {
+      min-height: 44px;
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 14px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface);
+      text-decoration: none;
+      font-weight: 650;
+    }
+    .jumpbar a:focus-visible, .link:focus-visible, summary:focus-visible,
+    input:focus-visible, textarea:focus-visible, button:focus-visible, label:focus-visible {
+      outline: 3px solid color-mix(in srgb, var(--accent) 65%, white);
+      outline-offset: 2px;
+    }
+    main {
+      width: 100%;
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 18px 14px 80px;
+    }
+    .intro {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 18px;
+      min-width: 0;
+    }
+    .intro strong { display: block; margin-bottom: 4px; }
+    .intro p { margin: 0; color: var(--muted); font-size: 13px; }
+    .option-grid, .flow-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+    .option, .flow-page {
+      scroll-margin-top: 120px;
+      min-width: 0;
+    }
+    .option-head {
+      margin: 0 0 9px;
+      padding: 0 3px;
+    }
+    .option-head h2, .flow-head h2 { font-size: 16px; margin: 0 0 3px; }
+    .option-head p, .flow-head p { margin: 0; color: var(--muted); font-size: 12px; }
+    .recommend {
+      display: inline-flex;
+      padding: 2px 8px;
+      margin-bottom: 7px;
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 750;
+    }
+    .phone {
+      width: 100%;
+      max-width: 390px;
+      margin: 0 auto;
+      overflow: hidden;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 26px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    .phonebar {
+      height: 34px;
+      padding: 0 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--muted);
+      font-size: 11px;
+      background: var(--surface-2);
+    }
+    .apphead {
+      min-height: 58px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .back {
+      width: 36px;
+      min-height: 36px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent);
+      font-size: 23px;
+    }
+    .apphead .title { min-width: 0; flex: 1; }
+    .apphead h3 { margin: 0; font-size: 17px; line-height: 1.2; }
+    .apphead .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .iconbtn {
+      min-width: 44px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 0;
+      border-radius: 12px;
+      background: var(--surface-2);
+      color: var(--ink);
+      font-size: 17px;
+    }
+    .body { min-height: 610px; padding: 12px; min-width: 0; }
+    .sidebar {
+      display: grid;
+      gap: 4px;
+      min-height: 610px;
+      padding: 8px;
+      background: var(--surface-2);
+    }
+    .sidebar-title {
+      padding: 7px 9px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 750;
+      letter-spacing: .02em;
+    }
+    .navrow {
+      min-height: 48px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border: 1px solid transparent;
+      border-radius: 11px;
+      padding: 7px 10px;
+      min-width: 0;
+      font-size: 13px;
+      background: transparent;
+    }
+    .navrow.active {
+      border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+      background: var(--accent-soft);
+    }
+    .navrow .ico { width: 22px; text-align: center; color: var(--muted); }
+    .navrow .lab { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 650; }
+    .trailing { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+    .count {
+      display: inline-flex;
+      min-width: 23px;
+      min-height: 23px;
+      align-items: center;
+      justify-content: center;
+      padding: 0 7px;
+      border-radius: 999px;
+      color: white;
+      background: var(--accent);
+      font-size: 11px;
+      font-weight: 800;
+    }
+    .healthdot { width: 8px; height: 8px; border-radius: 999px; background: var(--warn); }
+    .workspace-sep { height: 1px; background: var(--line); margin: 8px 5px; }
+    .workspace-row {
+      padding: 10px;
+      border-radius: 11px;
+      min-height: 52px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+    }
+    .workspace-row .wname { font-size: 13px; font-weight: 700; }
+    .workspace-row .meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      border-radius: 12px;
+      padding: 3px;
+      gap: 3px;
+      margin-bottom: 10px;
+    }
+    .tab {
+      min-height: 44px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 6px;
+      border-radius: 9px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .tab.selected { color: var(--ink); background: var(--surface); box-shadow: 0 1px 5px rgba(0,0,0,.08); }
+    .banner {
+      display: flex;
+      gap: 9px;
+      align-items: flex-start;
+      border-radius: 12px;
+      padding: 10px;
+      margin: 0 0 10px;
+      border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--line));
+      background: var(--warn-soft);
+      color: var(--ink);
+      font-size: 12px;
+    }
+    .banner strong { display: block; }
+    .banner .dot { margin-top: 6px; flex: 0 0 auto; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--warn); }
+    .dot.ok { background: var(--ok); }
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 12px;
+      margin: 9px 0;
+      background: var(--surface);
+      min-width: 0;
+    }
+    .eyebrow {
+      display: flex;
+      gap: 7px;
+      align-items: center;
+      min-width: 0;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .01em;
+    }
+    .eyebrow .source { overflow-wrap: anywhere; }
+    .card h4 { font-size: 15px; line-height: 1.35; margin: 6px 0; overflow-wrap: anywhere; }
+    .card p { margin: 4px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .statusline {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--ink);
+    }
+    .chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 26px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+    }
+    .chip.ok { color: var(--ok); background: var(--ok-soft); }
+    .chip.warn { color: var(--warn); background: var(--warn-soft); }
+    .chip.danger { color: var(--danger); background: var(--danger-soft); }
+    .primary {
+      min-height: 46px;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 10px;
+      border: 0;
+      border-radius: 12px;
+      background: var(--accent);
+      color: white;
+      font-weight: 750;
+      font-size: 13px;
+      text-decoration: none;
+    }
+    .secondary-row { display: flex; gap: 8px; margin-top: 9px; min-width: 0; }
+    .secondary, .danger-btn {
+      flex: 1;
+      min-height: 44px;
+      padding: 8px 10px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 12px;
+    }
+    .danger-btn { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+    .task {
+      border-top: 1px solid var(--line);
+      padding: 11px 2px;
+      min-width: 0;
+    }
+    .task:first-child { border-top: 0; padding-top: 3px; }
+    .taskrow { display: flex; gap: 8px; align-items: flex-start; }
+    .taskrow .dot { margin-top: 7px; flex: 0 0 auto; }
+    .taskrow .tasktext { min-width: 0; flex: 1; }
+    .taskrow b { display: block; font-size: 13px; overflow-wrap: anywhere; }
+    .taskrow p { margin: 1px 0 0; font-size: 11px; color: var(--muted); }
+    .archive {
+      margin-top: 11px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      padding: 0 10px;
+      background: var(--surface);
+    }
+    .archive summary { min-height: 44px; display: flex; align-items: center; color: var(--muted); font-size: 12px; }
+    .archive ul { margin: 0; padding: 0 0 10px 20px; font-size: 12px; color: var(--muted); }
+    .compare-note {
+      margin-top: 9px;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      color: var(--muted);
+      background: var(--surface);
+      font-size: 12px;
+    }
+    .section-title {
+      margin: 32px 0 12px;
+      display: flex;
+      gap: 12px;
+      align-items: end;
+      justify-content: space-between;
+    }
+    .section-title h2 { font-size: 18px; margin: 0; }
+    .section-title p { color: var(--muted); margin: 0; font-size: 12px; }
+    .flow-head { margin-bottom: 8px; padding: 0 3px; }
+    .flow-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .flow-page.wide .phone { max-width: 520px; }
+    .finding {
+      margin: 8px 0;
+      padding: 9px 10px;
+      border-left: 3px solid var(--danger);
+      background: var(--danger-soft);
+      border-radius: 8px;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .finding b { display: block; margin-bottom: 2px; color: var(--danger); }
+    .draft {
+      margin-top: 8px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-2);
+      padding: 10px;
+      color: var(--ink);
+      font-size: 11px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .check {
+      display: grid;
+      grid-template-columns: 18px minmax(0, 1fr);
+      gap: 7px;
+      align-items: start;
+      margin: 6px 0;
+      font-size: 12px;
+    }
+    .check .mark { color: var(--ok); font-weight: 900; }
+    .check p { margin: 0; color: var(--muted); }
+    .check b { color: var(--ink); }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .meta-box {
+      min-width: 0;
+      padding: 8px;
+      border-radius: 9px;
+      background: var(--surface-2);
+    }
+    .meta-box span { display: block; color: var(--muted); font-size: 10px; }
+    .meta-box b { display: block; font-size: 12px; overflow-wrap: anywhere; }
+    .danger-callout {
+      padding: 10px;
+      border-radius: 11px;
+      color: var(--danger);
+      border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+      background: var(--danger-soft);
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+    .field-label { display: block; font-size: 12px; font-weight: 750; margin: 10px 0 5px; }
+    textarea, input {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      padding: 10px;
+    }
+    textarea { min-height: 98px; resize: vertical; }
+    .safe-note {
+      padding: 9px 10px;
+      margin-top: 8px;
+      border-radius: 10px;
+      background: var(--ok-soft);
+      color: var(--ok);
+      font-size: 11px;
+    }
+    .foot {
+      position: sticky;
+      bottom: 0;
+      display: flex;
+      gap: 8px;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      background: color-mix(in srgb, var(--surface) 94%, transparent);
+      border-top: 1px solid var(--line);
+      backdrop-filter: blur(12px);
+    }
+    .foot button { min-height: 46px; }
+    .references {
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--surface);
+      padding: 13px;
+      margin-top: 28px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .references h2 { color: var(--ink); font-size: 15px; margin: 0 0 7px; }
+    .references ul { margin: 0; padding-left: 20px; }
+    .references a { color: var(--accent); overflow-wrap: anywhere; }
+    .fake-button { cursor: default; }
+    @media (max-width: 920px) {
+      .option-grid, .flow-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 620px) {
+      main { padding-left: 10px; padding-right: 10px; }
+      .option-grid, .flow-grid { grid-template-columns: minmax(0, 1fr); }
+      .phone, .flow-page.wide .phone { max-width: 390px; }
+      .section-title { align-items: flex-start; flex-direction: column; gap: 3px; }
+    }
+    @media (max-width: 390px) {
+      .top { padding-left: 12px; padding-right: 12px; }
+      .phone { border-radius: 0; border-left: 0; border-right: 0; }
+      .body { padding: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <h1>自动任务模块 · 手机设计预览</h1>
+    <p>静态原型，不执行任何 owner 动作；数据取自 2026-12-28 01:08 的只读快照。页面无脚本。</p>
+    <nav class="jumpbar" aria-label="设计预览导航">
+      <a href="#option-a">A 全局模块</a>
+      <a href="#option-b">B 工作区面板</a>
+      <a href="#option-c">C 对话页签</a>
+      <a href="#flow-queue">推荐流程</a>
+      <a href="#flow-all">全部任务</a>
+      <a href="#flow-detail">PR 详情</a>
+      <a href="#flow-confirm">发布确认</a>
+      <a href="#flow-redraft">重写草稿</a>
+      <a href="#flow-task-detail">任务详情</a>
+    </nav>
+  </header>
+
+  <main>
+    <aside class="intro">
+      <strong>结论：选 A — “自动任务”是独立模块，不叫“待办”。</strong>
+      <p>数字角标只表示“待我处理”的条数；任务健康和终端入口故障用颜色区分。当前角标为 1（PR #5），业务任务健康，但旧手机状态终端降级。</p>
+    </aside>
+
+    <section aria-labelledby="options-title">
+      <div class="section-title">
+        <h2 id="options-title">三种信息架构对比</h2>
+        <p>内容、真实数据和 390px 外框保持一致。</p>
+      </div>
+      <div class="option-grid">
+        <article class="option" id="option-a">
+          <div class="option-head">
+            <span class="recommend">推荐</span>
+            <h2>A · 全局“自动任务”</h2>
+            <p>独立入口，任何工作区都能看；数字与健康分离。</p>
+          </div>
+          <div class="phone" aria-label="方案 A 手机预览">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <div class="title"><h3>Paseo</h3><div class="sub">本机 · 插件</div></div>
+              <span class="iconbtn" aria-label="设置">⚙</span>
+            </div>
+            <div class="sidebar">
+              <div class="sidebar-title">快捷入口</div>
+              <div class="navrow"><span class="ico">⌘</span><span class="lab">VS Code 对话</span></div>
+              <div class="navrow active">
+                <span class="ico">◫</span><span class="lab">自动任务</span>
+                <span class="trailing"><span class="count">1</span><span class="healthdot" title="状态入口降级"></span></span>
+              </div>
+              <div class="navrow"><span class="ico">▥</span><span class="lab">用量与额度</span></div>
+              <div class="navrow"><span class="ico">▤</span><span class="lab">电脑文件</span></div>
+              <div class="workspace-sep"></div>
+              <div class="sidebar-title">工作区</div>
+              <div class="workspace-row"><div class="wname">auto-tasks</div><div class="meta">旧日报终端仍可作为回退</div></div>
+              <div class="workspace-row"><div class="wname">repo-maintainer</div><div class="meta">PR #5 报告与草稿</div></div>
+              <div class="workspace-row"><div class="wname">paseo-vscode-chat-bridge</div><div class="meta">当前插件工程</div></div>
+            </div>
+          </div>
+          <div class="compare-note">优点：最易发现，深链可直接打开 #5，模块名不窄化。代价：只增加一个侧栏入口。</div>
+        </article>
+
+        <article class="option" id="option-b">
+          <div class="option-head">
+            <h2>B · auto-tasks 工作区面板</h2>
+            <p>只在工作区里增加一个面板；保留现有路线。</p>
+          </div>
+          <div class="phone" aria-label="方案 B 手机预览">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>auto-tasks</h3><div class="sub">工作区 · 本机</div></div>
+              <span class="iconbtn" aria-label="更多">•••</span>
+            </div>
+            <div class="body">
+              <div class="tabs">
+                <div class="tab selected">自动任务</div><div class="tab">终端</div>
+              </div>
+              <div class="banner"><span class="dot"></span><div><strong>入口被工作区隐藏</strong>只有先找到 auto-tasks，才知道有 1 项需要处理。</div></div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">仓库维护 · PR #5</span></div>
+                <h4>需小改后合并</h4>
+                <p>CI 全绿 · 147/147 · 2 个 major</p>
+                <div class="primary fake-button">查看报告</div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">状态面板</span></div>
+                <p>主区 3 · 归档 3</p>
+              </div>
+            </div>
+          </div>
+          <div class="compare-note">优点：接近今天的操作路径。缺点：角标无法在全局突出，其他任务推送仍需先找到对应工作区。</div>
+        </article>
+
+        <article class="option" id="option-c">
+          <div class="option-head">
+            <h2>C · 放进“VS Code 对话”页签</h2>
+            <p>复用现有 shell，但把聊天和后台任务放在一起。</p>
+          </div>
+          <div class="phone" aria-label="方案 C 手机预览">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <div class="title"><h3>VS Code 对话</h3><div class="sub">本机</div></div>
+              <span class="iconbtn" aria-label="搜索">⌕</span>
+            </div>
+            <div class="body">
+              <div class="tabs">
+                <div class="tab">全部对话</div><div class="tab selected">自动任务 · 1</div>
+              </div>
+              <div class="banner"><span class="dot"></span><div><strong>语义混合</strong>一个屏幕同时恢复聊天、草稿、模型与任务动作状态。</div></div>
+              <div class="card">
+                <div class="eyebrow"><span>对话 · 运行中</span></div>
+                <h4>Review uncommitted bridge changes</h4>
+                <p>paseo-vscode-chat-bridge</p>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span>任务 · 等你处理</span></div>
+                <h4>PR #5 需小改后合并</h4>
+                <p>与聊天列表混排</p>
+              </div>
+            </div>
+          </div>
+          <div class="compare-note">优点：零额外入口。缺点：把 chat、模型、草稿、owner action 和任务健康耦合，不建议。</div>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="flow-title">
+      <div class="section-title">
+        <h2 id="flow-title">推荐方案 A 的核心流程</h2>
+        <p>每个页面都可通过锚点直达，禁用脚本不影响阅读。</p>
+      </div>
+      <div class="flow-grid">
+        <article class="flow-page" id="flow-queue">
+          <div class="flow-head">
+            <h2>1 · 待我处理</h2>
+            <p>仅把必须等人的事项计入角标。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>自动任务</h3><div class="sub">本机 · 数据 01:08</div></div>
+              <span class="iconbtn" aria-label="刷新">↻</span>
+            </div>
+            <div class="body">
+              <div class="banner"><span class="dot"></span><div><strong>任务运行正常 · 状态入口降级</strong>旧手机状态终端受提升权限 Paseo daemon 的 EPERM 影响；不增加角标。</div></div>
+              <div class="tabs">
+                <div class="tab selected">待我处理 · 1</div><div class="tab">全部任务</div>
+              </div>
+              <div class="card">
+                <div class="eyebrow">
+                  <span class="source">仓库维护 · PR #5</span>
+                  <span class="chip warn">等待你</span>
+                </div>
+                <h4>feat: read selections and translations aloud with local voices</h4>
+                <p>MusingZone/vscode-translate-anywhere · @dnffabs</p>
+                <div class="statusline"><span class="dot"></span><b>需小改后合并</b></div>
+                <div class="chips">
+                  <span class="chip ok">CI 全绿</span>
+                  <span class="chip ok">147/147</span>
+                  <span class="chip danger">2 个 major</span>
+                  <span class="chip">草稿已备好</span>
+                </div>
+                <p>两项阻塞：多窗口语音切换、原文朗读语言选择。</p>
+                <a class="primary" href="#flow-detail">查看报告与回复</a>
+              </div>
+              <div class="safe-note">“发布回复”只会在下一页显示完整原文并二次确认；“合并”在当前结论下禁用。</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="flow-page" id="flow-all">
+          <div class="flow-head">
+            <h2>2 · 全部任务</h2>
+            <p>直接替代原【状态面板】视图。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>全部任务</h3><div class="sub">3 个主区 · 3 个归档</div></div>
+              <span class="iconbtn" aria-label="刷新">↻</span>
+            </div>
+            <div class="body">
+              <div class="tabs">
+                <div class="tab">待我处理 · 1</div><div class="tab selected">全部任务</div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">主区 · 3</span></div>
+                <div class="task">
+                  <div class="taskrow"><span class="dot"></span><div class="tasktext"><b>龙湖签到</b><p>今天还没运行（14:00 前完成即可）</p><p>上次 12-27 11:33 · 下次 08:01</p></div></div>
+                </div>
+                <div class="task">
+                  <div class="taskrow"><span class="dot ok"></span><div class="tasktext"><b>GitHub 仓库维护</b><p>正常 · 待你验收 1 项</p><p>上次 00:56 · 下次 02:00 · agent 2/16</p></div></div>
+                </div>
+                <div class="task">
+                  <div class="taskrow"><span class="dot ok"></span><div class="tasktext"><b>状态托盘</b><p>托盘在线；手机状态终端 failed</p><p>上次 01:08 · 下次 01:09</p></div></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">系统</span></div>
+                <div class="task">
+                  <div class="taskrow"><span class="dot ok"></span><div class="tasktext"><b>值守 AutoTasksWatchdog</b><p>01:07 正常，下次 02:07</p></div></div>
+                </div>
+                <div class="task">
+                  <div class="taskrow"><span class="dot ok"></span><div class="tasktext"><b>手机推送</b><p>最近送达 00:57 · 无积压 · Paseo 在线</p></div></div>
+                </div>
+              </div>
+              <details class="archive">
+                <summary>归档 / 停用（3）</summary>
+                <ul><li>中山报告/候补</li><li>仁济号源</li><li>百果园榴莲捡漏</li></ul>
+              </details>
+              <div class="safe-note">“全部任务”是状态面板，不仅是待办列表。</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="flow-page wide" id="flow-detail">
+          <div class="flow-head">
+            <h2>3 · PR #5 处理详情</h2>
+            <p>先看结论、证据和原文，再选择动作。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>PR #5</h3><div class="sub">仓库维护 · 00:45 审查完成</div></div>
+              <span class="iconbtn" aria-label="更多">•••</span>
+            </div>
+            <div class="body">
+              <div class="card">
+                <div class="eyebrow"><span class="source">MusingZone/vscode-translate-anywhere</span></div>
+                <h4>feat: read selections and translations aloud with local voices</h4>
+                <div class="chips">
+                  <span class="chip warn">需小改后合并</span>
+                  <span class="chip ok">安全 clean</span>
+                  <span class="chip ok">CI 全绿</span>
+                </div>
+                <p>本地朗读原文与译文；无运行时 npm 依赖、云请求或 API key。</p>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">阻塞项 · 2</span></div>
+                <div class="finding"><b>Major · src/extension.js:1369</b>多窗口接管 bridge 前，旧 owner 必须停止播放，并阻止之后再次启动语音。</div>
+                <div class="finding"><b>Major · src/ui.js:285</b>原文语音需使用可靠源语言；AI Horde 不能采用失效源语言，拉丁文字不应统一回退英文。</div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">验证</span></div>
+                <div class="check"><span class="mark">✓</span><p><b>npm test</b> 147/147</p></div>
+                <div class="check"><span class="mark">✓</span><p><b>Privacy audit</b> 68 个源码文件</p></div>
+                <div class="check"><span class="mark">✓</span><p><b>Speech fail-to-pass</b> base 失败，PR 3/3 通过</p></div>
+                <div class="check"><span class="mark">✓</span><p><b>UI / 英中德面板</b> 全部通过</p></div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">当前回复草稿 · 中英对照</span></div>
+                <div class="draft">@dnffabs, thanks for this PR. Local read-aloud for selected text and its translation is a useful addition, and the privacy and security approach is clean.
+Please make these two changes before I take a final look:
+1. When multiple VS Code windows use read-aloud, stop playback in the old window before another window takes over, and prevent the old window from starting another playback afterward.
+2. Use a reliable source language for the original voice. AI Horde must ignore stale source-language settings, and automatic detection must not make French, Spanish, Portuguese, Italian, Turkish, Vietnamese, and other Latin-script languages use an English voice.
+Please add regression coverage for both cases; native audio on macOS and Linux also still needs a real playback check.
+---
+感谢你提交这个 PR。弹窗中朗读原文和译文的本地语音功能是个实用的补充，隐私和安全方案也通过了审查。
+在我进行最终检查前，请先处理以下两点：
+1. 多个 VS Code 窗口共用朗读功能时，切换到新窗口前必须先停止旧窗口中的播放，并确保旧窗口之后不能再启动朗读。
+2. 原文朗读需使用可靠的源语言。选择 AI Horde 时应忽略遗留的源语言设置，自动检测也不能让法语、西班牙语、葡萄牙语、意大利语、土耳其语、越南语等拉丁字母语言使用英语语音。
+请为这两种情况补充回归测试；macOS 和 Linux 的本地音频仍需进行实际播放验证。</div>
+                <a class="primary" href="#flow-confirm">发布这条回复</a>
+                <div class="secondary-row">
+                  <a class="secondary" href="#flow-redraft" style="display:flex;align-items:center;justify-content:center;text-decoration:none">要求重写</a>
+                  <button class="secondary fake-button" type="button" disabled title="不在静态原型中执行">重新审查</button>
+                </div>
+                <button class="danger-btn fake-button" type="button" disabled style="width:100%;margin-top:8px;opacity:.55">合并（当前结论不允许）</button>
+              </div>
+              <div class="meta-grid">
+                <div class="meta-box"><span>最近运行</span><b>00:56</b></div>
+                <div class="meta-box"><span>下次运行</span><b>02:00</b></div>
+                <div class="meta-box"><span>CI</span><b>成功</b></div>
+                <div class="meta-box"><span>AI 救援</span><b>今日无记录</b></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article class="flow-page" id="flow-confirm">
+          <div class="flow-head">
+            <h2>4 · 发布回复确认</h2>
+            <p>公开动作必须展示完整原文、目标和结果。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>确认发布回复</h3><div class="sub">MusingZone · GitHub</div></div>
+            </div>
+            <div class="body">
+              <div class="danger-callout"><b>公开操作</b><br>这会把下面原文公开发布到 PR #5。确认窗口绑定当前草稿哈希；草稿变化后必须重新预览。</div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">目标</span></div>
+                <h4>MusingZone/vscode-translate-anywhere#5</h4>
+                <p>feat: read selections and translations aloud with local voices</p>
+                <div class="meta-grid">
+                  <div class="meta-box"><span>发布身份</span><b>配置的 MusingZone 身份</b></div>
+                  <div class="meta-box"><span>是否关闭 PR</span><b>否</b></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">将发布的完整原文</span></div>
+                <div class="draft">@dnffabs, thanks for this PR. Local read-aloud for selected text and its translation is a useful addition, and the privacy and security approach is clean.
+Please make these two changes before I take a final look:
+1. When multiple VS Code windows use read-aloud, stop playback in the old window before another window takes over, and prevent the old window from starting another playback afterward.
+2. Use a reliable source language for the original voice. AI Horde must ignore stale source-language settings, and automatic detection must not make French, Spanish, Portuguese, Italian, Turkish, Vietnamese, and other Latin-script languages use an English voice.
+Please add regression coverage for both cases; native audio on macOS and Linux also still needs a real playback check.
+---
+感谢你提交这个 PR。弹窗中朗读原文和译文的本地语音功能是个实用的补充，隐私和安全方案也通过了审查。
+在我进行最终检查前，请先处理以下两点：
+1. 多个 VS Code 窗口共用朗读功能时，切换到新窗口前必须先停止旧窗口中的播放，并确保旧窗口之后不能再启动朗读。
+2. 原文朗读需使用可靠的源语言。选择 AI Horde 时应忽略遗留的源语言设置，自动检测也不能让法语、西班牙语、葡萄牙语、意大利语、土耳其语、越南语等拉丁字母语言使用英语语音。
+请为这两种情况补充回归测试；macOS 和 Linux 的本地音频仍需进行实际播放验证。</div>
+              </div>
+              <div class="safe-note">设计原型中的按钮不会调用 GitHub。实际实现使用一次性确认令牌、审计记录和 ctl 后状态回读。</div>
+            </div>
+            <div class="foot">
+              <button class="secondary" type="button" disabled>取消</button>
+              <button class="primary" type="button" disabled style="margin:0">确认发布</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="flow-page" id="flow-redraft">
+          <div class="flow-head">
+            <h2>5 · 要求重写</h2>
+            <p>输入只改变本地草稿，不会公开发布。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>要求重写</h3><div class="sub">PR #5 · 仅更新草稿</div></div>
+            </div>
+            <div class="body">
+              <label class="field-label" for="redraft-note">修改要求</label>
+              <textarea id="redraft-note" aria-describedby="redraft-help">语气再简洁一点；保留两个阻塞项，并把 macOS / Linux 仍需实播列为验证后续。</textarea>
+              <p id="redraft-help" style="font-size:11px;color:var(--muted)">最多 2000 字；执行时只将要求传给宿主 ctl，不接受任意 shell 文本。</p>
+              <div class="card">
+                <div class="eyebrow"><span class="source">当前草稿</span></div>
+                <div class="draft">请先处理两点：多窗口播放接管必须停止旧 owner 的语音；原文朗读必须使用可靠的源语言……</div>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">动作影响</span></div>
+                <p>只替换本地回复草稿，不会发布 GitHub 评论，不会合并或关闭 PR。</p>
+              </div>
+              <div class="safe-note">生成完成后展示新旧草稿差异；“发布”仍需要独立的公开操作确认。</div>
+            </div>
+            <div class="foot">
+              <button class="secondary" type="button" disabled>取消</button>
+              <button class="primary" type="button" disabled style="margin:0">生成新草稿</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="flow-page" id="flow-task-detail">
+          <div class="flow-head">
+            <h2>6 · 任务详情与深链</h2>
+            <p>推送打开精确条目；插件不可用时回退终端。</p>
+          </div>
+          <div class="phone">
+            <div class="phonebar"><span>9:41</span><span>5G · 82%</span></div>
+            <div class="apphead">
+              <span class="back">‹</span>
+              <div class="title"><h3>GitHub 仓库维护</h3><div class="sub">自动任务 · task detail</div></div>
+            </div>
+            <div class="body">
+              <div class="banner"><span class="dot ok"></span><div><strong>运行正常</strong>进程 PID 44596；今日 agent 2/16；待你处理 1 项。</div></div>
+              <div class="card">
+                <div class="meta-grid">
+                  <div class="meta-box"><span>最近查询</span><b>00:56</b></div>
+                  <div class="meta-box"><span>下次查询</span><b>02:00</b></div>
+                  <div class="meta-box"><span>间隔</span><b>60 分钟 ± 5</b></div>
+                  <div class="meta-box"><span>最近结果</span><b>ok</b></div>
+                </div>
+                <p>等待你验收 1 项 · 需你看 0 项 · 等报告者确认 1 项。</p>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">推送深链</span></div>
+                <p>Paseo 0.18+：打开自动任务 → PR #5。</p>
+                <p>Paseo 0.17.x / 插件不可用：打开 repo-maintainer 详情终端，继续查看报告。</p>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">最近 AI 救援</span></div>
+                <p>今日无需要处理的救援记录。</p>
+              </div>
+              <div class="card">
+                <div class="eyebrow"><span class="source">最近运行</span></div>
+                <div class="draft">00:43:48 review agent done
+00:45:42 reply agent done
+00:45:42 owner decision required for PR #5
+00:56:45 next daemon cycle started normally</div>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="references">
+      <h2>设计参考与实现边界</h2>
+      <ul>
+        <li><a href="https://docs.github.com/en/subscriptions-and-notifications/how-tos/viewing-and-triaging-notifications/managing-notifications-from-your-inbox">GitHub: Managing notifications from your inbox</a> — queue filters before one-item triage.</li>
+        <li><a href="https://developer.apple.com/design/human-interface-guidelines/notifications">Apple HIG: Notifications</a> — concise, privacy-safe messages and meaningful badges.</li>
+        <li><a href="https://developer.apple.com/design/human-interface-guidelines/alerts">Apple HIG: Alerts</a> — explicit impact, result verbs, and Cancel for consequential actions.</li>
+        <li>静态预览只读取真实报告和当前状态；所有按钮均禁用，不会执行 `post-reply`、`merge`、`close`、`redraft`、`resolve`、`retry` 或 `ignore`。</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

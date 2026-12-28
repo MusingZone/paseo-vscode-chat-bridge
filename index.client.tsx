@@ -5,6 +5,12 @@ import { useCallback, type ComponentType } from "react";
 import { bridgeMessages, useBridgeTranslation } from "./client/i18n";
 import { OperationToastProvider } from "./client/operation-toast";
 import {
+  AutoTasksPanel,
+  AutoTasksScreen,
+  AutoTasksSidebarItem,
+  buildAutoTasksNotificationOpenScreenInput,
+} from "./client/auto-tasks";
+import {
   setArchivedChatsOpener,
   VscodeBridgeSettingsScreen,
 } from "./client/settings-screen";
@@ -66,6 +72,8 @@ const VscodeUsageScreenWithToasts = withOperationToastHost(UsageDashboardScreen)
 const VscodeUsagePanelWithToasts = withOperationToastHost(UsageDashboardPanel);
 const VscodePcFilesScreenWithToasts = withOperationToastHost(PcFilesScreen);
 const VscodeSettingsScreenWithToasts = withOperationToastHost(VscodeBridgeSettingsScreen);
+const AutoTasksScreenWithToasts = withOperationToastHost(AutoTasksScreen);
+const AutoTasksPanelWithToasts = withOperationToastHost(AutoTasksPanel);
 
 function VscodeChatsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const { t } = useBridgeTranslation();
@@ -155,6 +163,29 @@ export default function contribute(client: PluginClientContext) {
     Component: VscodeChatsSidebarItem,
   });
   if (typeof removeSidebar === "function") cleanups.push(removeSidebar);
+
+  const removeAutoTasksScreen = client.addScreen({
+    id: "auto-tasks",
+    title: bridgeMessages.message("app.autoTasksTitle"),
+    Component: AutoTasksScreenWithToasts,
+  });
+  if (typeof removeAutoTasksScreen === "function") cleanups.push(removeAutoTasksScreen);
+
+  const removeAutoTasksSidebar = client.addSidebarHeaderItem({
+    id: "auto-tasks",
+    title: bridgeMessages.message("app.autoTasksTitle"),
+    Component: AutoTasksSidebarItem,
+  });
+  if (typeof removeAutoTasksSidebar === "function") cleanups.push(removeAutoTasksSidebar);
+
+  const removeAutoTasksPanel = client.addWorkspacePanel({
+    id: "auto-tasks",
+    title: bridgeMessages.message("app.autoTasksTitle"),
+    icon: "ListChecks",
+    locations: ["workspace", "explorer"],
+    Component: AutoTasksPanelWithToasts,
+  });
+  if (typeof removeAutoTasksPanel === "function") cleanups.push(removeAutoTasksPanel);
 
   const removePanel = client.addWorkspacePanel({
     id: "chats",
@@ -274,6 +305,30 @@ export default function contribute(client: PluginClientContext) {
   });
   if (typeof removePcFilesCmd === "function") cleanups.push(removePcFilesCmd);
 
+  const removeAutoTasksCmd = client.addCommandCenterItem({
+    id: "open-auto-tasks",
+    title: bridgeMessages.message("commands.openAutoTasks"),
+    icon: "ListChecks",
+    keywords: ["auto", "tasks", "automation", "status", "自动任务", "状态"],
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: "auto-tasks" });
+    },
+  });
+  if (typeof removeAutoTasksCmd === "function") cleanups.push(removeAutoTasksCmd);
+
+  const removeAutoTasksPanelCmd = client.addCommandCenterItem({
+    id: "open-auto-tasks-panel",
+    title: bridgeMessages.message("commands.openAutoTasksPanel"),
+    icon: "ListChecks",
+    keywords: ["auto", "tasks", "automation", "status", "自动任务", "状态", "panel", "tab"],
+    context: "workspace",
+    onSelect({ openPanel }) {
+      openPanel("auto-tasks");
+    },
+  });
+  if (typeof removeAutoTasksPanelCmd === "function") cleanups.push(removeAutoTasksPanelCmd);
+
   if (canOpenSettings) {
     const removeSettingsCmd = client.addCommandCenterItem({
       id: "open-vscode-settings",
@@ -292,7 +347,10 @@ export default function contribute(client: PluginClientContext) {
   const removeNotificationOpen =
     typeof client018.onNotificationOpen === "function"
       ? client018.onNotificationOpen(({ event, openScreen }) => {
-          openScreen(buildNotificationOpenScreenInput(event));
+          openScreen(
+            buildAutoTasksNotificationOpenScreenInput(event)
+              ?? buildNotificationOpenScreenInput(event),
+          );
         })
       : null;
   if (typeof removeNotificationOpen === "function") cleanups.push(removeNotificationOpen);

@@ -38,6 +38,11 @@ import {
 } from "./server/pc-files";
 import { listAttachments, selectAttachment } from "./server/attachments";
 import { handleLaunchVscode } from "./server/vscode-launch";
+import {
+  handleExecuteAutoTasksAction,
+  handleGetAutoTasksSnapshot,
+  handlePreviewAutoTasksAction,
+} from "./server/auto-tasks";
 import { clearLiveChatDetailCache } from "./server/live-detail-cache";
 import { stopSessionSearchIndex } from "./server/session-search-index";
 import {
@@ -97,6 +102,11 @@ import {
   stopChatRpc,
 } from "./shared/contracts";
 import { launchVscodeRpc } from "./shared/vscode-launch-contract";
+import {
+  autoTasksActionExecuteRpc,
+  autoTasksActionPreviewRpc,
+  autoTasksSnapshotRpc,
+} from "./shared/auto-tasks";
 
 interface PluginServerContext018 extends PluginServerContext {
   readonly notifications?: {
@@ -238,6 +248,12 @@ export default function contribute(server: PluginServerContext) {
       }),
     ),
   );
+  server.handle(autoTasksSnapshotRpc, (input) =>
+    instrumentRpc("auto_tasks.snapshot", () => handleGetAutoTasksSnapshot(input)));
+  server.handle(autoTasksActionPreviewRpc, (input) =>
+    instrumentRpc("auto_tasks.action_preview", () => handlePreviewAutoTasksAction(input)));
+  server.handle(autoTasksActionExecuteRpc, (input) =>
+    instrumentRpc("auto_tasks.action_execute", () => handleExecuteAutoTasksAction(input)));
 
   if (typeof server.registerUsageSource === "function") {
     server.registerUsageSource(buildConfiguredBudgetUsageSource());

@@ -1,7 +1,7 @@
 {
   "id": "vscode-chat-bridge",
   "name": "VS Code Chat Bridge",
-  "description": "Mobile-first Paseo UI for browsing, live-streaming, answering, and starting native VS Code Copilot chats.",
+  "description": "Mobile-first Paseo UI for VS Code Copilot chats, usage, PC files, and guarded Auto Tasks.",
   "media": [
     "images/chat-list.en.png",
     "images/input-approval.en.png",

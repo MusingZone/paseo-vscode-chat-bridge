@@ -239,6 +239,12 @@ import {
   rememberLiveChatDetail,
 } from "../server/live-detail-cache";
 import {
+  AutoTasksProblem,
+  AutoTasksServer,
+  maintainerActionArgs,
+  projectAutoTasksSnapshot,
+} from "../server/auto-tasks";
+import {
   chatWatchSub,
   ChatWatchEventSchema,
   FilePreviewResultSchema,
@@ -3705,6 +3711,297 @@ test("server handlers handle disconnected host, compose options filtering, creat
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function rawAutoTasksSnapshot() {
+  return {
+    schemaVersion: 1,
+    generatedAt: "2026-12-28T00:46:00",
+    revision: "sha256:snapshot-1",
+    host: {
+      id: "host01",
+      displayName: "sample-pc",
+      capabilities: ["auto-tasks-v1"],
+      sourcePath: "C:\\private\\auto-tasks",
+    },
+    health: {
+      tasks: "ok",
+      presentation: "degraded",
+      push: "ok",
+      watchdog: "ok",
+      overall: "degraded",
+    },
+    needsActionCount: 999,
+    attentionItems: [
+      {
+        id: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+        taskId: "repo-maintainer",
+        kind: "pull-request-review",
+        state: "awaiting_user",
+        title: "feat: local read aloud",
+        subtitle: "MusingZone/vscode-translate-anywhere #5",
+        updatedAt: "2026-12-28T00:45:42",
+        revision: "sha256:item-1",
+        target: {
+          key: "MusingZone/vscode-translate-anywhere#5",
+          url: "https://github.com/MusingZone/vscode-translate-anywhere/pull/5",
+        },
+        review: {
+          verdict: "merge_after_changes",
+          security: "clean",
+          ci: "success",
+          majorFindings: 2,
+          testsPassed: 147,
+          testsTotal: 147,
+        },
+        report: {
+          id: "report-pr-5",
+          summary: "Playback handover and source-language selection need fixes.",
+          findings: [
+            {
+              severity: "major",
+              file: "src/extension.js",
+              line: 1369,
+              detail: "Stop old speech before handover.",
+              summary: "Stop old speech.",
+            },
+          ],
+          checks: [
+            {
+              command: "npm test",
+              where: "pr",
+              result: "pass",
+              note: "147/147 tests passed.",
+            },
+          ],
+          failToPass: { base_failed: true, pr_passed: true, evidence: "specific tests" },
+        },
+        reply: {
+          id: "reply-pr-5",
+          sha256: "sha256:draft-1",
+          text: "English draft\n---\n中文草稿",
+          finalText: "English draft\n---\n中文草稿\n\nfooter",
+          postedAt: null,
+          postedSha256: null,
+        },
+        actions: [
+          {
+            id: "post-reply",
+            label: "Post reply",
+            enabled: true,
+            risk: "public",
+            public: true,
+            irreversible: false,
+            confirmation: {
+              kind: "full-text",
+              title: "Publish reply?",
+              impact: "Publishes the exact displayed text.",
+            },
+            command: {
+              program: "C:\\private\\repo-maintainer-ctl.cmd",
+              args: ["post-reply", "{{target.key}}"],
+            },
+            input: null,
+          },
+          {
+            id: "merge",
+            label: "Merge PR",
+            enabled: false,
+            disabledReason: "Review verdict is merge_after_changes.",
+            risk: "public-irreversible",
+            public: true,
+            irreversible: true,
+            confirmation: {
+              kind: "target-impact",
+              title: "Merge PR?",
+              impact: "Changes the public PR state.",
+            },
+            command: { program: "C:\\private\\repo-maintainer-ctl.cmd", args: ["merge"] },
+            input: null,
+          },
+        ],
+      },
+    ],
+    tasks: [
+      {
+        place: "main",
+        id: "repo-maintainer",
+        name: "GitHub repository maintainer",
+        level: "ok",
+        verdict: "ok",
+        enabled: true,
+        busy: false,
+        lastRun: "2026-12-28T00:46:00",
+        lastRunShort: "00:46",
+        nextRun: "2026-12-28T01:46:00",
+        nextRunShort: "01:46",
+        result: "ok",
+        digest: ["One owner item"],
+        brief: "One owner item",
+        errors: [],
+        sched: {
+          name: "RepoMaintainer",
+          state: "Ready",
+          lastRun: "2026-12-28T00:35:00",
+          lastResult: 0,
+          nextRun: "2026-12-28T01:35:00",
+        },
+        incidents: [],
+        logTail: ["2026-12-28 INFO D:\\private\\state.json"],
+        log: "C:\\private\\maintainer.log",
+        dir: "C:\\private\\repo-maintainer",
+      },
+    ],
+    system: {
+      watchdog: { health: "ok", lastRun: "2026-12-28T00:46:00", nextRun: "2026-12-28T01:46:00" },
+      push: { health: "ok", pending: 0, lastDelivery: "2026-12-28T00:45:50" },
+    },
+  };
+}
+
+test("Auto Tasks v1 projection strips commands and paths and recalculates owner count", () => {
+  const projected = projectAutoTasksSnapshot(rawAutoTasksSnapshot());
+  assert.equal(projected.needsActionCount, 1);
+  assert.equal(projected.attentionItems[0].actions[1].enabled, false);
+  assert.equal("command" in projected.attentionItems[0].actions[0], false);
+  assert.equal(projected.tasks[0].logSummary[0], "2026-12-28 INFO [local path]");
+  assert.equal(JSON.stringify(projected).includes("C:\\\\private"), false);
+  assert.equal(JSON.stringify(projected).includes("C:\\\\Users"), false);
+});
+
+test("Auto Tasks snapshot keeps last-good data as stale on host failure", async () => {
+  const good = projectAutoTasksSnapshot(rawAutoTasksSnapshot());
+  let fail = false;
+  const service = new AutoTasksServer({
+    snapshotLoader: async () => {
+      if (fail) throw new AutoTasksProblem("HOST_FILES_UNAVAILABLE", "host offline");
+      return good;
+    },
+    snapshotTtlMs: 0,
+  });
+  const first = await service.snapshot(true);
+  assert.equal(first.sourceState, "fresh");
+  fail = true;
+  const stale = await service.snapshot(true);
+  assert.equal(stale.sourceState, "stale");
+  assert.equal(stale.snapshot?.revision, good.revision);
+  assert.equal(stale.errorCode, "HOST_FILES_UNAVAILABLE");
+});
+
+test("Auto Tasks confirmation is payload-bound, single-use, idempotent, audited, and post-read", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "auto-tasks-server-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  let snapshot = projectAutoTasksSnapshot(rawAutoTasksSnapshot());
+  let runs = 0;
+  const service = new AutoTasksServer({
+    snapshotLoader: async () => structuredClone(snapshot),
+    actionRunner: async (actionId) => {
+      runs += 1;
+      assert.equal(actionId, "post-reply");
+      const next = structuredClone(snapshot);
+      next.attentionItems[0].reply.postedAt = "2026-12-28T00:47:00";
+      next.attentionItems[0].reply.postedSha256 = next.attentionItems[0].reply.sha256;
+      next.attentionItems[0].revision = "sha256:item-2";
+      snapshot = next;
+    },
+    runtimeRoot: tmp,
+    now: () => new Date("2026-12-28T00:46:00Z"),
+    tokenFactory: () => "fixed-single-use-token",
+  });
+
+  const priorSnapshotRevision = snapshot.revision;
+  const unrelatedChange = structuredClone(snapshot);
+  unrelatedChange.revision = "sha256:snapshot-unrelated-change";
+  snapshot = unrelatedChange;
+  const preview = await service.preview({
+    requestId: "auto-tasks-request-1",
+    itemId: snapshot.attentionItems[0].id,
+    actionId: "post-reply",
+    expectedSnapshotRevision: priorSnapshotRevision,
+    expectedItemRevision: snapshot.attentionItems[0].revision,
+  });
+  assert.match(preview.payloadHash, /^sha256:[a-f0-9]{64}$/);
+  const mismatched = await service.execute({
+    requestId: preview.requestId,
+    confirmationToken: preview.confirmationToken,
+    payloadHash: "sha256:" + "0".repeat(64),
+  });
+  assert.equal(mismatched.status, "precondition_blocked");
+  assert.equal(runs, 0);
+
+  const executed = await service.execute({
+    requestId: preview.requestId,
+    confirmationToken: preview.confirmationToken,
+    payloadHash: preview.payloadHash,
+  });
+  assert.equal(executed.status, "executed");
+  assert.equal(runs, 1);
+  assert.equal(executed.postState.postedAt, "2026-12-28T00:47:00");
+  const repeated = await service.execute({
+    requestId: preview.requestId,
+    confirmationToken: preview.confirmationToken,
+    payloadHash: preview.payloadHash,
+  });
+  assert.equal(repeated.status, "deduplicated");
+  assert.equal(runs, 1);
+
+  const audit = fs.readFileSync(path.join(tmp, "action-audit.jsonl"), "utf8").trim().split("\n");
+  assert.ok(audit.length >= 3);
+  assert.ok(audit.some((line) => JSON.parse(line).result === "payload_hash_mismatch"));
+  assert.ok(audit.some((line) => JSON.parse(line).result === "executed"));
+  const ledger = JSON.parse(
+    fs.readFileSync(path.join(tmp, "action-requests", `${preview.requestId}.json`), "utf8"),
+  );
+  assert.equal(ledger.result.status, "executed");
+});
+
+test("Auto Tasks confirmation expires and stale item vetoes execution", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "auto-tasks-expiry-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  let nowMs = Date.parse("2026-12-28T00:46:00Z");
+  let snapshot = projectAutoTasksSnapshot(rawAutoTasksSnapshot());
+  let runs = 0;
+  const service = new AutoTasksServer({
+    snapshotLoader: async () => structuredClone(snapshot),
+    actionRunner: async () => {
+      runs += 1;
+    },
+    runtimeRoot: tmp,
+    now: () => new Date(nowMs),
+    tokenTtlMs: 1_000,
+    tokenFactory: () => `short-lived-token-${nowMs}`,
+  });
+  const input = {
+    requestId: "auto-tasks-expiry-1",
+    itemId: snapshot.attentionItems[0].id,
+    actionId: "post-reply" as const,
+    expectedSnapshotRevision: snapshot.revision,
+    expectedItemRevision: snapshot.attentionItems[0].revision,
+  };
+  const preview = await service.preview(input);
+  nowMs += 1_001;
+  const expired = await service.execute({
+    requestId: preview.requestId,
+    confirmationToken: preview.confirmationToken,
+    payloadHash: preview.payloadHash,
+  });
+  assert.equal(expired.status, "precondition_blocked");
+  assert.match(expired.message, /expired/i);
+  assert.equal(runs, 0);
+
+  nowMs = Date.parse("2026-12-28T00:46:00Z");
+  const stalePreview = await service.preview({ ...input, requestId: "auto-tasks-stale-1" });
+  const changed = structuredClone(snapshot);
+  changed.attentionItems[0].revision = "sha256:item-stale";
+  snapshot = changed;
+  const stale = await service.execute({
+    requestId: stalePreview.requestId,
+    confirmationToken: stalePreview.confirmationToken,
+    payloadHash: stalePreview.payloadHash,
+  });
+  assert.equal(stale.status, "precondition_blocked");
+  assert.match(stale.message, /changed/i);
+  assert.equal(runs, 0);
 });
 
 
@@ -29670,4 +29967,16 @@ test("draft read hardening: UTF-8 BOM, malformed inputDrafts normalization, mult
     else process.env.VSC_BRIDGE_STATE_DIR = prevState;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("auto-tasks owner actions call maintainer.py with an argv array, never through cmd.exe", () => {
+  const note = '-x & calc.exe | "%PATH%" ^';
+  assert.deepEqual(maintainerActionArgs("C:\\m\\maintainer.py", "redraft", "o/r#5", note), [
+    "C:\\m\\maintainer.py",
+    "--redraft",
+    "o/r#5",
+    `--note=${note}`,
+  ]);
+  assert.deepEqual(maintainerActionArgs("m.py", "merge", "o/r#5", note), ["m.py", "--merge", "o/r#5"]);
+  assert.deepEqual(maintainerActionArgs("m.py", "redraft", "o/r#5", null), ["m.py", "--redraft", "o/r#5"]);
 });

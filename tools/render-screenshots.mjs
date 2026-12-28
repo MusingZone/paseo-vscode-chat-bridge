@@ -38,12 +38,20 @@ const COMPILED_NEW_CHAT = pathToFileURL(
 const COMPILED_DRAFT_STORE = pathToFileURL(
   path.join(COMPILED_DIR, "client", "chat-draft-store.js"),
 ).href;
+const COMPILED_AUTO_TASKS = pathToFileURL(
+  path.join(COMPILED_DIR, "client", "auto-tasks.js"),
+).href;
+const COMPILED_AUTO_TASKS_SERVER = pathToFileURL(
+  path.join(COMPILED_DIR, "server", "auto-tasks.js"),
+).href;
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const { VscodeChatsShell, resetShellNavigationStateForTests } = await import(COMPILED_SHELL);
 const { clearMemoryComposeDraft } = await import(COMPILED_NEW_CHAT);
 const { clearAllMemoryChatDrafts, clearComposeDraftStore } = await import(COMPILED_DRAFT_STORE);
+const { AutoTasksView } = await import(COMPILED_AUTO_TASKS);
+const { projectAutoTasksSnapshot } = await import(COMPILED_AUTO_TASKS_SERVER);
 
 const DARK_THEME = {
   colors: {
@@ -58,6 +66,22 @@ const DARK_THEME = {
     statusSuccess: "#34d399",
     statusWarning: "#fbbf24",
     statusDanger: "#f87171",
+  },
+};
+
+const LIGHT_THEME = {
+  colors: {
+    surface0: "#f6f7f9",
+    surface1: "#ffffff",
+    surface2: "#eef1f5",
+    border: "#d8dde5",
+    foreground: "#172033",
+    foregroundMuted: "#667085",
+    accent: "#2563eb",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16803a",
+    statusWarning: "#b26a00",
+    statusDanger: "#c42b2b",
   },
 };
 
@@ -394,7 +418,13 @@ function nodeToHtml(
   return `<div ${auditAttrs}${controlAttr} style="${css}">${kids.map((child) => nodeToHtml(child, ctx)).join("")}</div>`;
 }
 
-function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
+function buildPhoneDocument(
+  bodyHtml,
+  height = 860,
+  locale = "zh",
+  width = 420,
+  screenTitle = "VS Code 对话",
+) {
   const htmlLang = locale === "en" ? "en" : "zh-CN";
   const bodyFont =
     locale === "en"
@@ -409,7 +439,7 @@ function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
   html, body {
     margin: 0;
     padding: 0;
-    width: 420px;
+    width: ${width}px;
     height: ${height}px;
     background: #090d16;
     font-family: ${bodyFont};
@@ -419,7 +449,7 @@ function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
     overflow: hidden;
   }
   .outer {
-    width: 420px;
+    width: ${width}px;
     height: ${height}px;
     padding: 12px;
     display: flex;
@@ -514,7 +544,7 @@ function buildPhoneDocument(bodyHtml, height = 860, locale = "zh") {
       <div class="app-host-bar">
         <div class="app-host-title">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4c8dff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${LUCIDE_SVGS.MessageSquareCode}</svg>
-          <span>${screenshotText("VS Code 对话", { locale })}</span>
+          <span>${screenshotText(screenTitle, { locale })}</span>
         </div>
         <span class="host-pill">● ${screenshotText("本地电脑", { locale })}</span>
       </div>
@@ -1053,6 +1083,61 @@ async function renderScene({
   return documentHtml;
 }
 
+async function renderAutoTasksScene({
+  rawSnapshot,
+  locale = "zh",
+  theme = DARK_THEME,
+  params = {},
+  height = 844,
+  width = 390,
+  platform = "ios",
+}) {
+  const snapshot = projectAutoTasksSnapshot(rawSnapshot);
+  globalThis.__VSC_TEST_HARNESS__ = {
+    locale,
+    rpc: async (method) => {
+      if (method !== "auto-tasks.snapshot.get") {
+        throw new Error(`unexpected Auto Tasks screenshot RPC: ${method}`);
+      }
+      return {
+        snapshot,
+        sourceState: "fresh",
+        lastGoodAt: snapshot.generatedAt,
+        errorCode: null,
+        errorMessage: null,
+      };
+    },
+    subscribe: () => () => {},
+  };
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+  });
+  let renderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(AutoTasksView, {
+          theme,
+          host: { id: snapshot.host.id, label: snapshot.host.displayName },
+          layout: { compact: width < 540, platform },
+          params,
+        }),
+      ),
+    );
+  });
+  await flush();
+  const bodyHtml = nodeToHtml(renderer.toJSON(), {
+    locale,
+    scrollOffsetApplied: false,
+    scrollOffsetY: 0,
+  });
+  await act(async () => renderer.unmount());
+  qc.clear();
+  return buildPhoneDocument(bodyHtml, height, locale, width, "自动任务");
+}
+
 function makeRpc(overrides = {}) {
   return async (method, input) => {
     if (overrides[method]) return await overrides[method](input);
@@ -1274,7 +1359,16 @@ const scenes = [
 
 const browserBin = findBrowserBinary();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vsc-bridge-shots-"));
-const imagesDir = path.join(REPO_ROOT, "images");
+const autoTasksDataArg = process.argv
+  .find((arg) => arg.startsWith("--auto-tasks-data="))
+  ?.slice("--auto-tasks-data=".length);
+const autoTasksOutputArg = process.argv
+  .find((arg) => arg.startsWith("--auto-tasks-output="))
+  ?.slice("--auto-tasks-output=".length);
+const autoTasksOnly = process.argv.includes("--auto-tasks-only");
+const imagesDir = autoTasksOutputArg
+  ? path.resolve(autoTasksOutputArg)
+  : path.join(REPO_ROOT, "images");
 fs.mkdirSync(imagesDir, { recursive: true });
 const requestedLocale = process.argv.find((arg) => arg.startsWith("--locale="))?.split("=")[1] ?? "all";
 const auditLayout = process.argv.includes("--audit-layout");
@@ -1290,24 +1384,74 @@ const locales =
 
 try {
   const jobs = [];
-  for (const locale of locales) {
-    for (const scene of scenes) {
-      const outName = scene.outName.replace(/\.png$/, `${locale.suffix}.png`);
-      const html = await renderScene({ ...scene, locale: locale.id });
-      const htmlPath = path.join(
-        tmpDir,
-        outName.replace(/\.png$/, ".html"),
-      );
-      const outPng = path.join(imagesDir, outName);
-      fs.writeFileSync(htmlPath, html, "utf8");
-      jobs.push({
-        url: pathToFileURL(htmlPath).href,
-        outPng,
-        outName,
-        width: 420,
-        height: scene.tall || UNIFORM_HEIGHT,
-      });
+  if (!autoTasksOnly) {
+    for (const locale of locales) {
+      for (const scene of scenes) {
+        const outName = scene.outName.replace(/\.png$/, `${locale.suffix}.png`);
+        const html = await renderScene({ ...scene, locale: locale.id });
+        const htmlPath = path.join(
+          tmpDir,
+          outName.replace(/\.png$/, ".html"),
+        );
+        const outPng = path.join(imagesDir, outName);
+        fs.writeFileSync(htmlPath, html, "utf8");
+        jobs.push({
+          url: pathToFileURL(htmlPath).href,
+          outPng,
+          outName,
+          width: 420,
+          height: scene.tall || UNIFORM_HEIGHT,
+        });
+      }
     }
+  }
+
+  if (autoTasksDataArg) {
+    const rawSnapshot = JSON.parse(
+      fs.readFileSync(path.resolve(autoTasksDataArg), "utf8").replace(/^\uFEFF/, ""),
+    );
+    const autoLocales = [
+      { id: "zh", label: "zh" },
+      { id: "en", label: "en" },
+    ];
+    const autoThemes = [
+      { id: "dark", theme: DARK_THEME },
+      { id: "light", theme: LIGHT_THEME },
+    ];
+    const autoSizes = [
+      { id: "390x844", width: 390, height: 844, platform: "ios" },
+      { id: "760x390", width: 760, height: 390, platform: "web" },
+    ];
+    for (const locale of autoLocales) {
+      for (const theme of autoThemes) {
+        for (const size of autoSizes) {
+          const outName = `auto-tasks-real-${locale.label}-${theme.id}-${size.id}.png`;
+          const html = await renderAutoTasksScene({
+            rawSnapshot,
+            locale: locale.id,
+            theme: theme.theme,
+            width: size.width,
+            height: size.height,
+            platform: size.platform,
+          });
+          const htmlPath = path.join(
+            tmpDir,
+            outName.replace(/\.png$/, ".html"),
+          );
+          const outPng = path.join(imagesDir, outName);
+          fs.writeFileSync(htmlPath, html, "utf8");
+          jobs.push({
+            url: pathToFileURL(htmlPath).href,
+            outPng,
+            outName,
+            width: size.width,
+            height: size.height,
+          });
+        }
+      }
+    }
+  } else if (autoTasksOnly) {
+    throw new Error("--auto-tasks-only requires --auto-tasks-data=<dashboard json file>");
   }
 
   const capturedDirectly = captureWithDirectBrowserCli(browserBin, jobs, tmpDir);

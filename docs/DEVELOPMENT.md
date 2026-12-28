@@ -100,3 +100,17 @@ This verifies endpoint discovery v2 (with `connectionToken` redacted), negotiate
 ```bash
 npm run screenshots
 ```
+
+For the optional Auto Tasks module, capture a read-only v1 host snapshot and
+render the real React Native screen at 390x844 and 760x390 in both languages and
+themes:
+
+```bash
+python path/to/auto-tasks/dashboard/dashboard.py auto-tasks-v1-json > auto-tasks-snapshot.json
+npm run screenshots -- --auto-tasks-only --auto-tasks-data=auto-tasks-snapshot.json \
+  --auto-tasks-output=docs/design/screenshots --audit-layout
+```
+
+The snapshot file is a temporary local artifact and must not be committed.
+The projector strips host paths and command fields before the screenshot
+component sees the data.

@@ -58,6 +58,10 @@ import {
 } from "../client/chat-draft-store";
 import { AgyTaskPanel } from "../client/agy-task-panel";
 import {
+  AutoTasksView,
+  buildAutoTasksNotificationOpenScreenInput,
+} from "../client/auto-tasks";
+import {
   areTurnsEqual,
   ChatDetail,
   clearRemovedPendingRecoveryForTests,
@@ -47584,5 +47588,387 @@ test("New Chat revalidates a refreshed model catalog and never sends a stale hid
   } finally {
     act(() => view.renderer.unmount());
     clearMemoryComposeDraft();
+  }
+});
+
+function autoTasksUiSnapshot(empty = false) {
+  return {
+    schemaVersion: 1 as const,
+    generatedAt: "2026-12-28T00:46:00",
+    revision: "sha256:snapshot-ui-1",
+    host: { id: "host01", displayName: "sample-pc", capabilities: ["auto-tasks-v1"] },
+    health: {
+      tasks: "ok" as const,
+      presentation: "degraded" as const,
+      push: "ok" as const,
+      watchdog: "ok" as const,
+      overall: "degraded" as const,
+    },
+    needsActionCount: empty ? 0 : 1,
+    attentionItems: empty
+      ? []
+      : [{
+          id: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+          taskId: "repo-maintainer",
+          kind: "pull-request-review" as const,
+          state: "awaiting_user" as const,
+          title: "feat: read selections and translations aloud with local voices",
+          subtitle: "MusingZone/vscode-translate-anywhere #5",
+          updatedAt: "2026-12-28T00:45:42",
+          revision: "sha256:item-ui-1",
+          target: {
+            key: "MusingZone/vscode-translate-anywhere#5",
+            url: "https://github.com/MusingZone/vscode-translate-anywhere/pull/5",
+          },
+          review: {
+            verdict: "merge_after_changes",
+            security: "clean",
+            ci: "success",
+            majorFindings: 2,
+            testsPassed: 147,
+            testsTotal: 147,
+          },
+          report: {
+            id: "report-pr-5",
+            summary: "Playback handover and source-language selection need fixes.",
+            findings: [{
+              severity: "major",
+              file: "src/extension.js",
+              line: 1369,
+              detail: "Stop playback in the old window before ownership moves.",
+              summary: "Stop old playback.",
+            }],
+            checks: [{
+              command: "npm test",
+              where: "pr",
+              result: "pass",
+              note: "147/147 tests passed.",
+            }],
+            failToPass: { base_failed: true, pr_passed: true, evidence: "specific tests" },
+          },
+          reply: {
+            id: "reply-pr-5",
+            sha256: "sha256:draft-ui-1",
+            text: "English reply\n---\n中文回复",
+            finalText: "English reply\n---\n中文回复",
+            postedAt: null,
+            postedSha256: null,
+          },
+          actions: [
+            {
+              id: "post-reply" as const,
+              label: "发布回复",
+              enabled: true,
+              risk: "public" as const,
+              public: true,
+              irreversible: false,
+              confirmation: {
+                kind: "full-text" as const,
+                title: "发布回复？",
+                impact: "Publishes the exact displayed text on GitHub.",
+              },
+              input: null,
+            },
+            {
+              id: "redraft" as const,
+              label: "要求重写",
+              enabled: true,
+              risk: "local-draft" as const,
+              public: false,
+              irreversible: false,
+              confirmation: {
+                kind: "replacement-preview" as const,
+                title: "要求重写？",
+                impact: "Replaces the local draft only.",
+              },
+              input: {
+                field: "note" as const,
+                label: "修改要求",
+                required: true,
+                maxLength: 2_000,
+              },
+            },
+            {
+              id: "merge" as const,
+              label: "合并 PR",
+              enabled: false,
+              disabledReason: "Review verdict is merge_after_changes.",
+              risk: "public-irreversible" as const,
+              public: true,
+              irreversible: true,
+              confirmation: {
+                kind: "target-impact" as const,
+                title: "合并 PR？",
+                impact: "Changes public PR state.",
+              },
+              input: null,
+            },
+            {
+              id: "close" as const,
+              label: "关闭 PR",
+              enabled: true,
+              risk: "public-irreversible" as const,
+              public: true,
+              irreversible: true,
+              confirmation: {
+                kind: "target-impact" as const,
+                title: "关闭 PR？",
+                impact: "Closes the pull request.",
+              },
+              input: null,
+            },
+          ],
+        }],
+    tasks: [{
+      id: "repo-maintainer",
+      name: "GitHub 仓库维护",
+      placement: "main" as const,
+      health: "ok" as const,
+      state: "running",
+      enabled: true,
+      busy: false,
+      lastRun: "2026-12-28T00:46:00",
+      lastRunShort: "00:46",
+      nextRun: "2026-12-28T01:46:00",
+      nextRunShort: "01:46",
+      result: "ok",
+      digest: ["One owner item"],
+      brief: "One owner item",
+      warningSummary: "",
+      errorCount: 0,
+      schedule: {
+        name: "RepoMaintainer",
+        state: "Ready",
+        lastRun: "2026-12-28T00:35:00",
+        lastResult: 0,
+        nextRun: "2026-12-28T01:35:00",
+      },
+      incidents: [],
+      logSummary: [],
+    }],
+    system: {
+      watchdog: {
+        health: "ok" as const,
+        lastRun: "2026-12-28T00:46:00",
+        nextRun: "2026-12-28T01:46:00",
+      },
+      push: {
+        health: "ok" as const,
+        pending: 0,
+        lastDelivery: "2026-12-28T00:45:50",
+      },
+    },
+  };
+}
+
+test("Auto Tasks renders owner queue, health, detail, merge veto, and exact confirmation", async () => {
+  const snapshot = autoTasksUiSnapshot();
+  let previewCalls = 0;
+  setHarness({
+    locale: "zh",
+    rpc: async (method, input) => {
+      if (method === "auto-tasks.snapshot.get") {
+        return {
+          snapshot,
+          sourceState: "fresh",
+          lastGoodAt: "2026-12-28T00:46:00Z",
+          errorCode: null,
+          errorMessage: null,
+        };
+      }
+      if (method === "auto-tasks.action.preview") {
+        const request = input as {
+          requestId: string;
+          itemId: string;
+          actionId: "post-reply";
+        };
+        previewCalls += 1;
+        return {
+          requestId: request.requestId,
+          hostId: "host01",
+          itemId: request.itemId,
+          itemRevision: snapshot.attentionItems[0].revision,
+          actionId: request.actionId,
+          action: snapshot.attentionItems[0].actions[0],
+          payload: {
+            kind: "host-action",
+            actionId: "post-reply",
+            target: snapshot.attentionItems[0].target,
+            body: snapshot.attentionItems[0].reply.finalText,
+            draftBefore: null,
+            note: null,
+            mergeMethod: null,
+            deleteBranch: null,
+            resultingState: "reply-posted",
+            draftSha256: snapshot.attentionItems[0].reply.sha256,
+          },
+          payloadHash: "sha256:" + "a".repeat(64),
+          confirmationToken: "confirmation-token-123456",
+          expiresAt: "2026-12-28T00:51:00Z",
+        };
+      }
+      throw new Error(`unexpected rpc: ${method}`);
+    },
+  });
+  const view = renderWithQuery(
+    React.createElement(AutoTasksView, {
+      theme: DARK_THEME,
+      host: { id: "host01", label: "host01" },
+      layout: { compact: true, platform: "ios" },
+    }),
+  );
+  try {
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+    assert.ok(view.renderer.root.findByProps({ testID: "auto-tasks-home" }));
+    assert.equal(
+      view.renderer.root.findByProps({ testID: "auto-tasks-tab-attention" }).props.accessibilityState.selected,
+      true,
+    );
+    assert.ok(view.renderer.root.findByProps({ testID: "auto-tasks-health-banner" }));
+    const itemCard = view.renderer.root.findAll(
+      (node) => typeof node.props.testID === "string" && node.props.testID.startsWith("auto-tasks-item-"),
+    )[0];
+    act(() => itemCard.props.onPress());
+    assert.ok(view.renderer.root.findByProps({ testID: "auto-tasks-item-detail" }));
+    act(() => view.renderer.root.findByProps({ testID: "auto-tasks-more-actions" }).props.onPress());
+    assert.equal(view.renderer.root.findByProps({ testID: "auto-tasks-action-merge" }).props.disabled, true);
+    act(() => view.renderer.root.findByProps({ testID: "auto-tasks-action-post-reply" }).props.onPress());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+    assert.equal(previewCalls, 1);
+    assert.ok(view.renderer.root.findByProps({ testID: "auto-tasks-confirm-screen" }));
+    assert.match(collectNodeText(view.renderer.root), /English reply/);
+    assert.match(collectNodeText(view.renderer.root), /中文回复/);
+  } finally {
+    act(() => view.renderer.unmount());
+  }
+});
+
+test("Auto Tasks renders loading, unavailable, empty queue, and exact item deep links", async () => {
+  let notificationHandler: ((context: {
+    event: {
+      type: string;
+      notificationId?: string;
+      data?: Record<string, unknown>;
+    };
+    openScreen: (input: { screenId: string; params?: Record<string, string> }) => void;
+  }) => void) | null = null;
+  const cleanupAutoRoute = contributeClient({
+    addScreen() {},
+    addSidebarHeaderItem() {},
+    addWorkspacePanel() {},
+    addCommandCenterItem() {},
+    onNotificationOpen(handler: NonNullable<typeof notificationHandler>) {
+      notificationHandler = handler;
+      return () => {};
+    },
+  } as never);
+  const opened: Array<{ screenId: string; params?: Record<string, string> }> = [];
+  notificationHandler!({
+    event: {
+      type: "opened",
+      notificationId: "auto-tasks-route-1",
+      data: {
+        module: "auto-tasks",
+        itemId: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+      },
+    },
+    openScreen: (input) => opened.push(input),
+  });
+  assert.deepEqual(opened, [{
+    screenId: "auto-tasks",
+    params: {
+      item: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+      notif: "auto-tasks-route-1",
+    },
+  }]);
+  cleanupAutoRoute();
+
+  assert.deepEqual(
+    buildAutoTasksNotificationOpenScreenInput({
+      type: "opened",
+      notificationId: "auto-tasks-abc123",
+      data: {
+        module: "auto-tasks",
+        itemId: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+        reason: "needs-action",
+      },
+    }),
+    {
+      screenId: "auto-tasks",
+      params: {
+        item: "repo-maintainer:MusingZone/vscode-translate-anywhere#5",
+        notif: "auto-tasks-abc123",
+      },
+    },
+  );
+  assert.equal(
+    buildAutoTasksNotificationOpenScreenInput({
+      type: "opened",
+      data: { session: "ahp-session:/not-an-auto-task" },
+    }),
+    null,
+  );
+
+  setHarness({ locale: "zh", rpc: async () => new Promise(() => {}) });
+  const loading = renderWithQuery(
+    React.createElement(AutoTasksView, {
+      theme: DARK_THEME,
+      host: { id: "host01", label: "host01" },
+      layout: { compact: true, platform: "ios" },
+    }),
+  );
+  assert.ok(loading.renderer.root.findByProps({ testID: "auto-tasks-loading" }));
+  act(() => loading.renderer.unmount());
+
+  setHarness({
+    locale: "zh",
+    rpc: async (method) => {
+      if (method === "auto-tasks.snapshot.get") throw new Error("DAEMON_UNREACHABLE");
+      throw new Error(`unexpected rpc: ${method}`);
+    },
+  });
+  const unavailable = renderWithQuery(
+    React.createElement(AutoTasksView, {
+      theme: DARK_THEME,
+      host: { id: "host01", label: "host01" },
+      layout: { compact: true, platform: "ios" },
+    }),
+  );
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 25)));
+  assert.ok(unavailable.renderer.root.findByProps({ testID: "auto-tasks-unavailable" }));
+  act(() => unavailable.renderer.unmount());
+
+  const empty = autoTasksUiSnapshot(true);
+  setHarness({
+    locale: "zh",
+    rpc: async (method) => {
+      if (method === "auto-tasks.snapshot.get") {
+        return {
+          snapshot: empty,
+          sourceState: "fresh",
+          lastGoodAt: "2026-12-28T00:46:00Z",
+          errorCode: null,
+          errorMessage: null,
+        };
+      }
+      throw new Error(`unexpected rpc: ${method}`);
+    },
+  });
+  const emptyView = renderWithQuery(
+    React.createElement(AutoTasksView, {
+      theme: DARK_THEME,
+      host: { id: "host01", label: "host01" },
+      layout: { compact: true, platform: "ios" },
+    }),
+  );
+  try {
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 25)));
+    assert.equal(
+      emptyView.renderer.root.findByProps({ testID: "auto-tasks-tab-all" }).props.accessibilityState.selected,
+      true,
+    );
+    assert.ok(emptyView.renderer.root.findByProps({ testID: "auto-tasks-home" }));
+  } finally {
+    act(() => emptyView.renderer.unmount());
   }
 });
